@@ -163,6 +163,13 @@ const char *armlet_config_user_path(void)
 {
     static char path[512];
     const char *p = ConfigGetUserConfigPath ? ConfigGetUserConfigPath() : NULL, *x, *h;
+#ifdef JOEY64_ARMLET
+    /* Joey64: no config section and no default directory (the app's files are not where $HOME points): the probe's cache is written only where
+     * ARMLET_UCODE_CACHE names a file, and is skipped when it does not */
+    (void)p; (void)x; (void)h;
+    path[0] = 0;
+    return path;
+#endif
     if (p && *p) {
         snprintf(path, sizeof(path), "%s", p);
     } else if ((x = getenv("XDG_CONFIG_HOME")) && *x) {

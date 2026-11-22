@@ -27,8 +27,8 @@
 
 /* registration section: the sentinel keeps the section (and so the __start / __stop symbols) alive when no family defines routines */
 static const struct armlet_routine *const l_sentinel __attribute__((used, section("armlet_routines"))) = NULL;
-extern const struct armlet_routine *const __start_armlet_routines[];
-extern const struct armlet_routine *const __stop_armlet_routines[];
+extern const struct armlet_routine *const __start_armlet_routines[] __attribute__((visibility("hidden")));   /* Joey64: not exported from the core */
+extern const struct armlet_routine *const __stop_armlet_routines[] __attribute__((visibility("hidden")));   /* Joey64: not exported from the core */
 
 struct evbuf {
     PrspNativeEvent *v;

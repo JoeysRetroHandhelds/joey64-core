@@ -94,7 +94,7 @@ NI void mm4s(v64 base, int16x4_t ai, uint16x4_t af, int16_t bi, uint16_t bf, v64
     *full = v64_wrap48(v64_add(tt, v64_shl16_s32(p4)));
 }
 /* the same with a vector b */
-NI void mm4v(v64 base, int16x4_t ai, uint16x4_t af, int16x4_t bi, uint16x4_t bf, v64 *t, v64 *full)
+NI __attribute__((unused)) void mm4v(v64 base, int16x4_t ai, uint16x4_t af, int16x4_t bi, uint16x4_t bf, v64 *t, v64 *full)
 {
     uint32x4_t p1 = vshrq_n_u32(vmull_u16(af, bf), 16);
     int32x4_t p2 = vmulq_s32(vmovl_s16(ai), vreinterpretq_s32_u32(vmovl_u16(bf)));

@@ -1,0 +1,141 @@
+/*
+ * Joey64 - joey64_armlet.c: arMLEt's task-level native graphics path inside the libretro core.
+ *
+ * Upstream, arMLEt is a Mupen64Plus RSP plugin: plugin.c owns the plugin API, rsp-hle's task detection runs first and hands every
+ * graphics task to HleForwardTask() (hle_glue.c), which offers it to the native path and otherwise runs parallel-rsp's JIT. In
+ * Joey64's core parallel-RSP is linked in and is the RSP; HLE audio is its own hook (parallel.cpp, hleTryAudioTask). So this file
+ * takes the place of plugin.c and hle_glue.c: parallel.cpp's parallelRSPDoRspCycles calls joey64_armlet_do_rsp_cycles() for every
+ * call the audio hook did not take, which does what HleForwardTask() does, and arMLEt's own "run this task on the JIT" goes to
+ * prsp_jit_task() (prsp_bridge.h).
+ *
+ * Off unless the dev env N64_RSP_NATIVE=1 is set, and then only together with N64_RSP_BJIT=1 (the fork's hooks belong to that JIT).
+ * Off, joey64_armlet_active stays 0 and parallel.cpp never calls in here. Read at InitiateRSP.
+ *
+ * The RDP: upstream the native path needs foir behind arMLEt's coalescing callback (rdp_defer.c), because the commit replays the task's
+ * DPC_START / END / STATUS writes and its ProcessRdpList calls through the fork's MTC0 code. Here the callback is parallel-RDP's,
+ * called directly (rdp_direct): the replay makes the same calls in the same order as a JIT run of the task. ARMLET_RDP_COALESCE=on
+ * puts arMLEt's coalescing in front of it instead (a test switch; auto resolves to off, the video plugin is not foir).
+ *
+ * Copyright (C) 2026 Joey64 contributors; arMLEt (C) 2026 arMLEt contributors
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+#include <stdlib.h>
+#include <string.h>
+
+#include "armlet.h"
+#include "config.h"
+#include "dispatch.h"
+#include "gfx_ucode.h"
+#include "hle/hle.h"
+#include "hle/validate.h"
+#include "prsp_bridge.h"
+#include "rdp_defer.h"
+#include "ustats.h"
+
+/* parallel-RDP's RDP list entry (mupen64plus-video-paraLLEl/parallel.cpp); weak: a build without parallel-RDP has none */
+void parallelProcessRDPList(void);
+#pragma weak parallelProcessRDPList
+
+int joey64_armlet_active;
+static struct armlet_ctx l_ctx;
+static int l_open;                      /* between InitiateRSP and RomClosed / unload: something to stop */
+
+static int env_on(const char *name)
+{
+    const char *e = getenv(name);
+    return e && *e == '1';
+}
+
+/* parallelRSPInitiateRSP, before it stores the RSP_INFO: reads the switches and the settings; may put the coalescing callback in info->ProcessRdpList */
+int joey64_armlet_pre_init(RSP_INFO *info)
+{
+    struct armlet_ctx *c = &l_ctx;
+
+    if (l_open) {                       /* (a second InitiateRSP without RomClosed: stop what the first one started) */
+        armlet_hle_reset();
+        l_open = 0;
+    }
+    joey64_armlet_active = 0;
+    if (!env_on("N64_RSP_NATIVE"))
+        return 0;
+    if (!env_on("N64_RSP_BJIT")) {
+        armlet_log(M64MSG_WARNING, "N64_RSP_NATIVE=1 needs N64_RSP_BJIT=1 (the native path's hooks belong to that JIT): native graphics stay off");
+        return 0;
+    }
+    memset(&c->rsp, 0, sizeof(c->rsp));
+    c->rsp = *info;
+    c->cached_seen = 0;
+    armlet_config_load(&c->cfg);        /* (no config section in the core: the defaults, then the ARMLET_* environment) */
+    c->prsp = *info;
+    armlet_rdp_defer_init(c);           /* ARMLET_RDP_COALESCE=on only: its callback goes in front of the video plugin's */
+    c->cfg.rdp_direct = !c->cfg.rdp_coalesce && info->ProcessRdpList && info->ProcessRdpList == parallelProcessRDPList;
+    if (c->cfg.gfx_mode != ARMLET_GFX_HLE) {
+        armlet_rdp_defer_reset();
+        armlet_log(M64MSG_INFO, "ARMLET_GFX=lle: native graphics off");
+        return 0;
+    }
+    info->ProcessRdpList = c->prsp.ProcessRdpList;
+    if (!c->cfg.rdp_coalesce && !c->cfg.rdp_direct)
+        armlet_log(M64MSG_WARNING, "the video plugin is not parallel-RDP: every graphics task stays on the JIT");
+    armlet_log(M64MSG_INFO, "N64_RSP_NATIVE=1: graphics tasks of the ucodes with a task-level native front-end run natively, the rest on parallel-RSP's JIT (RDP %s)",
+               c->cfg.rdp_coalesce ? "through arMLEt's coalescing" : "called directly");
+    joey64_armlet_active = 1;
+    return 1;
+}
+
+/* parallelRSPInitiateRSP, after the CPU state is set up */
+void joey64_armlet_post_init(void)
+{
+    struct armlet_ctx *c = &l_ctx;
+    if (!joey64_armlet_active)
+        return;
+    ARMLET_NATIVE_INIT(c);              /* after parallel-rsp: the hook needs its CPU state */
+    armlet_hle_init(c);
+    l_open = 1;
+}
+
+/* what hle_glue.c's HleForwardTask does, for every call parallel.cpp's audio hook did not take (HALT is clear, a stale BROKE cleared) */
+unsigned int joey64_armlet_do_rsp_cycles(unsigned int cycles)
+{
+    struct armlet_ctx *c = &l_ctx;
+    unsigned int r;
+
+    if (armlet_gfx_try_native(c))
+        return cycles;                  /* (the task ended in BREAK, as a JIT run that returns cycles) */
+    if (armlet_hle_task_begin(c))
+        return cycles;
+    armlet_valid_jit_begin(c);          /* (a task the validator samples: captured; src/hle/validate.c) */
+    ARMLET_NATIVE_TASK_BEGIN(c);
+    armlet_rdp_defer_task_begin(c);
+    if (armlet_ustats_on) {
+        uint64_t t0 = armlet_ustats_now();
+        r = prsp_jit_task(cycles);
+        armlet_ustats_jit(armlet_ustats_now() - t0);
+    } else {
+        r = prsp_jit_task(cycles);
+    }
+    armlet_rdp_defer_task_end();
+    armlet_valid_jit_end(c);
+    armlet_hle_task_end(c);
+    return r;
+}
+
+/* parallelRSPRomClosed: what plugin.c's RomClosed does; stops and joins the validator thread */
+void joey64_armlet_rom_closed(void)
+{
+    if (!l_open)
+        return;
+    armlet_ustats_flush();
+    armlet_gfx_reset();
+    armlet_rdp_defer_reset();
+    ARMLET_NATIVE_RESET();
+    armlet_hle_reset();
+    l_open = 0;
+}
+
+/* core unload (retro_deinit): the same, for a run that ended without RomClosed */
+void joey64_armlet_shutdown(void)
+{
+    joey64_armlet_rom_closed();
+    joey64_armlet_active = 0;
+}

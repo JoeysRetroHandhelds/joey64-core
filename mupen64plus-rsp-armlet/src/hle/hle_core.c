@@ -42,8 +42,8 @@ void prsp_rdp_defer_dma_write(uint32_t dram, uint32_t length, uint32_t skip, uns
 
 /* ---- the registry: hle_ucodes section ------------------------------------------------------------------------------------------------------------------------- */
 static const struct hle_ucode *const l_sentinel __attribute__((used, section("hle_ucodes"))) = NULL;
-extern const struct hle_ucode *const __start_hle_ucodes[];
-extern const struct hle_ucode *const __stop_hle_ucodes[];
+extern const struct hle_ucode *const __start_hle_ucodes[] __attribute__((visibility("hidden")));   /* Joey64: not exported from the core */
+extern const struct hle_ucode *const __stop_hle_ucodes[] __attribute__((visibility("hidden")));   /* Joey64: not exported from the core */
 
 void armlet_hle_print_masks(FILE *f)
 {
@@ -1065,6 +1065,12 @@ static int native_run(struct armlet_ctx *c, const struct hle_ucode *uc, int reco
     }
     prsp_native_sandbox(1);
     rc = interp || K.interp ? hle_interp_task(&t) : uc->fam->run(&t, uc);
+    if (rc == HLE_OK && prsp_poll_yielded()) {
+        /* Joey64: one of Joey64's poll yields (parallel.cpp: SP_STATUS polled to the time-out, or the same DMA 256 times) set HALT in the middle: the JIT would have stopped the
+         * task there and gone on in a later call. A front-end runs whole tasks, so the task goes to the JIT. */
+        K.why = "a Joey64 poll yield (the JIT would have stopped the task there)";
+        rc = HLE_DECLINE;
+    }
     K.switched = t.switched;
     if (rc == HLE_OK && !K.broke && !K.cut) {
         K.why = "the family returned without ending the task";
@@ -1156,8 +1162,10 @@ static int hle_run_locked(struct armlet_ctx *c, const struct hle_ucode *uc)
         if (!(K.tasks & 63))
             report(0);
     }
-    /* the JIT's own preconditions (run_rsp_task), and the one thing the replay relies on: the video plugin is foir, behind the coalescing path */
-    if ((*c->rsp.SP_STATUS_REG & (SP_STATUS_HALT | SP_STATUS_BROKE)) || !c->cfg.rdp_coalesce || ((*c->rsp.DPC_STATUS_REG & DPC_STATUS_XBUS) && !(uc->flags & HLE_F_XBUS_OK))) {
+    /* the JIT's own preconditions (run_rsp_task), and the one thing the replay relies on: the video plugin is foir, behind the coalescing path.
+     * Joey64: or parallel-RDP called directly (rdp_direct): it takes a list as foir does (end <= current ignored, then START = CURRENT = END), so the replay's DPC writes
+     * and ProcessRdpList calls are those of a JIT run. (Joey64's run_rsp_task clears a stale BROKE before it gets here.) */
+    if ((*c->rsp.SP_STATUS_REG & (SP_STATUS_HALT | SP_STATUS_BROKE)) || !(c->cfg.rdp_coalesce || c->cfg.rdp_direct) || ((*c->rsp.DPC_STATUS_REG & DPC_STATUS_XBUS) && !(uc->flags & HLE_F_XBUS_OK))) {
         if (resume)
             K.r_declined++;
         else

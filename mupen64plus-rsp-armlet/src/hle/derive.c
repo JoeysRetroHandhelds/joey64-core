@@ -1918,6 +1918,7 @@ static int derive_f2(const struct derive_in *in, struct dimg *U, const struct dc
         {
             const struct dimg *R = &prim->R;
             int nrr = 0;
+            (void)nrr;                              /* Joey64: counted, never read (-Wunused-but-set-variable) */
             uint8_t *cat = (uint8_t *)calloc((size_t)R->n, 1);       /* 0 none, 1 init, 2 extra, 3 deleted */
             int i0;
             if (!cat) {

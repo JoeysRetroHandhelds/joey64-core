@@ -29,6 +29,7 @@ struct armlet_config {
     uint64_t allow[ARMLET_MAX_ALLOW];
     int rdp_coalesce_mode;              /* ARMLET_COALESCE_*, as configured */
     int rdp_coalesce;                   /* resolved at InitiateRSP: coalescing is active (auto: the video plugin is foir) */
+    int rdp_direct;                     /* Joey64: the RDP callback is parallel-RDP's, called directly (no coalescing): the task-level path's replay is valid through it */
     unsigned rdp_coalesce_bytes;        /* flush threshold, bytes of pending RDP list */
     int native_mode;                    /* ARMLET_NATIVE_*: native microcode routines (src/native, docs/design.md) */
     char native_routines[256];          /* allow-list: comma-separated routine names / family prefixes; "-x" excludes; empty = all */

@@ -333,7 +333,7 @@ struct f3d_vpre {
     int16x8_t ldir[F3D_MAX_SLOTS + 1], lcol[F3D_MAX_SLOTS + 1];     /* slot nslot - k at index k */
 };
 
-static inline int16x8_t bytes_shl(const uint8_t *p, int sh) { return vreinterpretq_s16_u16(sh == 7 ? vshll_n_u8(vld1_u8(p), 7) : vshll_n_u8(vld1_u8(p), 8)); }
+static inline __attribute__((unused)) int16x8_t bytes_shl(const uint8_t *p, int sh) { return vreinterpretq_s16_u16(sh == 7 ? vshll_n_u8(vld1_u8(p), 7) : vshll_n_u8(vld1_u8(p), 8)); }
 
 static void neon_prepare_all(const struct f3d_vctx *c, struct f3d_vpre *p)
 {
