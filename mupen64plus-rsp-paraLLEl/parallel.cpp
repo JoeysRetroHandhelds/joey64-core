@@ -8,6 +8,11 @@
 
 #include "m64p_plugin.h"
 #include "rsp_1.1.h"
+#include "prsp_rdp_defer.h"
+#ifdef PRSP_NATIVE
+#include <string.h>
+#include "prsp_native.h"
+#endif
 
 #define RSP_PARALLEL_VERSION 0x0101
 #define RSP_PLUGIN_API_VERSION 0x020000
@@ -33,6 +38,17 @@ extern "C"
 	void hleInitiateRSP(RSP_INFO Rsp_Info, unsigned int *CycleCount);
 	int hleTryAudioTask(void);
 	static bool hle_audio;
+
+#ifdef PRSP_NATIVE
+	// Joey64 dev switch N64_RSP_NATIVE=1 (with N64_RSP_BJIT=1): beebono's arMLEt task-level native graphics path
+	// (mupen64plus-rsp-armlet/src/joey64_armlet.c). Off, none of it runs and nothing below changes.
+	extern int joey64_armlet_active;
+	int joey64_armlet_pre_init(RSP_INFO *info);
+	void joey64_armlet_post_init(void);
+	unsigned int joey64_armlet_do_rsp_cycles(unsigned int cycles);
+	void joey64_armlet_rom_closed(void);
+	unsigned int prsp_jit_task(unsigned int cycles);
+#endif
 
 	// Joey64 (run-ahead): what this RSP keeps from one call to the next, outside the core's state (its registers,
 	// vector unit and delay slot; the PC goes through SP_PC_REG). Kept with a run-ahead state so one can be taken
@@ -94,6 +110,8 @@ extern "C"
 #endif
 
 	extern "C" uint32_t joey64_rsp_instr; // rsp_core.c
+	static unsigned int run_jit_task(unsigned int cycles);
+
 	EXPORT unsigned int CALL parallelRSPDoRspCycles(unsigned int cycles)
 	{
 		/* Joey64 (2026-11-16): only HALT keeps the RSP from running, as on the hardware, where BROKE is just the flag a
@@ -110,6 +128,28 @@ extern "C"
 		if (hle_audio && (*RSP::rsp.SP_PC_REG & 0xfff) == 0 && hleTryAudioTask())
 			return cycles;
 
+#ifdef PRSP_NATIVE
+		// arMLEt: a graphics task it can run goes native; every other task comes back to prsp_jit_task() (the JIT,
+		// below), with arMLEt's wrapping around it (validator capture, RDP coalescing when asked for).
+		if (joey64_armlet_active)
+			return joey64_armlet_do_rsp_cycles(cycles);
+#endif
+		return run_jit_task(cycles);
+	}
+
+#ifdef PRSP_NATIVE
+	// The JIT's run of one call, for arMLEt (its parallelRSPDoRspCycles, prsp_bridge.h): no audio hook, no arMLEt.
+	unsigned int prsp_jit_task(unsigned int cycles)
+	{
+		if (*RSP::rsp.SP_STATUS_REG & SP_STATUS_HALT)
+			return 0;
+		*RSP::rsp.SP_STATUS_REG &= ~SP_STATUS_BROKE;
+		return run_jit_task(cycles);
+	}
+#endif
+
+	static unsigned int run_jit_task(unsigned int cycles)
+	{
 		// We don't know if Mupen from the outside invalidated our IMEM.
 		RSP::cpu.invalidate_imem();
 
@@ -133,6 +173,7 @@ extern "C"
 				break;
 		}
 
+		PRSP_RDP_DEFER_FLUSH(PRSP_RDP_FLUSH_RUN_END);
 		*RSP::rsp.SP_PC_REG = 0x04001000 | (RSP::cpu.get_state().pc & 0xffc);
 		joey64_rsp_instr = RSP::cpu.get_state().joey_instr_count; // N64_RSP_TIME (Batch 13a): read by do_SP_Task
 		RSP::cpu.get_state().joey_instr_count = 0;
@@ -192,6 +233,10 @@ extern "C"
 
 	EXPORT void CALL parallelRSPRomClosed(void)
 	{
+#ifdef PRSP_NATIVE
+		if (joey64_armlet_active)
+			joey64_armlet_rom_closed(); // (stops and joins arMLEt's validator thread)
+#endif
 		*RSP::rsp.SP_PC_REG = 0x00000000;
 	}
 
@@ -203,6 +248,10 @@ extern "C"
 		if (Rsp_Info.DMEM == Rsp_Info.IMEM) /* usually dummy RSP data for testing */
 			return; /* DMA is not executed just because plugin initiates. */
 
+#ifdef PRSP_NATIVE
+		// arMLEt (N64_RSP_NATIVE=1): reads its settings; with RDP coalescing asked for it puts its callback in ProcessRdpList.
+		joey64_armlet_pre_init(&Rsp_Info);
+#endif
 		RSP::rsp = Rsp_Info;
 		const char *env = getenv("N64_HLE_AUDIO");
 		hle_audio = !(env && *env == '0');
@@ -241,5 +290,181 @@ extern "C"
 		// Joey64 dev switch N64_RSP_BJIT=1: beebono's aarch64 JIT work (rsp_jit.cpp), read here rather than at load.
 		RSP::cpu.update_bjit_from_env();
 #endif
+#ifdef PRSP_NATIVE
+		if (joey64_armlet_active)
+			joey64_armlet_post_init(); // (after the CPU state: the native hook needs it)
+#endif
 	}
 }
+
+#ifdef PRSP_NATIVE
+// ---- native-routine hook (prsp_native.h), from beebono's parallel-rsp fork (m64p-aarch64 3d0dc10) for arMLEt ----
+extern "C" int joey64_rsp_dma_yield; // rsp_core.c: the last yield was a DMA poll
+extern "C"
+{
+	int RSP_MTC0(RSP::CPUState *rsp, unsigned rd, unsigned rt);
+	int RSP_MFC0(RSP::CPUState *rsp, unsigned rt, unsigned rd);
+	void prsp_native_cp0_host(const PrspNativeHost *host);
+
+	void prsp_native_install(const PrspNativeHost *host)
+	{
+		prsp_native_cp0_host(host);
+		RSP::cpu.native_install(host);
+	}
+
+	void prsp_native_set_pcs(const uint16_t *entries, unsigned n_entries, const uint16_t *splits, unsigned n_splits)
+	{
+		RSP::cpu.native_set_pcs(entries, n_entries, splits, n_splits);
+	}
+
+	void prsp_native_view(PrspNativeView *v)
+	{
+		RSP::CPUState &s = RSP::cpu.get_state();
+		v->sr = s.sr;
+		v->vr = reinterpret_cast<uint16_t(*)[8]>(&s.cp2.regs[0]);
+		v->acc = s.cp2.acc.e;
+		v->flags = reinterpret_cast<uint16_t(*)[16]>(&s.cp2.flags[0]);
+		v->div_out = &s.cp2.div_out;
+		v->div_in = &s.cp2.div_in;
+		v->dp_flag = &s.cp2.dp_flag;
+		v->dmem = s.dmem;
+		v->imem = s.imem;
+		v->rdram = s.rdram;
+		for (int i = 0; i < 16; i++)
+			v->cr[i] = s.cp0.cr[i];
+		v->irq = s.cp0.irq;
+		v->mfc0_count = RSP::MFC0_count;
+		v->pc = &s.pc;
+		v->has_delay_slot = &s.has_delay_slot;
+		v->branch_target = &s.branch_target;
+		v->dirty_blocks = &s.dirty_blocks;
+	}
+
+	void prsp_native_save(PrspNativeSnap *o)
+	{
+		RSP::CPUState &s = RSP::cpu.get_state();
+		o->magic = PRSP_NATIVE_SNAP_MAGIC;
+		o->size = sizeof(*o);
+		o->pc = s.pc;
+		o->has_delay_slot = s.has_delay_slot;
+		o->branch_target = s.branch_target;
+		o->irq = *s.cp0.irq;
+		o->dirty_blocks = s.dirty_blocks;
+		o->sp_status_timeout = RSP::SP_STATUS_TIMEOUT;
+		memcpy(o->mfc0_count, RSP::MFC0_count, sizeof(o->mfc0_count));
+		for (int i = 0; i < 16; i++)
+			o->cr[i] = *s.cp0.cr[i];
+		memcpy(o->sr, s.sr, sizeof(o->sr));
+		for (int i = 0; i < 32; i++)
+			memcpy(o->vr[i], s.cp2.regs[i].e, 16);
+		for (int i = 0; i < 3; i++)
+			memcpy(o->flags[i], s.cp2.flags[i].e, 32);
+		memcpy(o->acc, s.cp2.acc.e, 48);
+		o->div_out = s.cp2.div_out;
+		o->div_in = s.cp2.div_in;
+		o->dp_flag = s.cp2.dp_flag;
+		o->pad_[0] = o->pad_[1] = o->pad_[2] = 0;
+		memcpy(o->dmem, s.dmem, 4096);
+		memcpy(o->imem, s.imem, 4096);
+	}
+
+	void prsp_native_load(const PrspNativeSnap *o)
+	{
+		RSP::CPUState &s = RSP::cpu.get_state();
+		s.pc = o->pc;
+		s.has_delay_slot = o->has_delay_slot;
+		s.branch_target = o->branch_target;
+		*s.cp0.irq = o->irq;
+		s.dirty_blocks = o->dirty_blocks;
+		RSP::SP_STATUS_TIMEOUT = o->sp_status_timeout;
+		memcpy(RSP::MFC0_count, o->mfc0_count, sizeof(o->mfc0_count));
+		for (int i = 0; i < 16; i++)
+			*s.cp0.cr[i] = o->cr[i];
+		memcpy(s.sr, o->sr, sizeof(o->sr));
+		for (int i = 0; i < 32; i++)
+			memcpy(s.cp2.regs[i].e, o->vr[i], 16);
+		for (int i = 0; i < 3; i++)
+			memcpy(s.cp2.flags[i].e, o->flags[i], 32);
+		memcpy(s.cp2.acc.e, o->acc, 48);
+		s.cp2.div_out = o->div_out;
+		s.cp2.div_in = o->div_in;
+		s.cp2.dp_flag = o->dp_flag;
+		memcpy(s.dmem, o->dmem, 4096);
+		memcpy(s.imem, o->imem, 4096);
+	}
+
+	void prsp_native_resync(void)
+	{
+		RSP::cpu.native_resync();
+	}
+
+	int prsp_native_oracle(unsigned entry_pc, unsigned stop_pc)
+	{
+		return RSP::cpu.native_oracle(entry_pc, stop_pc);
+	}
+
+	int prsp_native_mtc0(unsigned rd, uint32_t value)
+	{
+		RSP::CPUState &s = RSP::cpu.get_state();
+		const uint32_t keep = s.sr[32];
+		s.sr[32] = value;
+		const int mode = RSP_MTC0(&s, rd, 32);
+		s.sr[32] = keep;
+		return mode;
+	}
+
+	uint32_t prsp_native_mfc0(unsigned rd, unsigned rt, int *mode)
+	{
+		RSP::CPUState &s = RSP::cpu.get_state();
+		const int m = RSP_MFC0(&s, rt, rd);
+		if (mode)
+			*mode = m;
+		return *s.cp0.cr[rd & 15];
+	}
+
+	// The fork's PRSP_POLL_IDLE policy is not in Joey64's core (Joey64 has its own poll yields, see run_jit_task): the limit is 0, so
+	// arMLEt never offers a call that continues a task and never sees a cut. What a native run can change of Joey64's bookkeeping is
+	// reset at its start and put back with the tracker state when the run is undone.
+	void prsp_poll_task_begin(unsigned pc)
+	{
+		(void)pc;
+		RSP::DMA_poll_count = 0;
+		RSP::yield_halt = false;
+	}
+
+	int prsp_poll_idle_limit(void)
+	{
+		return 0;
+	}
+
+	int prsp_poll_idle_cut(void)
+	{
+		return 0;
+	}
+
+	int prsp_poll_yielded(void)
+	{
+		return RSP::yield_halt;
+	}
+
+	void prsp_poll_save(PrspPollState *s)
+	{
+		memset(s, 0, sizeof(*s));
+		s->dma_poll_count = RSP::DMA_poll_count;
+		s->yield_halt = RSP::yield_halt;
+		s->dma_yield = joey64_rsp_dma_yield;
+	}
+
+	void prsp_poll_load(const PrspPollState *s)
+	{
+		RSP::DMA_poll_count = s->dma_poll_count;
+		RSP::yield_halt = s->yield_halt != 0;
+		joey64_rsp_dma_yield = s->dma_yield;
+	}
+
+	void prsp_poll_idle_mark(const uint32_t *sr)
+	{
+		(void)sr;
+	}
+}
+#endif
