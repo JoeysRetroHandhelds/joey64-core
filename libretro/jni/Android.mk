@@ -73,6 +73,18 @@ ifeq ($(HAVE_PARALLEL_RSP), 1)
    COREFLAGS += -DHAVE_MMAP=1
 endif
 
+# arMLEt's task-level native graphics path (beebono; mupen64plus-rsp-armlet/, dev env N64_RSP_NATIVE=1 with N64_RSP_BJIT=1, off by
+# default): arm64 only. PRSP_NATIVE / PRSP_RDP_DEFER compile parallel-RSP's hooks for it in (inert until arMLEt turns them on);
+# they change CPUState, so every file that sees parallel-RSP's headers gets them (the vu_inline library below too).
+JOEY64_ARMLET :=
+ifeq ($(TARGET_ARCH_ABI),arm64-v8a)
+ifeq ($(HAVE_PARALLEL_RSP),1)
+  JOEY64_ARMLET := 1
+  CXXFLAGS  += -DPRSP_NATIVE -DPRSP_RDP_DEFER
+  COREFLAGS += -DJOEY64_ARMLET
+endif
+endif
+
 GIT_VERSION := " $(shell git rev-parse --short HEAD || echo unknown)"
 ifneq ($(GIT_VERSION)," unknown")
   COREFLAGS += -DGIT_VERSION=\"$(GIT_VERSION)\"
@@ -127,6 +139,32 @@ ifeq ($(TARGET_ARCH_ABI),arm64-v8a)
   include $(BUILD_STATIC_LIBRARY)
 endif
 
+# arMLEt (see JOEY64_ARMLET above) as a static library of its own: its include paths must not reach the rest of the core
+# (rsp-hle's memory.h / common.h / audio.h would shadow other headers for C++, so rsp-hle's src is on the C path only), and
+# it is linked whole: its ucode tables and routines register themselves in linker sections nothing else refers to.
+# M64P_CORE_PROTOTYPES is taken back out: config.c looks the Config* functions up into pointers of its own (as a plugin does).
+# Hidden visibility: link.T exports joey64_*, and arMLEt's entry points (joey64_armlet_*) are for parallel.cpp only.
+ARMLET_DIR := $(ROOT_DIR)/mupen64plus-rsp-armlet
+ARMLET_LIB :=
+ifeq ($(JOEY64_ARMLET),1)
+  ARMLET_LIB := armlet
+  include $(CLEAR_VARS)
+  LOCAL_MODULE         := armlet
+  LOCAL_SRC_FILES      := $(wildcard $(ARMLET_DIR)/src/*.c) $(wildcard $(ARMLET_DIR)/src/hle/*.c) \
+                          $(wildcard $(ARMLET_DIR)/src/hle/*.cpp) $(wildcard $(ARMLET_DIR)/src/native/*.c)
+  LOCAL_C_INCLUDES     := $(ARMLET_DIR)/src $(RSPDIR_PARALLEL) $(CORE_DIR)/src/api
+  LOCAL_CFLAGS         := $(CFLAGS) $(COREFLAGS) -UM64P_CORE_PROTOTYPES -fvisibility=hidden -DARMLET_NATIVE -DARMLET_RDP_DEFER -Wall -Wextra -Wno-unused-parameter
+  LOCAL_CONLYFLAGS     := -std=gnu11 -I$(RSPDIR)/src
+  LOCAL_CPPFLAGS       := -std=gnu++14 $(CXXFLAGS) $(COREFLAGS) -Wno-missing-field-initializers -Wno-empty-body
+  ifeq ($(CRC_ARMV8),1)
+    LOCAL_CFLAGS       += -march=armv8-a+crc
+  endif
+  LOCAL_CPP_FEATURES   := exceptions
+  LOCAL_ARM_MODE       := arm
+  LOCAL_ARM_NEON       := true
+  include $(BUILD_STATIC_LIBRARY)
+endif
+
 include $(CLEAR_VARS)
 LOCAL_MODULE           := retro
 LOCAL_SRC_FILES        := $(SOURCES_CXX) $(SOURCES_C) $(SOURCES_ASM) $(SOURCES_NASM)
@@ -147,7 +185,12 @@ LOCAL_CFLAGS           += $(N64_XFLAGS)
 LOCAL_CPPFLAGS         += $(N64_XFLAGS)
 LOCAL_LDFLAGS          += $(N64_XLDFLAGS)
 LOCAL_LDLIBS           := -llog -lEGL $(GLLIB) $(CORELDLIBS)
-LOCAL_STATIC_LIBRARIES := $(PRSP_VU_INLINE_LIB) $(FOIR_LIB)
+LOCAL_STATIC_LIBRARIES := $(PRSP_VU_INLINE_LIB)
+LOCAL_WHOLE_STATIC_LIBRARIES := $(ARMLET_LIB)
+ifeq ($(JOEY64_ARMLET),1)
+  # arMLEt's tables are found through __start_/__stop_ only; lld's --gc-sections would drop them (start-stop-gc is its default)
+  LOCAL_LDFLAGS        += -Wl,-z,nostart-stop-gc
+endif
 LOCAL_CPP_FEATURES     := exceptions
 LOCAL_ARM_MODE         := arm
 LOCAL_ARM_NEON         := true
