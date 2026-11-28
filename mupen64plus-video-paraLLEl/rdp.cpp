@@ -2054,6 +2054,7 @@ struct Entry
 	uint32_t offset = 0, size = 0; // offset: texels into the buffer, or x | y << 14 of the first texel in the image
 	uint32_t span = 0;             // worker only: length in its ring (texels, or the image slot's width)
 	bool mips = false;             // the image holds its mip chain (written before state 1)
+	bool was_evicted = false;      // worker only, dev counter: evicted once
 	Key key{};
 };
 struct KeyHash
@@ -2068,6 +2069,10 @@ static std::condition_variable wake;
 static std::vector<std::pair<Key, Entry *>> queue;
 static bool stopping;
 static std::atomic<unsigned> loaded_count, loaded_kb, failed_count, evicted_count;
+// Dev (N64_RDP_TEXPACK_DEBUG=1, 5u): evictions by the pass that made them (unused 600, 120 or only 8 frames: the last
+// shows on screen as the N64 texture until it loads again) and replacements loaded again after an eviction.
+static bool debug_on;
+static std::atomic<unsigned> evicted_by[3], reloaded_count, reclaimed_count;
 static bool full_logged;
 static std::atomic<uint32_t> frame_no{1}; // render thread counts frames, the worker reads them
 // Worker only. A ring of positions [0, len): the buffer, or one image shelf (x positions).
@@ -2103,6 +2108,8 @@ static bool try_evict(Entry *e, uint32_t hot)
 	}
 	loaded_kb -= unsigned(texels_of(e) * 4 / 1024);
 	evicted_count++;
+	evicted_by[hot >= 600 ? 0 : hot >= 120 ? 1 : 2]++;
+	e->was_evicted = true;
 	e->state.store(4);
 	return true;
 }
@@ -2167,6 +2174,73 @@ static size_t place(size_t n)
 
 // Worker, image path: a slot of sw x sh texels (replacement plus gutter). Free room on a shelf of its height class
 // first, then a new shelf, then eviction on shelves of its class and then taller ones. Returns the shelf or -1.
+// Worker, image path: rows for a new shelf of height cls from neighbouring shelves (any class) whose replacements no
+// draw used in the last `hot` frames. A shelf keeps its height class for good otherwise, so the rows a game's menus
+// gave small textures stayed theirs in the races, while the race's big classes had 2-3 shelves and evicted what was
+// in use 8 frames ago over and over (5u, Odin 3 Portal 2026-11-28, Mario Kart 64 with a 11.2 GB pack: 3499 such
+// evictions and 3050 loads again in 2 minutes; on screen the textures flickered between the pack's and the N64's).
+// The shelves' replacements are evicted, the new shelf takes their first rows and the rest become shelves of the
+// largest classes that fit (under 18 rows left: unused). Returns the new shelf's index or -1.
+static bool reclaim_on = true; // N64_RDP_TEXPACK_RECLAIM=0 (dev): shelves keep their rows, as before
+static int reclaim_rows(uint32_t cls, uint32_t hot)
+{
+	auto cold = [hot](const Shelf &s) {
+		for (auto &r : s.ring.resident)
+			if (frame_no.load() - r.second->last_used.load() < hot)
+				return false;
+		return true;
+	};
+	for (size_t i = 0; i < shelves.size(); i++)
+	{
+		uint32_t rows = 0;
+		size_t j = i;
+		while (j < shelves.size() && rows < cls && cold(shelves[j]) &&
+		       (j == i || shelves[j].y == shelves[j - 1].y + shelves[j - 1].height))
+			rows += shelves[j++].height;
+		if (rows < cls)
+			continue;
+		bool all = true;
+		for (size_t k = i; k < j && all; k++)
+			for (auto it = shelves[k].ring.resident.begin(); it != shelves[k].ring.resident.end();)
+			{
+				if (!try_evict(it->second, hot))
+				{
+					all = false; // a draw wanted it meanwhile: these shelves stay, some of them emptied
+					break;
+				}
+				it = shelves[k].ring.resident.erase(it);
+			}
+		if (!all)
+			continue;
+		const uint32_t y = shelves[i].y;
+		shelves.erase(shelves.begin() + long(i), shelves.begin() + long(j));
+		std::vector<Shelf> made(1);
+		made[0].y = y;
+		made[0].height = cls;
+		made[0].ring.len = image.width;
+		uint32_t at = y + cls, left = rows - cls;
+		for (uint32_t c = 4098; c >= 18; c = (c - 2) / 2 + 2)
+		{
+			while (left >= c)
+			{
+				Shelf s;
+				s.y = at;
+				s.height = c;
+				s.ring.len = image.width;
+				made.push_back(std::move(s));
+				at += c;
+				left -= c;
+			}
+			if (c == 18)
+				break;
+		}
+		shelves.insert(shelves.begin() + long(i), std::make_move_iterator(made.begin()), std::make_move_iterator(made.end()));
+		reclaimed_count++;
+		return int(i);
+	}
+	return -1;
+}
+
 static int place2d(uint32_t sw, uint32_t sh, uint32_t &x)
 {
 	uint32_t cls = 18;
@@ -2193,7 +2267,18 @@ static int place2d(uint32_t sw, uint32_t sh, uint32_t &x)
 		if (at != SIZE_MAX)
 			return x = uint32_t(at), int(shelves.size() - 1);
 	}
+	// Free room on a taller shelf before taking anything out (5u: the race's 1024-tall class evicted while taller and
+	// same-class shelves elsewhere had room).
+	for (uint32_t c = (cls - 2) * 2 + 2; c <= 4098; c = (c - 2) * 2 + 2)
+		for (size_t i = 0; i < shelves.size(); i++)
+			if (shelves[i].height == c)
+			{
+				const size_t at = ring_place(shelves[i].ring, sw, NEVER);
+				if (at != SIZE_MAX)
+					return x = uint32_t(at), int(i);
+			}
 	for (uint32_t hot : { 600u, 120u, 8u })
+	{
 		for (uint32_t c = cls; c <= 4098; c = (c - 2) * 2 + 2)
 			for (size_t i = 0; i < shelves.size(); i++)
 				if (shelves[i].height == c)
@@ -2202,7 +2287,51 @@ static int place2d(uint32_t sw, uint32_t sh, uint32_t &x)
 					if (at != SIZE_MAX)
 						return x = uint32_t(at), int(i);
 				}
+		// Before the next, hotter pass: rows of other classes' shelves no draw has used for as long (never at 8 frames,
+		// where an eviction shows as the N64 texture until it loads again).
+		if (hot >= 120 && reclaim_on)
+		{
+			const int s = reclaim_rows(cls, hot);
+			if (s >= 0)
+			{
+				const size_t at = ring_place(shelves[s].ring, sw, NEVER);
+				if (at != SIZE_MAX)
+					return x = uint32_t(at), int(s);
+			}
+		}
+	}
 	return -1;
+}
+
+// Dev (N64_RDP_TEXPACK_DEBUG=1), worker: each height class's shelves and how much of their width holds replacements.
+static void log_shelves()
+{
+	if (!debug_on || !image.width)
+		return;
+	static auto last = std::chrono::steady_clock::now();
+	const auto now = std::chrono::steady_clock::now();
+	if (now - last < std::chrono::seconds(10))
+		return;
+	last = now;
+	std::map<uint32_t, std::pair<unsigned, uint64_t>> cls; // height -> shelves, texels of width used
+	for (auto &sh : shelves)
+	{
+		auto &c = cls[sh.height];
+		c.first++;
+		for (auto &r : sh.ring.resident)
+			c.second += r.second->span;
+	}
+	std::string line;
+	char one[64];
+	for (auto &c : cls)
+	{
+		snprintf(one, sizeof(one), "%s%u: %u x %.0f%%", line.empty() ? "" : ", ", c.first, c.second.first,
+		         100.0 * double(c.second.second) / (double(c.second.first) * image.width));
+		line += one;
+	}
+	log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: texture packs (debug): rows %u of %u in shelves; by height: %s; evicted unused 600 / "
+	       "120 / 8 frames: %u / %u / %u; loaded again: %u; shelves made from others' rows: %u.\n", shelves_end, image.height, line.c_str(),
+	       evicted_by[0].load(), evicted_by[1].load(), evicted_by[2].load(), reloaded_count.load(), reclaimed_count.load());
 }
 
 // Worker, image path: writes the w x h replacement with its first texel at (ox, oy) and the 1-texel gutter around it
@@ -2361,11 +2490,14 @@ static void run()
 				job.second->span = span;
 				state = 1;
 				loaded_count++;
+				if (job.second->was_evicted)
+					reloaded_count++;
 				loaded_kb += unsigned(n * 4 / 1024);
 			}
 		}
 		// The texels are in the (coherent) buffer before a draw can see state 1, and that draw is submitted after.
 		job.second->state.store(state, std::memory_order_release);
+		log_shelves();
 	}
 }
 
@@ -2424,6 +2556,10 @@ static void init(const char *romname)
 		mips_on = !(m && m[0] == '0');
 		const char *f = getenv("N64_RDP_TEXPACK_FMTSTATS");
 		texpack_ghq_fmtstats(f && f[0] == '1');
+		const char *g = getenv("N64_RDP_TEXPACK_DEBUG");
+		debug_on = g && g[0] == '1';
+		const char *rc = getenv("N64_RDP_TEXPACK_RECLAIM");
+		reclaim_on = !(rc && rc[0] == '0');
 	}
 	size_t bytes = 0;
 	texels = static_cast<uint32_t *>(frontend->enable_texpack(mb << 20, bytes, &image));
