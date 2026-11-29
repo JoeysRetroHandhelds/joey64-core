@@ -16,6 +16,8 @@
 #include <string>
 #include <unordered_map>
 #include <map>
+#include <memory>
+#include <algorithm>
 #include <string.h>
 #include <signal.h>
 #include <dlfcn.h>
@@ -2055,6 +2057,7 @@ struct Entry
 	uint32_t span = 0;             // worker only: length in its ring (texels, or the image slot's width)
 	bool mips = false;             // the image holds its mip chain (written before state 1)
 	bool was_evicted = false;      // worker only, dev counter: evicted once
+	uint32_t carve = 0;            // worker only: not a replacement but a carved column (its id; size = its shelves' height)
 	Key key{};
 };
 struct KeyHash
@@ -2097,9 +2100,26 @@ struct Shelf
 {
 	uint32_t y, height;
 	Ring ring;
+	uint32_t x0 = 0;     // a carved column's shelf: its left edge in the image (its ring is the column's width)
+	uint32_t parent = 0; // the carved column it is part of, 0 for a full-width shelf
+	bool dead = false;   // its column was taken out: removed at the next placement
 };
 static Ring buffer_ring;
 static std::vector<Shelf> shelves; // image path
+// Carved columns (5u room, 2026-11-29). A replacement whose height class had no room went on a taller shelf, and the rows
+// over it in its slot held nothing: with Mario Kart 64's pack 21-30% of the image. Now it takes a column on the taller
+// shelf (free room, or in the eviction passes room made there), up to 4 times its height wide, and the column becomes a
+// stack of shelves of its own class (`subs`) that later replacements fill first. The column stays in the taller shelf's
+// ring as one placeholder (`carves`), taken out only with everything on its shelves. With the doubling heights (below),
+// Odin 2 Portal, Mario Kart 64's 11.2 GB pack, 2 minutes of attract and a race at 4x, 256 MB, two runs each against the
+// old placement: level 0 50-51% of the image against 35-38%, evicted after 2 s unused 542-559 against 868-878, loaded
+// again 42-49 against 70-90, loaded at half size 250-271 against 334-356, 60 fps both; at 512 MB about level (loaded
+// again 25 against 28). N64_RDP_TEXPACK_CARVE=0 (dev): a slot on the taller shelf, as before.
+static std::vector<Shelf> subs;
+static std::unordered_map<uint32_t, std::unique_ptr<Entry>> carves;
+static uint32_t next_carve = 1;
+static bool carve_on = true;
+static std::atomic<unsigned> carved_count;
 static uint32_t shelves_end;       // image rows below this belong to a shelf
 static const uint32_t NEVER = UINT32_MAX;
 
@@ -2123,6 +2143,44 @@ static bool try_evict(Entry *e, uint32_t hot)
 	evicted_by[hot >= 600 ? 0 : hot >= 120 ? 1 : 2]++;
 	e->was_evicted = true;
 	e->state.store(4);
+	return true;
+}
+
+// Worker: whether e (a replacement, or a carved column with all it holds) went undrawn for `hot` frames.
+static bool cold_any(const Entry *e, uint32_t hot)
+{
+	if (!e->carve)
+		return frame_no.load() - e->last_used.load() >= hot;
+	for (auto &s : subs)
+		if (!s.dead && s.parent == e->carve)
+			for (auto &r : s.ring.resident)
+				if (!cold_any(r.second, hot))
+					return false;
+	return true;
+}
+
+// Worker: try_evict, and for a carved column every replacement on its shelves (all or the column stays; those taken out
+// before one in use stay out). The column's shelves are marked dead, so no reference into `subs` moves meanwhile.
+static bool evict_any(Entry *e, uint32_t hot)
+{
+	if (!e->carve)
+		return try_evict(e, hot);
+	const uint32_t id = e->carve;
+	for (auto &s : subs)
+		if (!s.dead && s.parent == id)
+			for (auto it = s.ring.resident.begin(); it != s.ring.resident.end();)
+			{
+				if (!evict_any(it->second, hot))
+					return false;
+				it = s.ring.resident.erase(it);
+			}
+	for (auto &s : subs)
+		if (!s.dead && s.parent == id)
+		{
+			s.dead = true;
+			s.ring.len = 0;
+		}
+	carves.erase(id); // e goes with it: callers only erase its ring position after this
 	return true;
 }
 
@@ -2153,7 +2211,7 @@ static size_t ring_place(Ring &r, size_t n, uint32_t hot)
 		while (it != r.resident.end() && it->first < end)
 		{
 			Entry *e = it->second;
-			if (!try_evict(e, hot))
+			if (!evict_any(e, hot))
 			{
 				const size_t past = it->first + e->span;
 				travelled += past - r.cursor;
@@ -2196,11 +2254,36 @@ static size_t place(size_t n)
 // The shelves' replacements are evicted, the new shelf takes their first rows and the rest become shelves of the
 // largest classes that fit (under 18 rows left: unused). Returns the new shelf's index or -1.
 static bool reclaim_on = true; // N64_RDP_TEXPACK_RECLAIM=0 (dev): shelves keep their rows, as before
+// Shelf heights (slot rows, gutter included), smallest first: 18 << k (18, 36, 72, ... 4608), each twice the one below,
+// so a carved column (above) on the next class up holds two of its slots. They were 2^k + 2 (18, 34, 66, ...), which fit
+// the N64's power-of-two sizes exactly but left a 34-row shelf room for only one 18-row slot: a small replacement whose
+// class was full took a whole taller slot (5u room line, Odin 2 Portal 2026-11-29, Mario Kart 64 at 256 MB: 21-30% of the
+// image was rows over replacements on taller shelves). Quarter steps between the powers of two did worse (more shelves
+// part used). N64_RDP_TEXPACK_CLASSES=2 (dev): 2^k + 2, as before.
+static std::vector<uint32_t> classes;
+static void make_classes(bool doubling)
+{
+	classes.clear();
+	if (doubling)
+		for (uint32_t c = 18; c < 4098 * 2; c *= 2)
+			classes.push_back(c);
+	else
+		for (uint32_t c = 18; c <= 4098; c = (c - 2) * 2 + 2)
+			classes.push_back(c);
+}
+// The smallest class at least sh rows tall, or 0.
+static uint32_t class_for(uint32_t sh)
+{
+	for (uint32_t c : classes)
+		if (c >= sh)
+			return c;
+	return 0;
+}
 static int reclaim_rows(uint32_t cls, uint32_t hot)
 {
 	auto cold = [hot](const Shelf &s) {
 		for (auto &r : s.ring.resident)
-			if (frame_no.load() - r.second->last_used.load() < hot)
+			if (!cold_any(r.second, hot))
 				return false;
 		return true;
 	};
@@ -2217,7 +2300,7 @@ static int reclaim_rows(uint32_t cls, uint32_t hot)
 		for (size_t k = i; k < j && all; k++)
 			for (auto it = shelves[k].ring.resident.begin(); it != shelves[k].ring.resident.end();)
 			{
-				if (!try_evict(it->second, hot))
+				if (!evict_any(it->second, hot))
 				{
 					all = false; // a draw wanted it meanwhile: these shelves stay, some of them emptied
 					break;
@@ -2233,21 +2316,17 @@ static int reclaim_rows(uint32_t cls, uint32_t hot)
 		made[0].height = cls;
 		made[0].ring.len = image.width;
 		uint32_t at = y + cls, left = rows - cls;
-		for (uint32_t c = 4098; c >= 18; c = (c - 2) / 2 + 2)
-		{
-			while (left >= c)
+		for (auto c = classes.rbegin(); c != classes.rend(); ++c)
+			while (left >= *c)
 			{
 				Shelf s;
 				s.y = at;
-				s.height = c;
+				s.height = *c;
 				s.ring.len = image.width;
 				made.push_back(std::move(s));
-				at += c;
-				left -= c;
+				at += *c;
+				left -= *c;
 			}
-			if (c == 18)
-				break;
-		}
 		shelves.insert(shelves.begin() + long(i), std::make_move_iterator(made.begin()), std::make_move_iterator(made.end()));
 		reclaimed_count++;
 		return int(i);
@@ -2255,20 +2334,64 @@ static int reclaim_rows(uint32_t cls, uint32_t hot)
 	return -1;
 }
 
-static int place2d(uint32_t sw, uint32_t sh, uint32_t &x)
+// Worker, image path: a column of the taller shelf `tall` made into shelves of class cls, and the slot on its first.
+// Without carving, or too short for two, the slot on `tall` itself.
+static Shelf *carve(Shelf &tall, uint32_t cls, uint32_t sw, uint32_t &x, uint32_t hot = NEVER)
 {
-	uint32_t cls = 18;
-	while (cls < sh)
-		cls = (cls - 2) * 2 + 2;
-	if (cls > image.height || sw > image.width)
-		return -1;
-	for (size_t i = 0; i < shelves.size(); i++)
-		if (shelves[i].height == cls)
-		{
-			const size_t at = ring_place(shelves[i].ring, sw, NEVER);
-			if (at != SIZE_MAX)
-				return x = uint32_t(at), int(i);
-		}
+	const uint32_t k = tall.height / cls;
+	if (!carve_on || k < 2)
+	{
+		const size_t at = ring_place(tall.ring, sw, hot);
+		return at == SIZE_MAX ? nullptr : (x = uint32_t(at), &tall);
+	}
+	uint32_t cw = std::max(sw, std::min(4 * (cls - 2), 512u));
+	if (cw > tall.ring.len)
+		cw = sw;
+	size_t at = ring_place(tall.ring, cw, hot);
+	if (at == SIZE_MAX && cw > sw)
+		at = ring_place(tall.ring, cw = sw, hot);
+	if (at == SIZE_MAX)
+		return nullptr;
+	const uint32_t id = next_carve++, x0 = tall.x0 + uint32_t(at), y0 = tall.y;
+	std::unique_ptr<Entry> col(new Entry);
+	col->carve = id;
+	col->span = cw;
+	col->size = cls;
+	col->state.store(1);
+	tall.ring.resident[uint32_t(at)] = col.get();
+	carves[id] = std::move(col);
+	const size_t first = subs.size(); // `tall` may be in subs: not used past here
+	for (uint32_t i = 0; i < k; i++)
+	{
+		Shelf s;
+		s.x0 = x0;
+		s.y = y0 + i * cls;
+		s.height = cls;
+		s.ring.len = cw;
+		s.parent = id;
+		subs.push_back(std::move(s));
+	}
+	carved_count++;
+	const size_t a = ring_place(subs[first].ring, sw, NEVER);
+	return a == SIZE_MAX ? nullptr : (x = uint32_t(a), &subs[first]);
+}
+
+static Shelf *place2d(uint32_t sw, uint32_t sh, uint32_t &x)
+{
+	subs.erase(std::remove_if(subs.begin(), subs.end(), [](const Shelf &s) { return s.dead; }), subs.end());
+	const uint32_t cls = class_for(sh);
+	if (!cls || cls > image.height || sw > image.width)
+		return nullptr;
+	auto on = [&](Shelf &s, uint32_t hot) {
+		const size_t at = ring_place(s.ring, sw, hot);
+		return at == SIZE_MAX ? false : (x = uint32_t(at), true);
+	};
+	for (auto &s : subs)
+		if (s.height == cls && on(s, NEVER))
+			return &s;
+	for (auto &s : shelves)
+		if (s.height == cls && on(s, NEVER))
+			return &s;
 	if (shelves_end + cls <= image.height)
 	{
 		Shelf sh_new;
@@ -2277,46 +2400,57 @@ static int place2d(uint32_t sw, uint32_t sh, uint32_t &x)
 		sh_new.ring.len = image.width;
 		shelves.push_back(std::move(sh_new));
 		shelves_end += cls;
-		const size_t at = ring_place(shelves.back().ring, sw, NEVER);
-		if (at != SIZE_MAX)
-			return x = uint32_t(at), int(shelves.size() - 1);
+		if (on(shelves.back(), NEVER))
+			return &shelves.back();
 	}
 	// Free room on a taller shelf before taking anything out (5u: the race's 1024-tall class evicted while taller and
-	// same-class shelves elsewhere had room).
-	for (uint32_t c = (cls - 2) * 2 + 2; c <= 4098; c = (c - 2) * 2 + 2)
+	// same-class shelves elsewhere had room), as a carved column (above). By index: carve() adds to subs.
+	for (uint32_t c : classes)
+	{
+		if (c <= cls)
+			continue;
+		for (size_t i = 0; i < subs.size(); i++)
+			if (subs[i].height == c)
+				if (Shelf *s = carve(subs[i], cls, sw, x))
+					return s;
 		for (size_t i = 0; i < shelves.size(); i++)
 			if (shelves[i].height == c)
-			{
-				const size_t at = ring_place(shelves[i].ring, sw, NEVER);
-				if (at != SIZE_MAX)
-					return x = uint32_t(at), int(i);
-			}
+				if (Shelf *s = carve(shelves[i], cls, sw, x))
+					return s;
+	}
 	for (uint32_t hot : { 600u, 120u, 8u })
 	{
 		if (hot < 120 && !hot8_on)
 			break;
-		for (uint32_t c = cls; c <= 4098; c = (c - 2) * 2 + 2)
+		for (auto &s : subs)
+			if (s.height == cls && on(s, hot))
+				return &s;
+		for (auto &s : shelves)
+			if (s.height == cls && on(s, hot))
+				return &s;
+		for (uint32_t c : classes)
+		{
+			if (c <= cls)
+				continue;
+			for (size_t i = 0; i < subs.size(); i++)
+				if (subs[i].height == c)
+					if (Shelf *s = carve(subs[i], cls, sw, x, hot))
+						return s;
 			for (size_t i = 0; i < shelves.size(); i++)
 				if (shelves[i].height == c)
-				{
-					const size_t at = ring_place(shelves[i].ring, sw, hot);
-					if (at != SIZE_MAX)
-						return x = uint32_t(at), int(i);
-				}
+					if (Shelf *s = carve(shelves[i], cls, sw, x, hot))
+						return s;
+		}
 		// Before the next, hotter pass: rows of other classes' shelves no draw has used for as long (never at 8 frames,
 		// where an eviction shows as the N64 texture until it loads again).
 		if (hot >= 120 && reclaim_on)
 		{
 			const int s = reclaim_rows(cls, hot);
-			if (s >= 0)
-			{
-				const size_t at = ring_place(shelves[s].ring, sw, NEVER);
-				if (at != SIZE_MAX)
-					return x = uint32_t(at), int(s);
-			}
+			if (s >= 0 && on(shelves[s], NEVER))
+				return &shelves[s];
 		}
 	}
-	return -1;
+	return nullptr;
 }
 
 // Dev (N64_RDP_TEXPACK_DEBUG=1), worker: each height class's shelves and how much of their width holds replacements.
@@ -2347,10 +2481,44 @@ static void log_shelves()
 	}
 	log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: texture packs (debug): rows %u of %u in shelves; by height: %s; evicted unused 600 / "
 	       "120 / 8 frames: %u / %u / %u; loaded again: %u; shelves made from others' rows: %u; worker ms lookup / mips / "
-	       "rest %.0f / %.0f / %.0f, worst load %.1f ms; loaded at half size or less: %u.\n", shelves_end, image.height, line.c_str(),
+	       "rest %.0f / %.0f / %.0f, worst load %.1f ms; loaded at half size or less: %u; columns carved %u, %zu held now.\n",
+	       shelves_end, image.height, line.c_str(),
 	       evicted_by[0].load(), evicted_by[1].load(), evicted_by[2].load(), reloaded_count.load(), reclaimed_count.load(),
 	       us_lookup.load() / 1000.0, us_mips.load() / 1000.0, us_write.load() / 1000.0, us_worst.load() / 1000.0,
-	       halved_count.load());
+	       halved_count.load(), carved_count.load(), carves.size());
+	// Where the image's room goes (5u room line): level 0, the mip chain beside it, the 1-texel gutters, the rows a shelf
+	// of the height class has over the slot, width on shelves holding nothing, and rows no shelf has yet.
+	double lv0 = 0, mip = 0, gut = 0, round = 0, taller = 0, gap = 0;
+	auto room = [&](const Shelf &sh) {
+		uint64_t used = 0;
+		for (auto &r : sh.ring.resident)
+		{
+			const Entry *e = r.second;
+			if (e->carve)
+			{
+				// a column: its shelves are counted on their own; rows under its last one held nothing
+				used += e->span;
+				taller += double(e->span) * (sh.height % e->size);
+				continue;
+			}
+			const double w = e->size & 0xffffu, h = e->size >> 16, span = e->span;
+			lv0 += w * h;
+			gut += (w + 2) * (h + 2) - w * h;
+			mip += (span - (w + 2)) * (h + 2);
+			(sh.height == class_for(uint32_t(h) + 2) ? round : taller) += span * (double(sh.height) - (h + 2));
+			used += e->span;
+		}
+		gap += double(sh.ring.len - std::min<uint64_t>(used, sh.ring.len)) * sh.height;
+	};
+	for (auto &sh : shelves)
+		room(sh);
+	for (auto &sh : subs)
+		if (!sh.dead)
+			room(sh);
+	const double all = double(image.width) * image.height, none = double(image.height - shelves_end) * image.width;
+	log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: texture packs (debug): room: level 0 %.1f%%, mips %.1f%%, gutters %.1f%%, "
+	       "height rounding %.1f%%, on taller shelves %.1f%%, free on shelves %.1f%%, no shelf %.1f%%.\n", 100 * lv0 / all,
+	       100 * mip / all, 100 * gut / all, 100 * round / all, 100 * taller / all, 100 * gap / all, 100 * none / all);
 }
 
 // Worker, image path: writes the w x h replacement with its first texel at (ox, oy) and the 1-texel gutter around it
@@ -2479,10 +2647,10 @@ static void run()
 					const bool mips = mips_on && w <= 2048 && h <= 2048 && (w > 1 || h > 1);
 					const uint32_t sw = mips ? mip_chain_width(w, h) : w + 2;
 					uint32_t x = 0;
-					const int s = place2d(sw, h + 2, x);
-					if (s >= 0)
+					Shelf *s = place2d(sw, h + 2, x);
+					if (s)
 					{
-						const uint32_t ox = x + 1, oy = shelves[s].y + 1;
+						const uint32_t ox = s->x0 + x + 1, oy = s->y + 1;
 						write2d(img.data(), w, h, ox, oy);
 						t_mips = clk::now();
 						if (mips)
@@ -2508,7 +2676,7 @@ static void run()
 						job.second->mips = mips;
 						at = ox | (oy << 14);
 						span = sw;
-						ring = &shelves[s].ring;
+						ring = &s->ring;
 						ring->resident[x] = job.second;
 					}
 				}
@@ -2592,6 +2760,8 @@ static void stop()
 	queue.clear();
 	buffer_ring = Ring();
 	shelves.clear();
+	subs.clear();
+	carves.clear();
 	shelves_end = 0;
 	entries.clear(); // offsets are into the renderer's buffer, which goes with it
 	enabled = false;
@@ -2638,6 +2808,10 @@ static void init(const char *romname)
 		reclaim_on = !(rc && rc[0] == '0');
 		const char *h8 = getenv("N64_RDP_TEXPACK_HOT8");
 		hot8_on = h8 && h8[0] == '1';
+		const char *cl = getenv("N64_RDP_TEXPACK_CLASSES");
+		make_classes(!(cl && cl[0] == '2'));
+		const char *cv = getenv("N64_RDP_TEXPACK_CARVE");
+		carve_on = !(cv && cv[0] == '0');
 	}
 	size_t bytes = 0;
 	texels = static_cast<uint32_t *>(frontend->enable_texpack(mb << 20, bytes, &image));
@@ -2653,6 +2827,8 @@ static void init(const char *romname)
 	buffer_ring = Ring();
 	buffer_ring.len = capacity;
 	shelves.clear();
+	subs.clear();
+	carves.clear();
 	shelves_end = 0;
 	loaded_count = 0;
 	loaded_kb = 0;
