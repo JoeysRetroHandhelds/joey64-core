@@ -273,8 +273,10 @@ void read_rsp_regs(void* opaque, uint32_t address, uint32_t* value)
 /* Resume delay of a task that keeps yielding (do_SP_Task): 0 = none yet. A CPU write to an SP register (an answer,
  * a DMA, a new task) starts it over. */
 static uint32_t rsp_resume_wait;
-/* Set by do_SP_Task when the task raised the SP interrupt (libdragon's syncpoints: SP_STATUS SET_INTR, no INTR_BREAK). */
-static int rsp_task_intr;
+/* Set by do_SP_Task when the task raised the SP interrupt (libdragon's syncpoints: SP_STATUS SET_INTR, no INTR_BREAK).
+ * Not static: run-ahead and rollback keep it with their states (libretro.c ra_side / rb_side, audit 0.2.9 core M2). */
+int joey64_rsp_task_intr;
+#define rsp_task_intr joey64_rsp_task_intr
 /* Set by parallel-RSP (rsp/cp0.cpp) at each poll yield: 1 = the same DMA brought nothing new 256 times (waiting on
  * RDRAM), 0 = SP_STATUS read 16 times. */
 int joey64_rsp_dma_yield;
@@ -342,6 +344,13 @@ void do_SP_Task(struct rsp_core* sp)
 
     uint32_t sp_delay_time;
 
+    /* Joey64 (audit 0.2.9 core M1): an SP interrupt raised before this run that the CPU hasn't cleared yet stays the
+     * CPU's. It was taken for one this run raised and cleared to schedule the next resume, before the CPU's handler ran,
+     * so a libdragon syncpoint reached the CPU only when the task halted; and while it was set, parallel-RSP left its
+     * run loop at each SP_STATUS write. Hidden from the run (the RSP can't read MI_INTR) and put back after it. */
+    const uint32_t cpu_pending = sp->mi->regs[MI_INTR_REG] & MI_INTR_SP;
+    sp->mi->regs[MI_INTR_REG] &= ~MI_INTR_SP;
+
     if (sp->mem[0xfc0/4] == 1)
     {
         unprotect_framebuffers(&sp->dp->fb);
@@ -397,15 +406,18 @@ void do_SP_Task(struct rsp_core* sp)
 
     /* Joey64 (2026-11-29, queue 5y): an SP interrupt the task raised itself (SP_STATUS SET_INTR from the RSP) is kept
      * for rsp_interrupt_event; MI_INTR_SP is reused below to schedule that event. */
-    if (sp->mi->regs[MI_INTR_REG] & MI_INTR_SP)
+    /* What this run raised itself; the SP event is scheduled from a local flag, not from MI_INTR_SP. */
+    int schedule = (sp->mi->regs[MI_INTR_REG] & MI_INTR_SP) != 0;
+    if (schedule)
         rsp_task_intr = 1;
+    sp->mi->regs[MI_INTR_REG] &= ~MI_INTR_SP;
     sp->rsp_task_locked = 0;
     sp->mi->r4300->cp0.interrupt_unsafe_state &= ~INTR_UNSAFE_RSP;
     if ((sp->regs[SP_STATUS_REG] & (SP_STATUS_HALT | SP_STATUS_BROKE)) == 0)
     {
         sp->rsp_task_locked = 1;
         sp->mi->r4300->cp0.interrupt_unsafe_state |= INTR_UNSAFE_RSP;
-        sp->mi->regs[MI_INTR_REG] |= MI_INTR_SP;
+        schedule = 1;
         /* Joey64 (2026-11-16): a task still running (it yielded waiting on the CPU) resumes from this event, so give the
          * CPU time to answer first: with 0 (a task that is neither graphics nor audio) it would resume at once, over and over.
          * The wait doubles at each resume in a row without a CPU write to the SP registers, up to 64000 count cycles (~1.4 ms):
@@ -427,12 +439,12 @@ void do_SP_Task(struct rsp_core* sp)
     }
     else
         rsp_resume_wait = 0;
-    if (sp->mi->regs[MI_INTR_REG] & MI_INTR_SP)
+    if (schedule)
     {
         cp0_update_count(sp->mi->r4300);
         add_interrupt_event(&sp->mi->r4300->cp0, SP_INT, sp_delay_time);
-        sp->mi->regs[MI_INTR_REG] &= ~MI_INTR_SP;
     }
+    sp->mi->regs[MI_INTR_REG] |= cpu_pending;
 
     sp->regs[SP_STATUS_REG] &=
         ~(SP_STATUS_TASKDONE | SP_STATUS_BROKE | SP_STATUS_HALT);

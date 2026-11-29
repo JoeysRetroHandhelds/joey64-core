@@ -2374,7 +2374,7 @@ static void parallel_rsp_state_load(const void *in) { (void)in; }
 size_t hle_ra_state_size(void);
 void hle_ra_state_save(void *out);
 void hle_ra_state_load(const void *in);
-static struct { int valid; uint32_t gen, task_locked, unsafe; unsigned char rsp[2048];
+static struct { int valid; uint32_t gen, task_locked, unsafe, task_intr; unsigned char rsp[2048];
    struct sp_dma sp_fifo[SP_DMA_FIFO_SIZE]; struct ai_dma ai_fifo[AI_DMA_FIFO_SIZE]; unsigned ai_format_changed; } ra_side;
 /* the state file holds neither the RSP's DMA queue nor the audio queue's addresses (the loader guesses those) */
 static bool ra_same_instance(void)
@@ -2487,7 +2487,8 @@ static int rb_ra_context(void)
  * each rollback state by its number (savestates_ra_gen) and put back with it: the loader's guesses changed when
  * audio interrupts came, and the games went out of step. */
 #define RB_SIDE_SLOTS 64
-static struct { uint32_t gen, task_locked, unsafe; int rsp_ok, hle_ok; unsigned char rsp[2048];
+extern int joey64_rsp_task_intr; /* rsp_core.c: an SP interrupt the task raised, for the coming SP event */
+static struct { uint32_t gen, task_locked, unsafe, task_intr; int rsp_ok, hle_ok; unsigned char rsp[2048];
    struct sp_dma sp_fifo[SP_DMA_FIFO_SIZE]; struct ai_dma ai_fifo[AI_DMA_FIFO_SIZE]; unsigned ai_format_changed;
    unsigned char hle[0x3000]; } rb_side[RB_SIDE_SLOTS];
 static void rb_side_save(uint32_t gen)
@@ -2496,6 +2497,7 @@ static void rb_side_save(uint32_t gen)
    s->gen = gen;
    s->task_locked = g_dev.sp.rsp_task_locked;
    s->unsafe = g_dev.r4300.cp0.interrupt_unsafe_state;
+   s->task_intr = joey64_rsp_task_intr;
    s->rsp_ok = current_rsp_type == RSP_PLUGIN_PARALLEL && parallel_rsp_state_size() <= sizeof(s->rsp);
    if (s->rsp_ok)
       parallel_rsp_state_save(s->rsp);
@@ -2513,6 +2515,7 @@ static void rb_side_load(uint32_t gen)
       return;
    g_dev.sp.rsp_task_locked = s->task_locked;
    g_dev.r4300.cp0.interrupt_unsafe_state = s->unsafe;
+   joey64_rsp_task_intr = s->task_intr;
    if (s->rsp_ok)
       parallel_rsp_state_load(s->rsp);
    if (s->hle_ok)
@@ -2596,6 +2599,7 @@ bool retro_serialize(void *data, size_t size)
       {
          ra_side.task_locked = g_dev.sp.rsp_task_locked;
          ra_side.unsafe = g_dev.r4300.cp0.interrupt_unsafe_state;
+         ra_side.task_intr = joey64_rsp_task_intr;
          parallel_rsp_state_save(ra_side.rsp);
          memcpy(ra_side.sp_fifo, g_dev.sp.fifo, sizeof(ra_side.sp_fifo));
          memcpy(ra_side.ai_fifo, g_dev.ai.fifo, sizeof(ra_side.ai_fifo));
@@ -2681,6 +2685,7 @@ bool retro_unserialize(const void *data, size_t size)
       {
          g_dev.sp.rsp_task_locked = ra_side.task_locked;
          g_dev.r4300.cp0.interrupt_unsafe_state = ra_side.unsafe;
+         joey64_rsp_task_intr = ra_side.task_intr;
          parallel_rsp_state_load(ra_side.rsp);
          memcpy(g_dev.sp.fifo, ra_side.sp_fifo, sizeof(ra_side.sp_fifo));
          memcpy(g_dev.ai.fifo, ra_side.ai_fifo, sizeof(ra_side.ai_fifo));
