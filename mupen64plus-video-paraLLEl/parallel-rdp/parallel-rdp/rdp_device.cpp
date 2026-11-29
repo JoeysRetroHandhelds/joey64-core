@@ -280,14 +280,10 @@ void *CommandProcessor::enable_texpack(size_t max_bytes, size_t &bytes, TexpackI
 #else
 	if (!is_supported || texpack_bank)
 		return nullptr;
-	// The texpack bank has no NO_STORAGE variants: its rasterizer writes 8-bit coverage and shade alpha apart, which the
-	// fallback's depth_blend reads packed into one 16-bit value (wrong coverage and alpha), and on a GPU really without
-	// 8-bit storage its pipelines can't be made (release audit 2026-11-22). No pack there until the bank has them.
+	// Without 8-bit (or 16-bit) storage the texpack bank picks its NO_STORAGE_8BIT variants as the stock bank does, so
+	// its rasterizer packs coverage and shade alpha the way the fallback's depth_blend reads them (texpack_shaders.py).
 	if (no_storage_8bit || no_storage_16bit)
-	{
-		LOGI("Texture packs: off without 8-bit / 16-bit storage buffers.\n");
-		return nullptr;
-	}
+		LOGI("Texture packs: the no %d-bit storage shaders.\n", no_storage_16bit ? 16 : 8);
 
 	const char *env = getenv("N64_RDP_TEXPACK_IMAGE");
 	if (image && !(env && env[0] == '0'))
