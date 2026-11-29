@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a bug or a game in Joey64
+    url: https://github.com/JoeysRetroHandhelds/joey64/issues/new/choose
+    about: Issues for Joey64, its emulator core and its data all go in the Joey64 repo, with its forms.
