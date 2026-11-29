@@ -2073,6 +2073,18 @@ static std::atomic<unsigned> loaded_count, loaded_kb, failed_count, evicted_coun
 // shows on screen as the N64 texture until it loads again) and replacements loaded again after an eviction.
 static bool debug_on;
 static std::atomic<unsigned> evicted_by[3], reloaded_count, reclaimed_count;
+// Dev (debug on): worker time in microseconds since start, in the lookup (read + decode), the mip chain and the copy
+// into the image or buffer, and the most a single load took (5u: how long a texture shows the N64 one first).
+static std::atomic<uint64_t> us_lookup, us_mips, us_write;
+// Replacements loaded at half size (or less) because the room was full of ones in use (5u flicker fix, below).
+static std::atomic<unsigned> halved_count;
+// The shortest time a replacement must go undrawn before the worker may take it out. It was 8 frames: a replacement
+// drawn 8 frames ago and taken out showed as the N64 texture until it loaded again, and with the room full that
+// repeated, the texture flickering between the pack's and the N64's (Joey 2026-11-29: "prioritize Fixing texture
+// pack flicker to not happen"). Now a replacement drawn in the last 2 s stays; a new one that finds no room comes in
+// at half size, and again, until it fits. N64_RDP_TEXPACK_HOT8=1 (dev) brings back the 8-frame pass.
+static bool hot8_on;
+static std::atomic<unsigned> us_worst;
 static bool full_logged;
 static std::atomic<uint32_t> frame_no{1}; // render thread counts frames, the worker reads them
 // Worker only. A ring of positions [0, len): the buffer, or one image shelf (x positions).
@@ -2165,6 +2177,8 @@ static size_t place(size_t n)
 {
 	for (uint32_t hot : { 600u, 120u, 8u })
 	{
+		if (hot < 120 && !hot8_on)
+			break;
 		const size_t at = ring_place(buffer_ring, n, hot);
 		if (at != SIZE_MAX)
 			return at;
@@ -2279,6 +2293,8 @@ static int place2d(uint32_t sw, uint32_t sh, uint32_t &x)
 			}
 	for (uint32_t hot : { 600u, 120u, 8u })
 	{
+		if (hot < 120 && !hot8_on)
+			break;
 		for (uint32_t c = cls; c <= 4098; c = (c - 2) * 2 + 2)
 			for (size_t i = 0; i < shelves.size(); i++)
 				if (shelves[i].height == c)
@@ -2330,8 +2346,11 @@ static void log_shelves()
 		line += one;
 	}
 	log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: texture packs (debug): rows %u of %u in shelves; by height: %s; evicted unused 600 / "
-	       "120 / 8 frames: %u / %u / %u; loaded again: %u; shelves made from others' rows: %u.\n", shelves_end, image.height, line.c_str(),
-	       evicted_by[0].load(), evicted_by[1].load(), evicted_by[2].load(), reloaded_count.load(), reclaimed_count.load());
+	       "120 / 8 frames: %u / %u / %u; loaded again: %u; shelves made from others' rows: %u; worker ms lookup / mips / "
+	       "rest %.0f / %.0f / %.0f, worst load %.1f ms; loaded at half size or less: %u.\n", shelves_end, image.height, line.c_str(),
+	       evicted_by[0].load(), evicted_by[1].load(), evicted_by[2].load(), reloaded_count.load(), reclaimed_count.load(),
+	       us_lookup.load() / 1000.0, us_mips.load() / 1000.0, us_write.load() / 1000.0, us_worst.load() / 1000.0,
+	       halved_count.load());
 }
 
 // Worker, image path: writes the w x h replacement with its first texel at (ox, oy) and the 1-texel gutter around it
@@ -2433,12 +2452,24 @@ static void run()
 		}
 		unsigned w = 0, h = 0;
 		int state = 2;
-		if (texpack_ghq_lookup(job.first.crc, job.first.fmt, job.first.siz, nullptr, img, w, h))
+		using clk = std::chrono::steady_clock;
+		auto us = [](clk::time_point a, clk::time_point b) {
+			return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(b - a).count());
+		};
+		const auto t0 = clk::now();
+		auto t_mips = t0;
+		uint64_t mips_us = 0;
+		const bool found = texpack_ghq_lookup(job.first.crc, job.first.fmt, job.first.siz, nullptr, img, w, h);
+		const auto t1 = clk::now();
+		if (found)
 		{
-			const size_t n = size_t(w) * h;
+			size_t n = size_t(w) * h;
 			size_t at = SIZE_MAX;
 			uint32_t span = 0;
 			Ring *ring = nullptr;
+			bool halved = false;
+			for (;;)
+			{
 			if (w <= 4096 && h <= 4096)
 			{
 				if (image.width)
@@ -2451,6 +2482,7 @@ static void run()
 					{
 						const uint32_t ox = x + 1, oy = shelves[s].y + 1;
 						write2d(img.data(), w, h, ox, oy);
+						t_mips = clk::now();
 						if (mips)
 						{
 							std::vector<uint32_t> cur = img, next;
@@ -2470,6 +2502,7 @@ static void run()
 								ch = nh;
 							}
 						}
+						mips_us = us(t_mips, clk::now());
 						job.second->mips = mips;
 						at = ox | (oy << 14);
 						span = sw;
@@ -2485,6 +2518,21 @@ static void run()
 					ring->resident[uint32_t(at)] = job.second;
 				}
 			}
+			// No room (or over 4096): half size, as its next mip level, down to 16 texels on the longer side. The draw
+			// maps the replacement onto the N64 texture by their sizes, so a smaller one draws in the same place.
+			if (at != SIZE_MAX || std::max(w, h) <= 16)
+				break;
+			std::vector<uint32_t> half;
+			uint32_t hw, hh;
+			mip_down(img, w, h, half, hw, hh);
+			img.swap(half);
+			w = hw;
+			h = hh;
+			n = size_t(w) * h;
+			halved = true;
+			}
+			if (halved && at != SIZE_MAX)
+				halved_count++;
 			if (at == SIZE_MAX)
 			{
 				if (w <= 4096 && h <= 4096 && !full_logged)
@@ -2514,6 +2562,15 @@ static void run()
 		}
 		// The texels are in the (coherent) buffer before a draw can see state 1, and that draw is submitted after.
 		job.second->state.store(state, std::memory_order_release);
+		if (debug_on)
+		{
+			const uint64_t all = us(t0, clk::now()), look = us(t0, t1);
+			us_lookup += look;
+			us_mips += mips_us;
+			us_write += all - look - mips_us;
+			if (all > us_worst.load())
+				us_worst.store(unsigned(all));
+		}
 		log_shelves();
 	}
 }
@@ -2577,6 +2634,8 @@ static void init(const char *romname)
 		debug_on = g && g[0] == '1';
 		const char *rc = getenv("N64_RDP_TEXPACK_RECLAIM");
 		reclaim_on = !(rc && rc[0] == '0');
+		const char *h8 = getenv("N64_RDP_TEXPACK_HOT8");
+		hot8_on = h8 && h8[0] == '1';
 	}
 	size_t bytes = 0;
 	texels = static_cast<uint32_t *>(frontend->enable_texpack(mb << 20, bytes, &image));
