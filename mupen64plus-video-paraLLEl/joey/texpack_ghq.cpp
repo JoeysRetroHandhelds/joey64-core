@@ -4,6 +4,7 @@
 #include "texpack_ghq.h"
 #include "../../GLideN64/src/GLideNHQ/TxFilterExport.h"
 #include "../../GLideN64/src/GLideNHQ/TxHiResCache.h"
+#include "../../GLideN64/src/GLideNHQ/TxUtil.h"
 #include <stdarg.h>
 #include <string.h>
 #include <wchar.h>
@@ -266,6 +267,11 @@ void texpack_ghq_shutdown()
 	if (inited)
 		txfilter_shutdown();
 	inited = false;
+}
+
+uint64_t texpack_ghq_strong(const uint8_t *src, int width, int height, int size, int rowStride, const uint8_t *palette)
+{
+	return TxUtil::checksum64strong(const_cast<uint8 *>(src), width, height, size, rowStride, const_cast<uint8 *>(palette));
 }
 
 bool texpack_ghq_lookup(uint64_t crc, unsigned fmt, unsigned siz, const uint16_t *palette, std::vector<uint32_t> &out,

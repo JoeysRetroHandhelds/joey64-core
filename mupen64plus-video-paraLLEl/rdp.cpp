@@ -2056,6 +2056,14 @@ struct Entry
 	bool mips = false;             // the image holds its mip chain (written before state 1)
 	bool was_evicted = false;      // worker only, dev counter: evicted once
 	Key key{};
+	uint64_t strong = 0;           // GLideN64's strong CRC of the texture, the worker's second try (set before queueing)
+};
+// What a key was computed from (hiresKey), for the strong CRC of a texture seen for the first time: RDRAM is read
+// then, as GLideN64 does at the same draw; the worker runs later, when RDRAM may hold something else.
+struct KeyIn
+{
+	const uint8_t *src = nullptr, *pal = nullptr;
+	int width = 0, height = 0, size = 0, bpl = 0;
 };
 struct KeyHash
 {
@@ -2073,6 +2081,7 @@ static std::atomic<unsigned> loaded_count, loaded_kb, failed_count, evicted_coun
 // shows on screen as the N64 texture until it loads again) and replacements loaded again after an eviction.
 static bool debug_on;
 static std::atomic<unsigned> evicted_by[3], reloaded_count, reclaimed_count;
+static std::atomic<unsigned> strong_hits; // found by the strong CRC (the Rice key wasn't in the pack)
 static bool full_logged;
 static std::atomic<uint32_t> frame_no{1}; // render thread counts frames, the worker reads them
 // Worker only. A ring of positions [0, len): the buffer, or one image shelf (x positions).
@@ -2420,7 +2429,11 @@ static void run()
 		}
 		unsigned w = 0, h = 0;
 		int state = 2;
-		if (texpack_ghq_lookup(job.first.crc, job.first.fmt, job.first.siz, nullptr, img, w, h))
+		bool found = texpack_ghq_lookup(job.first.crc, job.first.fmt, job.first.siz, nullptr, img, w, h);
+		if (!found && job.second->strong &&
+		    (found = texpack_ghq_lookup(job.second->strong, job.first.fmt, job.first.siz, nullptr, img, w, h)))
+			strong_hits++;
+		if (found)
 		{
 			const size_t n = size_t(w) * h;
 			size_t at = SIZE_MAX;
@@ -2577,6 +2590,7 @@ static void init(const char *romname)
 	shelves.clear();
 	shelves_end = 0;
 	loaded_count = 0;
+	strong_hits = 0;
 	loaded_kb = 0;
 	failed_count = 0;
 	evicted_count = 0;
@@ -2588,8 +2602,8 @@ static void init(const char *romname)
 	enabled = true;
 }
 
-// The entry for a key; the first time, queued for the worker.
-static Entry *find(uint64_t crc, uint16_t fmt, uint16_t siz)
+// The entry for a key; the first time, its strong CRC taken from in and queued for the worker.
+static Entry *find(uint64_t crc, uint16_t fmt, uint16_t siz, const KeyIn &in)
 {
 	Key k = { crc, fmt, siz };
 	auto it = entries.find(k);
@@ -2597,6 +2611,8 @@ static Entry *find(uint64_t crc, uint16_t fmt, uint16_t siz)
 		return &it->second;
 	Entry *e = &entries[k];
 	e->key = k;
+	if (in.src)
+		e->strong = texpack_ghq_strong(in.src, in.width, in.height, in.size, in.bpl, in.pal);
 	e->last_used.store(frame_no.load(std::memory_order_relaxed), std::memory_order_relaxed);
 	{
 		std::lock_guard<std::mutex> l(lock);
@@ -2653,9 +2669,10 @@ static void on_frame(unsigned textured)
 	frame_no.fetch_add(1, std::memory_order_relaxed);
 	if (++frames < 600)
 		return;
-	log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: texture packs: %u loaded (%u MB of %u in use), %u failed, %u evicted; last "
-	       "600 frames: %u of %u textured draws replaced, %u waiting.\n", loaded_count.load(), loaded_kb.load() >> 10,
-	       unsigned((capacity * 4) >> 20), failed_count.load(), evicted_count.load(), hits, textured, pending_draws);
+	log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: texture packs: %u loaded (%u by strong CRC, %u MB of %u in use), %u failed, %u "
+	       "evicted; last 600 frames: %u of %u textured draws replaced, %u waiting.\n", loaded_count.load(), strong_hits.load(),
+	       loaded_kb.load() >> 10, unsigned((capacity * 4) >> 20), failed_count.load(), evicted_count.load(), hits, textured,
+	       pending_draws);
 	frames = hits = pending_draws = 0;
 	if (const char *f = getenv("N64_RDP_TEXPACK_FMTSTATS"))
 		if (f[0] == '1')
@@ -2740,6 +2757,7 @@ static bool have[2];
 static Rec cached[2];
 static uint32_t cached_tile[2];
 static TexPack::Entry *cached_entry[2]; // texture packs: the pack entry for cached[t]
+static TexPack::KeyIn key_in[2];        // texture packs: what hiresKey computed cached[t] from
 
 // ---- GLideNHQ TxUtil.cpp (C paths) ----
 static uint32_t RiceCRC32(const uint8_t *src, int width, int height, int size, int rowStride)
@@ -3006,6 +3024,13 @@ static bool hiresKey(uint32_t t, uint32_t ti, const uint32_t *rect_words, Rec &r
 	}
 	lookups++;
 	rec.crc = checksum64(mem + addr, width, height, int(tile.size), bpl, pal);
+	TexPack::KeyIn &in = key_in[t & 1];
+	in.src = reinterpret_cast<const uint8_t *>(mem) + addr;
+	in.pal = pal;
+	in.width = width;
+	in.height = height;
+	in.size = int(tile.size);
+	in.bpl = bpl;
 	rec.fmt = uint16_t(tile.format);
 	rec.siz = uint16_t(tile.size);
 	rec.w = uint16_t(sz.width);
@@ -3064,7 +3089,7 @@ static void draw(uint32_t tile, uint8_t kind, const uint32_t *rect_words)
 			have[t] = hiresKey(t, use, rect_words, cached[t]);
 			cached_tile[t] = ti[t];
 			cached_entry[t] = (have[t] && TexPack::enabled && !cached[t].fb) ?
-			                  TexPack::find(cached[t].crc, cached[t].fmt, cached[t].siz) : nullptr;
+			                  TexPack::find(cached[t].crc, cached[t].fmt, cached[t].siz, key_in[t]) : nullptr;
 		}
 		if (have[t] && out)
 		{
