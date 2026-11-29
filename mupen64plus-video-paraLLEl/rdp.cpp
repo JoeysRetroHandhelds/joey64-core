@@ -2352,7 +2352,9 @@ static void write2d(const uint32_t *src, uint32_t w, uint32_t h, uint32_t ox, ui
 }
 
 // Mip levels on the image path (N64_RDP_TEXPACK_MIPS=0 turns them off): level l is max(1, w >> l) x max(1, h >> l),
-// down to 1 x 1, each with its gutter, left to right after the replacement on its shelf (texpack_level in texture.h).
+// down to 1 x 1, each with its gutter (texpack_level in texture.h). Replacements at least 8 tall: level 1 right of the
+// replacement at its top, levels 2 and on left to right under level 1 (queue 5u, 2026-11-29: the slot ~1.5 x w wide, was
+// ~2 x w, so ~25% more fit before eviction). Shorter ones: every level left to right after the replacement.
 // Each texel of a level averages the 2 x 2 below it (clamped at an odd edge), colour weighted by alpha so cut-out
 // edges don't darken. Only replacements up to 2048 wide get them (the chain is about twice as wide).
 static bool mips_on = true;
@@ -2363,10 +2365,21 @@ static uint32_t mip_levels(uint32_t w, uint32_t h)
 		n++;
 	return n; // findMSB(max(w, h)) + 1
 }
+static bool mip_column(uint32_t h)
+{
+	return h >= 8; // level 1 and the row under it fit in the replacement's height: h/2 + 2 + h/4 <= h
+}
 static uint32_t mip_chain_width(uint32_t w, uint32_t h)
 {
 	uint32_t sw = 0;
-	for (uint32_t l = 0, n = mip_levels(w, h); l < n; l++)
+	const uint32_t n = mip_levels(w, h);
+	if (mip_column(h))
+	{
+		for (uint32_t l = 2; l < n; l++)
+			sw += std::max(1u, w >> l) + 2;
+		return w + 2 + std::max(std::max(1u, w >> 1) + 2, sw);
+	}
+	for (uint32_t l = 0; l < n; l++)
 		sw += std::max(1u, w >> l) + 2;
 	return sw;
 }
@@ -2441,13 +2454,17 @@ static void run()
 						if (mips)
 						{
 							std::vector<uint32_t> cur = img, next;
-							uint32_t cw = w, ch = h, lx = ox + w + 2;
+							uint32_t cw = w, ch = h, lx = ox + w + 2, ly = oy;
+							const bool column = mip_column(h);
 							for (uint32_t l = 1, nl = mip_levels(w, h); l < nl; l++)
 							{
 								uint32_t nw, nh;
 								mip_down(cur, cw, ch, next, nw, nh);
-								write2d(next.data(), nw, nh, lx, oy);
-								lx += nw + 2;
+								write2d(next.data(), nw, nh, lx, ly);
+								if (column && l == 1)
+									ly = oy + nh + 2; // the rest go under level 1, from its left edge
+								else
+									lx += nw + 2;
 								cur.swap(next);
 								cw = nw;
 								ch = nh;

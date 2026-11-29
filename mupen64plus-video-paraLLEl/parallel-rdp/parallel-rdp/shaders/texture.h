@@ -965,9 +965,10 @@ float texpack_wrapf(float p, float n, bool repeat, bool mirror)
 	return mod(p, n);
 }
 
-// Mip levels (rep.w bit 1): level l is max(1, w >> l) x max(1, h >> l), each with its own 1-texel gutter, placed left
-// to right on the replacement's row from its origin: level l starts sum over i < l of (w_i + 2) texels to the right.
-// The chain runs down to 1 x 1 (the loader uses the same rule).
+// Mip levels (rep.w bit 1): level l is max(1, w >> l) x max(1, h >> l), each with its own 1-texel gutter. The chain runs
+// down to 1 x 1 (the loader uses the same rule). Replacements at least 8 tall (queue 5u, 2026-11-29): level 1 sits right
+// of level 0 at its top, levels 2 and on left to right under level 1, so the slot is about 1.5 x w wide instead of 2 x w.
+// Shorter ones: every level left to right on the replacement's row.
 int texpack_levels(ivec2 size)
 {
 	return findMSB(max(size.x, size.y)) + 1;
@@ -1005,11 +1006,19 @@ vec4 texpack_bilinear(ivec2 origin, ivec2 size, vec2 p, bvec2 repeat, bvec2 mirr
 // Level l's origin and size.
 void texpack_level(ivec2 origin, ivec2 size, int l, out ivec2 lo, out ivec2 ls)
 {
+	ls = max(ivec2(1), size >> l);
+	if (l > 0 && size.y >= 8)
+	{
+		int x = origin.x + size.x + 2;
+		for (int i = 2; i < l; i++)
+			x += max(1, size.x >> i) + 2;
+		lo = ivec2(x, l == 1 ? origin.y : origin.y + max(1, size.y >> 1) + 2);
+		return;
+	}
 	int x = origin.x;
 	for (int i = 0; i < l; i++)
 		x += max(1, size.x >> i) + 2;
 	lo = ivec2(x, origin.y);
-	ls = max(ivec2(1), size >> l);
 }
 #endif
 
