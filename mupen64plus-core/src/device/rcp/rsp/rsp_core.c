@@ -273,6 +273,8 @@ void read_rsp_regs(void* opaque, uint32_t address, uint32_t* value)
 /* Resume delay of a task that keeps yielding (do_SP_Task): 0 = none yet. A CPU write to an SP register (an answer,
  * a DMA, a new task) starts it over. */
 static uint32_t rsp_resume_wait;
+/* Set by do_SP_Task when the task raised the SP interrupt (libdragon's syncpoints: SP_STATUS SET_INTR, no INTR_BREAK). */
+static int rsp_task_intr;
 /* Set by parallel-RSP (rsp/cp0.cpp) at each poll yield: 1 = the same DMA brought nothing new 256 times (waiting on
  * RDRAM), 0 = SP_STATUS read 16 times. */
 int joey64_rsp_dma_yield;
@@ -393,6 +395,10 @@ void do_SP_Task(struct rsp_core* sp)
         sp_delay_time = 0;
     }
 
+    /* Joey64 (2026-11-29, queue 5y): an SP interrupt the task raised itself (SP_STATUS SET_INTR from the RSP) is kept
+     * for rsp_interrupt_event; MI_INTR_SP is reused below to schedule that event. */
+    if (sp->mi->regs[MI_INTR_REG] & MI_INTR_SP)
+        rsp_task_intr = 1;
     sp->rsp_task_locked = 0;
     sp->mi->r4300->cp0.interrupt_unsafe_state &= ~INTR_UNSAFE_RSP;
     if ((sp->regs[SP_STATUS_REG] & (SP_STATUS_HALT | SP_STATUS_BROKE)) == 0)
@@ -445,6 +451,16 @@ void rsp_interrupt_event(void* opaque)
      * run cxd4 and froze about 6 s in with this (0 frames presented, no sound) from core 2313465 on; waiting for the CPU
      * as before plays them (RG477M). Joey64 runs cxd4 only for those games (app kCxd4RspGames); Stadium's GB Tower runs
      * parallel-RSP. Dev: N64_RSP_KEEPRUN=0 never, =1 on every RSP. */
+    /* Joey64 (2026-11-29, queue 5y): deliver an SP interrupt the task raised itself. It was dropped unless INTR_BREAK
+     * was set, so libdragon's rspq_syncpoint_wait never saw its syncpoint (Alien Sun: "wait loop timed out"). simple64
+     * and ares raise it. Dev: N64_RSP_TASK_INTR=0 drops it as before. */
+    {
+        static int taskintr = -1;
+        if (taskintr < 0) { const char* e = getenv("N64_RSP_TASK_INTR"); taskintr = !(e && e[0] == '0'); }
+        if (rsp_task_intr && taskintr)
+            raise_rcp_interrupt(sp->mi, MI_INTR_SP);
+        rsp_task_intr = 0;
+    }
     extern enum rsp_plugin_type current_rsp_type;
     static int keeprun = -1;
     if (keeprun < 0) { const char* e = getenv("N64_RSP_KEEPRUN"); keeprun = e ? (e[0] == '1') : 2; }

@@ -114,6 +114,10 @@ void write_dpc_regs(void* opaque, uint32_t address, uint32_t value, uint32_t mas
     }
 
     masked_write(&dp->dpc_regs[reg], value, mask);
+    /* Joey64 (2026-11-29, queue 5y): the command addresses are 24 bits, 8-byte steps (as simple64 and parallel-RSP's
+     * CMD_START/END) */
+    if (reg == DPC_START_REG || reg == DPC_END_REG)
+        dp->dpc_regs[reg] &= UINT32_C(0x00fffff8);
 
     switch(reg)
     {
@@ -124,7 +128,16 @@ void write_dpc_regs(void* opaque, uint32_t address, uint32_t value, uint32_t mas
         unprotect_framebuffers(&dp->fb);
         gfx.processRDPList();
         protect_framebuffers(&dp->fb);
-        signal_rcp_interrupt(dp->mi, MI_INTR_DP);
+        /* Joey64 (2026-11-29, queue 5y): the DP interrupt only when the list held a SYNC_FULL (the RDP plugin sets
+         * MI_INTR_DP for it, as simple64 checks). Raising it after every DPC_END write gave libdragon games an interrupt
+         * with no SYNC_FULL signal: rdpq_init's "Unexpected RDP interrupt" assert (the 2023 game jam ROMs: Alien Sun,
+         * Brew Volley, Sand Castle Clamour, Summer's Story). Dev: N64_DP_END_IRQ=1, every DPC_END write as before. */
+        {
+            static int every = -1;
+            if (every < 0) { const char* e = getenv("N64_DP_END_IRQ"); every = e && e[0] == '1'; }
+            if (every || (dp->mi->regs[MI_INTR_REG] & MI_INTR_DP))
+                signal_rcp_interrupt(dp->mi, MI_INTR_DP);
+        }
         break;
     }
 }
