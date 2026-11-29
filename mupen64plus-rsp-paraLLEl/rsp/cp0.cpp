@@ -358,14 +358,14 @@ extern "C"
 			fprintf(stderr, "CMD_START 0x%x\n", val & 0xfffffff8u);
 #endif
 			*rsp->cp0.cr[CP0_REGISTER_CMD_START] = *rsp->cp0.cr[CP0_REGISTER_CMD_CURRENT] =
-			    *rsp->cp0.cr[CP0_REGISTER_CMD_END] = val & 0xfffffff8u;
+			    *rsp->cp0.cr[CP0_REGISTER_CMD_END] = val & 0x00fffff8u; // Joey64 (queue 5y, Alien Sun): the RDP command addresses are 24 bits
 			break;
 
 		case CP0_REGISTER_CMD_END:
 #ifdef INTENSE_DEBUG
 			fprintf(stderr, "CMD_END 0x%x\n", val & 0xfffffff8u);
 #endif
-			*rsp->cp0.cr[CP0_REGISTER_CMD_END] = val & 0xfffffff8u;
+			*rsp->cp0.cr[CP0_REGISTER_CMD_END] = val & 0x00fffff8u; // Joey64 (queue 5y, Alien Sun): the RDP command addresses are 24 bits
 
 #ifdef PARALLEL_INTEGRATION
 			RSP::rsp.ProcessRdpList();
