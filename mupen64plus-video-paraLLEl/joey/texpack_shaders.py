@@ -97,7 +97,8 @@ def main():
     for name, (stock, set_index, image, defines) in SHADERS_TO_BUILD.items():
         members.append(name)
         for conds, roff in variants[stock]:
-            assert set(conds) == set(defines), (name, conds)
+            if set(conds) != set(defines):
+                continue  # the NO_STORAGE_8BIT fallback variants (2d6568d): no texture-pack variant, as before
             spv = compile_variant(stock, conds, tmp, image)
             woff = len(spirv_words)
             spirv_words += struct.unpack('<%dI' % (len(spv) // 4), spv)
