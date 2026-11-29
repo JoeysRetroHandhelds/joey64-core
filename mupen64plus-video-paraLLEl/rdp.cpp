@@ -2430,7 +2430,9 @@ static void mip_down(const std::vector<uint32_t> &src, uint32_t w, uint32_t h, s
 
 // what the renderer was last told per tile (present, offset, size, orig)
 static uint32_t sent[8][4];
-static unsigned frames, hits, pending_draws;
+// textured: textured draws summed here over the 600 frames, from each frame's count (TexKeys' own count restarts every
+// 60 frames while N64_RDP_TEXKEYS writes its log, which made this line's "of M" wrong).
+static unsigned frames, hits, pending_draws, textured_sum;
 
 static void run()
 {
@@ -2727,12 +2729,13 @@ static void apply(const uint32_t *tiles, unsigned count, Entry *const *e, const 
 static void on_frame(unsigned textured)
 {
 	frame_no.fetch_add(1, std::memory_order_relaxed);
+	textured_sum += textured;
 	if (++frames < 600)
 		return;
 	log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: texture packs: %u loaded (%u MB of %u in use), %u failed, %u evicted; last "
 	       "600 frames: %u of %u textured draws replaced, %u waiting.\n", loaded_count.load(), loaded_kb.load() >> 10,
-	       unsigned((capacity * 4) >> 20), failed_count.load(), evicted_count.load(), hits, textured, pending_draws);
-	frames = hits = pending_draws = 0;
+	       unsigned((capacity * 4) >> 20), failed_count.load(), evicted_count.load(), hits, textured_sum, pending_draws);
+	frames = hits = pending_draws = textured_sum = 0;
 	if (const char *f = getenv("N64_RDP_TEXPACK_FMTSTATS"))
 		if (f[0] == '1')
 		{
@@ -2807,6 +2810,7 @@ static std::unordered_map<Rec, uint32_t, RecHash> counts;
 static std::unordered_map<Rec, std::string, RecHash> detail; // kind 0, fb 0
 static std::unordered_map<std::string, uint32_t> fails;
 static unsigned frames, draws_tex, draws_nokey, lookups, copy8; // copy8: copy-mode texrects onto an 8-bit colour image
+static unsigned draws_tex_seen; // draws_tex at the last frame end, so TexPack gets each frame's count
 static uint64_t frame_total;
 
 // cached keys per texture slot until the tile/TMEM state changes (GLideN64 only re-runs update() on CHANGED_TILE /
@@ -3356,11 +3360,12 @@ static void on_frame()
 	drawn_prev.swap(drawn_now);
 	drawn_now.clear();
 	if (TexPack::enabled)
-		TexPack::on_frame(draws_tex);
+		TexPack::on_frame(draws_tex - draws_tex_seen);
+	draws_tex_seen = draws_tex;
 	if (!out)
 	{
 		if (frames >= 600)
-			frames = draws_tex = draws_nokey = lookups = copy8 = 0;
+			frames = draws_tex = draws_tex_seen = draws_nokey = lookups = copy8 = 0;
 		return;
 	}
 	if (frames < 60)
@@ -3389,7 +3394,7 @@ static void on_frame()
 	fails.clear();
 	fflush(out);
 	counts.clear();
-	frames = draws_tex = draws_nokey = lookups = copy8 = 0;
+	frames = draws_tex = draws_tex_seen = draws_nokey = lookups = copy8 = 0;
 }
 
 static void init(const uint8_t *rdram, uint32_t size)
