@@ -36,6 +36,7 @@
 #endif
 #include "plugin/plugin.h"
 #include "api/callbacks.h"
+#include "mupen64plus-next_common.h" /* enum rsp_plugin_type (rsp_interrupt_event) */
 
 static void do_sp_dma(struct rsp_core* sp, const struct sp_dma* dma)
 {
@@ -439,8 +440,15 @@ void rsp_interrupt_event(void* opaque)
      * does this when the microcode polls SP_STATUS waiting for the CPU).
      * Keep running the task instead of waiting for the CPU to write
      * SP_STATUS: Pokemon Stadium 2's GB Tower leaves its RSP task running
-     * and never writes SP_STATUS again, so it hung on a black screen. */
-    if (sp->rsp_task_locked && !(sp->regs[SP_STATUS_REG] & (SP_STATUS_HALT | SP_STATUS_BROKE)))
+     * and never writes SP_STATUS again, so it hung on a black screen.
+     * Joey64 (2026-11-29, queue 5ae): not on cxd4. Boss Game Studios' games (World Driver Championship, Stunt Racer 64)
+     * run cxd4 and froze about 6 s in with this (0 frames presented, no sound) from core 2313465 on; waiting for the CPU
+     * as before plays them (RG477M). Joey64 runs cxd4 only for those games (app kCxd4RspGames); Stadium's GB Tower runs
+     * parallel-RSP. Dev: N64_RSP_KEEPRUN=0 never, =1 on every RSP. */
+    extern enum rsp_plugin_type current_rsp_type;
+    static int keeprun = -1;
+    if (keeprun < 0) { const char* e = getenv("N64_RSP_KEEPRUN"); keeprun = e ? (e[0] == '1') : 2; }
+    if ((keeprun == 1 || (keeprun == 2 && current_rsp_type != RSP_PLUGIN_CXD4)) && sp->rsp_task_locked && !(sp->regs[SP_STATUS_REG] & (SP_STATUS_HALT | SP_STATUS_BROKE)))
     {
         do_SP_Task(sp);
         return;
