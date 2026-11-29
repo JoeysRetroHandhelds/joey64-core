@@ -345,11 +345,12 @@ void do_SP_Task(struct rsp_core* sp)
     uint32_t sp_delay_time;
 
     /* Joey64 (audit 0.2.9 core M1): an SP interrupt raised before this run that the CPU hasn't cleared yet stays the
-     * CPU's. It was taken for one this run raised and cleared to schedule the next resume, before the CPU's handler ran,
-     * so a libdragon syncpoint reached the CPU only when the task halted; and while it was set, parallel-RSP left its
-     * run loop at each SP_STATUS write. Hidden from the run (the RSP can't read MI_INTR) and put back after it. */
-    const uint32_t cpu_pending = sp->mi->regs[MI_INTR_REG] & MI_INTR_SP;
-    sp->mi->regs[MI_INTR_REG] &= ~MI_INTR_SP;
+     * CPU's. It was cleared below to schedule the next resume, before the CPU's handler ran, so a libdragon syncpoint
+     * reached the CPU only when the task halted. Left set during the run: hiding it changed how parallel-RSP ends a
+     * task (Alien Sun's syncpoint wait timed out, RG477M spintr1). Dev: N64_RSP_KEEP_PENDING=0 clears it as before. */
+    static int keep_pending = -1;
+    if (keep_pending < 0) { const char* e = getenv("N64_RSP_KEEP_PENDING"); keep_pending = !(e && e[0] == '0'); }
+    const uint32_t cpu_pending = keep_pending ? (sp->mi->regs[MI_INTR_REG] & MI_INTR_SP) : 0;
 
     if (sp->mem[0xfc0/4] == 1)
     {
