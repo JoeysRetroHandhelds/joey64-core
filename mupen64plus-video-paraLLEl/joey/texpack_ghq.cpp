@@ -11,6 +11,9 @@
 #include <string>
 #include <atomic>
 #include <stdio.h>
+#include <set>
+#include <vector>
+#include <zlib.h>
 
 namespace
 {
@@ -134,6 +137,128 @@ extern "C" __attribute__((visibility("default"))) int joey64_texpack_build(const
 	}
 	build_progress = nullptr;
 	return n;
+}
+
+// .htc packs (queue 5ab, Joey 2026-11-28: "Support HTC packs"): GLideN64's zlib cache, which it loads whole into RAM.
+// The app converts one once into a .hts, entry by entry, so play reads it from disk like any other pack. Each entry's
+// bytes go over unchanged (still zlib'd as GL_TEXFMT_GZ); only the layout around them is the .hts one (TxFileStorage
+// in TxCache.cpp): a header, the entries, then the index (count, then checksum and offset per entry), with the index's
+// place written last, so a file cut short reads -1 there and the app's htsWhole says no. A cache from before
+// TXCACHE_FORMAT_VERSION has no N64 format/size per entry; its .hts keeps that old layout, so the reader matches by
+// checksum alone (_isOldVersion), as GLideN64 does with the .htc. Returns the textures written, 0 for nothing made
+// (unreadable, damaged, or no textures); <out> is removed then. progress gets the KB of <htc> read so far.
+extern "C" __attribute__((visibility("default"))) int joey64_texpack_htc(const char *htc, const char *out,
+                                                                         int (*progress)(int))
+{
+	const int32_t FORMAT_VERSION = 0x08000000; // TXCACHE_FORMAT_VERSION (UNDEFINED_1)
+	gzFile in = gzopen(htc, "rb");
+	if (!in)
+		return 0;
+	gzbuffer(in, 1 << 20);
+	FILE *o = fopen(out, "wb");
+	if (!o)
+	{
+		gzclose(in);
+		return 0;
+	}
+	auto rd = [&](void *p, unsigned n) { return gzread(in, p, n) == int(n); };
+	int32_t first = 0, config = 0;
+	bool ok = rd(&first, 4);
+	const bool old = first != FORMAT_VERSION;
+	if (old)
+		config = first;
+	else
+		ok = ok && rd(&config, 4);
+	const int64_t not_whole = -1;
+	if (ok)
+	{
+		if (!old)
+			fwrite(&FORMAT_VERSION, 4, 1, o);
+		fwrite(&config, 4, 1, o);
+		fwrite(&not_whole, 8, 1, o);
+	}
+	std::vector<std::pair<uint64_t, int64_t>> index;
+	std::set<std::pair<uint64_t, uint16_t>> seen; // checksum, format/size (0 in an old cache)
+	std::vector<uint8_t> data;
+	bool damaged = false;
+	int last_kb = -1;
+	while (ok)
+	{
+		uint64_t crc;
+		const int got = gzread(in, &crc, 8);
+		if (got == 0 && gzeof(in))
+			break; // the end, between entries
+		struct
+		{
+			uint32_t width, height, format;
+			uint16_t texture_format, pixel_type;
+			uint8_t is_hires;
+			uint16_t formatsize;
+			int32_t size;
+		} e = {};
+		if (got != 8 || !rd(&e.width, 4) || !rd(&e.height, 4) || !rd(&e.format, 4) || !rd(&e.texture_format, 2) ||
+		    !rd(&e.pixel_type, 2) || !rd(&e.is_hires, 1) || (!old && !rd(&e.formatsize, 2)) || !rd(&e.size, 4) ||
+		    e.size <= 0 || e.size > (256 << 20) || e.width == 0 || e.height == 0 || e.width > 16384 || e.height > 16384)
+		{
+			damaged = true;
+			break;
+		}
+		data.resize(size_t(e.size));
+		if (!rd(data.data(), unsigned(e.size)))
+		{
+			damaged = true;
+			break;
+		}
+		// GLideN64's own load adds an entry only when no earlier one has its key (TxMemoryCache::add).
+		if (seen.insert(std::make_pair(crc, uint16_t(old ? 0 : e.formatsize))).second)
+		{
+			const int64_t at = ftello(o);
+			fwrite(&e.width, 4, 1, o);
+			fwrite(&e.height, 4, 1, o);
+			fwrite(&e.format, 4, 1, o);
+			fwrite(&e.texture_format, 2, 1, o);
+			fwrite(&e.pixel_type, 2, 1, o);
+			fwrite(&e.is_hires, 1, 1, o);
+			if (!old)
+				fwrite(&e.formatsize, 2, 1, o);
+			const uint32_t size = uint32_t(e.size);
+			fwrite(&size, 4, 1, o);
+			fwrite(data.data(), 1, data.size(), o);
+			index.emplace_back(crc, old ? at : int64_t(uint64_t(at) | (uint64_t(e.formatsize) << 48)));
+		}
+		const int kb = int(gzoffset(in) >> 10);
+		if (progress && kb / 1024 != last_kb / 1024)
+		{
+			last_kb = kb;
+			progress(kb);
+		}
+		if (ferror(o))
+			break;
+	}
+	gzclose(in);
+	bool written = !damaged && !index.empty() && !ferror(o);
+	if (written)
+	{
+		const int64_t pos = ftello(o);
+		const int32_t count = int32_t(index.size());
+		fwrite(&count, 4, 1, o);
+		for (const auto &x : index)
+		{
+			fwrite(&x.first, 8, 1, o);
+			fwrite(&x.second, 8, 1, o);
+		}
+		fflush(o);
+		fseeko(o, old ? 4 : 8, SEEK_SET);
+		fwrite(&pos, 8, 1, o);
+		written = fflush(o) == 0 && !ferror(o);
+	}
+	written = fclose(o) == 0 && written;
+	if (!written)
+	{
+		remove(out);
+		return 0;
+	}
+	return int(index.size());
 }
 
 void texpack_ghq_shutdown()
