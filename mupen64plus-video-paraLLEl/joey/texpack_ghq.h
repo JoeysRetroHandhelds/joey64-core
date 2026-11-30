@@ -13,3 +13,6 @@ void texpack_ghq_fmtstats(bool on);
 void texpack_ghq_fmtstats_line(char *buf, size_t len);
 bool texpack_ghq_lookup(uint64_t crc, unsigned fmt, unsigned siz, const uint16_t *palette, std::vector<uint32_t> &out,
                         unsigned &width, unsigned &height);
+// GLideN64's second key (TxUtil::checksum64strong: XXH3, palette part << 32 | texture part), tried when the Rice key
+// isn't in the pack (_loadHiresTexture); packs dumped with GLideN64's strong CRC option are keyed by it. Any thread.
+uint64_t texpack_ghq_strong(const uint8_t *src, int width, int height, int size, int rowStride, const uint8_t *palette);
