@@ -1,4 +1,12 @@
-# joey64-core
+<p align="center">
+  <img alt="Joey64" src="https://raw.githubusercontent.com/JoeysRetroHandhelds/Joey64/main/branding/joey64/out/joey64-icon-512.png" width="128">
+</p>
+
+<h1 align="center">joey64-core</h1>
+
+<p align="center">
+  <a href="https://joeysrh.link/discord"><img src="https://img.shields.io/badge/Discord-Join%20us-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Join the Discord"></a>
+</p>
 
 The N64 core of [Joey64](https://github.com/JoeysRetroHandhelds/joey64), an N64 emulator for Android handhelds:
 a fork of [libretro/mupen64plus-libretro-nx](https://github.com/libretro/mupen64plus-libretro-nx) (Mupen64Plus-Next),
