@@ -3640,6 +3640,12 @@ static void init(const uint8_t *rdram, uint32_t size)
 	memcpy(romname, b, sizeof(romname));
 	for (int i = int(strlen(romname)) - 1; i >= 0 && romname[i] == ' '; i--)
 		romname[i] = 0;
+	// As the app files packs (RomHeader.packName): ':' and '/' become '-'. A '/' can't be in a file name, so a header
+	// like WCW/nWo Revenge's "WCW / nWo  REVENGE" made a path into a folder that isn't there and its pack was never found
+	// (2026-11-30, a player's Starrcade Edition 2.0 report).
+	for (char *c = romname; *c; c++)
+		if (*c == '/' || *c == ':')
+			*c = '-';
 	TexPack::init(romname);
 	if (out)
 	{
