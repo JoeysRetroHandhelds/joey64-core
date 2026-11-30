@@ -3864,7 +3864,12 @@ void clean_blocks(u_int page)
             for(i=start;i<=end;i++) {
               inv|=g_dev.r4300.cached_interp.invalid_code[i];
               assert((g_dev.r4300.new_dynarec_hot_state.memory_map[i]<<2)==(map_value<<2)); //mapping was already checked in verify_dirty
+              /* Joey64 (2026-11-30, player report 149: Odin 3, GoldenEye, SIGSEGV reading invalid_code[j] here from
+               * cc_interrupt): a page that isn't mapped now gives a j billions past the 1M-entry table. Such a block
+               * isn't restored (it stays dirty and is verified again before it runs). */
+              if((intptr_t)g_dev.r4300.new_dynarec_hot_state.memory_map[i]<0) { inv=1; break; }
               j=(((uintptr_t)i<<12)+(uintptr_t)(g_dev.r4300.new_dynarec_hot_state.memory_map[i]<<2)-(uintptr_t)g_dev.rdram.dram+(uintptr_t)0x80000000)>>12;
+              if(j>=sizeof(g_dev.r4300.cached_interp.invalid_code)) { inv=1; break; }
               inv|=g_dev.r4300.cached_interp.invalid_code[j];
             }
           }
