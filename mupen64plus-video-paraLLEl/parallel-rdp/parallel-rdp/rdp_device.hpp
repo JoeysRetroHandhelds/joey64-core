@@ -150,6 +150,7 @@ public:
 	void set_quirks(const Quirks &quirks);
 	// Joey64 run-ahead: in command order, draw no upscaled pass (true) or draw it again (false).
 	void set_skip_upscaled(bool skip);
+	void prewarm_native_draws();
 	// Joey64 run-ahead: in command order, keep (false) or put back (true) what the RDP holds outside RDRAM, which
 	// a save state doesn't have: its registers (other modes, combiner, colours, scissor, tiles, images), TMEM, the
 	// hidden RDRAM bits (coverage) and the primitive count that seeds the dither noise. The extra frames change

@@ -48,7 +48,8 @@ enum class Op
 	// Joey64 texture packs: words[0] bits 0-2 tile, words[1] texel offset (0 = none), words[2] width | height << 16,
 	// words[3] original width | original height << 16 (CommandProcessor::set_tile_replace).
 	MetaTileReplace = 5,
-	// Joey64 run-ahead: words[1] != 0 draws no upscaled pass until the next one (CommandProcessor::set_skip_upscaled).
+	// Joey64 run-ahead: words[1] != 0 draws no upscaled pass until the next one (CommandProcessor::set_skip_upscaled);
+	// words[1] == 2 instead queues the native-size pipelines on the worker (CommandProcessor::prewarm_native_draws).
 	MetaSetSkipUpscaled = 6,
 	// Joey64 run-ahead: words[1] 0 keeps the RDP's own state, 1 puts it back (CommandProcessor::ra_state).
 	MetaRaState = 7,

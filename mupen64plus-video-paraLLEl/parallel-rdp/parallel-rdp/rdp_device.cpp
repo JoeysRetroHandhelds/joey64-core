@@ -1138,7 +1138,10 @@ void CommandProcessor::enqueue_command_direct(unsigned, const uint32_t *words)
 
 	case Op::MetaSetSkipUpscaled:
 	{
-		renderer.set_skip_upscaled(words[1] != 0);
+		if (words[1] == 2)
+			renderer.prewarm_native_draws();
+		else
+			renderer.set_skip_upscaled(words[1] != 0);
 		break;
 	}
 
@@ -1182,6 +1185,15 @@ void CommandProcessor::set_quirks(const Quirks &quirks_)
 	const uint32_t words[2] = {
 		uint32_t(Op::MetaSetQuirks) << 24u,
 		quirks_.u.words[0],
+	};
+	enqueue_command_inner(2, words);
+}
+
+void CommandProcessor::prewarm_native_draws()
+{
+	const uint32_t words[2] = {
+		uint32_t(Op::MetaSetSkipUpscaled) << 24u,
+		2u,
 	};
 	enqueue_command_inner(2, words);
 }

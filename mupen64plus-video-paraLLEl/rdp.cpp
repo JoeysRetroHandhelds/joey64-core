@@ -1560,6 +1560,9 @@ static bool real_native, real_off;
 // set_hidden_frame's own: whether the frontend draws skip frames at native size now, and the 1200-frame log's counts.
 static bool skip_set;
 static unsigned frames, native;
+// Whether this frontend was asked to build the native-size pipelines ahead (Renderer::prewarm_native_draws).
+static bool prewarmed;
+static unsigned prewarm_frames; // run-ahead frames before it (mode 3 waits 300 of them)
 // A new game in the same process starts over (release audit 0.2.7, item 4): after Smash had turned the shown extra frames
 // native, the next game's started native at once, before its own 600 clean frames. RDP::init calls it, as FSkip::init.
 static void init()
@@ -1571,6 +1574,8 @@ static void init()
 	drew_run = 0;
 	real_native = real_off = false;
 	skip_set = false; // the new frontend draws everything upscaled
+	prewarmed = false;
+	prewarm_frames = 0;
 	frames = native = 0;
 }
 }
@@ -1598,6 +1603,15 @@ void set_hidden_frame(int av)
 	// (Renderer::ssrb_live); N64_RA_NATIVE_SSRB=0 keeps them upscaled as before 2026-11-21.
 	static const bool ssrb_native = !(getenv("N64_RA_NATIVE_SSRB") && getenv("N64_RA_NATIVE_SSRB")[0] == '0');
 	bool skip = hidden && active_upscaling > 1 && (ssrb_native || !super_sampled_read_back);
+	// Run-ahead is on (a frame without video, or an extra one): native draws may come, so their pipelines get built
+	// ahead. Mode 3 draws none before 600 clean frames, so it waits 300 run-ahead frames: built at the first one, they
+	// competed with the load's own compiles (RP5: the first frame 930 -> 1080 ms).
+	if (av != 3 && active_upscaling > 1 && (ssrb_native || !super_sampled_read_back) && !RaNative::prewarmed &&
+	    (allow != 3 || ++RaNative::prewarm_frames >= 300))
+	{
+		frontend->prewarm_native_draws();
+		RaNative::prewarmed = true;
+	}
 	if (skip != last)
 	{
 		frontend->set_skip_upscaled(skip);

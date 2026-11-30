@@ -466,7 +466,11 @@ private:
 	// Joey64 (from parallel-n64 b681e24): the compute pipelines every frame can need, whose settings all follow
 	// from the renderer's own options, built at load even on a first run. Each draw sets its specialisation
 	// constants through the same setter, so the two cannot differ.
-	std::vector<Vulkan::DeferredPipelineCompile> known_pipelines();
+	std::vector<Vulkan::DeferredPipelineCompile> known_pipelines(bool native_only = false);
+	bool native_draws_prewarmed = false;
+public:
+	void prewarm_native_draws();
+private:
 	void set_span_setup_constants(Vulkan::CommandBuffer &cmd, bool upscale);
 	void set_tile_binning_constants(Vulkan::CommandBuffer &cmd, bool upscale);
 	void set_depth_blend_constants(Vulkan::CommandBuffer &cmd, uint32_t fmt, bool same_addr,

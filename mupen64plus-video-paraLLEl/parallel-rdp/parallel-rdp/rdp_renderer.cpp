@@ -4319,9 +4319,34 @@ void Renderer::set_depth_blend_constants(Vulkan::CommandBuffer &cmd, uint32_t fm
 // The tmem update, indirect clear, span setup, tile binning, the generic rasterizer (no ubershader) and depth blend
 // (every framebuffer format, depth at the colour address or not), at 1x and, when upscaling, at the upscale too,
 // plus the incoherent-RDRAM resolves. Not here: the rasterizer's specialised variants (the generic one covers them
-// meanwhile), the upscaled-domain passes (Pre/Post leave constants 5-6 at whatever the last dispatch set, so their
-// hash is not predictable), and the texture pack's programs when the pack is set after this. N64_RDP_KNOWN=0: off.
-std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines()
+// meanwhile), the upscaled-domain passes, and the texture pack's programs when the pack is set after this.
+// native_only: only the 1x span setup, tile binning, generic rasterizer and depth blend (prewarm_native_draws).
+// N64_RDP_KNOWN=0: off.
+//
+// Joey64 run-ahead: with super-sampled read-back on, an upscaled game draws no 1x pass until run-ahead's native hidden
+// frames start (600 clean frames in, rdp.cpp set_hidden_frame), and on Adreno, where the pre-build is off (Joey
+// 2026-11-07), those then compiled on the spot: span setup, tile binning, the generic rasterizer (173 ms) and depth
+// blend, one 282 ms frame on the Odin 3 Portal, 472 ms on the RP5 (N64_RDP_PIPE_LOG, 2026-11-30). So the first
+// run-ahead frame at an upscale queues them on the worker in the background; nothing waits for them. Where the
+// pre-build ran they are built already and nothing is queued. N64_RA_PREWARM=0: off.
+void Renderer::prewarm_native_draws()
+{
+#ifndef PARALLEL_RDP_SHADER_DIR
+	const char *env = getenv("N64_RA_PREWARM");
+	if (!pipeline_worker || caps.upscaling <= 1 || native_draws_prewarmed || (env && env[0] == '0'))
+		return;
+	native_draws_prewarmed = true;
+	std::vector<Vulkan::DeferredPipelineCompile> list = known_pipelines(true);
+	for (auto &compile : list)
+	{
+		pipelines_pushed.fetch_add(1, std::memory_order_relaxed);
+		pipeline_worker->push(std::move(compile));
+	}
+	LOGE("paraLLEl-RDP: run-ahead: %u native-size pipelines to build in the background.\n", unsigned(list.size()));
+#endif
+}
+
+std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool native_only)
 {
 	std::vector<Vulkan::DeferredPipelineCompile> list;
 #ifndef PARALLEL_RDP_SHADER_DIR
@@ -4340,17 +4365,20 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines()
 		list.push_back(std::move(compile));
 	};
 
-	cmd.set_program(shader_bank->tmem_update);
-	cmd.set_specialization_constant_mask(1);
-	cmd.set_specialization_constant(0, ImplementationConstants::DefaultWorkgroupSize);
-	add();
+	if (!native_only)
+	{
+		cmd.set_program(shader_bank->tmem_update);
+		cmd.set_specialization_constant_mask(1);
+		cmd.set_specialization_constant(0, ImplementationConstants::DefaultWorkgroupSize);
+		add();
 
-	cmd.set_program(shader_bank->clear_indirect_buffer);
-	cmd.set_specialization_constant_mask(1);
-	cmd.set_specialization_constant(0, ImplementationConstants::DefaultWorkgroupSize);
-	add();
+		cmd.set_program(shader_bank->clear_indirect_buffer);
+		cmd.set_specialization_constant_mask(1);
+		cmd.set_specialization_constant(0, ImplementationConstants::DefaultWorkgroupSize);
+		add();
+	}
 
-	for (unsigned upscaled = 0; upscaled < (caps.upscaling > 1 ? 2u : 1u); upscaled++)
+	for (unsigned upscaled = 0; upscaled < (caps.upscaling > 1 && !native_only ? 2u : 1u); upscaled++)
 	{
 		cmd.set_program(shader_bank->span_setup);
 		set_span_setup_constants(cmd, upscaled != 0);
@@ -4399,7 +4427,7 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines()
 			}
 	}
 
-	if (!is_host_coherent)
+	if (!is_host_coherent && !native_only)
 	{
 		cmd.set_program(shader_bank->masked_rdram_resolve);
 		cmd.set_specialization_constant_mask(3);
