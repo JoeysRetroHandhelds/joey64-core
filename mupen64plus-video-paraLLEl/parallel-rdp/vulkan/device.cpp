@@ -988,13 +988,22 @@ void Device::init_workarounds()
 	if (ext.driver_id == VK_DRIVER_ID_AMD_OPEN_SOURCE || ext.driver_id == VK_DRIVER_ID_AMD_PROPRIETARY)
 		workarounds.broken_push_descriptors = true;
 
-	// Joey64 dev switch (A/B, Joey 2026-11-30 "Yes, run the A/B"): N64_RDP_NO_PUSH_DESC=1 turns push descriptors off
-	// on any GPU, as gopher64 does on Mali (its async-only breakers: Knife Edge, Onegai Monster, Blast Corps).
-	if (const char *pd = getenv("N64_RDP_NO_PUSH_DESC"))
+	// Joey64: off on Arm's own Mali driver, as gopher64 does (template updates can crash the driver). A Pixel 9 Pro XL
+	// (Mali-G715, Android 17) crashed in every game at the first draw, a null read inside the driver's
+	// vkCmdPushDescriptorSetWithTemplate (player report 192, 2026-11-30); the RG477M and RG 476H showed no difference
+	// with them off (the 2026-11-30 A/B). Mesa's PanVK and malisx2 aren't Arm's driver and keep them.
+	// N64_RDP_NO_PUSH_DESC=1 turns them off on any GPU, =0 keeps them on Arm's driver too (dev A/B switch).
 	{
-		if (*pd == '1')
+		const char *pd = getenv("N64_RDP_NO_PUSH_DESC");
+		const bool arm_driver = ext.driver_id == VK_DRIVER_ID_ARM_PROPRIETARY;
+		if (pd && *pd == '1')
 		{
 			LOGW("Disabling push descriptors (N64_RDP_NO_PUSH_DESC=1).\n");
+			workarounds.broken_push_descriptors = true;
+		}
+		else if (arm_driver && !(pd && *pd == '0'))
+		{
+			LOGW("Disabling push descriptors on Arm's Mali driver.\n");
 			workarounds.broken_push_descriptors = true;
 		}
 	}
