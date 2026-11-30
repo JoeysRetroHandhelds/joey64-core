@@ -143,7 +143,7 @@ static void MT_SP_RESERVED(unsigned int rt)
 }
 static void MT_CMD_START(unsigned int rt)
 {
-    const u32 source = SR[rt] & 0xFFFFFFF8ul; /* Funnelcube demo by marshallh */
+    const u32 source = SR[rt] & 0x00FFFFF8ul; /* Funnelcube demo by marshallh; Joey64 (audit 0.2.9 low): 24-bit addresses, as parallel-RSP and rdp_core.c */
 
     if (GET_RCP_REG(DPC_BUFBUSY_REG)) /* lock hazards not implemented */
         message("MTC0\nCMD_START");
@@ -157,7 +157,7 @@ static void MT_CMD_END(unsigned int rt)
 {
     if (GET_RCP_REG(DPC_BUFBUSY_REG))
         message("MTC0\nCMD_END"); /* This is just CA-related. */
-    GET_RCP_REG(DPC_END_REG) = SR[rt] & 0xFFFFFFF8ul;
+    GET_RCP_REG(DPC_END_REG) = SR[rt] & 0x00FFFFF8ul; /* Joey64: 24 bits, as MT_CMD_START */
     if (GET_RSP_INFO(ProcessRdpList) == NULL) /* zilmar GFX #1.2 */
         return;
     GET_RSP_INFO(ProcessRdpList)();
