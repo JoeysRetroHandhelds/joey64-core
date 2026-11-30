@@ -118,6 +118,17 @@ static void read_transferpak(void* pak, uint16_t address, uint8_t* data, size_t 
 
     case 0xb:
     {
+        /* No Game Boy cartridge in the pak: bit 6 alone, "not inserted", as cen64 (si/pak_transfer.c) and upstream
+         * mupen64plus-core's CART_NOT_INSERTED. Here it read 0x80 (a cartridge in access mode 0), so Pokemon Stadium read
+         * the header from an empty slot and stopped on "There is a problem with the GB Game Pak's connector" with no way
+         * on (player report, 0.2.10, Odin 2; RG 476H 2026-11-30). N64_TPAK_EMPTY_OLD=1 gives the old answer. */
+        static int emptyOld = -1;
+        if (emptyOld < 0) { const char* e = getenv("N64_TPAK_EMPTY_OLD"); emptyOld = e && *e == '1'; }
+        if (tpk->gb_cart == NULL && tpk->enabled && !emptyOld) {
+            DebugMessage(M64MSG_VERBOSE, "tpak read 0xB => 40 (no cartridge)");
+            memset(data, 0x40, size);
+            break;
+        }
         if (tpk->gb_cart && tpk->cart_enabled) {
             value |= RESET_MODE_CART_ENABLE_BIT;
         }
