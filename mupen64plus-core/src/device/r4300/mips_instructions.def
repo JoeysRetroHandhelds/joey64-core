@@ -204,6 +204,20 @@ DECLARE_INSTRUCTION(LHU)
     }
 }
 
+/* Joey64 (2026-11-29, n64-systemtest "LL (sign extension + LLAddr)"): LL and LLD put the physical address's bits 31..4
+ * in CP0 LLAddr, as the VR4300 does. KSEG0/1 map directly; a TLB address uses the read map (it was just read, so it is
+ * mapped); no exception is raised from here. */
+static void set_lladdr(struct r4300_core* r4300, uint32_t vaddr)
+{
+    uint32_t phys;
+    if ((vaddr & UINT32_C(0xc0000000)) == UINT32_C(0x80000000)) phys = vaddr & UINT32_C(0x1fffffff);
+    else {
+        const uint32_t lut = r4300->cp0.tlb.LUT_r[vaddr >> 12];
+        phys = lut ? (((lut & UINT32_C(0xfffff000)) | (vaddr & UINT32_C(0xfff))) & UINT32_C(0x1fffffff)) : 0;
+    }
+    r4300_cp0_regs(&r4300->cp0)[CP0_LLADDR_REG] = phys >> 4;
+}
+
 DECLARE_INSTRUCTION(LL)
 {
     DECLARE_R4300
@@ -215,6 +229,44 @@ DECLARE_INSTRUCTION(LL)
     if (r4300_read_aligned_word(r4300, lsaddr, &value)) {
         *lsrtp = SE32(value);
         r4300->llbit = 1;
+        set_lladdr(r4300, lsaddr);
+    }
+}
+
+/* Joey64 (2026-11-29): LLD and SCD, the doubleword LL / SC (both interpreters stopped the game at them: n64-systemtest's
+ * "LLD (load linked doubleword)"). */
+DECLARE_INSTRUCTION(LLD)
+{
+    DECLARE_R4300
+    const uint32_t lsaddr = (uint32_t) irs32 + (uint32_t) iimmediate;
+    int64_t *lsrtp = &irt;
+    ADD_TO_PC(1);
+    uint64_t value;
+
+    if (r4300_read_aligned_dword(r4300, lsaddr, &value)) {
+        *lsrtp = (int64_t)value;
+        r4300->llbit = 1;
+        set_lladdr(r4300, lsaddr);
+    }
+}
+
+DECLARE_INSTRUCTION(SCD)
+{
+    DECLARE_R4300
+    const uint32_t lsaddr = (uint32_t) irs32 + (uint32_t) iimmediate;
+    int64_t *lsrtp = &irt;
+    ADD_TO_PC(1);
+
+    if (r4300->llbit)
+    {
+        if (r4300_write_aligned_dword(r4300, lsaddr, (uint64_t)*lsrtp, ~UINT64_C(0))) {
+            r4300->llbit = 0;
+            *lsrtp = 1;
+        }
+    }
+    else
+    {
+        *lsrtp = 0;
     }
 }
 
