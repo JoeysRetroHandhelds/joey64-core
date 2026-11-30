@@ -2923,7 +2923,7 @@ static void on_frame(unsigned textured)
 	textured_sum += textured;
 	if (++frames < 600)
 		return;
-	log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: texture packs: %u loaded (%u by strong CRC, %u MB of %u in use), %u failed, %u "
+	log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: texture packs: %u loaded (%u by strong CRC, %u MB of textures in the %u MB image, mips and rounding not counted), %u failed, %u "
 	       "evicted; last 600 frames: %u of %u textured draws replaced, %u waiting.\n", loaded_count.load(), strong_hits.load(),
 	       loaded_kb.load() >> 10, unsigned((capacity * 4) >> 20), failed_count.load(), evicted_count.load(), hits, textured_sum,
 	       pending_draws);
