@@ -447,8 +447,17 @@ void do_SP_Task(struct rsp_core* sp)
     }
     sp->mi->regs[MI_INTR_REG] |= cpu_pending;
 
-    sp->regs[SP_STATUS_REG] &=
-        ~(SP_STATUS_TASKDONE | SP_STATUS_BROKE | SP_STATUS_HALT);
+    /* Joey64 (2026-11-29 night, n64-systemtest "RSP BREAK"): the status bits are cleared here for rsp_interrupt_event to
+     * set again, but with no SP event scheduled (a task that halted on BREAK without INTR_BREAK set, so no MI_INTR_SP)
+     * nothing ever did, and a CPU waiting for SP_STATUS HALT spun for good. Then keep the status the RSP left.
+     * Dev: N64_RSP_HALT_KEEP=0 clears them as before. */
+    {
+        static int keep_halt = -1;
+        if (keep_halt < 0) { const char* e = getenv("N64_RSP_HALT_KEEP"); keep_halt = !(e && e[0] == '0'); }
+        if (!keep_halt || schedule)
+            sp->regs[SP_STATUS_REG] &=
+                ~(SP_STATUS_TASKDONE | SP_STATUS_BROKE | SP_STATUS_HALT);
+    }
 }
 
 void rsp_interrupt_event(void* opaque)
