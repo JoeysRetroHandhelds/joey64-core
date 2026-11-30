@@ -987,6 +987,17 @@ void Device::init_workarounds()
 	// https://github.com/simple64/simple64/issues/449
 	if (ext.driver_id == VK_DRIVER_ID_AMD_OPEN_SOURCE || ext.driver_id == VK_DRIVER_ID_AMD_PROPRIETARY)
 		workarounds.broken_push_descriptors = true;
+
+	// Joey64 dev switch (A/B, Joey 2026-11-30 "Yes, run the A/B"): N64_RDP_NO_PUSH_DESC=1 turns push descriptors off
+	// on any GPU, as gopher64 does on Mali (its async-only breakers: Knife Edge, Onegai Monster, Blast Corps).
+	if (const char *pd = getenv("N64_RDP_NO_PUSH_DESC"))
+	{
+		if (*pd == '1')
+		{
+			LOGW("Disabling push descriptors (N64_RDP_NO_PUSH_DESC=1).\n");
+			workarounds.broken_push_descriptors = true;
+		}
+	}
 #endif
 
 	if (ext.supports_tooling_info && vkGetPhysicalDeviceToolPropertiesEXT)
