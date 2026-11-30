@@ -295,8 +295,11 @@ static struct
 } ss_cow;
 
 static pthread_t ss_cow_worker_tid;
-/* the page this thread's last fault was retried for (mode 3: see the handler) */
-static __thread size_t ss_cow_retried = (size_t)-1;
+/* the page the last fault was retried for (mode 3: see the handler). A plain static, not __thread (0.2.8 audit item 6):
+ * this .so's TLS block is made on a thread's first touch, which can allocate, and the first touch here is inside the
+ * SIGSEGV handler. Shared by the threads that fault (the game's, the RSP's DMA, a draw): at worst a fault on a page
+ * another thread just retried goes on to smart sync's handler, which hands pages it doesn't own back the same way. */
+static volatile size_t ss_cow_retried = (size_t)-1;
 
 static void ss_cow_lock(void)
 {

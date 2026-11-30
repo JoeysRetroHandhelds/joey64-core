@@ -125,9 +125,17 @@ void write_dpc_regs(void* opaque, uint32_t address, uint32_t value, uint32_t mas
         dp->dpc_regs[DPC_CURRENT_REG] = dp->dpc_regs[DPC_START_REG];
         break;
     case DPC_END_REG:
+    {
+        /* Joey64 (2026-11-30, audit 0.2.9 core Low): the DP bit is cleared for the list, so only a SYNC_FULL in this
+         * list counts below; a bit already pending (not yet acknowledged by the game) is put back after, never
+         * taken as this list's. */
+        const uint32_t dp_was = dp->mi->regs[MI_INTR_REG] & MI_INTR_DP;
+        dp->mi->regs[MI_INTR_REG] &= ~MI_INTR_DP;
         unprotect_framebuffers(&dp->fb);
         gfx.processRDPList();
         protect_framebuffers(&dp->fb);
+        const uint32_t dp_now = dp->mi->regs[MI_INTR_REG] & MI_INTR_DP;
+        dp->mi->regs[MI_INTR_REG] |= dp_was;
         /* Joey64 (2026-11-29, queue 5y): the DP interrupt only when the list held a SYNC_FULL (the RDP plugin sets
          * MI_INTR_DP for it, as simple64 checks). Raising it after every DPC_END write gave libdragon games an interrupt
          * with no SYNC_FULL signal: rdpq_init's "Unexpected RDP interrupt" assert (the 2023 game jam ROMs: Alien Sun,
@@ -135,10 +143,11 @@ void write_dpc_regs(void* opaque, uint32_t address, uint32_t value, uint32_t mas
         {
             static int every = -1;
             if (every < 0) { const char* e = getenv("N64_DP_END_IRQ"); every = e && e[0] == '1'; }
-            if (every || (dp->mi->regs[MI_INTR_REG] & MI_INTR_DP))
+            if (every || dp_now)
                 signal_rcp_interrupt(dp->mi, MI_INTR_DP);
         }
         break;
+    }
     }
 }
 
