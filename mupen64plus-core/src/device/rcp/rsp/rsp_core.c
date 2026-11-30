@@ -338,6 +338,26 @@ void write_rsp_regs2(void* opaque, uint32_t address, uint32_t value, uint32_t ma
         masked_write(&sp->regs2[reg], value, mask);
 }
 
+/* Joey64 (Batch 13a step A, dev): instructions the LLE RSP ran in its last doRspCycles (parallel.cpp), 0 for HLE. */
+uint32_t joey64_rsp_instr = 0;
+
+/* N64_RSP_TIME=1: a task's SP interrupt comes after the time its instructions take on the RSP (62.5 MHz, one
+ * instruction per cycle, so COUNT = instructions x 3/4) instead of the fixed 1000 (graphics) / 4000 (audio) COUNT,
+ * scaled by N64_RSP_TIME_PCT (default 100); 0 counted (HLE, or a task that ran nothing) keeps the fixed time. */
+static uint32_t rsp_task_time(uint32_t fixed)
+{
+    static int on = -1, pct = 100;
+    if (on < 0)
+    {
+        const char* e = getenv("N64_RSP_TIME"); on = e && e[0] == '1';
+        e = getenv("N64_RSP_TIME_PCT"); if (e && atoi(e) > 0) pct = atoi(e);
+    }
+    if (!on || joey64_rsp_instr == 0)
+        return fixed;
+    uint64_t t = (uint64_t)joey64_rsp_instr * 3 * (uint64_t)pct / 400;
+    return t < 1 ? 1 : (t > 0x7fffffff ? 0x7fffffff : (uint32_t)t);
+}
+
 void do_SP_Task(struct rsp_core* sp)
 {
     uint32_t save_pc = sp->regs2[SP_PC_REG] & ~0xfff;
@@ -377,7 +397,7 @@ void do_SP_Task(struct rsp_core* sp)
                 rdp_full_sync_done(sp->dp);  /* 4000 cycles as upstream unless N64_RDP_ADAPT */
             }
         }
-        sp_delay_time = 1000;
+        sp_delay_time = rsp_task_time(1000);
 
         protect_framebuffers(&sp->dp->fb);
     }
@@ -394,7 +414,7 @@ void do_SP_Task(struct rsp_core* sp)
 #endif
         sp->regs2[SP_PC_REG] |= save_pc;
 
-        sp_delay_time = 4000;
+        sp_delay_time = rsp_task_time(4000);
     }
     else
     {

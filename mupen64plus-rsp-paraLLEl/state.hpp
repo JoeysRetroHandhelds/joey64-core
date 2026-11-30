@@ -126,6 +126,9 @@ struct CPUState
 	// N64_RSP_BJIT=1 only (CPU::apply_bjit), both 0 otherwise:
 	uint32_t imem_skip_identical = 0; // SP DMA into IMEM only dirties the code blocks whose bytes change
 	uint32_t fast_dma = 0; // SP DMA copies whole rows with memcpy
+	// N64_RSP_TIME=1 only (Batch 13a): instructions this task ran, added at each block entry by the JIT; read and
+	// zeroed by parallelRSPDoRspCycles for do_SP_Task's task time.
+	uint32_t joey_instr_count = 0;
 
 	uint32_t sr[33] = {}; // r32 is used as a scratch register.
 	uint32_t *dmem = nullptr;

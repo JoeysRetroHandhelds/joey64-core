@@ -93,6 +93,7 @@ extern "C"
 	}
 #endif
 
+	extern "C" uint32_t joey64_rsp_instr; // rsp_core.c
 	EXPORT unsigned int CALL parallelRSPDoRspCycles(unsigned int cycles)
 	{
 		/* Joey64 (2026-11-16): only HALT keeps the RSP from running, as on the hardware, where BROKE is just the flag a
@@ -103,6 +104,7 @@ extern "C"
 		if (*RSP::rsp.SP_STATUS_REG & SP_STATUS_HALT)
 			return 0;
 		*RSP::rsp.SP_STATUS_REG &= ~SP_STATUS_BROKE;
+		joey64_rsp_instr = 0; // HLE audio below counts nothing: do_SP_Task keeps its fixed time
 
 		// Only at a task's start: a task this RSP was already running continues here.
 		if (hle_audio && (*RSP::rsp.SP_PC_REG & 0xfff) == 0 && hleTryAudioTask())
@@ -132,6 +134,8 @@ extern "C"
 		}
 
 		*RSP::rsp.SP_PC_REG = 0x04001000 | (RSP::cpu.get_state().pc & 0xffc);
+		joey64_rsp_instr = RSP::cpu.get_state().joey_instr_count; // N64_RSP_TIME (Batch 13a): read by do_SP_Task
+		RSP::cpu.get_state().joey_instr_count = 0;
 
 		// From CXD4.
 		if (*RSP::rsp.SP_STATUS_REG & SP_STATUS_BROKE)

@@ -129,6 +129,10 @@ void rdp_interrupt_event(void* opaque);
  * it grows while the emulator is behind real time, so a game that paces itself by the full sync draws fewer frames instead of
  * slowing down, as mupen64plus-core-dento's Core[RdpFullSyncDelay..Max]). */
 void rdp_full_sync_done(struct rdp_core* dp);
+/* N64_RDP_TIMING (dev): feed the list DPC_CURRENT..DPC_END to the n64emu timing model (call before the plugin runs it);
+ * pending: the list held a SYNC_FULL whose modelled end rdp_full_sync_done will use. */
+void rdp_timing_feed(struct rdp_core* dp);
+int rdp_timing_pending(void);
 /* N64_RDP_ADAPT: once a VI, how far ahead (+) or behind (-) real time the emulator is, in ms (dento's sleepTime) */
 int rdp_adapt_enabled(void);
 void rdp_adapt_vi(double sleep_ms);

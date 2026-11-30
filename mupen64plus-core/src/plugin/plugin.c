@@ -41,6 +41,13 @@
 #include "main/version.h"
 #include "osal/dynamiclib.h"
 #include "plugin.h"
+
+/* An RDP list the RSP sent (its DPC_END write): N64_RDP_TIMING sees it first (a no-op when off). */
+static void rsp_process_rdp_list(void)
+{
+    rdp_timing_feed(&g_dev.dp);
+    gfx.processRDPList();
+}
 #ifdef __LIBRETRO__
 #include "mupen64plus-next_common.h"
 #endif
@@ -350,7 +357,7 @@ static m64p_error plugin_start_rsp(void)
     rsp_info.CheckInterrupts = EmptyFunc;
     rsp_info.ProcessDlistList = gfx.processDList;
     rsp_info.ProcessAlistList = audio.processAList;
-    rsp_info.ProcessRdpList = gfx.processRDPList;
+    rsp_info.ProcessRdpList = rsp_process_rdp_list; /* N64_RDP_TIMING: fed to the model first, then the plugin */
     rsp_info.ShowCFB = gfx.showCFB;
 
     /* call the RSP plugin  */

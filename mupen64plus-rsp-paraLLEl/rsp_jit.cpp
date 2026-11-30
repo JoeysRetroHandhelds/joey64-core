@@ -2914,6 +2914,16 @@ Func CPU::jit_region(uint64_t hash, unsigned pc_word, unsigned instruction_count
 	InstructionInfo last_info = {};
 	InstructionInfo first_info = {};
 
+	/* Joey64 (Batch 13a step A, dev N64_RSP_TIME=1): count the instructions a task runs, so do_SP_Task can charge the
+	 * task its time instead of a fixed 1000/4000 COUNT. Each run from a block entry (or the region start) to the next
+	 * entry adds its length once; a branch out before the next entry over-counts that run (an estimate, not exact). */
+	static int rsp_time = -1;
+	if (rsp_time < 0)
+	{
+		const char *e = getenv("N64_RSP_TIME");
+		rsp_time = e && e[0] == '1';
+	}
+
 	for (unsigned i = 0; i < instruction_count; i++)
 	{
 		if (block_entry[i])
@@ -2925,6 +2935,18 @@ Func CPU::jit_region(uint64_t hash, unsigned pc_word, unsigned instruction_count
 			v0_holds = -1;
 #endif
 			branch_targets[i] = jit_label();
+		}
+
+		if (rsp_time && (i == 0 || block_entry[i]))
+		{
+			unsigned n = 1;
+			while (i + n < instruction_count && !block_entry[i + n])
+				n++;
+			unsigned r = regs.modify_mips_register(_jit, RegisterCache::SCRATCH_REGISTER0);
+			jit_ldxi_ui(r, JIT_REGISTER_STATE, offsetof(CPUState, joey_instr_count));
+			jit_addi(r, r, n);
+			jit_stxi_i(offsetof(CPUState, joey_instr_count), JIT_REGISTER_STATE, r);
+			regs.unlock_mips_register(RegisterCache::SCRATCH_REGISTER0);
 		}
 
 		uint32_t instr = state.imem[pc_word + i];
