@@ -3906,7 +3906,7 @@ void* cop1_unusable(void)
     struct new_dynarec_hot_state* state = &r4300->new_dynarec_hot_state;
     r4300->delay_slot = state->pcaddr & 1;
     state->pcaddr &= ~1;
-    state->cp0_regs[CP0_CAUSE_REG] = CP0_CAUSE_EXCCODE_CPU | CP0_CAUSE_CE1;
+    state->cp0_regs[CP0_CAUSE_REG] = cp0_cause_ip(state->cp0_regs) | CP0_CAUSE_EXCCODE_CPU | CP0_CAUSE_CE1;
     exception_general(r4300);
     return get_addr_ht(state->pcaddr);
 }

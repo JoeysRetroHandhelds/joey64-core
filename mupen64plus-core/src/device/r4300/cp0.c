@@ -23,6 +23,7 @@
 #include <string.h>
 
 #include "cp0.h"
+#include <stdlib.h>
 #include "r4300_core.h"
 #include "new_dynarec/new_dynarec.h"
 #include "recomp.h"
@@ -122,13 +123,26 @@ int* r4300_cp0_cycle_count(struct cp0* cp0)
 }
 
 
+int cp0_cause_old(void)
+{
+    static int old = -1;
+    if (old < 0) { const char* e = getenv("N64_CAUSE_OLD"); old = e && e[0] == '1'; }
+    return old;
+}
+
+uint32_t cp0_cause_ip(const uint32_t* cp0_regs)
+{
+    /* Real hardware's IP bits follow the interrupt lines; an exception only writes ExcCode, CE and BD. */
+    return cp0_cause_old() ? 0 : (cp0_regs[CP0_CAUSE_REG] & UINT32_C(0xFF00));
+}
+
 int check_cop1_unusable(struct r4300_core* r4300)
 {
     uint32_t* cp0_regs = r4300_cp0_regs(&r4300->cp0);
 
     if (!(cp0_regs[CP0_STATUS_REG] & CP0_STATUS_CU1))
     {
-        cp0_regs[CP0_CAUSE_REG] = CP0_CAUSE_EXCCODE_CPU | CP0_CAUSE_CE1;
+        cp0_regs[CP0_CAUSE_REG] = cp0_cause_ip(cp0_regs) | CP0_CAUSE_EXCCODE_CPU | CP0_CAUSE_CE1;
         exception_general(r4300);
         return 1;
     }
@@ -141,7 +155,7 @@ int check_cop2_unusable(struct r4300_core* r4300)
 
     if (!(cp0_regs[CP0_STATUS_REG] & CP0_STATUS_CU2))
     {
-        cp0_regs[CP0_CAUSE_REG] = CP0_CAUSE_EXCCODE_CPU | CP0_CAUSE_CE2;
+        cp0_regs[CP0_CAUSE_REG] = cp0_cause_ip(cp0_regs) | CP0_CAUSE_EXCCODE_CPU | CP0_CAUSE_CE2;
         exception_general(r4300);
         return 1;
     }
@@ -220,9 +234,9 @@ void TLB_refill_exception(struct r4300_core* r4300, uint32_t address, int w)
         cp0_update_count(r4300);
     }
 
-    cp0_regs[CP0_CAUSE_REG] = (w == 1)
+    cp0_regs[CP0_CAUSE_REG] = cp0_cause_ip(cp0_regs) | ((w == 1)
         ? CP0_CAUSE_EXCCODE_TLBS
-        : CP0_CAUSE_EXCCODE_TLBL;
+        : CP0_CAUSE_EXCCODE_TLBL);
 
     cp0_regs[CP0_BADVADDR_REG] = address;
     cp0_regs[CP0_CONTEXT_REG] = (cp0_regs[CP0_CONTEXT_REG] & UINT32_C(0xFF80000F))

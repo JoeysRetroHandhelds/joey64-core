@@ -237,6 +237,11 @@ unsigned int* r4300_cp0_next_interrupt(struct cp0* cp0);
    Next interrupt is taken whether cycle_count value is positive or null */
 int* r4300_cp0_cycle_count(struct cp0* cp0);
 
+/* Joey64: Cause's IP bits (pending interrupts) to keep when a synchronous exception sets its ExcCode; 0 with
+ * N64_CAUSE_OLD=1 (the old Cause handling, see interrupt.c). */
+uint32_t cp0_cause_ip(const uint32_t* cp0_regs);
+int cp0_cause_old(void);
+
 int check_cop1_unusable(struct r4300_core* r4300);
 int check_cop2_unusable(struct r4300_core* r4300);
 

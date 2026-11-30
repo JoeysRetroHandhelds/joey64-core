@@ -340,7 +340,12 @@ void r4300_check_interrupt(struct r4300_core* r4300, uint32_t cause_ip, int set_
     int* cp0_cycle_count = r4300_cp0_cycle_count(&r4300->cp0);
 
     if (set_cause) {
-        cp0_regs[CP0_CAUSE_REG] = (cp0_regs[CP0_CAUSE_REG] | cause_ip) & ~CP0_CAUSE_EXCCODE_MASK;
+        /* Joey64: only the IP bit. Clearing ExcCode here (as before, N64_CAUSE_OLD=1) changed the code of an
+           exception being handled whenever its handler wrote Status with an MI interrupt pending: libdragon then
+           read its COP1 Unusable as an interrupt (Brew Volley). ExcCode is set when the interrupt is taken. */
+        cp0_regs[CP0_CAUSE_REG] = cp0_cause_old()
+            ? (cp0_regs[CP0_CAUSE_REG] | cause_ip) & ~CP0_CAUSE_EXCCODE_MASK
+            : cp0_regs[CP0_CAUSE_REG] | cause_ip;
     }
     else {
         cp0_regs[CP0_CAUSE_REG] &= ~cause_ip;
@@ -380,7 +385,9 @@ void r4300_check_interrupt(struct r4300_core* r4300, uint32_t cause_ip, int set_
 void raise_maskable_interrupt(struct r4300_core* r4300, uint32_t cause_ip)
 {
     uint32_t* cp0_regs = r4300_cp0_regs(&r4300->cp0);
-    cp0_regs[CP0_CAUSE_REG] = (cp0_regs[CP0_CAUSE_REG] | cause_ip) & ~CP0_CAUSE_EXCCODE_MASK;
+    cp0_regs[CP0_CAUSE_REG] = cp0_cause_old()
+        ? (cp0_regs[CP0_CAUSE_REG] | cause_ip) & ~CP0_CAUSE_EXCCODE_MASK
+        : cp0_regs[CP0_CAUSE_REG] | cause_ip;
 
     if (!(cp0_regs[CP0_STATUS_REG] & cp0_regs[CP0_CAUSE_REG] & UINT32_C(0xff00))) {
         return;
@@ -390,6 +397,7 @@ void raise_maskable_interrupt(struct r4300_core* r4300, uint32_t cause_ip)
         return;
     }
 
+    cp0_regs[CP0_CAUSE_REG] &= ~CP0_CAUSE_EXCCODE_MASK; /* Int */
     exception_general(r4300);
 }
 
@@ -413,7 +421,25 @@ void compare_int_handler(void* opaque)
 
 void check_int_handler(void* opaque)
 {
-    exception_general((struct r4300_core*)opaque);
+    /* The event was queued while an interrupt could be taken, but code may have
+       turned IE off, or taken another exception (EXL), before it fires: real
+       hardware takes it only while IE is set, EXL/ERL clear and a pending IP bit
+       is unmasked (seen while finding Brew Volley's crash, which was the
+       ExcCode below, r4300_check_interrupt). The interrupt's ExcCode (0) is
+       set here, when it is taken. N64_CHECKINT_ALWAYS=1 skips the check. */
+    struct r4300_core* r4300 = (struct r4300_core*)opaque;
+    uint32_t* cp0_regs = r4300_cp0_regs(&r4300->cp0);
+    static int always = -1;
+    if (always < 0) { const char* e = getenv("N64_CHECKINT_ALWAYS"); always = e && e[0] == '1'; }
+    if (!always)
+    {
+        if ((cp0_regs[CP0_STATUS_REG] & (CP0_STATUS_IE | CP0_STATUS_EXL | CP0_STATUS_ERL)) != CP0_STATUS_IE)
+            return;
+        if (!(cp0_regs[CP0_STATUS_REG] & cp0_regs[CP0_CAUSE_REG] & UINT32_C(0xFF00)))
+            return;
+    }
+    cp0_regs[CP0_CAUSE_REG] &= ~CP0_CAUSE_EXCCODE_MASK; /* Int */
+    exception_general(r4300);
 }
 
 /* Special interrupt is a fake interrupt which porpose is
