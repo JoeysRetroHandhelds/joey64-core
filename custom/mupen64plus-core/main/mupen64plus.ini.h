@@ -18370,6 +18370,7 @@ char inifile[] =
 "\n"
 "[8485643E5830CD67ED4C0A5FD49E2491]\n"
 "GoodName=Mario Artist Paint Studio (J)\n"
+"CountPerOp=1\n"
 "\n"
 "[88228E990B58A94E9B3460BEFF632304]\n"
 "GoodName=Mario Artist Talent Studio (J)\n"
