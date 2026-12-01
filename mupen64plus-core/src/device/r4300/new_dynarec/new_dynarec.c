@@ -10997,7 +10997,10 @@ static int new_recompile_block_once(int addr)
           }
           else
           // Don't alloc the delay slot yet because we might not execute it
-          if((opcode2[i]&0x1E)==0x2) // BLTZL/BGEZL
+          /* Joey64 (audit 0.2.12 core minor): 0x0E, not 0x1E, so BLTZALL/BGEZALL (0x12/0x13) get their condition
+           * register and $ra too: since 55494af the in-order tests match them, and with no register allocated they
+           * emitted a test on register -1. */
+          if((opcode2[i]&0x0E)==0x2) // BLTZL/BGEZL/BLTZALL/BGEZALL
           {
             current.isconst=0;
             current.wasconst=0;
@@ -11008,6 +11011,10 @@ static int new_recompile_block_once(int addr)
             if(!(current.is32>>rs1[i]&1))
             {
               alloc_reg64(&current,i,rs1[i]);
+            }
+            if (rt1[i]==31) { // BLTZALL/BGEZALL
+              alloc_reg(&current,i,31);
+              dirty_reg(&current,31);
             }
           }
           ds=1;
@@ -11379,7 +11386,7 @@ static int new_recompile_block_once(int addr)
           }
           else
           // Alloc the delay slot in case the branch is taken
-          if((opcode2[i-1]&0x1E)==2) // BLTZL/BGEZL
+          if((opcode2[i-1]&0x0E)==2) // BLTZL/BGEZL/BLTZALL/BGEZALL (Joey64: as above)
           {
             memcpy(&branch_regs[i-1],&current,sizeof(current));
             branch_regs[i-1].u=(branch_unneeded_reg[i-1]&~((1LL<<rs1[i])|(1LL<<rs2[i])|(1LL<<rt1[i])|(1LL<<rt2[i])))|1;
