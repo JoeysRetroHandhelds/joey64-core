@@ -149,10 +149,18 @@ void write_dpc_regs(void* opaque, uint32_t address, uint32_t value, uint32_t mas
         {
             static int every = -1;
             if (every < 0) { const char* e = getenv("N64_DP_END_IRQ"); every = e && e[0] == '1'; }
-            if (dp_now && rdp_timing_pending())
-                rdp_full_sync_done(dp); /* N64_RDP_TIMING: at the modelled end of the RDP work, not at once */
+            if (dp_now && rdp_timing_pending()) {
+                /* N64_RDP_TIMING: at the modelled end of the RDP work, not at once; the plugin's bit waits for it
+                 * (audit 0.2.11: left set, the game could see DP early and then get it a second time) */
+                dp->mi->regs[MI_INTR_REG] &= ~(MI_INTR_DP & ~dp_was);
+                rdp_full_sync_done(dp);
+            }
             else if (every || dp_now)
                 signal_rcp_interrupt(dp->mi, MI_INTR_DP);
+            else if (dp_was)
+                /* audit 0.2.11: a DP bit already pending, put back above, is looked at again as before 072fae1
+                 * (a list from a non-graphics RSP task sets it with no CPU check); no new interrupt is made */
+                r4300_check_interrupt(dp->mi->r4300, CP0_CAUSE_IP2, dp->mi->regs[MI_INTR_REG] & dp->mi->regs[MI_INTR_MASK_REG]);
         }
         break;
     }

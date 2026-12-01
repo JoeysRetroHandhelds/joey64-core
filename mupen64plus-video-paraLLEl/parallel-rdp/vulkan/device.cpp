@@ -995,7 +995,9 @@ void Device::init_workarounds()
 	// N64_RDP_NO_PUSH_DESC=1 turns them off on any GPU, =0 keeps them on Arm's driver too (dev A/B switch).
 	{
 		const char *pd = getenv("N64_RDP_NO_PUSH_DESC");
-		const bool arm_driver = ext.driver_id == VK_DRIVER_ID_ARM_PROPRIETARY;
+		// A Mali driver without VK_KHR_driver_properties (driver_id 0) counts as Arm's too (audit 0.2.11)
+		const bool arm_driver = ext.driver_id == VK_DRIVER_ID_ARM_PROPRIETARY ||
+		                        (ext.driver_id == 0 && gpu_props.vendorID == VENDOR_ID_ARM);
 		if (pd && *pd == '1')
 		{
 			LOGW("Disabling push descriptors (N64_RDP_NO_PUSH_DESC=1).\n");

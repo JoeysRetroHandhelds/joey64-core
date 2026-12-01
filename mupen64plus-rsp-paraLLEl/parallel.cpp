@@ -101,10 +101,10 @@ extern "C"
 		 * CLR_BROKE) was skipped while the last task's BROKE stood, yet reported done: ZZ Gunner drew one frame and
 		 * then waited forever for an RDP list that never came. The stale flag is cleared as the task starts, so the
 		 * BROKE check after the run means this task's own BREAK. */
+		joey64_rsp_instr = 0; // HLE audio below counts nothing: do_SP_Task keeps its fixed time; a HALT return too (audit 0.2.11)
 		if (*RSP::rsp.SP_STATUS_REG & SP_STATUS_HALT)
 			return 0;
 		*RSP::rsp.SP_STATUS_REG &= ~SP_STATUS_BROKE;
-		joey64_rsp_instr = 0; // HLE audio below counts nothing: do_SP_Task keeps its fixed time
 
 		// Only at a task's start: a task this RSP was already running continues here.
 		if (hle_audio && (*RSP::rsp.SP_PC_REG & 0xfff) == 0 && hleTryAudioTask())
