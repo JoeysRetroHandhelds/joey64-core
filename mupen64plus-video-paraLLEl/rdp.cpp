@@ -4492,6 +4492,14 @@ extern "C" __attribute__((visibility("default"))) uint64_t joey64_rdp_wait_ns()
 	return RDP::joey_wait_total_ns.load(std::memory_order_relaxed);
 }
 
+// Joey64 (2026-12-01): pipeline compiles running now (low 16 bits) and finished so far (the rest), for the app's GPU
+// trial: no picture while the driver is still compiling isn't a failed driver (a first start with an empty cache).
+extern "C" __attribute__((visibility("default"))) uint64_t joey64_rdp_compiling()
+{
+	uint64_t running = uint64_t(Vulkan::joey_compiles_running.load(std::memory_order_relaxed)) & 0xffff;
+	return (Vulkan::joey_compiles_done.load(std::memory_order_relaxed) << 16) | running;
+}
+
 // Joey64: the black border the game leaves around its picture (VI H_START/V_START), for the app to trim:
 // left, top, right, bottom in ten thousandths of the full picture. All 0 when there is none (or on GLideN64).
 extern "C" __attribute__((visibility("default"))) void joey64_vi_trim(int *out)

@@ -73,6 +73,24 @@ struct TaskGroup;
 
 namespace Vulkan
 {
+// Joey64 (2026-12-01): pipeline compiles running now and finished so far, for the app's GPU trial (joey64_rdp_compiling):
+// a first start with an empty pipeline cache spends seconds in the driver's compiler before the first picture (RG353P
+// 12.3 s, a PowerVR GE8300 longer), which the trial took for a driver that draws nothing.
+extern std::atomic<int> joey_compiles_running;
+extern std::atomic<uint64_t> joey_compiles_done;
+struct JoeyCompileMark
+{
+	JoeyCompileMark() { joey_compiles_running.fetch_add(1, std::memory_order_relaxed); }
+	~JoeyCompileMark()
+	{
+		joey_compiles_running.fetch_sub(1, std::memory_order_relaxed);
+		joey_compiles_done.fetch_add(1, std::memory_order_relaxed);
+	}
+};
+}
+
+namespace Vulkan
+{
 enum class SwapchainRenderPass
 {
 	ColorOnly,

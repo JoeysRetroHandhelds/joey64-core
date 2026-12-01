@@ -2794,6 +2794,11 @@ void Device::PerFrame::trim_command_pools()
 namespace RDP { extern std::atomic<uint64_t> joey_wait_total_ns; }
 namespace Vulkan
 {
+std::atomic<int> joey_compiles_running{0};
+std::atomic<uint64_t> joey_compiles_done{0};
+}
+namespace Vulkan
+{
 static inline uint64_t joey_frame_wait_now_ns()
 {
 	struct timespec t;
