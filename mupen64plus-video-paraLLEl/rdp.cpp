@@ -393,6 +393,8 @@ bool frame_valid = true;
 // Joey64: the trim of the border around the game's picture (joey_note_vi_area).
 static std::atomic<int> joey_vi_trim[4];
 static int joey_vi_seen[4], joey_vi_held;
+// The last picture's raw area (H_START, V_START), for interlaced games, whose two fields start a line apart.
+static uint32_t joey_vi_last_h, joey_vi_last_v;
 static bool joey_vi_published; // a game's area has been given to the app (the first one goes at once)
 
 // Smart sync (replaces synchronous mode when the synchronous option is on; env N64_RDP_SMART=0 gives plain
@@ -3869,6 +3871,7 @@ bool init()
 	memset(joey_vi_seen, 0, sizeof(joey_vi_seen));
 	joey_vi_held = 0;
 	joey_vi_published = false;
+	joey_vi_last_h = joey_vi_last_v = 0;
 	if (!context || !vulkan)
 		return false;
 
@@ -4117,6 +4120,22 @@ static void joey_note_vi_area(uint32_t h_start_reg, uint32_t v_start_reg, uint32
 	const int lines = full_h / 2, v_end_max = int(pal ? VI_V_END_PAL : VI_V_END_NTSC);
 	int v0 = std::min(int((v_start_reg >> 16) & 0x3ff), v_end_max);
 	int v1 = std::min(int(v_start_reg & 0x3ff), v_end_max);
+	// An interlaced game moves V_START by 2 (one line) every other field, so its area changed every picture: it
+	// never held for 20 and the trim stayed at whatever came first (South Park, the Turoks: the boot screen's;
+	// compat logs 2026-12-01). The two fields count as one area: both of them, the first line of either to the
+	// last line of either.
+	{
+		const int lv0 = int((joey_vi_last_v >> 16) & 0x3ff), lv1 = int(joey_vi_last_v & 0x3ff);
+		const int d0 = int((v_start_reg >> 16) & 0x3ff) - lv0, d1 = int(v_start_reg & 0x3ff) - lv1;
+		const bool field_pair = h_start_reg == joey_vi_last_h && d0 == d1 && (d0 == 2 || d0 == -2);
+		joey_vi_last_h = h_start_reg;
+		joey_vi_last_v = v_start_reg;
+		if (field_pair)
+		{
+			v0 = std::min(v0, std::min(lv0, v_end_max));
+			v1 = std::max(v1, std::min(lv1, v_end_max));
+		}
+	}
 	int vs = (v0 - int(pal ? VI_V_OFFSET_PAL : VI_V_OFFSET_NTSC)) / 2;
 	int vn = (v1 - v0) >> 1;
 	vs = std::max(vs, 0);
