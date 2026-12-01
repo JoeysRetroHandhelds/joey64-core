@@ -89,6 +89,17 @@ static void dma_pi_read(struct pi_controller* pi)
 
 static void dma_pi_write(struct pi_controller* pi)
 {
+    /* dev (2026-11-30, libdragon IPL3 boots): N64_PI_DMA_LOG=<n> logs the first n cart -> RDRAM DMAs, dropped ones too */
+    {
+        static int left = -1;
+        if (left < 0) left = getenv("N64_PI_DMA_LOG") ? atoi(getenv("N64_PI_DMA_LOG")) : 0;
+        if (left > 0) {
+            left--;
+            DebugMessage(M64MSG_INFO, "PI DMA: cart %08" PRIX32 " -> dram %08" PRIX32 " len %" PRIX32 " status %" PRIX32 "%s",
+                         pi->regs[PI_CART_ADDR_REG], pi->regs[PI_DRAM_ADDR_REG], (pi->regs[PI_WR_LEN_REG] & 0xffffff) + 1,
+                         pi->regs[PI_STATUS_REG], (pi->regs[PI_STATUS_REG] & (PI_STATUS_DMA_BUSY | PI_STATUS_IO_BUSY)) ? " DROPPED (busy)" : "");
+        }
+    }
     if (!validate_pi_request(pi))
         return;
 

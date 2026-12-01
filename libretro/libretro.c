@@ -895,6 +895,8 @@ void update_controllers()
             p1_pak = PLUGIN_MEMPAK;
         else if (!strcmp(var.value, "transfer"))
             p1_pak = PLUGIN_TRANSFER_PAK;
+        else if (!strcmp(var.value, "bio"))   /* Joey64: the Bio Sensor (Tetris 64) */
+            p1_pak = PLUGIN_BIO_PAK;
 
         // If controller struct is not initialised yet, set pad_pak_types instead
         // which will be looked at when initialising the controllers.
@@ -915,6 +917,8 @@ void update_controllers()
             p2_pak = PLUGIN_MEMPAK;
         else if (!strcmp(var.value, "transfer"))
             p2_pak = PLUGIN_TRANSFER_PAK;
+        else if (!strcmp(var.value, "bio"))   /* Joey64: the Bio Sensor (Tetris 64) */
+            p2_pak = PLUGIN_BIO_PAK;
 
         if (controller[1].control)
             controller[1].control->Plugin = p2_pak;
@@ -933,6 +937,8 @@ void update_controllers()
             p3_pak = PLUGIN_MEMPAK;
         else if (!strcmp(var.value, "transfer"))
             p3_pak = PLUGIN_TRANSFER_PAK;
+        else if (!strcmp(var.value, "bio"))   /* Joey64: the Bio Sensor (Tetris 64) */
+            p3_pak = PLUGIN_BIO_PAK;
 
         if (controller[2].control)
             controller[2].control->Plugin = p3_pak;
@@ -951,6 +957,8 @@ void update_controllers()
             p4_pak = PLUGIN_MEMPAK;
         else if (!strcmp(var.value, "transfer"))
             p4_pak = PLUGIN_TRANSFER_PAK;
+        else if (!strcmp(var.value, "bio"))   /* Joey64: the Bio Sensor (Tetris 64) */
+            p4_pak = PLUGIN_BIO_PAK;
 
         if (controller[3].control)
             controller[3].control->Plugin = p4_pak;

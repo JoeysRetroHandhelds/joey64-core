@@ -25,6 +25,7 @@
 #include "cp0.h"
 #include <stdlib.h>
 #include "r4300_core.h"
+#include "api/callbacks.h"
 #include "new_dynarec/new_dynarec.h"
 #include "recomp.h"
 
@@ -225,6 +226,21 @@ static void exception_epilog(struct r4300_core* r4300)
 }
 
 
+/* Joey64 (dev, 2026-12-01, libdragon arcade ports that end in the crash inspector): N64_EXC_LOG=<n> logs the first n
+ * exceptions that aren't interrupts (and every TLB refill among them): cause, EPC, BadVAddr, Status. */
+static void joey_exc_log(struct r4300_core* r4300, const char* what)
+{
+    static int left = -1;
+    uint32_t* c = r4300_cp0_regs(&r4300->cp0);
+    unsigned code = (c[CP0_CAUSE_REG] >> 2) & 0x1f;
+    if (left < 0) { const char* e = getenv("N64_EXC_LOG"); left = e ? atoi(e) : 0; }
+    if (left <= 0 || code == 0) return;
+    --left;
+    DebugMessage(M64MSG_INFO, "exception (%s): code %u, cause %08x, epc %08x, badvaddr %08x, status %08x, pc now %08x, ra %08x",
+        what, code, c[CP0_CAUSE_REG], c[CP0_EPC_REG], c[CP0_BADVADDR_REG], c[CP0_STATUS_REG], *r4300_pc(r4300),
+        (uint32_t)r4300_regs(r4300)[31]);
+}
+
 void TLB_refill_exception(struct r4300_core* r4300, uint32_t address, int w)
 {
     uint32_t* cp0_regs = r4300_cp0_regs(&r4300->cp0);
@@ -305,6 +321,7 @@ void TLB_refill_exception(struct r4300_core* r4300, uint32_t address, int w)
     }
 
     r4300->cp0.last_addr = *r4300_pc(r4300);
+    joey_exc_log(r4300, "tlb refill");
 
     exception_epilog(r4300);
 }
@@ -331,6 +348,7 @@ void exception_general(struct r4300_core* r4300)
     generic_jump_to(r4300, UINT32_C(0x80000180));
 
     r4300->cp0.last_addr = *r4300_pc(r4300);
+    joey_exc_log(r4300, "general");
 
     exception_epilog(r4300);
 }

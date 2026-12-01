@@ -6725,9 +6725,20 @@ static void imm16_assemble(int i,struct regstat *i_regs)
       sl=get_reg(i_regs->regmap,rs1[i]);
       if(tl>=0) {
         if(rs1[i]) {
-          assert(sh>=0);
-          assert(sl>=0);
+          /* Joey64 (2026-12-01): the source isn't always in a register. imm16_alloc leaves rs1 unallocated when it
+           * isn't needed again (lt1: it is to be loaded into the target), and only asks for its upper half when the
+           * result's upper half is needed. The asserts are compiled out, so register -1 went into the encoding:
+           * `daddiu $a1, $t7, -0x40dc` in Resident Evil 64 0.13 (libdragon) became the word ffffffe6 and SIGILL.
+           * Load what is missing into the target first, as ADDIU does. */
+          if(sl<0) {
+            if(i_regs->regmap_entry[tl]!=rs1[i]) emit_loadreg(rs1[i],tl);
+            sl=tl;
+          }
           if(th>=0) {
+            if(sh<0) {
+              emit_loadreg(rs1[i]|64,th);
+              sh=th;
+            }
             emit_addimm64_32(sh,sl,imm[i],th,tl);
           }
           else {
@@ -6948,16 +6959,17 @@ static void shiftimm_assemble(int i,struct regstat *i_regs)
       tl=get_reg(i_regs->regmap,rt1[i]);
       th=get_reg(i_regs->regmap,rt1[i]|64);
       sl=get_reg(i_regs->regmap,rs1[i]);
-      if(th>=0||tl>=0){
-        assert(tl>=0);
-        assert(th>=0);
+      /* Joey64 (2026-12-01): the upper half may have no register when nothing reads it (libdragon's
+       * "dsll32 v0,v0,28" in junkrunner64): the asserts are compiled out, so register -1 was emitted as
+       * 0xffffffff for the mov and the shift and the game died with SIGILL. Write each half only if it has one. */
+      if(th>=0) {
         assert(sl>=0);
         emit_mov(sl,th);
-        emit_zeroreg(tl);
-        if(imm[i]>32)
-        {
-          emit_shlimm(th,imm[i]&31,th);
-        }
+      }
+      if(tl>=0) emit_zeroreg(tl);
+      if(th>=0&&imm[i]>32)
+      {
+        emit_shlimm(th,imm[i]&31,th);
       }
     }
   }
@@ -8576,8 +8588,13 @@ static void sjump_assemble(int i,struct regstat *i_regs)
   if(i>(ba[i]-start)>>2) invert=1;
   #endif
 
-  //if(opcode2[i]>=0x10) return; // FIXME (BxxZAL)
-  assert(opcode2[i]<0x10||rs1[i]==0); // FIXME (BxxZAL)
+  /* Joey64 (2026-11-30): BLTZAL/BGEZAL on a real register (not just "bal", rs = $zero, which libultra uses) were
+   * never handled: the condition tests below matched opcode2 0 and 1 only, so for 0x10/0x11 no test was emitted
+   * and the branch was always or never taken, and the in-order path never wrote $ra. libdragon's LZ4 decompressor
+   * (its IPL3 r5+ loader, every game built since) calls subroutines with "bgezal $t0": an always-taken one read the
+   * next token as a match length, the output went wrong and the boot jumped to 0x8e0003c0 (mupen64plus-core #1185).
+   * The tests now mask out the link bit (0x10) and the likely bit (0x02, in-order only); BLTZALL/BGEZALL (0x12/0x13)
+   * are still not allocated (the "likely" branch above), as upstream. */
 
   if(ooo[i]) {
     s1l=get_reg(branch_regs[i].regmap,rs1[i]);
@@ -8671,7 +8688,7 @@ static void sjump_assemble(int i,struct regstat *i_regs)
       if(!only32)
       {
         assert(s1h>=0);
-        if(opcode2[i]==0) // BLTZ
+        if((opcode2[i]&0x0d)==0) // BLTZ/BLTZAL
         {
           emit_test(s1h,s1h);
           if(invert){
@@ -8682,7 +8699,7 @@ static void sjump_assemble(int i,struct regstat *i_regs)
             emit_js(0);
           }
         }
-        if(opcode2[i]==1) // BGEZ
+        if((opcode2[i]&0x0d)==1) // BGEZ/BGEZAL
         {
           emit_test(s1h,s1h);
           if(invert){
@@ -8697,7 +8714,7 @@ static void sjump_assemble(int i,struct regstat *i_regs)
       else
       {
         assert(s1l>=0);
-        if(opcode2[i]==0) // BLTZ
+        if((opcode2[i]&0x0d)==0) // BLTZ/BLTZAL
         {
           emit_test(s1l,s1l);
           if(invert){
@@ -8708,7 +8725,7 @@ static void sjump_assemble(int i,struct regstat *i_regs)
             emit_js(0);
           }
         }
-        if(opcode2[i]==1) // BGEZ
+        if((opcode2[i]&0x0d)==1) // BGEZ/BGEZAL
         {
           emit_test(s1l,s1l);
           if(invert){
@@ -8763,17 +8780,21 @@ static void sjump_assemble(int i,struct regstat *i_regs)
     // In-order execution (branch first)
     //DebugMessage(M64MSG_VERBOSE, "IOE");
     intptr_t nottaken=0;
+    if(rt1[i]==31&&rs1[i]!=31) { /* Joey64: BxxZAL saves the PC taken or not (the out-of-order path does this too) */
+      int rt=get_reg(i_regmap,31);
+      if(rt>=0) emit_movimm(start+i*4+8,rt);
+    }
     if(!unconditional) {
       if(!only32)
       {
         assert(s1h>=0);
-        if((opcode2[i]&0x1d)==0) // BLTZ/BLTZL
+        if((opcode2[i]&0x0d)==0) // BLTZ/BLTZL/BLTZAL
         {
           emit_test(s1h,s1h);
           nottaken=(intptr_t)out;
           emit_jns(1);
         }
-        if((opcode2[i]&0x1d)==1) // BGEZ/BGEZL
+        if((opcode2[i]&0x0d)==1) // BGEZ/BGEZL/BGEZAL
         {
           emit_test(s1h,s1h);
           nottaken=(intptr_t)out;
@@ -8783,13 +8804,13 @@ static void sjump_assemble(int i,struct regstat *i_regs)
       else
       {
         assert(s1l>=0);
-        if((opcode2[i]&0x1d)==0) // BLTZ/BLTZL
+        if((opcode2[i]&0x0d)==0) // BLTZ/BLTZL/BLTZAL
         {
           emit_test(s1l,s1l);
           nottaken=(intptr_t)out;
           emit_jns(1);
         }
-        if((opcode2[i]&0x1d)==1) // BGEZ/BGEZL
+        if((opcode2[i]&0x0d)==1) // BGEZ/BGEZL/BGEZAL
         {
           emit_test(s1l,s1l);
           nottaken=(intptr_t)out;
@@ -9298,14 +9319,18 @@ static void pagespan_assemble(int i,struct regstat *i_regs)
     else emit_jl(0);
     if(taken) set_jump_target(taken,(intptr_t)out);
   }
-  if((opcode[i]==1)&&(opcode2[i]==0)) // BLTZ
+  if((opcode[i]==1)&&(opcode2[i]&0x10)&&rs1[i]!=31) { /* Joey64: BLTZAL/BGEZAL save the PC (see sjump_assemble) */
+    int rt=get_reg(i_regs->regmap,31);
+    if(rt>=0) emit_movimm(start+i*4+8,rt);
+  }
+  if((opcode[i]==1)&&((opcode2[i]&0x0f)==0)) // BLTZ/BLTZAL
   {
     emit_mov2imm_compact(ba[i],alt,start+i*4+8,addr);
     if(s1h>=0) emit_test(s1h,s1h);
     else emit_test(s1l,s1l);
     emit_cmovs_reg(alt,addr);
   }
-  if((opcode[i]==1)&&(opcode2[i]==1)) // BGEZ
+  if((opcode[i]==1)&&((opcode2[i]&0x0f)==1)) // BGEZ/BGEZAL
   {
     emit_mov2imm_compact(ba[i],addr,start+i*4+8,alt);
     if(s1h>=0) emit_test(s1h,s1h);
@@ -9708,6 +9733,25 @@ static double drc_now_ms(void)
 
 int new_recompile_block(int addr)
 {
+  /* Joey64 (dev, 2026-11-30, libdragon IPL3 boots): N64_DRC_TRACE=<n> logs the first n blocks compiled, with the
+   * guest's ra, sp and a0-a3, to see where a boot leaves the path. */
+  {
+    static int trace_left = -1;
+    if (trace_left < 0) { const char *e = getenv("N64_DRC_TRACE"); trace_left = e ? atoi(e) : 0; }
+    if (trace_left > 0) {
+      int64_t *gr = r4300_regs(&g_dev.r4300);
+      trace_left--;
+      uint32_t *c0 = r4300_cp0_regs(&g_dev.r4300.cp0);
+      u_int w[16] = {0};
+      if (((u_int)addr & 0xc0000000) == 0x80000000 && ((u_int)addr & 0x1fffffff) < 0x7fffc0) {
+        int k;
+        for (k = 0; k < 16; k++) w[k] = g_dev.rdram.dram[(((u_int)addr & 0x1fffffff) >> 2) + k];
+      }
+      DebugMessage(M64MSG_INFO, "drc trace: compile %08x ra %08x sp %08x a0 %08x a1 %08x a2 %08x a3 %08x t9 %08x | epc %08x bad %08x cause %08x status %08x | %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x",
+                   (u_int)addr, (u_int)gr[31], (u_int)gr[29], (u_int)gr[4], (u_int)gr[5], (u_int)gr[6], (u_int)gr[7], (u_int)gr[25],
+                   c0[CP0_EPC_REG], c0[CP0_BADVADDR_REG], c0[CP0_CAUSE_REG], c0[CP0_STATUS_REG], w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11], w[12], w[13], w[14], w[15]);
+    }
+  }
 #if NEW_DYNAREC == NEW_DYNAREC_ARM64
   if (!drc_on_worker && drc_thread_on() > 0) return drc_compile_sync((u_int)addr); /* N64_DRC_THREAD */
 #endif
@@ -9810,14 +9854,16 @@ static int new_recompile_block_impl(int addr)
 #if NEW_DYNAREC == NEW_DYNAREC_ARM64
   /* a block that came out too big: again with half its instructions until it fits (2 can't be too big) */
   int r;
-  drc_cap = MAXBLOCK; drc_nocheck = 0; drc_rec = drc_rec_n = 0;
+  static int cap_env = -1; /* dev (2026-11-30, libdragon boots): N64_DRC_MAXINSN=<n> caps every block at n instructions */
+  if (cap_env < 0) { const char *e = getenv("N64_DRC_MAXINSN"); cap_env = e && atoi(e) >= 2 && atoi(e) < MAXBLOCK ? atoi(e) : 0; }
+  drc_cap = cap_env ? cap_env : MAXBLOCK; drc_nocheck = 0; drc_rec = drc_rec_n = 0;
   r = new_recompile_block_once(addr);
   while (r == DRC_TOO_BIG) {
     if (drc_big_slen <= 2) drc_nocheck = 1;
     drc_cap = drc_big_slen / 2 > 2 ? drc_big_slen / 2 : 2;
     r = new_recompile_block_once(addr);
   }
-  drc_cap = MAXBLOCK; drc_nocheck = 0;
+  drc_cap = cap_env ? cap_env : MAXBLOCK; drc_nocheck = 0;
   return r;
 #else
   return new_recompile_block_once(addr);
@@ -9879,6 +9925,17 @@ static int new_recompile_block_once(int addr)
   else {
     //DebugMessage(M64MSG_VERBOSE, "Compile at bogus memory address: %x ", (int)addr);
     DebugMessage(M64MSG_ERROR, "Compile at bogus memory address: %x", (int)addr);
+    { /* dev (2026-11-30, libdragon boots): N64_DRC_BOGUS_DUMP=<file> writes RDRAM there at the first bogus address */
+      static int dumped;
+      const char *f = getenv("N64_DRC_BOGUS_DUMP");
+      if (f && *f && !dumped++) {
+        size_t n = g_dev.rdram.dram_size;
+        void *cp = malloc(n); /* through a copy: write() from smart sync's protected pages fails */
+        FILE *fp = cp ? fopen(f, "wb") : NULL;
+        if (fp) { memcpy(cp, g_dev.rdram.dram, n); fwrite(cp, 1, n, fp); fclose(fp); DebugMessage(M64MSG_INFO, "RDRAM written to %s", f); }
+        free(cp);
+      }
+    }
     /* Joey64 (README Full-run fixes (b)/(e), 2026-11-12): exit(1) here closed the whole app (Featherlight v1.1, the 64DD
      * modem cart). Handled as an unmapped page instead: the caller raises the TLB exception, and the frontend, which
      * sees this line, ends the game with its Problem screen. */
@@ -12960,6 +13017,16 @@ static int new_recompile_block_once(int addr)
   intptr_t beginning_rx=((intptr_t)beginning-(intptr_t)base_addr)+(intptr_t)base_addr_rx;
   intptr_t out_rx=((intptr_t)out-(intptr_t)base_addr)+(intptr_t)base_addr_rx;
   cache_flush((char *)beginning_rx,(char *)out_rx);
+  /* Joey64 (dev, 2026-12-01, libdragon boots): N64_DRC_CODE_DUMP=<file> appends each block's host code
+   * (u32 guest start, u64 host start, u32 length, then the bytes) to find which block a SIGILL is in. */
+  {
+    static int cd_on = -1; static FILE *cd_f;
+    if (cd_on < 0) { const char *e = getenv("N64_DRC_CODE_DUMP"); cd_on = 0; if (e && *e) { cd_f = fopen(e, "wb"); cd_on = cd_f != NULL; } }
+    if (cd_on) {
+      uint32_t va = start, len = (uint32_t)(out_rx - beginning_rx); uint64_t hx = (uint64_t)beginning_rx;
+      fwrite(&va, 4, 1, cd_f); fwrite(&hx, 8, 1, cd_f); fwrite(&len, 4, 1, cd_f); fwrite((void *)beginning, 1, len, cd_f); fflush(cd_f);
+    }
+  }
   #endif
 
   // If we're within 256K of the end of the buffer,

@@ -139,6 +139,7 @@ typedef struct {
 /*** Controller types ****/
 #define CONT_TYPE_STANDARD          0
 #define CONT_TYPE_VRU               1
+#define CONT_TYPE_MOUSE             2   /* Joey64 2026-12-01: the N64 Mouse (Mario Artist) */
 
 typedef struct {
     int Present;

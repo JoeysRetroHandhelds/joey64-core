@@ -28,6 +28,7 @@
 #include "pure_interp.h"
 #include "recomp.h"
 
+#include "device/rcp/mi/mi_controller.h"
 #include "api/callbacks.h"
 #include "api/debugger.h"
 #include "api/m64p_types.h"
@@ -351,6 +352,43 @@ int r4300_read_aligned_dword(struct r4300_core* r4300, uint32_t address, uint64_
  * address may not be word-aligned for byte or hword accesses.
  * Alignment is taken care of when calling mem handler.
  */
+/* Joey64 (2026-12-01): MI repeat mode. Writing MI_MODE with bit 0x100 ("set init mode") and a length L in the low 7
+ * bits makes the RCP repeat the next CPU write to RDRAM over L+1 bytes. libdragon (preview) uses it for its hardware
+ * memset (__mi_memset: MI_MODE = 0x100 | (len-1), then one uncached sd) and checks it at startup; when the check fails
+ * every sys_hw_memset call asserts "Your emulator is not accurate enough ... doesn't support MI repeat mode", so
+ * Daytona USA 64 and Resident Evil 64 0.13 sat in libdragon's crash inspector with nothing on screen. The write is
+ * repeated here (the stored 4 or 8 bytes over the length), and the mode ends after that one write, as on hardware.
+ * Uncached RDRAM stores always reach this path (the dynarec maps only 0x80000000-0x807FFFFF directly). Writes outside
+ * RDRAM data (the RDRAM registers IPL3 sets up in init mode) are left as they were. N64_MI_REPEAT=0 turns it off. */
+static int joey_mi_repeat(struct r4300_core* r4300, const struct mem_handler* handler, uint32_t address,
+    uint32_t hi, uint32_t lo, uint32_t mask_hi, uint32_t mask_lo, int dword)
+{
+    static int on = -1;
+    uint32_t* mode;
+    uint32_t len, i;
+    if (r4300->mi == NULL || address >= UINT32_C(0x03f00000))
+        return 0;
+    mode = &r4300->mi->regs[MI_INIT_MODE_REG];
+    if (!(*mode & 0x80))
+        return 0;
+    if (on < 0) { const char* e = getenv("N64_MI_REPEAT"); on = !(e && e[0] == '0'); }
+    if (!on)
+        return 0;
+    len = (*mode & 0x7f) + 1;
+    *mode &= ~UINT32_C(0x80);
+    len = (len + 3) & ~UINT32_C(3);
+    if (len < (dword ? 8u : 4u))
+        len = dword ? 8u : 4u;
+    invalidate_r4300_cached_code(r4300, address | UINT32_C(0x80000000), len);
+    invalidate_r4300_cached_code(r4300, address | UINT32_C(0xa0000000), len);
+    for (i = 0; i < len; i += 4)
+    {
+        int second = dword && ((i >> 2) & 1);
+        mem_write32(handler, (address + i) & ~UINT32_C(3), second ? lo : hi, second ? mask_lo : mask_hi);
+    }
+    return 1;
+}
+
 int r4300_write_aligned_word(struct r4300_core* r4300, uint32_t address, uint32_t value, uint32_t mask)
 {
     if ((address & UINT32_C(0xc0000000)) != UINT32_C(0x80000000)) {
@@ -367,6 +405,9 @@ int r4300_write_aligned_word(struct r4300_core* r4300, uint32_t address, uint32_
     invalidate_r4300_cached_code(r4300, address ^ UINT32_C(0x20000000), 4);
 
     address &= UINT32_C(0x1ffffffc);
+
+    if (joey_mi_repeat(r4300, mem_get_handler(r4300->mem, address), address, value, value, mask, mask, 0))
+        return 1;
 
     mem_write32(mem_get_handler(r4300->mem, address), address & ~UINT32_C(3), value, mask);
 
@@ -399,6 +440,9 @@ int r4300_write_aligned_dword(struct r4300_core* r4300, uint32_t address, uint64
     address &= UINT32_C(0x1ffffffc);
 
     const struct mem_handler* handler = mem_get_handler(r4300->mem, address);
+    if (joey_mi_repeat(r4300, handler, address, (uint32_t)(value >> 32), (uint32_t)value,
+            (uint32_t)(mask >> 32), (uint32_t)mask, 1))
+        return 1;
     mem_write32(handler, address + 0, value >> 32,      mask >> 32);
     mem_write32(handler, address + 4, (uint32_t) value, (uint32_t) mask      );
 

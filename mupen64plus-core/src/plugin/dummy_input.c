@@ -20,6 +20,7 @@
  *   51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.          *
  * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 
+#include <string.h>
 #include <stdlib.h>
 
 #include "api/m64p_types.h"
@@ -86,20 +87,64 @@ void dummyinput_RenderCallback(void)
 {
 }
 
+/* Joey64 (2026-12-01, Hey You, Pikachu!): the Voice Recognition Unit's calls go to the app, which records the
+ * microphone and matches what it hears against the game's word list (as RMG's input plugin does). The app registers
+ * them with joey64_vru_set_callbacks after loading the core; with none registered the VRU answers nothing heard. */
+struct joey64_vru_callbacks
+{
+    void (*send_word)(uint16_t length, const uint16_t* word, uint8_t lang);
+    void (*set_mic)(int state);
+    void (*read_results)(uint16_t* error_flags, uint16_t* num_results, uint16_t* mic_level, uint16_t* voice_level,
+        uint16_t* voice_length, uint16_t* matches);
+    void (*clear_words)(uint8_t length);
+};
+
+static struct joey64_vru_callbacks l_vru;
+
+__attribute__((visibility("default"))) void joey64_vru_set_callbacks(const struct joey64_vru_callbacks* cb)
+{
+    if (cb != NULL)
+        l_vru = *cb;
+    else
+        memset(&l_vru, 0, sizeof(l_vru));
+}
+
 void dummyinput_SendVRUWord(uint16_t length, uint16_t *word, uint8_t lang)
 {
+    if (l_vru.send_word != NULL)
+        l_vru.send_word(length, word, lang);
 }
 
 void dummyinput_SetMicState(int state)
 {
+    if (l_vru.set_mic != NULL)
+        l_vru.set_mic(state);
 }
 
 void dummyinput_ReadVRUResults(uint16_t *error_flags, uint16_t *num_results, uint16_t *mic_level, uint16_t *voice_level, uint16_t *voice_length, uint16_t *matches)
 {
+    int i;
+    if (l_vru.read_results != NULL)
+    {
+        l_vru.read_results(error_flags, num_results, mic_level, voice_level, voice_length, matches);
+        return;
+    }
+    /* nothing heard */
+    *num_results = 0;
+    *mic_level = 0xBB8;
+    *voice_level = 0xBB8;
+    *voice_length = 0x8004;
+    for (i = 0; i < 10; i += 2)
+    {
+        matches[i] = 0x7FFF;
+        matches[i + 1] = 0;
+    }
 }
 
 void dummyinput_ClearVRUWords(uint8_t lenght)
 {
+    if (l_vru.clear_words != NULL)
+        l_vru.clear_words(lenght);
 }
 
 void dummyinput_SetVRUWordMask(uint8_t length, uint8_t *mask)

@@ -19,10 +19,12 @@
  *   51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.          *
  * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 
+#include <ctype.h>
 #include "emulate_game_controller_via_input_plugin.h"
 #include "plugin/plugin.h"
 
 #include "api/m64p_plugin.h"
+#include "api/callbacks.h"
 #include "device/controllers/game_controller.h"
 #include <libretro.h>
 #include <stdio.h>
@@ -72,6 +74,9 @@ struct
 void inputGetKeys_default( int Control, BUTTONS *Keys );
 typedef void (*get_keys_t)(int, BUTTONS*);
 static get_keys_t getKeys = inputGetKeys_default;
+static int joey64_vru_port = -1; /* Joey64: port with the Voice Recognition Unit, -1 none */
+static int joey64_mouse_port = -1; /* Joey64: port with the N64 Mouse, -1 none (dev N64_MOUSE=<1-4>) */
+static int joey64_in_mouse = 0;
 
 void inputGetKeys_default_descriptor(void)
 {
@@ -317,6 +322,38 @@ void inputGetKeys_default( int Control, BUTTONS *Keys )
    int16_t analogY    = 0;
    Keys->Value        = 0;
 
+   if (Control == joey64_mouse_port && !joey64_in_mouse)
+   {
+      /* Joey64 (2026-12-01): the N64 Mouse reports movement since the last read (signed X/Y bytes) and two buttons
+       * (A left, B right). Its port's stick moves it, faster the further it's pushed (full tilt 10 a read, about
+       * 600 counts a second at 60 reads), the D-pad by one count a read for fine moves. */
+      BUTTONS k = { 0 };
+      int dx, dy;
+      joey64_in_mouse = 1;
+      inputGetKeys_default(Control, &k);
+      joey64_in_mouse = 0;
+      dx = (int)k.X_AXIS / 8;
+      dy = (int)k.Y_AXIS / 8;
+      dx += k.R_DPAD - k.L_DPAD;
+      dy += k.U_DPAD - k.D_DPAD;
+      Keys->Value = 0;
+      Keys->A_BUTTON = k.A_BUTTON;
+      Keys->B_BUTTON = k.B_BUTTON;
+      Keys->START_BUTTON = k.START_BUTTON;
+      Keys->X_AXIS = dx;
+      Keys->Y_AXIS = dy;
+      return;
+   }
+
+   if (Control == joey64_vru_port)
+   {
+      /* the VRU's only "button": player 1's Z means someone is talking */
+      BUTTONS p1 = { 0 };
+      inputGetKeys_default(0, &p1);
+      Keys->Z_TRIG = p1.Z_TRIG;
+      return;
+   }
+
    if (libretro_supports_bitmasks)
       ret = input_cb(Control, RETRO_DEVICE_JOYPAD,
             0, RETRO_DEVICE_ID_JOYPAD_MASK);
@@ -407,9 +444,47 @@ EXPORT void CALL inputInitiateControllers(CONTROL_INFO ControlInfo)
           controller[i].control->Plugin = PLUGIN_RAW;
        else if (pad_pak_types[i] == PLUGIN_TRANSFER_PAK)
           controller[i].control->Plugin = PLUGIN_TRANSFER_PAK;
+       else if (pad_pak_types[i] == PLUGIN_BIO_PAK)   /* Joey64: the Bio Sensor (Tetris 64), pak option "bio" */
+          controller[i].control->Plugin = PLUGIN_BIO_PAK;
        else
           controller[i].control->Plugin = PLUGIN_NONE;
+       controller[i].control->Type = CONT_TYPE_STANDARD;
     }
+
+   /* Joey64 (2026-12-01): Hey You, Pikachu! (Pikachuu Genki de Chuu in Japan) needs the Voice Recognition Unit, which
+    * plugs into controller port 4; Densha de Go! 64 can use it too. Put it there for them, by the header's game code
+    * (NPGE / NPGJ, ND6J; the header is in memory in its big-endian order, so 0x3C-0x3D are the code's two letters;
+    * Densha's internal name is Shift-JIS). Player 1 holding Z is "talking" (the core's VRU reads Z on its own port as
+    * that; see inputGetKeys_default). N64_VRU=0 leaves port 4 a normal controller. */
+   joey64_vru_port = -1;
+   {
+      const char *e = getenv("N64_VRU");
+      const unsigned char *h = (const unsigned char *)&ROM_HEADER;
+      int vru = (h[0x3C] == 'P' && h[0x3D] == 'G') || (h[0x3C] == 'D' && h[0x3D] == '6');
+      if (!(e && e[0] == '0') && vru)
+      {
+         joey64_vru_port = 3;
+         controller[3].control->Present = 1;
+         controller[3].control->Type = CONT_TYPE_VRU;
+         controller[3].control->Plugin = PLUGIN_NONE;
+         controller[3].control->RawData = 0;
+         DebugMessage(M64MSG_INFO, "Joey64: Voice Recognition Unit in port 4 for %.20s (hold Z on controller 1 to talk)",
+               ROM_HEADER.Name);
+      }
+   }
+
+   /* Joey64 (2026-12-01): dev N64_MOUSE=<1-4> makes that port an N64 Mouse (Mario Artist, Mario no Photopi) */
+   joey64_mouse_port = -1;
+   {
+      const char *e = getenv("N64_MOUSE");
+      if (e && e[0] >= '1' && e[0] <= '4' && (e[0] - '1') != joey64_vru_port)
+      {
+         joey64_mouse_port = e[0] - '1';
+         controller[joey64_mouse_port].control->Type = CONT_TYPE_MOUSE;
+         controller[joey64_mouse_port].control->Plugin = PLUGIN_NONE;
+         DebugMessage(M64MSG_INFO, "Joey64: N64 Mouse in port %d (its stick moves it, A and B click)", joey64_mouse_port + 1);
+      }
+   }
 
    getKeys = inputGetKeys_default;
    inputGetKeys_default_descriptor();

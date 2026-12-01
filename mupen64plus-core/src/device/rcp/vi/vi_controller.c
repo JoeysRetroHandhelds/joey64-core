@@ -19,6 +19,7 @@
  *   51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.          *
  * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 
+#include "device/device.h"
 #include "vi_controller.h"
 
 #include <stdlib.h>
@@ -142,6 +143,18 @@ void write_vi_regs(void* opaque, uint32_t address, uint32_t value, uint32_t mask
     struct vi_controller* vi = (struct vi_controller*)opaque;
     uint32_t reg = vi_reg(address);
 
+    /* Joey64 (dev, 2026-12-01, SM64 hacks that go black): N64_VI_LOG=<n> logs the first n VI register writes
+     * other than VI_CURRENT, with the guest's ra. */
+    {
+        static int vi_log_left = -1;
+        if (vi_log_left < 0) { const char *e = getenv("N64_VI_LOG"); vi_log_left = e ? atoi(e) : 0; }
+        if (vi_log_left > 0 && reg != VI_CURRENT_REG) {
+            vi_log_left--;
+            DebugMessage(M64MSG_INFO, "VI write: reg %u = %08x (mask %08x, was %08x) ra %08x",
+                         reg, value, mask, vi->regs[reg], (uint32_t)r4300_regs(&g_dev.r4300)[31]);
+        }
+    }
+
     switch(reg)
     {
     case VI_STATUS_REG:
@@ -251,6 +264,21 @@ void vi_vertical_interrupt_event(void* opaque)
 
     /* toggle vi field if in interlaced mode */
     vi->field ^= (vi->regs[VI_STATUS_REG] >> 6) & 0x1;
+
+    /* Joey64 (dev, 2026-12-01, SM64 hacks that go black): N64_PC_SAMPLE=<n> logs where the CPU is (pc, ra, sp, a0,
+     * status, cause) at every n-th VI interrupt, to find where a game waits. */
+    {
+        static int pcs_every = -1, pcs_count;
+        if (pcs_every < 0) { const char *e = getenv("N64_PC_SAMPLE"); pcs_every = e ? atoi(e) : 0; }
+        if (pcs_every > 0 && ++pcs_count % pcs_every == 0) {
+            struct r4300_core *r = vi->mi->r4300;
+            int64_t *gr = r4300_regs(r);
+            uint32_t *c0 = r4300_cp0_regs(&r->cp0);
+            DebugMessage(M64MSG_INFO, "pc sample %d: pc %08x ra %08x sp %08x a0 %08x v0 %08x | status %08x cause %08x epc %08x",
+                         pcs_count, *r4300_pc(r), (uint32_t)gr[31], (uint32_t)gr[29], (uint32_t)gr[4], (uint32_t)gr[2],
+                         c0[CP0_STATUS_REG], c0[CP0_CAUSE_REG], c0[CP0_EPC_REG]);
+        }
+    }
 
 #if defined(NEW_DYNAREC) && NEW_DYNAREC == NEW_DYNAREC_ARM64
     /* Joey64: the recompiler's block list (N64_DRC_LIST), once a frame */

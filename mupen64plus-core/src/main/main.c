@@ -142,7 +142,9 @@ enum { PAK_MAX_SIZE = 5 };
 static size_t l_paks_idx[GAME_CONTROLLERS_COUNT];
 static void* l_paks[GAME_CONTROLLERS_COUNT][PAK_MAX_SIZE];
 static const struct pak_interface* l_ipaks[PAK_MAX_SIZE];
-static size_t l_pak_type_idx[6];
+/* Joey64 (2026-12-01): 7, not 6: PLUGIN_BIO_PAK is 6, so the Bio Sensor could never be picked (and picking it read
+ * past the end). */
+static size_t l_pak_type_idx[7];
 
 /* PRNG state - used for Mempaks ID generation */
 struct xoshiro256pp_state l_mpk_idgen;
@@ -1512,6 +1514,7 @@ m64p_error main_run(void)
     /* Fill-in l_pak_type_idx and l_ipaks according to game compatibility */
     k = 0;
     if (ROM_SETTINGS.biopak) {
+        l_pak_type_idx[PLUGIN_BIO_PAK] = k;
         l_ipaks[k++] = &g_ibiopak;
     }
     if (ROM_SETTINGS.mempak) {
@@ -1542,6 +1545,9 @@ m64p_error main_run(void)
     }
     if (!ROM_SETTINGS.transferpak) {
         l_pak_type_idx[PLUGIN_TRANSFER_PAK] = k;
+    }
+    if (!ROM_SETTINGS.biopak) {
+        l_pak_type_idx[PLUGIN_BIO_PAK] = k;
     }
 
     /* open storage files, provide default content if not present */
@@ -1621,8 +1627,9 @@ m64p_error main_run(void)
              * FIXME: assume for now that only standard controller is compatible
              * Use the rom db to know if other peripherals are compatibles (VRU, mouse, train, ...)
              */
+            /* Joey64 (2026-12-01): the N64 Mouse when the input plugin asks for it (dev N64_MOUSE=<port>) */
             const struct game_controller_flavor* cont_flavor =
-                &g_standard_controller_flavor;
+                (Controls[i].Type == CONT_TYPE_MOUSE) ? &g_mouse_controller_flavor : &g_standard_controller_flavor;
 
             joybus_devices[i] = &g_dev.controllers[i];
             ijoybus_devices[i] = &g_ijoybus_device_controller;

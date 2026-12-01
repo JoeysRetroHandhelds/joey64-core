@@ -54,9 +54,16 @@ static void read_biopak(void* pak, uint16_t address, uint8_t* data, size_t size)
     struct biopak* bpk = (struct biopak*)pak;
 
     if (address == 0xc000) {
-        time_t now = time(NULL) * 1000;
+        /* Joey64 (2026-12-01): a millisecond clock. time(NULL) * 1000 moved in whole seconds, so the pulse's phase
+         * stepped 63 ms a second at 64 bpm: the game saw the line low ~8 s and high ~7 s, about 4 bpm, and Tetris 64's
+         * Bio Tetris heart went pale (no pulse) as soon as play started. */
+        struct timespec ts;
+        uint64_t now;
         uint32_t period = UINT32_C(60*1000) / bpk->bpm;
-        uint32_t k = now % period;
+        uint32_t k;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        now = (uint64_t)ts.tv_sec * 1000 + (uint64_t)(ts.tv_nsec / 1000000);
+        k = (uint32_t)(now % period);
 
         memset(data, (2*k < period) ? 0x00 : 0x03, size);
     }

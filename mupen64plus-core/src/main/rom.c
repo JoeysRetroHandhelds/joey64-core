@@ -129,6 +129,53 @@ static void fix_bad_setcombine(uint8_t* rom, size_t len)
         DebugMessage(M64MSG_INFO, "Joey64: replaced %u bad SetCombine commands (FC127FFFFFFFF838)", (unsigned)n);
 }
 
+/* Joey64 (2026-12-01): SM64 hacks with the "skip the Mario head" intro tweak stay black for good (Shining Stars v3.0,
+ * and BS (64), Note Block Troll Run, Shadow the Hedgehog, Sand Temple Scramble from the SimpleFlips 6 pack). The
+ * tweak cuts the Mario-head level script (level_intro_entry_2: INIT_LEVEL, BLACKOUT(TRUE), the loads, ...) short with
+ * an EXIT_AND_EXECUTE to the file select, so the script's own BLACKOUT(FALSE) never runs and libultra keeps
+ * VI_STATE_BLACK: __osViSwapContext writes H_START = 0 every frame and the VI shows nothing while the game plays on
+ * (RDRAM dump, RG 476H: the level script sat in the file select's CALL_LOOP, VI context state 0x39 against a working
+ * hack's 0x19). Emulators that ignore H_START show the game. The fix turns that BLACKOUT(TRUE) into BLACKOUT(FALSE),
+ * in memory after the MD5 as fix_bad_setcombine does; the file select fades in from white as usual. Matched only in
+ * SM64-based ROMs (game code NSM), past the first 1 MB + 4 KB, 4-byte aligned, where BLACKOUT(TRUE) follows
+ * INIT_LEVEL and the commands after it reach LOAD_MARIO_HEAD and then an EXIT_AND_EXECUTE or JUMP before any AREA
+ * or BLACKOUT: the vanilla script has its AREA and BLACKOUT(FALSE) first and is left alone. N64_BLACKOUT_FIX=0 off. */
+static void fix_intro_blackout(uint8_t* rom, size_t len)
+{
+    const char* e = getenv("N64_BLACKOUT_FIX");
+    size_t i, n = 0;
+    if (e != NULL && !strcmp(e, "0"))
+        return;
+    if (len < 0x40 || rom[0x3B] != 'N' || rom[0x3C] != 'S' || rom[0x3D] != 'M')
+        return;
+    for (i = 0x101000; i + 16 <= len; i += 4)
+    {
+        size_t p;
+        int k, head = 0, cut = 0;
+        if (rom[i] != 0x1B || rom[i + 1] != 0x04 || rom[i + 2] != 0 || rom[i + 3] != 0 ||
+            rom[i + 4] != 0x34 || rom[i + 5] != 0x04 || rom[i + 6] != 0x01 || rom[i + 7] != 0x00)
+            continue;
+        p = i + 8;
+        for (k = 0; k < 12 && p + 2 <= len; ++k)
+        {
+            uint8_t cmd = rom[p], size = rom[p + 1];
+            if (size < 4 || size > 0x40 || (size & 3) || p + size > len)
+                break;
+            if (cmd == 0x19) head = 1;                            /* LOAD_MARIO_HEAD */
+            else if (cmd == 0x1F || cmd == 0x34) break;           /* AREA, BLACKOUT: the vanilla script */
+            else if (cmd == 0x01 || cmd == 0x05) { cut = head; break; } /* EXIT_AND_EXECUTE, JUMP */
+            p += size;
+        }
+        if (cut)
+        {
+            rom[i + 6] = 0x00;
+            ++n;
+            DebugMessage(M64MSG_INFO, "Joey64: intro script at 0x%X skips the Mario head with the screen blacked out: BLACKOUT(FALSE) put in", (unsigned)i);
+        }
+    }
+    (void)n;
+}
+
 /* Copies the source block of memory to the destination block of memory while
  * switching the endianness of .v64 and .n64 images to the .z64 format, which
  * is native to the Nintendo 64. The data extraction routines and MD5 hashing
@@ -217,6 +264,7 @@ m64p_error open_rom(const unsigned char* romimage, unsigned int size)
     strcpy(ROM_SETTINGS.MD5, buffer);
 
     fix_bad_setcombine((uint8_t*)mem_base_u32(g_mem_base, MM_CART_ROM), g_rom_size);
+    fix_intro_blackout((uint8_t*)mem_base_u32(g_mem_base, MM_CART_ROM), g_rom_size);
 
     /* add some useful properties to ROM_PARAMS */
     ROM_PARAMS.systemtype = rom_country_code_to_system_type(ROM_HEADER.Country_code);
@@ -278,6 +326,15 @@ m64p_error open_rom(const unsigned char* romimage, unsigned int size)
             ROM_SETTINGS.savetype = by_id >= 0 ? (unsigned char)by_id : SAVETYPE_EEPROM_4K;
             if (by_id >= 0)
                 DebugMessage(M64MSG_INFO, "Unknown ROM: save type %d from its game ID", by_id);
+        }
+    }
+
+    /* Joey64 (dev, 2026-12-01, SM64 hacks that go black): N64_SAVE_TYPE=<m64p_rom_save_type> forces the save type. */
+    {
+        const char *st = getenv("N64_SAVE_TYPE");
+        if (st && *st) {
+            ROM_SETTINGS.savetype = (unsigned char)atoi(st);
+            DebugMessage(M64MSG_INFO, "Save type forced to %d (N64_SAVE_TYPE)", ROM_SETTINGS.savetype);
         }
     }
 

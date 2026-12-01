@@ -23,11 +23,13 @@
 #include <mupen64plus-next_common.h>
 
 #include "api/m64p_types.h"
+#include "api/callbacks.h"
 #include "device/r4300/r4300_core.h"
 #include "device/rdram/rdram.h"
 
 #include <assert.h>
 #include <string.h>
+#include <stdlib.h>
 
 uint32_t g_tlb_lut_gen;
 static uint32_t tlb_gen_counter;
@@ -82,6 +84,18 @@ void tlb_map(struct tlb* tlb, size_t entry)
     assert(entry < 32);
     e = &tlb->entries[entry];
     tlb_new_gen();
+
+    /* Joey64 (dev, 2026-12-01, SM64 hacks that go black): N64_TLB_LOG=<n> logs the first n TLB entries written. */
+    {
+        static int tlb_log_left = -1;
+        if (tlb_log_left < 0) { const char *ev = getenv("N64_TLB_LOG"); tlb_log_left = ev ? atoi(ev) : 0; }
+        if (tlb_log_left > 0) {
+            tlb_log_left--;
+            DebugMessage(M64MSG_INFO, "TLB %u: even %08x-%08x -> %08x v%d d%d | odd %08x-%08x -> %08x v%d d%d | mask %x",
+                         (unsigned)entry, e->start_even, e->end_even, e->phys_even, e->v_even, e->d_even,
+                         e->start_odd, e->end_odd, e->phys_odd, e->v_odd, e->d_odd, e->mask);
+        }
+    }
 
     if (e->v_even)
     {
@@ -151,6 +165,24 @@ uint32_t virtual_to_physical_address(struct r4300_core* r4300, uint32_t address,
     }
     //printf("tlb exception !!! @ %x, %x, add:%x\n", address, w, r4300->pc->addr);
     //getchar();
+
+    /* Joey64 (2026-12-01): 64-bit XKPHYS addresses. libdragon (preview branch since 901b8388, 2025-10-06) turns on
+     * kernel 64-bit addressing (Status.KX) at boot and reads and writes the cartridge through the uncached 64-bit
+     * window: io_read/io_write and its misaligned DMA path do "lw (0x9000000000000000 | pi_address)". The core keeps
+     * 32-bit addresses only, so that arrived here as a KUSEG TLB miss at 0x1xxxxxxx, libdragon's exception handler
+     * called abort() and the game stayed black with every CPU core (junkrunner64 v2.1). An XKPHYS address carries the
+     * physical address in its low bits, and libultra games never set KX, so with KX on, a KUSEG miss inside the
+     * physical range the core maps is taken as that physical address. (A real KUSEG access with no TLB entry, a
+     * null pointer in a libdragon game, now reads memory instead of stopping on libdragon's error screen.) */
+    if ((r4300_cp0_regs(&r4300->cp0)[CP0_STATUS_REG] & CP0_STATUS_KX) && address < UINT32_C(0x20000000))
+    {
+        static int xkphys_logged;
+        if (!xkphys_logged) {
+            xkphys_logged = 1;
+            DebugMessage(M64MSG_INFO, "64-bit addressing: taking %08x (no TLB entry, Status.KX on) as a physical address", address);
+        }
+        return UINT32_C(0x80000000) | address;
+    }
 
 #ifdef NEW_DYNAREC
     if(IgnoreTLBExceptions == 0) {
