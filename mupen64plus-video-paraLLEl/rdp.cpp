@@ -24,6 +24,7 @@
 #include <ucontext.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <dirent.h>
 #include <unistd.h>
 #include <semaphore.h>
 #include <pthread.h>
@@ -273,6 +274,64 @@ static void build_pipelines_ahead()
 	       unsigned(pipeline_list.size()), urgent, ms, background, thr ? thr : "1");
 }
 
+static vector<uint8_t> read_whole_file(const string &path)
+{
+	vector<uint8_t> data;
+	if (FILE *f = fopen(path.c_str(), "rb"))
+	{
+		if (fseek(f, 0, SEEK_END) == 0)
+		{
+			long size = ftell(f);
+			if (size > 0)
+			{
+				data.resize(size);
+				rewind(f);
+				if (fread(data.data(), 1, data.size(), f) != data.size())
+					data.clear();
+			}
+		}
+		fclose(f);
+	}
+	return data;
+}
+
+// One cache file per GPU driver (named by its pipelineCacheUUID), so switching drivers (a custom Turnip, a driver
+// update) and back doesn't throw the other driver's compiled pipelines away. Keeps the current one and the newest
+// kPipelineCachesKept - 1 others (azahar-rf's per-driver shader cache, 2026-12-05).
+static const unsigned kPipelineCachesKept = 3;
+static const char kPipelineCachePrefix[] = "parallel-rdp-pipeline-cache-";
+
+static void prune_pipeline_caches(const string &folder, const string &keep)
+{
+	DIR *d = opendir(folder.c_str());
+	if (!d)
+		return;
+	vector<std::pair<time_t, string>> others;
+	const size_t prefix_len = sizeof(kPipelineCachePrefix) - 1;
+	while (struct dirent *e = readdir(d))
+	{
+		const size_t len = strlen(e->d_name);
+		if (len <= prefix_len + 4 || strncmp(e->d_name, kPipelineCachePrefix, prefix_len) != 0 ||
+		    strcmp(e->d_name + len - 4, ".bin") != 0)
+			continue;
+		string path = folder + "/" + e->d_name;
+		if (path == keep)
+			continue;
+		struct stat st;
+		if (stat(path.c_str(), &st) == 0)
+			others.emplace_back(st.st_mtime, std::move(path));
+	}
+	closedir(d);
+	if (others.size() < kPipelineCachesKept)
+		return;
+	std::sort(others.begin(), others.end(), [](const std::pair<time_t, string> &a, const std::pair<time_t, string> &b) { return a.first > b.first; });
+	for (size_t i = kPipelineCachesKept - 1; i < others.size(); ++i)
+	{
+		if (remove(others[i].second.c_str()) == 0)
+			log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: removed an old driver's pipeline cache %s.\n", others[i].second.c_str());
+	}
+}
+
 static void load_pipeline_cache()
 {
 	const char *dir = nullptr;
@@ -281,23 +340,27 @@ static void load_pipeline_cache()
 	vector<uint8_t> data;
 	if (environ_cb(RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY, &dir) && dir)
 	{
-		pipeline_cache_path = string(dir) + "/Mupen64plus/parallel-rdp-pipeline-cache.bin";
-		pipeline_list_path = string(dir) + "/Mupen64plus/parallel-rdp-pipelines.bin";
-		if (FILE *f = fopen(pipeline_cache_path.c_str(), "rb"))
+		const string folder = string(dir) + "/Mupen64plus";
+		const auto &uuid = device->get_gpu_properties().pipelineCacheUUID;
+		char hex[2 * VK_UUID_SIZE + 1];
+		for (unsigned i = 0; i < VK_UUID_SIZE; ++i)
+			snprintf(hex + 2 * i, 3, "%02x", uuid[i]);
+		pipeline_cache_path = folder + "/" + kPipelineCachePrefix + hex + ".bin";
+		pipeline_list_path = folder + "/parallel-rdp-pipelines.bin";
+		data = read_whole_file(pipeline_cache_path);
+		if (data.empty())
 		{
-			if (fseek(f, 0, SEEK_END) == 0)
+			// The one file of builds before 2026-12-05: it becomes this driver's file when it is this driver's.
+			const string legacy = folder + "/parallel-rdp-pipeline-cache.bin";
+			vector<uint8_t> old = read_whole_file(legacy);
+			if (old.size() > VK_UUID_SIZE && memcmp(old.data(), uuid, VK_UUID_SIZE) == 0)
 			{
-				long size = ftell(f);
-				if (size > 0)
-				{
-					data.resize(size);
-					rewind(f);
-					if (fread(data.data(), 1, data.size(), f) != data.size())
-						data.clear();
-				}
+				data = std::move(old);
+				if (rename(legacy.c_str(), pipeline_cache_path.c_str()) == 0)
+					log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: pipeline cache moved to this driver's file.\n");
 			}
-			fclose(f);
 		}
+		prune_pipeline_caches(folder, pipeline_cache_path);
 	}
 	// Granite checks the GPU's cache UUID and a hash, and starts fresh when they don't match.
 	device->init_pipeline_cache(data.empty() ? nullptr : data.data(), data.size());
