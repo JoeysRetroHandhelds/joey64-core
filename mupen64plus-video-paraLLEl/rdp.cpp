@@ -359,6 +359,18 @@ static void load_pipeline_cache()
 				if (rename(legacy.c_str(), pipeline_cache_path.c_str()) == 0)
 					log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: pipeline cache moved to this driver's file.\n");
 			}
+			else if (old.size() > VK_UUID_SIZE)
+			{
+				// Another driver's: it gets that driver's name, so it is there when that driver comes back and the pruning
+				// below can age it out (code review 2026-12-05 of 305353a: it stayed for good under the old name).
+				char other[2 * VK_UUID_SIZE + 1];
+				for (unsigned i = 0; i < VK_UUID_SIZE; ++i)
+					snprintf(other + 2 * i, 3, "%02x", old[i]);
+				const string to = folder + "/" + kPipelineCachePrefix + other + ".bin";
+				struct stat st;
+				if (stat(to.c_str(), &st) == 0 ? remove(legacy.c_str()) == 0 : rename(legacy.c_str(), to.c_str()) == 0)
+					log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: the old pipeline cache is another driver's, now %s.\n", to.c_str());
+			}
 		}
 		prune_pipeline_caches(folder, pipeline_cache_path);
 	}
