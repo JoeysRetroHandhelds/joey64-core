@@ -23,6 +23,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 
 #ifdef ENABLE_TASK_DUMP
 #include <stdio.h>
@@ -129,6 +130,15 @@ void hle_execute(struct hle_t* hle)
 
     if (!match)
     {
+        /* Full: the oldest goes. The assert below is gone in release builds, so a 17th ucode wrote its start address
+         * over count (it follows infos[]) and the next task walked from a wild pointer: SIGSEGV in this loop, report
+         * 1042 (GammaOS Full, Mali-G57, GLideN64 + HLE, 3 times in 12 s), joey64 2026-12-05. */
+        if (cached_ucodes->count >= CACHED_UCODES_MAX_SIZE)
+        {
+            memmove(&cached_ucodes->infos[0], &cached_ucodes->infos[1],
+                    (CACHED_UCODES_MAX_SIZE - 1) * sizeof(cached_ucodes->infos[0]));
+            cached_ucodes->count = CACHED_UCODES_MAX_SIZE - 1;
+        }
         info = &cached_ucodes->infos[cached_ucodes->count];
         info->uc_start = uc_start;
         info->uc_dstart = uc_dstart;
