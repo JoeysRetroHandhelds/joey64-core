@@ -459,6 +459,15 @@ static int joey_vi_seen[4], joey_vi_held;
 // The last picture's raw area (H_START, V_START), for interlaced games, whose two fields start a line apart.
 static uint32_t joey_vi_last_h, joey_vi_last_v;
 static bool joey_vi_published; // a game's area has been given to the app (the first one goes at once)
+// Steady size (N64_VI_TRIM_STEADY=1, set by the app per game): a new area about the size of the one shown only moves
+// the cut, so the picture keeps its size and shape. Resident Evil 2 moves its area a few pixels at every camera cut
+// (about 20 areas, 2% apart either way; players' logs 2026-11-30/12-02), and each one re-trimmed made the picture grow
+// or shrink and change shape (0.93-1.04) a few times a minute (player report via Joey, 2026-12-02).
+static bool joey_vi_steady;
+// The kept sizes held: each area published that wasn't a move, the 4 newest, so the game's picture comes back at
+// its size after a menu or film in another area.
+static int joey_vi_anchor[4][4], joey_vi_anchors;
+static const int kJoeyViSteadyTol = 300; // ten thousandths of the picture: 3%, about 10 px of 320 and 7 lines of 240
 
 // Smart sync (replaces synchronous mode when the synchronous option is on; env N64_RDP_SMART=0 gives plain
 // synchronous mode again; with the option off parallel-RDP is plain async): run asynchronously, but remember
@@ -3935,6 +3944,12 @@ bool init()
 	joey_vi_held = 0;
 	joey_vi_published = false;
 	joey_vi_last_h = joey_vi_last_v = 0;
+	memset(joey_vi_anchor, 0, sizeof(joey_vi_anchor));
+	joey_vi_anchors = 0;
+	{
+		const char *s = getenv("N64_VI_TRIM_STEADY");
+		joey_vi_steady = s && *s == '1';
+	}
 	if (!context || !vulkan)
 		return false;
 
@@ -4226,8 +4241,44 @@ static void joey_note_vi_area(uint32_t h_start_reg, uint32_t v_start_reg, uint32
 	const bool first = !joey_vi_published && (t[0] | t[1] | t[2] | t[3]) != 0;
 	if (first || (joey_vi_held < 20 && ++joey_vi_held == 20))
 	{
+		int out[4] = { t[0], t[1], t[2], t[3] };
+		const int nw = 10000 - t[0] - t[2], nh = 10000 - t[1] - t[3];
+		// The nearest held size within the tolerance either way.
+		int aw = 0, ah = 0, best = -1;
+		for (int k = 0; joey_vi_steady && joey_vi_published && (t[0] | t[1] | t[2] | t[3]) != 0 && k < joey_vi_anchors; k++)
+		{
+			const int *a = joey_vi_anchor[k];
+			const int w = 10000 - a[0] - a[2], h = 10000 - a[1] - a[3];
+			const int dw = std::abs(nw - w), dh = std::abs(nh - h);
+			if (dw <= kJoeyViSteadyTol && dh <= kJoeyViSteadyTol && (best < 0 || dw + dh < best))
+			{
+				best = dw + dh;
+				aw = w;
+				ah = h;
+			}
+		}
+		if (best >= 0)
+		{
+			// The held size, centred on the new area: at most 1.5% of picture or border at an edge.
+			out[0] = std::max(0, t[0] + (nw - aw) / 2);
+			out[2] = std::max(0, 10000 - out[0] - aw);
+			out[1] = std::max(0, t[1] + (nh - ah) / 2);
+			out[3] = std::max(0, 10000 - out[1] - ah);
+			if (log_cb)
+				log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: VI area moved: trim %d %d %d %d kept at the shown size\n",
+				       out[0], out[1], out[2], out[3]);
+		}
+		else if (joey_vi_steady && (t[0] | t[1] | t[2] | t[3]) != 0)
+		{
+			if (joey_vi_anchors == 4)
+			{
+				memmove(joey_vi_anchor[0], joey_vi_anchor[1], 3 * sizeof(joey_vi_anchor[0]));
+				joey_vi_anchors = 3;
+			}
+			memcpy(joey_vi_anchor[joey_vi_anchors++], t, sizeof(t));
+		}
 		for (int i = 0; i < 4; i++)
-			joey_vi_trim[i].store(t[i]);
+			joey_vi_trim[i].store(out[i]);
 		joey_vi_published = true;
 		joey_vi_held = 20;
 	}
