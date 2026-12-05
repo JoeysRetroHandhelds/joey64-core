@@ -24,6 +24,7 @@
 #include "timeline_trace_file.hpp"
 #include "device.hpp"
 #include <stdlib.h>
+#include <chrono>
 
 // Joey64 dev switch N64_VK_ALLOC_LOG=1: log GPU memory allocations of 1 MB and up (what parallel-RDP holds on
 // low-RAM devices).
@@ -791,7 +792,14 @@ bool DeviceAllocator::internal_allocate(
 	VkResult res;
 	{
 		GRANITE_SCOPED_TIMELINE_EVENT_FILE(device->get_system_handles().timeline_trace_file, "vkAllocateMemory");
+		const auto alloc_start = std::chrono::steady_clock::now();
 		res = table->vkAllocateMemory(device->get_device(), &info, nullptr, &device_memory);
+		// azahar-rf 5cf9e6f5f: a 256 MB block took 100 ms on an Adreno 722. A slow one mid-game is a hitch, so it
+		// goes in the session log always (joey64, 2026-12-05).
+		const double alloc_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - alloc_start).count();
+		if (alloc_ms > 5.0)
+			LOGW("vk alloc: slow vkAllocateMemory, %.1f ms for %.1f MB (memory type %u)\n", alloc_ms,
+			     double(size) / 1048576.0, unsigned(memory_type));
 	}
 
 	// If we're importing, make sure we consume the native handle.
