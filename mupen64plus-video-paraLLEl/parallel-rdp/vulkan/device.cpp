@@ -3664,6 +3664,56 @@ void Device::get_memory_budget(HeapBudget *budget)
 	managers.memory.get_memory_budget(budget);
 }
 
+// Joey64 dev switch N64_IMAGE_PROBE=1 (azahar-rf idea 8, their 66f933516 ReportCompression): says once for each
+// kind of 2D image (format, usage, flags, extension chain) whether the driver keeps framebuffer compression (UBWC on
+// Adreno) on it. The kind is measured at 1024x1024, where compression's metadata (about a 256th of the bytes) is more
+// than sizes are rounded to, against the same image made mutable-format with no extension chain, which a driver
+// can't compress. Colour images only; at most 16 kinds. Off by default.
+static void joey_report_compression(const VolkDeviceTable *table, VkDevice device, const VkImageCreateInfo &info)
+{
+	static const bool wanted = [] { const char *e = getenv("N64_IMAGE_PROBE"); return e && e[0] == '1'; }();
+	if (!wanted || info.imageType != VK_IMAGE_TYPE_2D || info.mipLevels != 1 || info.samples != VK_SAMPLE_COUNT_1_BIT ||
+	    (info.usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0 || info.tiling != VK_IMAGE_TILING_OPTIMAL)
+		return;
+	struct Kind { VkFormat format; VkImageUsageFlags usage; VkImageCreateFlags flags; bool chain; };
+	static std::mutex lock;
+	static std::vector<Kind> seen;
+	std::lock_guard<std::mutex> holder{lock};
+	for (auto &k : seen)
+		if (k.format == info.format && k.usage == info.usage && k.flags == info.flags && k.chain == (info.pNext != nullptr))
+			return;
+	if (seen.size() >= 16)
+		return;
+	seen.push_back({ info.format, info.usage, info.flags, info.pNext != nullptr });
+	auto measure = [&](VkImageCreateInfo probe) -> VkDeviceSize {
+		probe.extent = { 1024, 1024, 1 };
+		probe.arrayLayers = 1;
+		VkImage image = VK_NULL_HANDLE;
+		if (table->vkCreateImage(device, &probe, nullptr, &image) != VK_SUCCESS)
+			return 0;
+		VkMemoryRequirements reqs = {};
+		table->vkGetImageMemoryRequirements(device, image, &reqs);
+		table->vkDestroyImage(device, image, nullptr);
+		return reqs.size;
+	};
+	VkImageCreateInfo plain = info;
+	plain.pNext = nullptr;
+	plain.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+	plain.queueFamilyIndexCount = 0;
+	plain.pQueueFamilyIndices = nullptr;
+	plain.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	VkImageCreateInfo same = info;
+	same.queueFamilyIndexCount = 0;
+	same.pQueueFamilyIndices = nullptr;
+	same.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	same.pNext = nullptr; // an external-memory chain can't be made without its memory; noted as "chain" below
+	const VkDeviceSize size = measure(same), flat = measure(plain);
+	const char *verdict = size == 0 || flat == 0 ? "not known" : size > flat ? "compressed" : "not compressed";
+	LOGI("image probe: format %d, usage 0x%x, flags 0x%x%s, like one of %ux%u: at 1024x1024 %llu KiB, mutable %llu KiB: %s\n",
+	     int(info.format), unsigned(info.usage), unsigned(info.flags), info.pNext ? " (with a chain)" : "",
+	     info.extent.width, info.extent.height, (unsigned long long)(size / 1024), (unsigned long long)(flat / 1024), verdict);
+}
+
 ImageHandle Device::create_image(const ImageCreateInfo &create_info, const ImageInitialData *initial)
 {
 	if (initial)
@@ -4070,6 +4120,7 @@ ImageHandle Device::create_image_from_staging_buffer(const ImageCreateInfo &crea
 		LOGE("Failed to create image in vkCreateImage.\n");
 		return ImageHandle(nullptr);
 	}
+	joey_report_compression(table, device, info);
 
 	if (!allocate_image_memory(&holder.allocation, create_info, holder.image, info.tiling))
 	{
