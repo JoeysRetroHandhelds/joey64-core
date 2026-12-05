@@ -29,6 +29,10 @@
 #include "timer.hpp"
 #include <limits>
 #include <stdlib.h>
+#if defined(__linux__) || defined(__ANDROID__)
+#include <sched.h>
+#include <sys/resource.h>
+#endif
 #ifdef PARALLEL_RDP_SHADER_DIR
 #include "global_managers.hpp"
 #include "os_filesystem.hpp"
@@ -116,10 +120,10 @@ bool Renderer::init_renderer(const RendererOptions &options)
 
 #ifdef PARALLEL_RDP_SHADER_DIR
 	pipeline_worker.reset(new WorkerThread<Vulkan::DeferredPipelineCompile, PipelineExecutor>(
-			Granite::Global::create_thread_context(), { device, &pipelines_done, &pipeline_worker_stop }));
+			Granite::Global::create_thread_context(), { device, &pipelines_done, &pipeline_worker_stop, &pipeline_worker_may_idle }));
 #else
 	pipeline_worker.reset(new WorkerThread<Vulkan::DeferredPipelineCompile, PipelineExecutor>(
-			{ device, &pipelines_done, &pipeline_worker_stop }));
+			{ device, &pipelines_done, &pipeline_worker_stop, &pipeline_worker_may_idle }));
 #endif
 
 #ifdef PARALLEL_RDP_SHADER_DIR
@@ -4260,12 +4264,44 @@ bool Renderer::supports_subgroup_size_control(uint32_t minimum_size, uint32_t ma
 	return true;
 }
 
+// Joey64 dev switch N64_COMPILE_IDLE=1 (azahar-rf idea 4, their bca48fc09: compile threads cost an Adreno 722 25-38 ms
+// frames): a compile thread whose work nothing waits for any more runs at idle priority (SCHED_IDLE, else nice 19), so
+// it only takes a core the emulation and the driver leave free. One way: a thread never goes back (raising it again
+// may need a permission an app doesn't have). Off by default; read once.
+static bool compile_idle_wanted()
+{
+	static const bool wanted = [] { const char *e = getenv("N64_COMPILE_IDLE"); return e && e[0] == '1'; }();
+	return wanted;
+}
+
+static void compile_thread_idle(const char *who)
+{
+	thread_local bool done = false;
+	if (done || !compile_idle_wanted())
+		return;
+	done = true;
+#if defined(__linux__) || defined(__ANDROID__)
+	struct sched_param p = {};
+	if (sched_setscheduler(0, SCHED_IDLE, &p) == 0)
+		LOGI("paraLLEl-RDP: %s compiles at idle priority (SCHED_IDLE).\n", who);
+	else if (setpriority(PRIO_PROCESS, 0, 19) == 0)
+		LOGI("paraLLEl-RDP: %s compiles at nice 19 (SCHED_IDLE refused).\n", who);
+	else
+		LOGI("paraLLEl-RDP: %s: neither SCHED_IDLE nor nice 19 could be set.\n", who);
+#else
+	(void)who;
+#endif
+}
+
 void Renderer::PipelineExecutor::perform_work(const Vulkan::DeferredPipelineCompile &compile) const
 {
 	// Skip at teardown, and skip a pipeline that is already built (ahead, or for a draw).
 	if (stop->load(std::memory_order_acquire) ||
 	    compile.program->get_pipeline(compile.hash).pipeline != VK_NULL_HANDLE)
 		return;
+	// Past launch's wait, everything queued has a fallback or is a prewarm: nothing waits for it.
+	if (may_idle && may_idle->load(std::memory_order_acquire))
+		compile_thread_idle("the pipeline worker");
 	auto start_ts = device->write_calibrated_timestamp();
 	Vulkan::CommandBuffer::build_compute_pipeline(device, compile, Vulkan::CommandBuffer::CompileMode::AsyncThread);
 	auto end_ts = device->write_calibrated_timestamp();
@@ -4522,7 +4558,7 @@ void Renderer::build_pipelines_ahead(const Vulkan::PipelineRecord *records, size
 			num_background++;
 		}
 		unsigned threads = unsigned(strtoul(getenv("N64_RDP_PREBUILD_THREADS"), nullptr, 0));
-		PipelineExecutor exec = { device, &pipelines_done, &pipeline_worker_stop };
+		PipelineExecutor exec = { device, &pipelines_done, &pipeline_worker_stop, nullptr };
 		for (unsigned t = 0; t < threads; t++)
 		{
 			prebuild_threads.emplace_back([job, exec]() {
@@ -4531,6 +4567,8 @@ void Renderer::build_pipelines_ahead(const Vulkan::PipelineRecord *records, size
 					unsigned i = job->next.fetch_add(1, std::memory_order_relaxed);
 					if (i >= job->list.size() || exec.stop->load(std::memory_order_acquire))
 						break;
+					if (i >= job->num_urgent)
+						compile_thread_idle("a pre-build thread");
 					exec.perform_work(job->list[i]);
 					if (i < job->num_urgent)
 					{
@@ -4567,11 +4605,13 @@ void Renderer::wait_pipelines_ahead()
 		auto job = prebuild_job;
 		std::unique_lock<std::mutex> holder{job->lock};
 		job->cond.wait(holder, [&]() { return job->urgent_done >= job->num_urgent; });
+		pipeline_worker_may_idle.store(true, std::memory_order_release);
 		return;
 	}
 	unsigned target = pipelines_ahead_target;
 	pipeline_worker->wait([this, target]() {
 		return pipelines_done.load(std::memory_order_acquire) >= target;
 	});
+	pipeline_worker_may_idle.store(true, std::memory_order_release);
 }
 }
