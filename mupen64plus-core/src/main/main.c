@@ -997,6 +997,16 @@ static void load_dd_rom(uint8_t* rom, size_t* rom_size, uint8_t* disk_region)
         {
             pathname[dir_len] = '\0';
             strcat(pathname, "IPL.n64");
+            /* Joey64 (queue 2026-12-01, Paint Studio 1999 beta): a development disk with neither IPL_DEV.n64 nor
+             * IPL.n64 tries the Japanese IPL, the one most players have, before giving up on the disk. */
+            if (*disk_region == DDREGION_DEV && (f = fopen(pathname, "rb")) != NULL)
+                fclose(f);
+            else if (*disk_region == DDREGION_DEV)
+            {
+                pathname[dir_len] = '\0';
+                strcat(pathname, "IPL_JPN.n64");
+                DebugMessage(M64MSG_WARNING, "DD: development disk with no IPL_DEV.n64 or IPL.n64: trying IPL_JPN.n64");
+            }
         }
     }
 
