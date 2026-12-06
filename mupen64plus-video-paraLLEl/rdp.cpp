@@ -2569,10 +2569,10 @@ static Shelf *place2d(uint32_t sw, uint32_t sh, uint32_t &x)
 	}
 	for (uint32_t hot : { 600u, 120u, 8u })
 	{
-		if (hot < 120 && !hot8_on)
-			break;
-		// Nothing unused for 10 s made room: a taller image before taking out what was drawn in the last 10 s.
-		if (hot == 120 && grow(cls))
+		// Nothing unused for 2 s made room: a taller image before taking out what was drawn in the last 2 s. (Grown
+		// after the 10 s pass instead, Majora's Mask Reloaded 4K grew to the full 1 GB for the same replaced share as a
+		// fixed 512 MB image, 500 MB more memory: tg2, Odin 2 Portal, 2026-12-06.)
+		if (hot == 8 && grow(cls))
 		{
 			Shelf sh_new;
 			sh_new.y = shelves_end;
@@ -2583,6 +2583,8 @@ static Shelf *place2d(uint32_t sw, uint32_t sh, uint32_t &x)
 			if (on(shelves.back(), NEVER))
 				return &shelves.back();
 		}
+		if (hot < 120 && !hot8_on)
+			break;
 		for (auto &s : subs)
 			if (s.height == cls && on(s, hot))
 				return &s;

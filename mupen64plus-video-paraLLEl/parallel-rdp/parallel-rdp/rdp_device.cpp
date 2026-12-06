@@ -331,7 +331,8 @@ void *CommandProcessor::enable_texpack(size_t max_bytes, size_t &bytes, TexpackI
 		const char *genv_mb = getenv("N64_RDP_TEXPACK_GROW_MB");
 		const size_t step_mb = genv_mb ? std::max<size_t>(8, strtoul(genv_mb, nullptr, 0)) : 128;
 		const unsigned step = unsigned((step_mb << 20) / (size_t(w) * 4));
-		const unsigned min_start = genv_mb ? 130u : 1026u;
+		// (8 MB at 16384 wide is 128 rows: a taller replacement grows the image before it is placed)
+		const unsigned min_start = genv_mb ? 66u : 1026u;
 		Vulkan::LinearHostImageHandle img;
 		void *ptr = nullptr;
 		unsigned start = h;
@@ -1105,8 +1106,12 @@ void CommandProcessor::op_texture_rectangle(const uint32_t *words)
 	setup.ym = yl;
 	setup.yl = yl;
 	setup.yh = yh;
+	// Joey64 texture packs: a rectangle drawing a replaced tile is upscaled even with native-resolution rectangles on
+	// (Paper Mario's HUD and menu text: else the replacement is sampled once per N64 pixel and looks blocky).
+	const bool rect_replaced = renderer.tile_replaced(tile) ||
+	                           ((static_state.flags & RASTERIZATION_MULTI_CYCLE_BIT) != 0 && renderer.tile_replaced(tile + 1));
 	setup.flags = TRIANGLE_SETUP_FLIP_BIT |
-	              (quirks.u.options.native_resolution_tex_rect ? TRIANGLE_SETUP_DISABLE_UPSCALING_BIT : 0) |
+	              (quirks.u.options.native_resolution_tex_rect && !rect_replaced ? TRIANGLE_SETUP_DISABLE_UPSCALING_BIT : 0) |
 	              (quirks.u.options.native_texture_lod ? TRIANGLE_SETUP_NATIVE_LOD_BIT : 0);
 	setup.tile = tile;
 
