@@ -1324,6 +1324,15 @@ std::atomic<uint32_t> joey_timeline_waits{0};
 // Every wait for the GPU since start, always counted (the app's stats line splits a frame's emulation time into the
 // part spent waiting for the GPU; joey64_rdp_wait_ns, report idea 2, 2026-11-16).
 std::atomic<uint64_t> joey_wait_total_ns{0};
+// Joey64 DEV N64_GPU_TIME=1 (azahar-rf deep dive idea 2, 2026-12-05): the GPU's own time on the RDP's render passes,
+// from two timestamps around each (what PARALLEL_RDP_BENCH=1 writes, without its CPU fence timings), summed as the
+// frame contexts are recycled (2-3 frames late); joey64_rdp_gpu_ns, for the app's performance hint.
+std::atomic<uint64_t> joey_gpu_total_ns{0};
+bool joey_gpu_time_on()
+{
+	static const bool on = getenv("N64_GPU_TIME") && *getenv("N64_GPU_TIME") == '1';
+	return on;
+}
 bool joey_waitstats_on()
 {
 	static const bool on = getenv("N64_RDP_WAITSTATS") && *getenv("N64_RDP_WAITSTATS") == '1';

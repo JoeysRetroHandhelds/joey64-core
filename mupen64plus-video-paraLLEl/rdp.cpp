@@ -65,6 +65,7 @@ const struct retro_hw_render_interface_vulkan *vulkan;
 extern std::atomic<uint64_t> joey_drain_ns, joey_timeline_ns;
 extern std::atomic<uint32_t> joey_timeline_waits;
 extern std::atomic<uint64_t> joey_wait_total_ns;
+extern std::atomic<uint64_t> joey_gpu_total_ns;
 bool joey_waitstats_on();
 
 static int cmd_cur;
@@ -4616,6 +4617,13 @@ extern "C" __attribute__((visibility("default"))) unsigned joey64_rdp_waits()
 extern "C" __attribute__((visibility("default"))) uint64_t joey64_rdp_wait_ns()
 {
 	return RDP::joey_wait_total_ns.load(std::memory_order_relaxed);
+}
+
+// Joey64 DEV N64_GPU_TIME=1 (2026-12-05): nanoseconds the GPU has spent on the RDP's render passes since start, read
+// from timestamps 2-3 frames late; 0 while the switch is off (azahar-rf deep dive idea 2: the app's performance hint).
+extern "C" __attribute__((visibility("default"))) uint64_t joey64_rdp_gpu_ns()
+{
+	return RDP::joey_gpu_total_ns.load(std::memory_order_relaxed);
 }
 
 // Joey64 (2026-12-01): pipeline compiles running now (low 16 bits) and finished so far (the rest), for the app's GPU

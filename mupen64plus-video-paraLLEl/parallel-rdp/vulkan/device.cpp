@@ -2791,7 +2791,7 @@ void Device::PerFrame::trim_command_pools()
 }
 
 }
-namespace RDP { extern std::atomic<uint64_t> joey_wait_total_ns; }
+namespace RDP { extern std::atomic<uint64_t> joey_wait_total_ns; extern std::atomic<uint64_t> joey_gpu_total_ns; }
 namespace Vulkan
 {
 std::atomic<int> joey_compiles_running{0};
@@ -2941,10 +2941,12 @@ void Device::PerFrame::begin()
 
 			int64_t start_ts = ts.start_ts->get_timestamp_ticks();
 			int64_t end_ts = ts.end_ts->get_timestamp_ticks();
-			if (ts.start_ts->is_device_timebase())
-				ts.timestamp_tag->accumulate_time(device.convert_device_timestamp_delta(start_ts, end_ts));
-			else
-				ts.timestamp_tag->accumulate_time(1e-9 * double(end_ts - start_ts));
+			const double joey_s = ts.start_ts->is_device_timebase() ?
+			                      device.convert_device_timestamp_delta(start_ts, end_ts) : 1e-9 * double(end_ts - start_ts);
+			ts.timestamp_tag->accumulate_time(joey_s);
+			// Joey64 N64_GPU_TIME: the RDP's GPU intervals also go to joey64_rdp_gpu_ns.
+			if (joey_s > 0.0 && ts.tid == "RDP GPU")
+				RDP::joey_gpu_total_ns.fetch_add(uint64_t(joey_s * 1e9), std::memory_order_relaxed);
 
 			if (device.system_handles.timeline_trace_file)
 			{

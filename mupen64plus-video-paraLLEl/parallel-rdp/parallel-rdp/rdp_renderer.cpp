@@ -43,6 +43,7 @@
 
 namespace RDP
 {
+bool joey_gpu_time_on(); // Joey64 N64_GPU_TIME (rdp_device.cpp)
 Renderer::Renderer(CommandProcessor &processor_)
 	: processor(processor_)
 {
@@ -2458,7 +2459,7 @@ void Renderer::submit_render_pass(Vulkan::CommandBuffer &cmd)
 		return;
 
 	Vulkan::QueryPoolHandle render_pass_start, render_pass_end;
-	if (caps.timestamp >= 1)
+	if (caps.timestamp >= 1 || joey_gpu_time_on())
 		render_pass_start = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
 	if (debug_channel)
@@ -2506,7 +2507,7 @@ void Renderer::submit_render_pass(Vulkan::CommandBuffer &cmd)
 		submit_update_upscaled_domain(cmd, ResolveStage::Post);
 	}
 
-	if (caps.timestamp >= 1)
+	if (caps.timestamp >= 1 || joey_gpu_time_on())
 	{
 		render_pass_end = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 		device->register_time_interval("RDP GPU", std::move(render_pass_start), std::move(render_pass_end), "render-pass");
@@ -2517,7 +2518,7 @@ void Renderer::submit_render_pass_upscaled(Vulkan::CommandBuffer &cmd, Vulkan::B
 {
 	cmd.begin_region("render-pass-upscaled");
 	Vulkan::QueryPoolHandle start_ts, end_ts;
-	if (caps.timestamp >= 1)
+	if (caps.timestamp >= 1 || joey_gpu_time_on())
 		start_ts = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
 	bool need_tmem_upload = !stream.tmem_upload_infos.empty();
@@ -2562,7 +2563,7 @@ void Renderer::submit_render_pass_upscaled(Vulkan::CommandBuffer &cmd, Vulkan::B
 		cmd.end_region();
 	}
 
-	if (caps.timestamp >= 1)
+	if (caps.timestamp >= 1 || joey_gpu_time_on())
 	{
 		end_ts = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 		device->register_time_interval("RDP GPU", std::move(start_ts), std::move(end_ts), "render-pass-upscaled");
