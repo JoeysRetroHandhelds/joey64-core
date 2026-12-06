@@ -3019,12 +3019,51 @@ static void apply(const uint32_t *tiles, unsigned count, Entry *const *e, const 
 	}
 }
 
+// Dev (N64_RDP_TEXPACK_WSET=1; queue "Replacement image sized to the pack", Joey 2026-11-29 "Yes, measure first"): the
+// pack's working set, every 120 frames (2 s at 60): the MB of loaded replacements drawn in those 2 s, and how many
+// textures were wanted in them but not in the image (evicted, no room); the peak of each goes in the 600-frame line.
+// Walks every entry (render thread, which owns the map), so dev only.
+static int wset_on = -1;
+static unsigned wset_peak_kb, wset_peak_out, wset_last_kb, wset_last_out;
+
+static void wset_sample()
+{
+	const uint32_t now = frame_no.load(std::memory_order_relaxed);
+	uint64_t kb = 0;
+	unsigned out = 0;
+	for (auto &it : entries)
+	{
+		const Entry &e = it.second;
+		if (e.carve || now - e.last_used.load(std::memory_order_relaxed) >= 120)
+			continue;
+		const int s = e.state.load(std::memory_order_relaxed);
+		if (s == 1)
+			kb += texels_of(&e) * 4 / 1024;
+		else if (s == 4 || s == 3)
+			out++;
+	}
+	wset_last_kb = unsigned(kb);
+	wset_last_out = out;
+	wset_peak_kb = std::max(wset_peak_kb, wset_last_kb);
+	wset_peak_out = std::max(wset_peak_out, out);
+}
+
 static void on_frame(unsigned textured)
 {
 	frame_no.fetch_add(1, std::memory_order_relaxed);
 	textured_sum += textured;
+	if (wset_on < 0)
+	{
+		const char *w = getenv("N64_RDP_TEXPACK_WSET");
+		wset_on = w && w[0] == '1';
+	}
+	if (wset_on && (frames + 1) % 120 == 0)
+		wset_sample();
 	if (++frames < 600)
 		return;
+	if (wset_on)
+		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: texture packs: working set (drawn within 2 s): now %u MB, peak %u MB; wanted but not in the image: now %u, peak %u.\n",
+		       wset_last_kb >> 10, wset_peak_kb >> 10, wset_last_out, wset_peak_out);
 	log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: texture packs: %u loaded (%u by strong CRC, %u MB of textures in the %u MB image, mips and rounding not counted), %u failed, %u "
 	       "evicted; last 600 frames: %u of %u textured draws replaced, %u waiting.\n", loaded_count.load(), strong_hits.load(),
 	       loaded_kb.load() >> 10, unsigned((capacity * 4) >> 20), failed_count.load(), evicted_count.load(), hits, textured_sum,
