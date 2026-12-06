@@ -1043,10 +1043,15 @@ static void provisional_32bit(void)
       {
         if(rs1[i-2]==0||rs2[i-2]==0)
         {
-          if(rs1[i-2]) {
+        /* Joey64 (2026-12-06, Futureshock): not taken means the register was zero at the test, but a BNE's delay
+         * slot still runs on that path and may write it (Futureshock 8008ebf8: bnez $s1 / or $s1,$v0,$zero, a
+         * 64-bit copy). Upstream marked it 32-bit anyway and dropped its upper half on the fall-through path.
+         * Skip a register the delay slot writes, unless the branch is likely (BNEL nullifies the slot there). */
+          #define BNE_DS_WRITES(r) (!likely[i-2]&&((r)==rt1[i-1]||(r)==rt2[i-1]))
+          if(rs1[i-2]&&!BNE_DS_WRITES(rs1[i-2])) {
             is32|=1LL<<rs1[i-2];
           }
-          if(rs2[i-2]) {
+          if(rs2[i-2]&&!BNE_DS_WRITES(rs2[i-2])) {
             is32|=1LL<<rs2[i-2];
           }
         }
@@ -10601,12 +10606,13 @@ static int new_recompile_block_once(int addr)
       {
         if(rs1[i-2]==0||rs2[i-2]==0)
         {
-          if(rs1[i-2]) {
+          /* Joey64 (2026-12-06): see provisional_32bit, not for a register the BNE's delay slot writes. */
+          if(rs1[i-2]&&!BNE_DS_WRITES(rs1[i-2])) {
             current.is32|=1LL<<rs1[i-2];
             int hr=get_reg(current.regmap,rs1[i-2]|64);
             if(hr>=0) current.regmap[hr]=-1;
           }
-          if(rs2[i-2]) {
+          if(rs2[i-2]&&!BNE_DS_WRITES(rs2[i-2])) {
             current.is32|=1LL<<rs2[i-2];
             int hr=get_reg(current.regmap,rs2[i-2]|64);
             if(hr>=0) current.regmap[hr]=-1;
