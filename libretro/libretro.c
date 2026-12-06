@@ -235,6 +235,11 @@ extern unsigned int r4300_emumode;
 extern struct cheat_ctx g_cheat_ctx;
 
 static bool emuThreadRunning = false;
+/* Joey64: the game coroutine has been entered (EmuThreadFunction ran). retro_deinit switches into it only then: report 407
+ * (Pixel 9 Pro XL, Mali-G715, 0.2.10, 2026-11-30, 7 crashes) failed its Vulkan start, so retro_run never ran; deinit's
+ * switch was the coroutine's first, EmuThreadFunction started the core from the top and main_run called gfx.romOpen,
+ * never set: a jump to address 0 under retro_deinit. */
+static bool game_thread_entered = false;
 static pthread_t emuThread;
 
 // after the controller's CONTROL* member has been assigned we can update
@@ -478,6 +483,7 @@ static void netplay_join_failed(int code, const char *why)
 
 static void* EmuThreadFunction(void* param)
 {
+    game_thread_entered = true;
     uint32_t netplay_port = 0;
     uint16_t netplay_player = 1;
     char netplay_host[256] = "";
@@ -849,6 +855,7 @@ void retro_init(void)
 
         retro_thread = co_active();
         game_thread = co_create(65536 * sizeof(void*) * 16, (void (*)(void))EmuThreadFunction);
+        game_thread_entered = false;
     }
 
     m64p_error ret = CoreStartup(FRONTEND_API_VERSION, ".", ".", NULL, n64DebugCallback, 0, n64StateCallback);
@@ -864,7 +871,10 @@ void retro_deinit(void)
        if(!(current_rdp_type == RDP_PLUGIN_GLIDEN64 && EnableThreadedRenderer))
        {
            CoreDoCommand(M64CMD_STOP, 0, NULL);
-           co_switch(game_thread); /* Let the core thread finish */
+           if (game_thread_entered)
+              co_switch(game_thread); /* Let the core thread finish */
+           else if (log_cb)
+              log_cb(RETRO_LOG_INFO, CORE_NAME ": the game never ran: nothing to finish\n");
            CoreDoCommand(M64CMD_ROM_CLOSE, 0, NULL);
        }
     }

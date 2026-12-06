@@ -1807,7 +1807,8 @@ m64p_error main_run(void)
 
     // Attach rom to plugins
     failure_rval = M64ERR_PLUGIN_FAIL;
-    if (!gfx.romOpen())
+    /* Joey64: no video plugin attached (a failed Vulkan start) is a failure, not a call to address 0 (report 407). */
+    if (!gfx.romOpen || !gfx.romOpen())
     {
         goto on_gfx_open_failure;
     }
