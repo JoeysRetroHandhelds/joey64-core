@@ -72,6 +72,14 @@ public:
 		to_main_cond.wait(holder, std::forward<Cond>(cond));
 	}
 
+	// Joey64: wait at most [timeout]; true when [cond] held (wait_pipelines_ahead's bound).
+	template <typename Duration, typename Cond>
+	bool wait_for(Duration timeout, Cond &&cond)
+	{
+		std::unique_lock<std::mutex> holder{to_main_mutex};
+		return to_main_cond.wait_for(holder, timeout, std::forward<Cond>(cond));
+	}
+
 	void push(T &&t)
 	{
 		std::lock_guard<std::mutex> holder{to_thread_mutex};

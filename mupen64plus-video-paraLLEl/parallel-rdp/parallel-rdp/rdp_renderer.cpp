@@ -4919,23 +4919,48 @@ void Renderer::build_pipelines_ahead(const Vulkan::PipelineRecord *records, size
 	}
 }
 
+// Joey64 (2026-12-06): how long launch waits for the urgent list, N64_AHEAD_WAIT_MS (default 1000; 0 = no limit, as
+// before). From the pipeline cache the urgent list takes 3-36 ms (short lists, Pocket Block and RG 476H); with a cold
+// cache (an app or driver update, a cleared cache) it compiled for 3.6 s (RG 476H) to 14.6 s (Pocket Block, Banjo 2x,
+// 98 urgent of a 1931-entry list kept across every game played) before the first frame. Past the limit the game starts:
+// the rest of the urgent list keeps building on the worker, in order, and a draw that needs one of them first builds it
+// itself (what N64_RDP_PREBUILD=0 did: Banjo cold 2x started 14 s sooner for 3 s of such builds).
+static std::chrono::milliseconds ahead_wait_limit()
+{
+	static const long ms = [] {
+		const char *e = getenv("N64_AHEAD_WAIT_MS");
+		return e ? strtol(e, nullptr, 0) : 1000L;
+	}();
+	return std::chrono::milliseconds(ms > 0 ? ms : 0);
+}
+
 void Renderer::wait_pipelines_ahead()
 {
 	if (!pipeline_worker)
 		return;
+	const auto limit = ahead_wait_limit();
+	const bool bounded = limit.count() > 0;
 	if (prebuild_job)
 	{
 		// Wait for the job threads to build the urgent entries (the worker may get to some first; either is fine).
 		auto job = prebuild_job;
 		std::unique_lock<std::mutex> holder{job->lock};
-		job->cond.wait(holder, [&]() { return job->urgent_done >= job->num_urgent; });
+		auto done = [&]() { return job->urgent_done >= job->num_urgent; };
+		if (!bounded)
+			job->cond.wait(holder, done);
+		else if (!job->cond.wait_for(holder, limit, done))
+			LOGI("paraLLEl-RDP: stopped waiting for the urgent pipelines after %ld ms: %u of %u built, the rest build while the game runs.\n",
+			     long(limit.count()), job->urgent_done, job->num_urgent);
 		pipeline_worker_may_idle.store(true, std::memory_order_release);
 		return;
 	}
 	unsigned target = pipelines_ahead_target;
-	pipeline_worker->wait([this, target]() {
-		return pipelines_done.load(std::memory_order_acquire) >= target;
-	});
+	auto done = [this, target]() { return pipelines_done.load(std::memory_order_acquire) >= target; };
+	if (!bounded)
+		pipeline_worker->wait(done);
+	else if (!pipeline_worker->wait_for(limit, done))
+		LOGI("paraLLEl-RDP: stopped waiting for the urgent pipelines after %ld ms: %u of %u built, the rest build while the game runs.\n",
+		     long(limit.count()), pipelines_done.load(std::memory_order_acquire), target);
 	pipeline_worker_may_idle.store(true, std::memory_order_release);
 }
 }
