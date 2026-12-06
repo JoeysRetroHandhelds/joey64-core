@@ -1048,7 +1048,14 @@ i16x4 sample_replacement(TileInfo tile, uvec4 rep, ivec2 st, bool bilinear, bool
 
 	ivec2 size = ivec2(rep.y & 0xffffu, rep.y >> 16u);
 	vec2 scale = vec2(size) / vec2(uvec2(rep.z & 0xffffu, rep.z >> 16u));
-	bvec2 repeat = bvec2(tile.mask_s != 0, tile.mask_t != 0);
+	// A clamped axis whose clamp span fits inside the mask never wraps on the N64 (clamp_and_shift_coord keeps it in
+	// [0, span - 1]), so the replacement is clamped too: else a bilinear read past the last texel's centre, which an
+	// upscaled replacement makes (up to half an N64 texel), blends in the far edge from the wrap gutter (pack check
+	// layer 3, 2026-12-06; GLideN64 clamps such textures to the edge).
+	ivec2 span = ivec2(((int(tile.shi) >> 2) - (int(tile.slo) >> 2)) & 0x3ff, ((int(tile.thi) >> 2) - (int(tile.tlo) >> 2)) & 0x3ff) + 1;
+	bvec2 clamped = bvec2((tile.flags & TILE_INFO_CLAMP_S_BIT) != 0 && span.x <= (1 << int(tile.mask_s)),
+	                      (tile.flags & TILE_INFO_CLAMP_T_BIT) != 0 && span.y <= (1 << int(tile.mask_t)));
+	bvec2 repeat = bvec2(tile.mask_s != 0 && !clamped.x, tile.mask_t != 0 && !clamped.y);
 	bvec2 mirror = bvec2((tile.flags & TILE_INFO_MIRROR_S_BIT) != 0, (tile.flags & TILE_INFO_MIRROR_T_BIT) != 0);
 	vec2 u = vec2(st) * (1.0 / 32.0);
 

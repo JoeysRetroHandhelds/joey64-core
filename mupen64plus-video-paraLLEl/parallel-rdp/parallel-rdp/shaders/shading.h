@@ -190,6 +190,10 @@ bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded)
 			int dx_full = flip ? (x - span_setup.start_x) : (span_setup.end_x - x);
 			ivec2 st_fine = st;
 			st_fine.x += (s_offset << 5) + (((dx_full & (SCALING_FACTOR - 1)) << 5) >> SCALING_LOG2);
+			// at the sub-pixel's centre, as GLideN64 samples (else up to (SF - 1) / (2 SF) of a texel past the
+			// last one at the right and bottom edges, wrapping in the other edge). t steps by 1/SF texel per
+			// upscaled row when dtdy is 1, as copy mode draws nearly always.
+			st_fine -= ivec2((16 * (SCALING_FACTOR - 1)) >> SCALING_LOG2);
 			const float d = 32.0 / float(SCALING_FACTOR);
 			i16x4 c = sample_replacement(tile_info0, rep0, st_fine, true, false, i16x4(0), vec4(d, 0.0, 0.0, d));
 			ivec4 ci = clamp(ivec4(c), ivec4(0), ivec4(255));
