@@ -15183,6 +15183,7 @@ char inifile[] =
 "CRC=BB9EC22D 2B36F1AD\n"
 "SkipPiDmaPastRdram=1\n"
 "ForceAlignmentOfPiDma=0\n"
+"Cheat0=D1323372 0020,81323372 0000\n"
 "\n"
 "[193C195A5C5B28ACD0D7346F050DEEA5]\n"
 "GoodName=Super Mario 64 - Elise (Team Cornersoft hack)\n"

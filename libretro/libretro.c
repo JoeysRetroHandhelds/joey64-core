@@ -2789,6 +2789,10 @@ unsigned retro_api_version(void) { return RETRO_API_VERSION; }
 void retro_cheat_reset(void)
 {
     cheat_delete_all(&g_cheat_ctx);
+    /* Joey64 (2026-12-06): the ROM database's own fixes (its Cheat0 lines, e.g. Star Revenge 4.9's osViBlack) stay on
+     * when the frontend resets its cheats; before, any cheat change dropped them until the next start. */
+    if (ROM_PARAMS.cheats)
+        cheat_add_hacks(&g_cheat_ctx, ROM_PARAMS.cheats);
 }
 
 void retro_cheat_set(unsigned index, bool enabled, const char* codeLine)
