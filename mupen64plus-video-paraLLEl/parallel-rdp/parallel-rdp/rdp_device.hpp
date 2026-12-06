@@ -25,6 +25,10 @@
 #include <memory>
 #include <thread>
 #include <queue>
+#include <mutex>
+#include <condition_variable>
+#include <functional>
+#include <atomic>
 #include "device.hpp"
 #include "video_interface.hpp"
 #include "rdp_renderer.hpp"
@@ -166,14 +170,24 @@ public:
 	// image: where the driver allows it, the replacements go into a linear-tiled host-visible RGBA8 image instead
 	// (sampled with hardware bilinear; N64_RDP_TEXPACK_IMAGE=0 keeps the buffer): then image->width/height/row_pitch
 	// describe it, the returned pointer is its first texel, and the loader calls texpack_flush after each write.
+	// Growth (Joey 2026-12-06, "Grow as needed"): where the driver can copy linear images, the image starts at 128 MB
+	// and max_height says how tall texpack_grow may make it (max_bytes, the device's largest image); 0: it can't grow.
 	struct TexpackImage
 	{
 		unsigned width = 0, height = 0;
 		size_t row_pitch = 0; // bytes
+		unsigned max_height = 0, grow_rows = 0; // grow_rows: one 128 MB step
 	};
 	void *enable_texpack(size_t max_bytes, size_t &bytes, TexpackImage *image = nullptr);
 	// Any thread: make bytes [offset, offset + size) of the image (from the returned pointer) visible to the GPU.
 	void texpack_flush(size_t offset, size_t size);
+	// Loader thread: a taller image (same width) holding the first copy_rows rows of the current one, swapped in for
+	// every draw queued after the emulation thread's next texpack_grow_poll. Blocks until the copy is done; returns
+	// the new first texel (the old pointer is dead then) and its row pitch, or nullptr (no memory, or give_up said so
+	// while waiting: the current image stays).
+	void *texpack_grow(unsigned height, unsigned copy_rows, size_t &row_pitch, const std::function<bool()> &give_up);
+	// Emulation thread, before any set_tile_replace that may name the grown rows: queues a grow the loader asked for.
+	void texpack_grow_poll();
 	void set_tile_replace(uint32_t tile, bool present, uint32_t offset, uint32_t size, uint32_t orig, bool mips = false);
 
 	// Interact with memory.
@@ -248,6 +262,20 @@ private:
 	std::unique_ptr<TexpackShaderBank> texpack_bank;
 	Vulkan::LinearHostImageHandle texpack_image;
 #endif
+	// Texture-pack growth: the loader's request, run on the command thread (texpack_grow_run).
+	struct TexpackGrow
+	{
+		unsigned height = 0, copy_rows = 0;
+		bool pending = false, queued = false, done = false;
+		void *ptr = nullptr;
+		size_t row_pitch = 0;
+		Vulkan::Fence fence;
+	};
+	std::mutex texpack_grow_lock;
+	std::condition_variable texpack_grow_cv;
+	TexpackGrow texpack_grow_req;
+	std::atomic<bool> texpack_grow_wanted{false};
+	void texpack_grow_run();
 
 	// Tear-down order is important here.
 	Renderer renderer;

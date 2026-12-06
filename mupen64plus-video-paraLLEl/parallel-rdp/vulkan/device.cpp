@@ -266,7 +266,8 @@ void Device::add_wait_semaphore_nolock(QueueIndices physical_type, Semaphore sem
 
 LinearHostImageHandle Device::create_linear_host_image(const LinearHostImageCreateInfo &info)
 {
-	if ((info.usage & ~VK_IMAGE_USAGE_SAMPLED_BIT) != 0)
+	// Joey64: transfer usage too, for the texture-pack image that grows by a GPU copy into a taller one.
+	if ((info.usage & ~(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) != 0)
 		return LinearHostImageHandle(nullptr);
 
 	ImageCreateInfo create_info;

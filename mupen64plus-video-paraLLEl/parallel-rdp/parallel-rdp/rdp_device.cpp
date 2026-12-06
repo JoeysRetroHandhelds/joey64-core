@@ -269,6 +269,32 @@ void CommandProcessor::init_renderer()
 #endif
 }
 
+#ifndef PARALLEL_RDP_SHADER_DIR
+// The texture-pack image (R8G8B8A8, linear, host-visible, mapped for writing): nullptr where the driver can't make it
+// or would need a staging copy the loader does not make.
+static Vulkan::LinearHostImageHandle make_texpack_image(Vulkan::Device &device, unsigned w, unsigned h, bool transfer,
+														void *&ptr)
+{
+	ptr = nullptr;
+	Vulkan::LinearHostImageCreateInfo info;
+	info.width = w;
+	info.height = h;
+	info.format = VK_FORMAT_R8G8B8A8_UNORM;
+	info.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+	if (transfer)
+		info.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+	info.stages = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+	info.flags = Vulkan::LINEAR_HOST_IMAGE_REQUIRE_LINEAR_FILTER_BIT;
+	auto img = device.create_linear_host_image(info);
+	if (img && !img->need_staging_copy())
+		ptr = device.map_linear_host_image(*img, Vulkan::MEMORY_ACCESS_WRITE_BIT);
+	if (!ptr)
+		return {};
+	ptr = static_cast<uint8_t *>(ptr) + img->get_offset();
+	return img;
+}
+#endif
+
 void *CommandProcessor::enable_texpack(size_t max_bytes, size_t &bytes, TexpackImage *image)
 {
 	bytes = 0;
@@ -289,25 +315,40 @@ void *CommandProcessor::enable_texpack(size_t max_bytes, size_t &bytes, TexpackI
 	if (image && !(env && env[0] == '0'))
 	{
 		const unsigned max_dim = device.get_gpu_properties().limits.maxImageDimension2D;
-		const unsigned w = std::min(8192u, max_dim);
+		// Growth (Joey 2026-12-06): start at 128 MB and grow by 128 MB as the pack needs, up to max_bytes, where the
+		// driver can copy linear RGBA8 images (N64_RDP_TEXPACK_GROW=0, dev: the whole max_bytes at start, as before).
+		// A cap of 1 GB or more takes a 16384-wide image where the GPU allows one (8192 x 16384 is 512 MB).
+		const char *genv = getenv("N64_RDP_TEXPACK_GROW");
+		const bool can_copy = !(genv && genv[0] == '0') &&
+							  device.image_format_is_supported(VK_FORMAT_R8G8B8A8_UNORM,
+															   VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
+															   VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT,
+															   VK_IMAGE_TILING_LINEAR);
+		const bool wide = can_copy && max_bytes >= (size_t(1) << 30) && max_dim >= 16384;
+		const unsigned w = wide ? 16384u : std::min(8192u, max_dim);
 		const unsigned h = unsigned(std::min<size_t>(max_dim, max_bytes / (size_t(w) * 4)));
+		// N64_RDP_TEXPACK_GROW_MB (dev, test only): a smaller start and step, so a small pack grows the image
+		const char *genv_mb = getenv("N64_RDP_TEXPACK_GROW_MB");
+		const size_t step_mb = genv_mb ? std::max<size_t>(8, strtoul(genv_mb, nullptr, 0)) : 128;
+		const unsigned step = unsigned((step_mb << 20) / (size_t(w) * 4));
+		const unsigned min_start = genv_mb ? 130u : 1026u;
 		Vulkan::LinearHostImageHandle img;
 		void *ptr = nullptr;
-		if (h >= 4098)
+		unsigned start = h;
+		bool grows = false;
+		if (can_copy && h > step && step >= min_start)
 		{
-			Vulkan::LinearHostImageCreateInfo info;
-			info.width = w;
-			info.height = h;
-			info.format = VK_FORMAT_R8G8B8A8_UNORM;
-			info.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
-			info.stages = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-			info.flags = Vulkan::LINEAR_HOST_IMAGE_REQUIRE_LINEAR_FILTER_BIT;
-			img = device.create_linear_host_image(info);
-			// a staging fallback would need copies the loader does not make: use the buffer then
-			if (img && !img->need_staging_copy())
-				ptr = device.map_linear_host_image(*img, Vulkan::MEMORY_ACCESS_WRITE_BIT);
+			img = make_texpack_image(device, w, step, true, ptr);
+			if (img)
+			{
+				start = step;
+				grows = true;
+			}
 		}
-		if (ptr)
+		// a staging fallback would need copies the loader does not make: use the buffer then
+		if (!img && h >= 4098)
+			img = make_texpack_image(device, w, h, false, ptr);
+		if (img)
 		{
 			texpack_image = img;
 			Vulkan::ResourceLayout layout;
@@ -316,12 +357,15 @@ void *CommandProcessor::enable_texpack(size_t max_bytes, size_t &bytes, TexpackI
 			}));
 			renderer.set_texpack(texpack_bank.get(), {}, img);
 			image->width = w;
-			image->height = h;
+			image->height = start;
 			image->row_pitch = img->get_row_pitch_bytes();
-			bytes = image->row_pitch * h;
-			LOGI("Texture packs: %ux%u replacement image (%u MB, row pitch %u).\n", w, h, unsigned(bytes >> 20),
-			     unsigned(image->row_pitch));
-			return static_cast<uint8_t *>(ptr) + img->get_offset();
+			image->max_height = grows ? h : 0;
+			image->grow_rows = grows ? step : 0;
+			bytes = image->row_pitch * start;
+			LOGI("Texture packs: %ux%u replacement image (%u MB, row pitch %u), %s %u MB.\n", w, start,
+				 unsigned(bytes >> 20), unsigned(image->row_pitch), grows ? "grows to" : "fixed at",
+				 unsigned((image->row_pitch * h) >> 20));
+			return ptr;
 		}
 		LOGW("Texture packs: no linear replacement image here, using the buffer.\n");
 	}
@@ -350,6 +394,123 @@ void *CommandProcessor::enable_texpack(size_t max_bytes, size_t &bytes, TexpackI
 	bytes = size;
 	LOGI("Texture packs: %u MB replacement buffer.\n", unsigned(size >> 20));
 	return ptr;
+#endif
+}
+
+void *CommandProcessor::texpack_grow(unsigned height, unsigned copy_rows, size_t &row_pitch,
+									 const std::function<bool()> &give_up)
+{
+	row_pitch = 0;
+#ifdef PARALLEL_RDP_SHADER_DIR
+	(void)height;
+	(void)copy_rows;
+	(void)give_up;
+	return nullptr;
+#else
+	std::unique_lock<std::mutex> l(texpack_grow_lock);
+	texpack_grow_req = {};
+	texpack_grow_req.height = height;
+	texpack_grow_req.copy_rows = copy_rows;
+	texpack_grow_req.pending = true;
+	texpack_grow_wanted.store(true, std::memory_order_release);
+	unsigned waited_after_give_up = 0;
+	while (!texpack_grow_req.done)
+	{
+		if (texpack_grow_cv.wait_for(l, std::chrono::milliseconds(50)) != std::cv_status::timeout)
+			continue;
+		l.unlock();
+		const bool stop = give_up();
+		l.lock();
+		if (!stop || texpack_grow_req.done)
+			continue;
+		// Not queued yet: drop it. Queued: the command thread runs it soon; wait up to 2 s more for it.
+		if (!texpack_grow_req.queued || ++waited_after_give_up > 40)
+		{
+			texpack_grow_req.pending = false;
+			texpack_grow_wanted.store(false, std::memory_order_relaxed);
+			return nullptr;
+		}
+	}
+	void *ptr = texpack_grow_req.ptr;
+	row_pitch = texpack_grow_req.row_pitch;
+	Vulkan::Fence fence = std::move(texpack_grow_req.fence);
+	texpack_grow_req = {};
+	l.unlock();
+	// The copy of the old rows must land before the loader writes any of them again.
+	if (fence)
+		fence->wait();
+	return ptr;
+#endif
+}
+
+void CommandProcessor::texpack_grow_poll()
+{
+	if (!texpack_grow_wanted.load(std::memory_order_acquire))
+		return;
+	{
+		std::lock_guard<std::mutex> l(texpack_grow_lock);
+		texpack_grow_wanted.store(false, std::memory_order_relaxed);
+		if (!texpack_grow_req.pending || texpack_grow_req.queued)
+			return;
+		texpack_grow_req.queued = true;
+	}
+	// MetaTileReplace with bit 5: the grow (texpack_grow_run), in order with the draws around it.
+	const uint32_t words[4] = { (uint32_t(Op::MetaTileReplace) << 24u) | 32u, 0, 0, 0 };
+	enqueue_command_inner(4, words);
+}
+
+// Command thread: the taller image, the GPU copy of the old rows into it (the loader waits on its fence), and the swap:
+// the renderer binds the new image for every draw it records from here (recorded ones keep the old one, alive until
+// they ran). The copy's semaphore holds back the renderer's next compute submission.
+void CommandProcessor::texpack_grow_run()
+{
+#ifndef PARALLEL_RDP_SHADER_DIR
+	unsigned height, copy_rows;
+	{
+		std::lock_guard<std::mutex> l(texpack_grow_lock);
+		if (!texpack_grow_req.pending || texpack_grow_req.done)
+			return;
+		height = texpack_grow_req.height;
+		copy_rows = texpack_grow_req.copy_rows;
+	}
+	void *ptr = nullptr;
+	size_t pitch = 0;
+	Vulkan::Fence fence;
+	Vulkan::LinearHostImageHandle old = texpack_image;
+	if (old && height > old->get_image().get_height())
+	{
+		const unsigned w = old->get_image().get_width();
+		auto img = make_texpack_image(device, w, height, true, ptr);
+		if (img)
+		{
+			auto cmd = device.request_command_buffer();
+			copy_rows = std::min(copy_rows, old->get_image().get_height());
+			if (copy_rows)
+			{
+				const VkImageSubresourceLayers sub = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+				cmd->copy_image(img->get_image(), old->get_image(), { 0, 0, 0 }, { 0, 0, 0 }, { w, copy_rows, 1 }, sub, sub);
+			}
+			cmd->barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+						 VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+			Vulkan::Semaphore sem;
+			device.submit(cmd, &fence, 1, &sem);
+			device.add_wait_semaphore(Vulkan::CommandBuffer::Type::AsyncCompute, std::move(sem),
+									  VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, true);
+			texpack_image = img;
+			renderer.set_texpack(texpack_bank.get(), {}, img);
+			pitch = img->get_row_pitch_bytes();
+			LOGI("Texture packs: replacement image grown to %ux%u (%u MB), %u rows copied.\n", w, height,
+				 unsigned((pitch * height) >> 20), copy_rows);
+		}
+		else
+			LOGW("Texture packs: could not grow the replacement image to %ux%u.\n", w, height);
+	}
+	std::lock_guard<std::mutex> l(texpack_grow_lock);
+	texpack_grow_req.done = true;
+	texpack_grow_req.ptr = ptr;
+	texpack_grow_req.row_pitch = pitch;
+	texpack_grow_req.fence = std::move(fence);
+	texpack_grow_cv.notify_all();
 #endif
 }
 
@@ -1169,6 +1330,11 @@ void CommandProcessor::enqueue_command_direct(unsigned, const uint32_t *words)
 
 	case Op::MetaTileReplace:
 	{
+		if (words[0] & 32u)
+		{
+			texpack_grow_run();
+			break;
+		}
 		renderer.set_tile_replace(words[0] & 7u, (words[0] & 8u) != 0, words[1], words[2], words[3], (words[0] & 16u) != 0);
 		break;
 	}

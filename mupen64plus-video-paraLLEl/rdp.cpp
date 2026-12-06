@@ -2487,11 +2487,49 @@ static Shelf *carve(Shelf &tall, uint32_t cls, uint32_t sw, uint32_t &x, uint32_
 	return a == SIZE_MAX ? nullptr : (x = uint32_t(a), &subs[first]);
 }
 
+// Worker, image path (Joey 2026-12-06, "Grow as needed"): the image made taller by at least cls rows, in 128 MB steps up
+// to its cap, keeping every placed replacement where it is (same width, the used rows copied on the GPU). After the
+// first refusal it stays at its size.
+static std::atomic<unsigned> grown_count;
+static bool grow(uint32_t cls)
+{
+	if (image.max_height <= image.height || !image.grow_rows)
+		return false;
+	uint32_t h = image.height;
+	while (h < image.max_height && h < shelves_end + cls)
+		h = std::min(image.max_height, h + image.grow_rows);
+	if (h < shelves_end + cls)
+		return false;
+	using clk = std::chrono::steady_clock;
+	const auto t0 = clk::now();
+	size_t pitch = 0;
+	void *p = frontend->texpack_grow(h, shelves_end, pitch, [] {
+		std::lock_guard<std::mutex> l(lock);
+		return stopping;
+	});
+	if (!p)
+	{
+		image.max_height = image.height;
+		log_cb(RETRO_LOG_WARN, "paraLLEl-RDP: texture packs: the replacement image stays %ux%u.\n", image.width,
+			   image.height);
+		return false;
+	}
+	texels = static_cast<uint32_t *>(p);
+	image.height = h;
+	image.row_pitch = pitch;
+	capacity = std::min(pitch * h / 4, size_t(1) << 28);
+	grown_count++;
+	log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: texture packs: replacement image now %ux%u (%u MB), took %u ms.\n",
+		   image.width, h, unsigned((pitch * h) >> 20),
+		   unsigned(std::chrono::duration_cast<std::chrono::milliseconds>(clk::now() - t0).count()));
+	return true;
+}
+
 static Shelf *place2d(uint32_t sw, uint32_t sh, uint32_t &x)
 {
 	subs.erase(std::remove_if(subs.begin(), subs.end(), [](const Shelf &s) { return s.dead; }), subs.end());
 	const uint32_t cls = class_for(sh);
-	if (!cls || cls > image.height || sw > image.width)
+	if (!cls || cls > std::max(image.height, image.max_height) || sw > image.width)
 		return nullptr;
 	auto on = [&](Shelf &s, uint32_t hot) {
 		const size_t at = ring_place(s.ring, sw, hot);
@@ -2533,6 +2571,18 @@ static Shelf *place2d(uint32_t sw, uint32_t sh, uint32_t &x)
 	{
 		if (hot < 120 && !hot8_on)
 			break;
+		// Nothing unused for 10 s made room: a taller image before taking out what was drawn in the last 10 s.
+		if (hot == 120 && grow(cls))
+		{
+			Shelf sh_new;
+			sh_new.y = shelves_end;
+			sh_new.height = cls;
+			sh_new.ring.len = image.width;
+			shelves.push_back(std::move(sh_new));
+			shelves_end += cls;
+			if (on(shelves.back(), NEVER))
+				return &shelves.back();
+		}
 		for (auto &s : subs)
 			if (s.height == cls && on(s, hot))
 				return &s;
@@ -2980,6 +3030,8 @@ static Entry *find(uint64_t crc, uint16_t fmt, uint16_t siz, const KeyIn &in)
 // Before a textured draw: the draw's tiles get their replacement (when loaded), every other tile none.
 static void apply(const uint32_t *tiles, unsigned count, Entry *const *e, const uint16_t (*orig)[2])
 {
+	// a grown image goes in before any draw can name its new rows (the loader publishes them only after the grow ran)
+	frontend->texpack_grow_poll();
 	uint32_t want[8][4] = {};
 	for (unsigned t = 0; t < count; t++)
 	{
@@ -3051,6 +3103,7 @@ static void wset_sample()
 static void on_frame(unsigned textured)
 {
 	frame_no.fetch_add(1, std::memory_order_relaxed);
+	frontend->texpack_grow_poll();
 	textured_sum += textured;
 	if (wset_on < 0)
 	{
