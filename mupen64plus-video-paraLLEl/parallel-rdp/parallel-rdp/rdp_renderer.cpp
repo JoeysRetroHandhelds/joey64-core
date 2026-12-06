@@ -3482,10 +3482,15 @@ void Renderer::flush_queues()
 // binning + depth-blend + SSAA resolve for one rectangle (a pass of its own for a depth clear): ~1.85 ms of GPU a
 // frame in GoldenEye on the RP5 at 2x, 3.5 ms on the RG 55G1 at 1x. N64_RDP_FILL_FAST=0 (dev): drawn, as before.
 // N64_RDP_FILL_DEBUG=1 (dev): logs the fills that are drawn instead, with what decided it.
+// Part rows (2026-12-06, queue: Beetle Adventure Racing's menus clear a scissored part of each row, 22-297 of 320, so the
+// whole-row path never took them): the same, through a small compute shader (joey/fill_rect.comp) per buffer, x as the
+// RDP's fill mode takes it (span_setup.comp: from max(xh, scissor xlo) >> 2 through min(xl, scissor xhi) >> 2, both
+// included). N64_RDP_FILL_PART=0 (dev): part rows drawn, as before.
 bool Renderer::fill_rectangle_fast(uint32_t xh, uint32_t yh, uint32_t xl, uint32_t yl)
 {
 	static const bool off = getenv("N64_RDP_FILL_FAST") && getenv("N64_RDP_FILL_FAST")[0] == '0';
 	static const bool dbg = getenv("N64_RDP_FILL_DEBUG") && getenv("N64_RDP_FILL_DEBUG")[0] == '1';
+	static const bool part_off = getenv("N64_RDP_FILL_PART") && getenv("N64_RDP_FILL_PART")[0] == '0';
 	static unsigned dbg_logged;
 	if (off)
 		return false;
@@ -3495,6 +3500,9 @@ bool Renderer::fill_rectangle_fast(uint32_t xh, uint32_t yh, uint32_t xl, uint32
 	const uint32_t color = constants.fill_color;
 	const char *why = nullptr;
 	int y0 = 0, y1 = -1;
+	// The pixels of each row; whole rows unless part is set.
+	uint32_t x0 = 0, x1 = fb.width ? fb.width - 1 : 0;
+	bool part = false;
 
 	if ((flags & RASTERIZATION_FILL_BIT) == 0)
 		why = "not fill mode";
@@ -3509,7 +3517,19 @@ bool Renderer::fill_rectangle_fast(uint32_t xh, uint32_t yh, uint32_t xl, uint32
 	// Whole rows: from x 0 through the last pixel (fill mode is inclusive on the right; the scissor's right edge is
 	// exclusive), on whole scanlines.
 	else if (xh != 0 || s.xlo != 0 || s.xhi != fb.width * 4 || (xl >> 2) + 1 < fb.width)
-		why = "not whole rows";
+	{
+		// Part rows: lines the span setup would drop (xh past xl, all over or under the scissor) stay drawn.
+		x0 = std::max(xh, s.xlo) >> 2;
+		x1 = std::min(std::min(xl, s.xhi) >> 2, fb.width - 1);
+		if (part_off || !fill_rect_ready())
+			why = "not whole rows";
+		else if (xh > xl || std::max(xh, s.xlo) >= s.xhi || xl < s.xlo || x0 > x1)
+			why = "part rows the RDP would skip";
+		else
+			part = true;
+	}
+	if (why)
+		;
 	else if ((yh & 3) != 0 || (s.ylo & 3) != 0 || (s.yhi & 3) != 0)
 		why = "part scanlines";
 	// Drawn in order after what is waiting, so only when nothing is.
@@ -3543,13 +3563,21 @@ bool Renderer::fill_rectangle_fast(uint32_t xh, uint32_t yh, uint32_t xl, uint32
 	{
 		// As flush_queues does for a pass: the CPU's writes to these pages go up first (a page is copied back whole
 		// when nothing in it is masked), and the pages wait for the GPU's write to come back.
-		const uint32_t addr = fb.addr + uint32_t(y0) * fb.width * 2;
-		const uint32_t bytes = uint32_t(y1 - y0 + 1) * fb.width * 2;
+		const uint32_t addr = fb.addr + (uint32_t(y0) * fb.width + x0) * 2;
+		const uint32_t bytes = (uint32_t(y1 - y0) * fb.width + (x1 - x0 + 1)) * 2;
 		mark_pages_for_gpu_read(addr, bytes);
 		lock_pages_for_gpu_write(addr, bytes);
 		resolve_coherency_host_to_gpu(*stream.cmd);
 	}
-	submit_fill_fast(*stream.cmd, uint32_t(y0), uint32_t(y1), color);
+	if (part)
+	{
+		submit_fill_rect(*stream.cmd, x0, x1, uint32_t(y0), uint32_t(y1), color);
+		if (fill_rect_count++ == 0)
+			LOGI("fill fast path: part-row fills written directly (first %u-%u of %u, %d rows at 0x%x).\n", x0, x1,
+			     fb.width, y1 - y0 + 1, fb.addr);
+	}
+	else
+		submit_fill_fast(*stream.cmd, uint32_t(y0), uint32_t(y1), color);
 	// Counted as a pass the CPU sees, as flush_queues counts one: submit_to_queue copies written pages back to the
 	// host and gives SyncFull a fence to wait on only when such a pass is pending. Without it a frame whose only GPU
 	// work was this fill (frame skip drops the frame's draws, not its depth clear) never came back: Perfect Dark read
@@ -3599,6 +3627,85 @@ void Renderer::submit_fill_fast(Vulkan::CommandBuffer &cmd, uint32_t y0, uint32_
 	}
 
 	cmd.barrier(VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+	            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT | VK_PIPELINE_STAGE_2_HOST_BIT,
+	            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+	            VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_HOST_READ_BIT);
+}
+
+bool Renderer::fill_rect_ready()
+{
+	if (!fill_rect_program && !fill_rect_failed)
+	{
+		static const uint32_t code[] = {
+#include "../../joey/fill_rect.inc"
+		};
+		Vulkan::ResourceLayout layout;
+		layout.sets[0].storage_buffer_mask = 1;
+		layout.sets[0].array_size[0] = 1;
+		layout.push_constant_size = 6 * sizeof(uint32_t);
+		fill_rect_program = device->request_program(code, sizeof(code), &layout);
+		if (!fill_rect_program)
+		{
+			fill_rect_failed = true;
+			LOGE("fill fast path: the part-row program didn't build; part-row fills are drawn.\n");
+		}
+	}
+	return fill_rect_program != nullptr;
+}
+
+void Renderer::submit_fill_rect(Vulkan::CommandBuffer &cmd, uint32_t x0, uint32_t x1, uint32_t y0, uint32_t y1,
+                                uint32_t word)
+{
+	struct Push
+	{
+		uint32_t first_byte, row_bytes, span_bytes, rows, xor_bytes, value;
+	};
+	const uint32_t rows = y1 - y0 + 1;
+	const uint32_t pix0 = fb.addr / 2 + y0 * fb.width + x0; // the first pixel, counted in 16-bit pixels
+	const uint32_t span = x1 - x0 + 1;
+	// Hidden RDRAM: one entry a pixel (8, 16 or 32 bits), the fill colour's low bit times 3 (fill_color in the shader).
+	const uint32_t hidden = (word & 1u) * 3u;
+	const uint32_t entry = caps.no_storage_16bit ? 4 : caps.no_storage_8bit ? 2 : 1;
+	const uint32_t hidden_word = entry == 4 ? hidden : entry == 2 ? hidden * 0x00010001u : hidden * 0x01010101u;
+
+	cmd.barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+	            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+	            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+	            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+	cmd.set_program(fill_rect_program);
+
+	// One plane: bound at [offset, offset + range), the rectangle from base_byte in it.
+	auto plane = [&](const Vulkan::Buffer &buf, VkDeviceSize offset, VkDeviceSize range, uint32_t base_byte,
+	                 uint32_t size, uint32_t xor_bytes, uint32_t value) {
+		cmd.set_storage_buffer(0, 0, buf, offset, range);
+		Push p = { base_byte, fb.width * size, span * size, rows, xor_bytes, value };
+		cmd.push_constants(&p, 0, sizeof(p));
+		const uint32_t words = (span * size + 3) / 4 + 1;
+		cmd.dispatch((words + 63) / 64, rows, 1);
+	};
+
+	// Native RDRAM (16-bit pixels swapped in each word), its write mask without host-coherent RDRAM, hidden RDRAM.
+	const VkDeviceSize rdram_all = rdram->get_create_info().size;
+	plane(*rdram, 0, rdram_all, uint32_t(rdram_offset) + pix0 * 2, 2, 2, word);
+	if (!is_host_coherent)
+		plane(*rdram, 0, rdram_all, uint32_t(rdram_offset + rdram_size) + pix0 * 2, 2, 2, ~0u);
+	plane(*hidden_rdram, 0, hidden_rdram->get_create_info().size, pix0 * entry, entry, 0, hidden_word);
+
+	if (caps.upscaling > 1)
+	{
+		// The reference matches RDRAM, so the next pass's upscaled-domain update copies nothing up here.
+		plane(*upscaling_reference_rdram, 0, upscaling_reference_rdram->get_create_info().size, pix0 * 2, 2, 2, word);
+		const unsigned samples = caps.upscaling * caps.upscaling;
+		const VkDeviceSize hidden_slice = hidden_rdram->get_create_info().size;
+		for (unsigned i = 0; i < samples; i++)
+		{
+			plane(*upscaling_multisampled_rdram, i * VkDeviceSize(rdram_size), rdram_size, pix0 * 2, 2, 2, word);
+			plane(*upscaling_multisampled_hidden_rdram, i * hidden_slice, hidden_slice, pix0 * entry, entry, 0,
+			      hidden_word);
+		}
+	}
+
+	cmd.barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
 	            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT | VK_PIPELINE_STAGE_2_HOST_BIT,
 	            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
 	            VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_HOST_READ_BIT);

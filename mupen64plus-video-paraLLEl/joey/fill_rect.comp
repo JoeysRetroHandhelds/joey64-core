@@ -1,0 +1,41 @@
+#version 450
+// Joey64 (2026-12-06): the fill fast path's part-row fill (rdp_renderer.cpp, fill_rectangle_fast). Writes one value into
+// a rectangle of pixels of one plane (native RDRAM, its write mask, hidden RDRAM, or one upscaled sample's copy of
+// either), as the fill rectangle's draw would leave it. The plane is bound as 32-bit words; a pixel is 1, 2 or 4 bytes
+// (push.elem_shift) and RDRAM keeps 16-bit pixels swapped within each word (push.xor_bytes = 2, as the shaders' index ^ 1).
+// One invocation owns one word of one row, so a word half in the rectangle is read, masked and written without atomics.
+// Joey64 is GPL-3.0-or-later.
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Push
+{
+	uint first_byte;  // the rectangle's first pixel (x0 of its first row) in the plane, before the swap
+	uint row_bytes;   // one row of the image
+	uint span_bytes;  // (x1 - x0 + 1) pixels
+	uint rows;
+	uint xor_bytes;   // 2 for RDRAM's 16-bit pixels, 0 otherwise
+	uint value;       // the word every whole word gets; a part word gets its bytes
+} push;
+layout(std430, set = 0, binding = 0) buffer Plane { uint data[]; } plane;
+
+void main()
+{
+	uint row = gl_GlobalInvocationID.y;
+	if (row >= push.rows)
+		return;
+	uint lo = push.first_byte + row * push.row_bytes;
+	uint hi = lo + push.span_bytes; // exclusive
+	uint word = (lo >> 2u) + gl_GlobalInvocationID.x;
+	if (word > ((hi - 1u) >> 2u))
+		return;
+	uint mask = 0u;
+	for (uint b = 0u; b < 4u; b++)
+	{
+		uint logical = (word * 4u + b) ^ push.xor_bytes;
+		if (logical >= lo && logical < hi)
+			mask |= 0xffu << (8u * b);
+	}
+	if (mask == 0xffffffffu)
+		plane.data[word] = push.value;
+	else if (mask != 0u)
+		plane.data[word] = (plane.data[word] & ~mask) | (push.value & mask);
+}

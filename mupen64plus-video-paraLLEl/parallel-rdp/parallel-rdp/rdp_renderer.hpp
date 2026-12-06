@@ -446,6 +446,12 @@ private:
 	void flush_queues();
 	unsigned fill_fast_count = 0;
 	void submit_fill_fast(Vulkan::CommandBuffer &cmd, uint32_t y0, uint32_t y1, uint32_t word);
+	// Joey64: part rows (x0..x1 of each row), through joey/fill_rect.comp, once fill_rect_ready() made its program.
+	void submit_fill_rect(Vulkan::CommandBuffer &cmd, uint32_t x0, uint32_t x1, uint32_t y0, uint32_t y1, uint32_t word);
+	bool fill_rect_ready();
+	Vulkan::Program *fill_rect_program = nullptr;
+	bool fill_rect_failed = false;
+	unsigned fill_rect_count = 0;
 	void submit_render_pass(Vulkan::CommandBuffer &cmd);
 	void submit_render_pass_upscaled(Vulkan::CommandBuffer &cmd, Vulkan::Buffer *tmem_override = nullptr);
 	void submit_render_pass_end(Vulkan::CommandBuffer &cmd);
