@@ -22,7 +22,7 @@
 
 #pragma once
 
-#include <queue>
+#include <deque>
 #include <mutex>
 #include <thread>
 #include <condition_variable>
@@ -58,7 +58,7 @@ public:
 		{
 			{
 				std::lock_guard<std::mutex> holder{to_thread_mutex};
-				work_queue.push({});
+				work_queue.push_back({});
 				to_thread_cond.notify_one();
 			}
 			thr.join();
@@ -75,7 +75,15 @@ public:
 	void push(T &&t)
 	{
 		std::lock_guard<std::mutex> holder{to_thread_mutex};
-		work_queue.push(std::move(t));
+		work_queue.push_back(std::move(t));
+		to_thread_cond.notify_one();
+	}
+
+	// Joey64: ahead of everything queued (a variant a draw asked for, ahead of the prewarm list).
+	void push_front(T &&t)
+	{
+		std::lock_guard<std::mutex> holder{to_thread_mutex};
+		work_queue.push_front(std::move(t));
 		to_thread_cond.notify_one();
 	}
 
@@ -85,7 +93,7 @@ private:
 	std::condition_variable to_thread_cond;
 	std::mutex to_main_mutex;
 	std::condition_variable to_main_cond;
-	std::queue<T> work_queue;
+	std::deque<T> work_queue;
 	Executor executor;
 
 #ifdef PARALLEL_RDP_SHADER_DIR
@@ -111,7 +119,7 @@ private:
 				std::unique_lock<std::mutex> holder{to_thread_mutex};
 				to_thread_cond.wait(holder, [this]() { return !work_queue.empty(); });
 				value = std::move(work_queue.front());
-				work_queue.pop();
+				work_queue.pop_front();
 			}
 
 			if (executor.is_sentinel(value))

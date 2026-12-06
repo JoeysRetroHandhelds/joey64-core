@@ -2043,7 +2043,15 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 			{
 				pending_async_pipelines.insert(compile.hash);
 				pipelines_pushed.fetch_add(1, std::memory_order_relaxed);
-				pipeline_worker->push(std::move(compile));
+				// Joey64 dev switch N64_VARIANTS_FIRST=1 (azahar-rf deep dive idea 12, their 9b9eb1b0e/5aef2714d): past
+				// launch's wait, a variant a draw asked for goes ahead of the prewarm list, so the ubershader stands in
+				// for less time after a scene change. Not before that wait: it counts finished builds, and a draw's
+				// build ahead of the list would end it with prewarms still queued.
+				static const bool first = [] { const char *e = getenv("N64_VARIANTS_FIRST"); return e && e[0] == '1'; }();
+				if (first && pipeline_worker_may_idle.load(std::memory_order_acquire))
+					pipeline_worker->push_front(std::move(compile));
+				else
+					pipeline_worker->push(std::move(compile));
 			}
 			cmd.set_specialization_constant_mask(7);
 			cmd.set_specialization_constant(2, scale_log2_bit);
@@ -4270,9 +4278,49 @@ bool Renderer::supports_subgroup_size_control(uint32_t minimum_size, uint32_t ma
 // may need a permission an app doesn't have). Off by default; read once.
 static bool compile_idle_wanted()
 {
-	static const bool wanted = [] { const char *e = getenv("N64_COMPILE_IDLE"); return e && e[0] == '1'; }();
+	static const bool wanted = [] { const char *e = getenv("N64_COMPILE_IDLE"); return e && (e[0] == '1' || e[0] == '2'); }();
 	return wanted;
 }
+
+#if defined(__linux__) || defined(__ANDROID__)
+// The slowest cores (lowest cpuinfo_max_freq): a thread made by the emulation thread keeps its big-core mask, so an idle
+// compile thread would still sit on the cores the emulation wants (azahar-rf deep dive idea 13, their bca48fc09 moves
+// idle work to the slow cores). False when the cores can't be read or are all alike.
+static bool slowest_cores(cpu_set_t &set)
+{
+	long low = 0, high = 0;
+	long freq[CPU_SETSIZE] = {};
+	int n = 0;
+	for (int i = 0; i < CPU_SETSIZE; i++)
+	{
+		char path[96];
+		snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", i);
+		FILE *f = fopen(path, "r");
+		if (!f)
+		{
+			if (i > 0 && n == 0)
+				break;
+			continue;
+		}
+		if (fscanf(f, "%ld", &freq[i]) != 1)
+			freq[i] = 0;
+		fclose(f);
+		if (freq[i] > 0)
+		{
+			n++;
+			low = low == 0 ? freq[i] : std::min(low, freq[i]);
+			high = std::max(high, freq[i]);
+		}
+	}
+	if (n == 0 || low == high)
+		return false;
+	CPU_ZERO(&set);
+	for (int i = 0; i < CPU_SETSIZE; i++)
+		if (freq[i] == low)
+			CPU_SET(i, &set);
+	return true;
+}
+#endif
 
 static void compile_thread_idle(const char *who)
 {
@@ -4281,6 +4329,16 @@ static void compile_thread_idle(const char *who)
 		return;
 	done = true;
 #if defined(__linux__) || defined(__ANDROID__)
+	// N64_COMPILE_IDLE=2: idle priority and the slowest cores.
+	static const bool slow = [] { const char *e = getenv("N64_COMPILE_IDLE"); return e && e[0] == '2'; }();
+	if (slow)
+	{
+		cpu_set_t set;
+		if (slowest_cores(set) && sched_setaffinity(0, sizeof(set), &set) == 0)
+			LOGI("paraLLEl-RDP: %s moved to the slowest cores (%d).\n", who, CPU_COUNT(&set));
+		else
+			LOGI("paraLLEl-RDP: %s: no slower cores to move to.\n", who);
+	}
 	struct sched_param p = {};
 	if (sched_setscheduler(0, SCHED_IDLE, &p) == 0)
 		LOGI("paraLLEl-RDP: %s compiles at idle priority (SCHED_IDLE).\n", who);
