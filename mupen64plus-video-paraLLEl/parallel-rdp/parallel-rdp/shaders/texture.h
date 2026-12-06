@@ -1037,6 +1037,9 @@ int texpack_wrap(int i, int n, bool repeat, bool mirror)
 	return m < 0 ? m + n : m;
 }
 
+#ifndef TEXPACK_ANISO
+#define TEXPACK_ANISO 4 // most samples along a slanted surface's long axis (1 = plain trilinear)
+#endif
 i16x4 sample_replacement(TileInfo tile, uvec4 rep, ivec2 st, bool bilinear, bool convert, i16x4 conversion_factors,
                          vec4 st_derivs)
 {
@@ -1067,31 +1070,43 @@ i16x4 sample_replacement(TileInfo tile, uvec4 rep, ivec2 st, bool bilinear, bool
 		vec2 p = (u + 0.5) * scale;
 		vec4 c;
 		float lod = 0.0;
+		// Anisotropic (pack check layer 2, 2026-12-06: OoT Reloaded walls and stairs at an angle were much softer than
+		// GLideN64's, which samples HD textures with no mip levels): the level comes from the footprint's short axis
+		// (its long axis over n, n <= TEXPACK_ANISO), and n trilinear samples are spread along the long axis, as GPU
+		// anisotropic filtering does; surfaces facing the camera (n = 1) sample exactly as before.
+		int n = 1;
+		vec2 major = vec2(0.0);
 #if !(defined(TEXPACK_NOMIPS) && TEXPACK_NOMIPS)
 		if ((rep.w & 2u) != 0u)
 		{
 			// replacement texels per output pixel: st units / 32, times the tile shift, times the replacement's scale
 			vec2 k = scale * (1.0 / 32.0) * vec2(texpack_shift_factor(int(tile.shift_s)), texpack_shift_factor(int(tile.shift_t)));
-			float rho = max(length(st_derivs.xy * k), length(st_derivs.zw * k));
-			lod = clamp(log2(max(rho, 1e-6)), 0.0, float(texpack_levels(size) - 1));
+			vec2 gx = st_derivs.xy * k, gy = st_derivs.zw * k;
+			float lx = length(gx), ly = length(gy);
+			float rmax = max(lx, ly), rmin = min(lx, ly);
+#if TEXPACK_ANISO > 1
+			n = clamp(int(ceil(rmax / max(rmin, 1e-6) - 0.01)), 1, TEXPACK_ANISO);
+			major = lx >= ly ? gx : gy;
+#endif
+			lod = clamp(log2(max(rmax / float(n), 1e-6)), 0.0, float(texpack_levels(size) - 1));
 		}
 #endif
-		if (lod <= 0.0)
-			c = texpack_bilinear(origin, size, p, repeat, mirror);
-		else
+		int l0 = int(lod);
+		float f = lod - float(l0);
+		ivec2 o0, s0, o1, s1;
+		texpack_level(origin, size, l0, o0, s0);
+		if (f > 0.0)
+			texpack_level(origin, size, l0 + 1, o1, s1);
+		c = vec4(0.0);
+		for (int i = 0; i < n; i++)
 		{
-			// trilinear: the two levels around lod, each bilinear at its own size
-			int l0 = int(lod);
-			float f = lod - float(l0);
-			ivec2 o0, s0, o1, s1;
-			texpack_level(origin, size, l0, o0, s0);
-			c = texpack_bilinear(o0, s0, p * vec2(s0) / vec2(size), repeat, mirror);
+			vec2 q = p + major * ((float(i) + 0.5) / float(n) - 0.5);
+			vec4 ci = texpack_bilinear(o0, s0, q * vec2(s0) / vec2(size), repeat, mirror);
 			if (f > 0.0)
-			{
-				texpack_level(origin, size, l0 + 1, o1, s1);
-				c = mix(c, texpack_bilinear(o1, s1, p * vec2(s1) / vec2(size), repeat, mirror), f);
-			}
+				ci = mix(ci, texpack_bilinear(o1, s1, q * vec2(s1) / vec2(size), repeat, mirror), f);
+			c += ci;
 		}
+		c *= 1.0 / float(n);
 		accum = i16x4(round(c * 255.0));
 	}
 	else

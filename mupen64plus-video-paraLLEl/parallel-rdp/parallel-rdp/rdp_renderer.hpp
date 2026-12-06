@@ -130,6 +130,7 @@ public:
 	void set_texpack(const TexpackShaderBank *bank, Vulkan::BufferHandle texels, Vulkan::LinearHostImageHandle image);
 	void set_tile_replace(uint32_t tile, bool present, uint32_t offset, uint32_t size, uint32_t orig, bool mips = false);
 	bool tile_replaced(uint32_t tile) const { return tile_replace[tile & 7].bits[3] != 0; }
+	const TileInfo &get_tile(uint32_t tile) const { return tiles[tile & 7]; }
 
 	bool init_renderer(const RendererOptions &options);
 

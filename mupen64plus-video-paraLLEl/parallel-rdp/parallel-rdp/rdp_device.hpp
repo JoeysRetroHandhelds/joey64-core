@@ -293,7 +293,10 @@ private:
 #define OP(x) void op_##x(const uint32_t *words)
 	OP(fill_triangle); OP(fill_z_buffer_triangle); OP(texture_triangle); OP(texture_z_buffer_triangle);
 	OP(shade_triangle); OP(shade_z_buffer_triangle); OP(shade_texture_triangle); OP(shade_texture_z_buffer_triangle);
-	OP(texture_rectangle); OP(texture_rectangle_flip); OP(sync_load); OP(sync_pipe);
+	OP(texture_rectangle); OP(texture_rectangle_flip);
+	// Joey64 texture packs: clamp a replaced rectangle's tile on an axis its texels stay inside (GLideN64 does).
+	unsigned texpack_rect_clamp(uint32_t tile, int32_t s, int32_t t, int32_t ds, int32_t dt, int ns, int nt, TileMeta saved[2]);
+	void texpack_rect_unclamp(uint32_t tile, unsigned changed, const TileMeta saved[2]); OP(sync_load); OP(sync_pipe);
 	OP(sync_tile); OP(sync_full); OP(set_key_gb); OP(set_key_r);
 	OP(set_convert); OP(set_scissor); OP(set_prim_depth); OP(set_other_modes);
 	OP(load_tlut); OP(set_tile_size); OP(load_block);

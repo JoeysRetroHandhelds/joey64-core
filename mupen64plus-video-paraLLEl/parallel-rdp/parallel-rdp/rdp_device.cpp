@@ -23,6 +23,7 @@
 #include "rdp_device.hpp"
 #include "rdp_common.hpp"
 #include <chrono>
+#include <algorithm>
 #include <atomic>
 #include <stdlib.h>
 
@@ -1079,6 +1080,58 @@ void CommandProcessor::op_fill_rectangle(const uint32_t *words)
 	renderer.draw_flat_primitive(setup);
 }
 
+// Joey64 texture packs: GLideN64 draws a textured rectangle whose texture coordinates stay inside the texture with the
+// texture clamped to its edge. Upscaled, our replaced rectangles sample at sub-pixel centres, so the first and last
+// sub-rows/columns read up to (SF - 1) / (2 SF) of a texel past the end; on a repeating tile the bilinear filter blends
+// in the far edge: a dark line through Mario Kart 64's "(C) 1996 Nintendo" (drawn in strips) and white dashes above it
+// (pack check layer 2, 2026-12-06, MK64 Reloaded). So for this draw only, an axis of a replaced tile whose native sample
+// positions all lie inside the tile's texels (and inside its mask) is clamped; the tile is put back after the draw.
+// s, t: s10.5 at the first pixel; ds, dt: s5.10 per pixel along the axis s/t move on; ns, nt: pixels along those axes.
+unsigned CommandProcessor::texpack_rect_clamp(uint32_t tile, int32_t s, int32_t t, int32_t ds, int32_t dt, int ns, int nt, TileMeta saved[2])
+{
+	if (renderer.get_scaling_factor() <= 1 || (static_state.flags & (RASTERIZATION_COPY_BIT | RASTERIZATION_FILL_BIT)) != 0)
+		return 0;
+	unsigned changed = 0;
+	const unsigned count = (static_state.flags & RASTERIZATION_MULTI_CYCLE_BIT) != 0 ? 2 : 1;
+	for (unsigned i = 0; i < count; i++)
+	{
+		const uint32_t ti = (tile + i) & 7;
+		if (!renderer.tile_replaced(ti))
+			continue;
+		const TileInfo &info = renderer.get_tile(ti);
+		TileMeta meta = info.meta;
+		auto inside = [](int32_t start, int32_t step, int n, unsigned shift, uint32_t lo, uint32_t hi, unsigned mask) {
+			// texel positions in 1/1024 texel: s10.5 -> << 5, s5.10 step as is; then the tile shift
+			int64_t a = int64_t(start) << 5, b = a + int64_t(step) * (n > 0 ? n - 1 : 0);
+			if (shift <= 10) { a >>= shift; b >>= shift; }
+			else { a <<= (16 - shift); b <<= (16 - shift); }
+			if (a > b) std::swap(a, b);
+			int64_t span = int64_t(((hi >> 2) - (lo >> 2)) & 0x3ff) + 1;
+			if (mask) span = std::min<int64_t>(span, int64_t(1) << mask);
+			const int64_t first = int64_t(lo >> 2) << 10;
+			return a >= first && b <= first + ((span - 1) << 10);
+		};
+		if ((meta.flags & TILE_INFO_CLAMP_S_BIT) == 0 && inside(s, ds, ns, meta.shift_s, info.size.slo, info.size.shi, meta.mask_s))
+			meta.flags |= TILE_INFO_CLAMP_S_BIT;
+		if ((meta.flags & TILE_INFO_CLAMP_T_BIT) == 0 && inside(t, dt, nt, meta.shift_t, info.size.tlo, info.size.thi, meta.mask_t))
+			meta.flags |= TILE_INFO_CLAMP_T_BIT;
+		if (meta.flags != info.meta.flags)
+		{
+			saved[i] = info.meta;
+			renderer.set_tile(ti, meta);
+			changed |= 1u << i;
+		}
+	}
+	return changed;
+}
+
+void CommandProcessor::texpack_rect_unclamp(uint32_t tile, unsigned changed, const TileMeta saved[2])
+{
+	for (unsigned i = 0; i < 2; i++)
+		if (changed & (1u << i))
+			renderer.set_tile((tile + i) & 7, saved[i]);
+}
+
 void CommandProcessor::op_texture_rectangle(const uint32_t *words)
 {
 	uint32_t xl = (words[0] >> 12) & 0xfff;
@@ -1150,7 +1203,10 @@ void CommandProcessor::op_texture_rectangle(const uint32_t *words)
 			setup.yl = setup.yl + 1;
 	}
 
+	TileMeta clamp_saved[2];
+	const unsigned clamped = rect_replaced ? texpack_rect_clamp(tile, sext<16>(s), sext<16>(t), dsdx, dtdy, int(xl >> 2) - int(xh >> 2), int(yl >> 2) - int(yh >> 2), clamp_saved) : 0;
 	renderer.draw_shaded_primitive(setup, attr);
+	texpack_rect_unclamp(tile, clamped, clamp_saved);
 }
 
 void CommandProcessor::op_texture_rectangle_flip(const uint32_t *words)
@@ -1217,7 +1273,10 @@ void CommandProcessor::op_texture_rectangle_flip(const uint32_t *words)
 			setup.yl = setup.yl + 1;
 	}
 
+	TileMeta clamp_saved[2];
+	const unsigned clamped = rect_replaced ? texpack_rect_clamp(tile, sext<16>(s), sext<16>(t), dsdx, dtdy, int(yl >> 2) - int(yh >> 2), int(xl >> 2) - int(xh >> 2), clamp_saved) : 0;
 	renderer.draw_shaded_primitive(setup, attr);
+	texpack_rect_unclamp(tile, clamped, clamp_saved);
 }
 
 void CommandProcessor::op_set_prim_depth(const uint32_t *words)
