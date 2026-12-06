@@ -368,11 +368,12 @@ private:
 	T *elements = nullptr;
 };
 
-// Joey64 DEV build switch (ten ideas #3, 2026-12-05): primitives per render pass before a forced flush. 256 upstream; try
-// -DJOEY_RDP_MAX_PRIMS=512 where the N64_RDP_WAITSTATS line shows passes ending "full: triangles". Must be a multiple of 32
-// and under 1024 (the push constant group_mask is 1u << groups).
+// Joey64 (ten ideas #3, 2026-12-05/06): the most primitives a render pass can hold (the CPU-side caches and per-pass
+// buffers are this big). How many a pass takes before a forced flush is chosen at run time, N64_RDP_MAX_PRIMS (256, as
+// upstream, unless set; the app sets 512 on the GPUs it gains on), and sizes the tile-binning buffers and the shaders'
+// MAX_PRIMITIVES. Must be a multiple of 32 and under 1024 (the push constant group_mask is 1u << groups).
 #ifndef JOEY_RDP_MAX_PRIMS
-#define JOEY_RDP_MAX_PRIMS 256
+#define JOEY_RDP_MAX_PRIMS 512
 #endif
 namespace Limits
 {

@@ -345,6 +345,23 @@ int Renderer::resolve_shader_define(const char *name, const char *define) const
 		return 0;
 }
 
+// Joey64 (ten ideas #3): primitives a render pass takes before a forced flush, N64_RDP_MAX_PRIMS=<n> (a multiple of 32, at
+// most Limits::MaxPrimitives); 256 (upstream's) unless set. 512 measured: Pocket Block (Mali-G52) Conker +3.8%, Mario Tennis
+// +1.8%; RG 55G1 (Adreno 613) Conker +3.4%; RG353P Conker +4.6%; Odin 2 Portal (Adreno 740) Conker -6.9%, so per GPU.
+static unsigned joey_max_prims()
+{
+	static const unsigned n = [] {
+		const char *e = getenv("N64_RDP_MAX_PRIMS");
+		unsigned v = e && *e ? unsigned(strtoul(e, nullptr, 0)) : 0;
+		if (v < 32 || v > Limits::MaxPrimitives || (v % 32) != 0)
+			v = 256;
+		if (e && *e)
+			LOGI("parallel-RDP: %u primitives a pass (N64_RDP_MAX_PRIMS)\n", v);
+		return v;
+	}();
+	return n;
+}
+
 void Renderer::init_buffers(const RendererOptions &options)
 {
 	Vulkan::BufferCreateInfo info = {};
@@ -356,7 +373,7 @@ void Renderer::init_buffers(const RendererOptions &options)
 	static_assert(Limits::MaxPrimitives < (32 * 32), "MaxPrimitives must be less than 1024 (group_mask shifts by the group count).");
 
 	info.size = sizeof(uint32_t) *
-	            (Limits::MaxPrimitives / 32) *
+	            (joey_max_prims() / 32) *
 	            (caps.max_width / ImplementationConstants::TileWidth) *
 	            (caps.max_height / ImplementationConstants::TileHeight);
 
@@ -373,7 +390,7 @@ void Renderer::init_buffers(const RendererOptions &options)
 	if (!caps.ubershader)
 	{
 		info.size = sizeof(uint32_t) *
-		            (Limits::MaxPrimitives / 32) *
+		            (joey_max_prims() / 32) *
 		            (caps.max_width / ImplementationConstants::TileWidth) *
 		            (caps.max_height / ImplementationConstants::TileHeight);
 
@@ -2720,8 +2737,8 @@ void Renderer::maintain_queues()
 	if (pending_render_passes >= max_passes ||
 	    (ssrb_live() && pending_render_passes_upscaled >= max_passes))
 		why = 1;
-	else if (pending_primitives >= Limits::MaxPrimitives ||
-	         pending_primitives_upscaled >= Limits::MaxPrimitives)
+	else if (pending_primitives >= joey_max_prims() ||
+	         pending_primitives_upscaled >= joey_max_prims())
 		why = 2;
 	else if (joey_submit_idle() && active_submissions.load(std::memory_order_relaxed) == 0)
 		why = 3;
@@ -4634,7 +4651,7 @@ void Renderer::set_tile_binning_constants(Vulkan::CommandBuffer &cmd, bool upsca
 	cmd.set_specialization_constant_mask(0x7f);
 	cmd.set_specialization_constant(1, ImplementationConstants::TileWidth);
 	cmd.set_specialization_constant(2, ImplementationConstants::TileHeight);
-	cmd.set_specialization_constant(3, Limits::MaxPrimitives);
+	cmd.set_specialization_constant(3, joey_max_prims());
 	cmd.set_specialization_constant(4, upscale ? caps.max_width : Limits::MaxWidth);
 	cmd.set_specialization_constant(5, caps.max_num_tile_instances);
 	cmd.set_specialization_constant(6, upscale ? caps.upscaling : 1u);
@@ -4649,7 +4666,7 @@ void Renderer::set_depth_blend_constants(Vulkan::CommandBuffer &cmd, uint32_t fm
 	cmd.set_specialization_constant(2, int(same_addr));
 	cmd.set_specialization_constant(3, ImplementationConstants::TileWidth);
 	cmd.set_specialization_constant(4, ImplementationConstants::TileHeight);
-	cmd.set_specialization_constant(5, Limits::MaxPrimitives);
+	cmd.set_specialization_constant(5, joey_max_prims());
 	cmd.set_specialization_constant(6, upscaled ? caps.max_width : Limits::MaxWidth);
 	cmd.set_specialization_constant(7, uint32_t(force_write_mask || (!is_host_coherent && !upscaled)) |
 	                                   ((upscaled ? Util::trailing_zeroes(caps.upscaling) : 0u) << 1u));
