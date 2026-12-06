@@ -252,6 +252,17 @@ static void hvqm2_decode(struct hle_t* hle, int is32)
     arg.alpha = *dram_u8(hle, data_ptr);
     arg.nest = data_ptr + 1;
 
+    /* Joey64: port of mupen64plus-rsp-hle 136215e971 (2026-10-02). The asserts below are gone in release builds, so a
+     * task with other chroma steps wrote past the block buffers; end the task instead. */
+    if (arg.chroma_step_h != 2 ||
+        (arg.chroma_step_v != 1 && arg.chroma_step_v != 2)) {
+        HleWarnMessage(hle->user_defined,
+                       "Unsupported HVQM chroma steps: %u, %u",
+                       arg.chroma_step_h, arg.chroma_step_v);
+        rsp_break(hle, SP_STATUS_TASKDONE);
+        return;
+    }
+
     assert(arg.chroma_step_h == 2);
     assert((arg.chroma_step_v == 1) || (arg.chroma_step_v == 2));
     assert((*hle->sp_status & 0x80) == 0);  //SP_STATUS_YIELD
