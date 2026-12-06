@@ -2154,11 +2154,14 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 			{
 				pending_async_pipelines.insert(compile.hash);
 				pipelines_pushed.fetch_add(1, std::memory_order_relaxed);
-				// Joey64 dev switch N64_VARIANTS_FIRST=1 (azahar-rf deep dive idea 12, their 9b9eb1b0e/5aef2714d): past
-				// launch's wait, a variant a draw asked for goes ahead of the prewarm list, so the ubershader stands in
-				// for less time after a scene change. Not before that wait: it counts finished builds, and a draw's
-				// build ahead of the list would end it with prewarms still queued.
-				static const bool first = [] { const char *e = getenv("N64_VARIANTS_FIRST"); return e && e[0] == '1'; }();
+				// Joey64 (azahar-rf deep dive idea 12, their 9b9eb1b0e/5aef2714d): past launch's wait, a variant a draw
+				// asked for goes ahead of the prewarm list, so the ubershader stands in for less time. On by default
+				// since 2026-12-06 (N64_VARIANTS_FIRST=0 turns it off): with a cold pipeline cache (after a core update
+				// or a driver change) a draw's request used to queue behind the whole background list (1,632 entries
+				// for Banjo-Kazooie), so the game drew on the ubershader for 30+ s: Pocket Block (Mali-G52) at 2x
+				// 17-20 fps, with this 37-44 (the same as no background list at all). Not before that wait: it counts
+				// finished builds, and a draw's build ahead of the list would end it with prewarms still queued.
+				static const bool first = [] { const char *e = getenv("N64_VARIANTS_FIRST"); return !(e && e[0] == '0'); }();
 				if (first && pipeline_worker_may_idle.load(std::memory_order_acquire))
 					pipeline_worker->push_front(std::move(compile));
 				else
