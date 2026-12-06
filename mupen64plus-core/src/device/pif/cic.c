@@ -113,12 +113,25 @@ void init_cic_using_ipl3(struct cic* cic, const void* ipl3)
         { "8501", CIC_8501, 0xde }
     };
 
-    for (i = 0; i < 0xfc0/4; i++)
+    /* Joey64: the Aleck64 boot code (CIC 5101) ends at ROM 0xC00; what a ROM keeps after it, up to 0x1000, isn't boot
+     * code. Report 930 (2026-12-03, RG 477V): Zoinkity's N64 port of Tower and Shaft, md5 4cda7c0c, sums to
+     * 0xA7F80BF61E over 0x40-0x1000 (0x1FFFFFFFE more than 5101's, two 0xFFFFFFFF words after 0xC00), fell to 6102's
+     * seed and sat in its first frame for 41 s. Matched on the 0x40-0xC00 sum, as Project64 does. */
+    uint64_t crc_aleck = 0;
+    for (i = 0; i < 0xfc0/4; i++) {
+        if (i == (0xc00 - 0x40)/4)
+            crc_aleck = crc;
         crc += ((uint32_t*)ipl3)[i];
+    }
 
     switch(crc)
     {
         default:
+            if (crc_aleck == UINT64_C(0x000000A5F80BF620)) {
+                DebugMessage(M64MSG_INFO, "CIC: Aleck64 boot code (5101) with other bytes after it (%016" PRIX64 ")", crc);
+                i = 0;
+                break;
+            }
             DebugMessage(M64MSG_WARNING, "Unknown CIC type (%016" PRIX64 ")! using CIC 6102.", crc);
             /* fall through */
         case UINT64_C(0x000000D057C85244): i = 2; break; /* CIC_X102 */
