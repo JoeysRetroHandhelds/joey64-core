@@ -3155,7 +3155,7 @@ void CommandBuffer::save_state(CommandBufferSaveStateFlags flags, CommandBufferS
 
 QueryPoolHandle CommandBuffer::write_timestamp(VkPipelineStageFlags2 stage)
 {
-	return device->write_timestamp(cmd, stage);
+	return device->write_timestamp(cmd, stage, actual_render_pass != nullptr);
 }
 
 void CommandBuffer::end_threaded_recording()

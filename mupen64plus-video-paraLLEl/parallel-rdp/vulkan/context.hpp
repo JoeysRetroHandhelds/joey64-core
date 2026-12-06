@@ -113,6 +113,8 @@ struct DeviceFeatures
 
 	// Fallback feature structs (Vulkan 1.1)
 	VkPhysicalDeviceHostQueryResetFeatures host_query_reset_features = {};
+	// Joey64 DEV N64_VK_KHR_TIMELINE=1 (ten ideas #4, 2026-12-05): VK_KHR_timeline_semaphore on a Vulkan 1.1 device.
+	VkPhysicalDeviceTimelineSemaphoreFeatures timeline_semaphore_features = {};
 	VkPhysicalDevice16BitStorageFeaturesKHR storage_16bit_features = {};
 	// Fallback feature structs (Vulkan 1.2)
 	VkPhysicalDeviceFloat16Int8FeaturesKHR float16_int8_features = {};

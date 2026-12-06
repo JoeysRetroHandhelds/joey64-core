@@ -66,6 +66,7 @@ extern std::atomic<uint64_t> joey_drain_ns, joey_timeline_ns;
 extern std::atomic<uint32_t> joey_timeline_waits;
 extern std::atomic<uint64_t> joey_wait_total_ns;
 extern std::atomic<uint64_t> joey_gpu_total_ns;
+extern std::atomic<uint32_t> joey_flush_why[5], joey_submit_why[5];
 bool joey_waitstats_on();
 
 static int cmd_cur;
@@ -4467,6 +4468,19 @@ void complete_frame()
 			const unsigned waits = RDP::joey_timeline_waits.exchange(0);
 			log_cb(RETRO_LOG_WARN, "paraLLEl-RDP: wait stats per scanout (300): scanout %.3f ms (drain %.3f ms), GPU timeline waits %.3f ms (%.2f waits).\n",
 			       scan_ns / 300e6, drain / 300e6, tl / 300e6, waits / 300.0);
+			// Ten ideas #1 and #3 (2026-12-05): per scanout, drawn passes and what flushed them early (triangles, state
+			// caches, span setups, shaded tiles; the rest end at a framebuffer change or a sync), and submits and the rule
+			// that made each (passes, primitives, GPU idle, time).
+			uint32_t f[5], s[5];
+			for (int i = 0; i < 5; i++)
+			{
+				f[i] = RDP::joey_flush_why[i].exchange(0, std::memory_order_relaxed);
+				s[i] = RDP::joey_submit_why[i].exchange(0, std::memory_order_relaxed);
+			}
+			log_cb(RETRO_LOG_WARN, "paraLLEl-RDP: passes per scanout %.2f (full: triangles %.2f, states %.2f, spans %.2f, tiles %.2f); "
+			       "submits %.2f (rule: passes %.2f, primitives %.2f, GPU idle %.2f, time %.2f).\n",
+			       f[0] / 300.0, f[1] / 300.0, f[2] / 300.0, f[3] / 300.0, f[4] / 300.0,
+			       s[0] / 300.0, s[1] / 300.0, s[2] / 300.0, s[3] / 300.0, s[4] / 300.0);
 			scan_ns = 0;
 			scans = 0;
 		}

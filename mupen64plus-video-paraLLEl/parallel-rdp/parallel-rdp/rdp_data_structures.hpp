@@ -368,9 +368,15 @@ private:
 	T *elements = nullptr;
 };
 
+// Joey64 DEV build switch (ten ideas #3, 2026-12-05): primitives per render pass before a forced flush. 256 upstream; try
+// -DJOEY_RDP_MAX_PRIMS=512 where the N64_RDP_WAITSTATS line shows passes ending "full: triangles". Must be a multiple of 32
+// and under 1024 (the push constant group_mask is 1u << groups).
+#ifndef JOEY_RDP_MAX_PRIMS
+#define JOEY_RDP_MAX_PRIMS 256
+#endif
 namespace Limits
 {
-constexpr unsigned MaxPrimitives = 256;
+constexpr unsigned MaxPrimitives = JOEY_RDP_MAX_PRIMS;
 constexpr unsigned MaxStaticRasterizationStates = 64;
 constexpr unsigned MaxDepthBlendStates = 64;
 constexpr unsigned MaxTileInfoStates = 256;
