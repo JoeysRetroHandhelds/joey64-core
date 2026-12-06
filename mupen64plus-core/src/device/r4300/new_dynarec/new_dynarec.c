@@ -10545,6 +10545,13 @@ static int new_recompile_block_once(int addr)
 
   /* Pass 2 - Register dependencies and branch targets */
 
+  /* Joey64 (2026-12-06, Futureshock): a conditional branch whose delay slot is the block's last instruction reads
+   * the fall-through liveness from unneeded_reg[i+2] = unneeded_reg[slen] (its guards are i<slen-1, which only
+   * keeps the delay slot in the block). Nothing ever wrote that row, so it held whatever an earlier block left
+   * there; when that said the slot's target was unneeded, the slot's result was never written back on the way
+   * out. Seen at cap 3: libdragon IPL3's `lw v1; bnez v1,loop; addiu v1,zero,0x1000` left SP_MEM_ADDR unset, so
+   * the DMA wiped the boot code in DMEM. Past the block's end every register is needed (as the last row assumes). */
+  if(slen<MAXBLOCK) { unneeded_reg[slen]=1; unneeded_reg_upper[slen]=1; }
   unneeded_registers(0,slen-1,0);
 
   /* Pass 3 - Register allocation */
