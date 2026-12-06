@@ -86,6 +86,18 @@ static m64p_error input_plugin_get_input(void* opaque, uint32_t* input_)
         cin_compat->last_pak_type = Controls[cin_compat->control_id].Plugin; //disable pak switching for netplay
     }
 
+    /* Joey64 (2026-12-01): the Voice Recognition Unit has no pak slot, and main.c makes no paks for its port
+     * (l_paks[port] stays NULL). The frontend's pak option for that port is set again on every option change,
+     * and a pak switch there plugged a NULL pak with the rumble interface: Hey You, Pikachu! died in
+     * set_rumble_reg (SIGSEGV, Odin 3 Portal 2026-12-01). The VRU port never switches paks. */
+    if (Controls[cin_compat->control_id].Type == CONT_TYPE_VRU) {
+        Controls[cin_compat->control_id].Plugin = PLUGIN_NONE;
+        cin_compat->last_pak_type = PLUGIN_NONE;
+        cin_compat->pak_switch_delay = 0;
+        keys.Value &= ~(uint32_t)(PAK_SWITCH_BUTTON | GB_CART_SWITCH_BUTTON);
+        cin_compat->last_input &= ~(uint32_t)(PAK_SWITCH_BUTTON | GB_CART_SWITCH_BUTTON);
+    }
+
     /* return an error if controller is not plugged */
     if (!Controls[cin_compat->control_id].Present) {
         return M64ERR_SYSTEM_FAIL;

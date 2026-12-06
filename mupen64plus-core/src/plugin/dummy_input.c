@@ -124,6 +124,7 @@ void dummyinput_SetMicState(int state)
 void dummyinput_ReadVRUResults(uint16_t *error_flags, uint16_t *num_results, uint16_t *mic_level, uint16_t *voice_level, uint16_t *voice_length, uint16_t *matches)
 {
     int i;
+    *error_flags = 0;   /* Joey64 (audit 0.2.12 core minor): never left unwritten; the host's callback doesn't set it */
     if (l_vru.read_results != NULL)
     {
         l_vru.read_results(error_flags, num_results, mic_level, voice_level, voice_length, matches);
