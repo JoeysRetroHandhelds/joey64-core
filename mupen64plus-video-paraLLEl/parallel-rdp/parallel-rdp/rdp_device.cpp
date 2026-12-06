@@ -1121,6 +1121,19 @@ void CommandProcessor::op_texture_rectangle(const uint32_t *words)
 	attr.dtde = dtdy << 11;
 	attr.dtdy = dtdy << 11;
 
+	// Joey64 texture packs: an upscaled replaced rectangle samples each sub-pixel at its centre, as GLideN64 does,
+	// instead of from the native pixel's corner. Corner sampling reaches (SF - 1) / (2 SF) of a texel past the last
+	// texel at the right and bottom edges (3/8 at 4x), so a repeating tile pulled in its other edge there: thin dark
+	// dashes after Paper Mario's HUD numbers, the glyph's left outline showing at the last digit's right (report 431).
+	// Shifting s and t back by that much centres the samples: the replacement is then read at exactly GLideN64's places
+	// (sub-pixel centres from 1/(2 SF) to N - 1/(2 SF) of an N-texel span), all inside the texture.
+	const unsigned sf = renderer.get_scaling_factor();
+	if (rect_replaced && sf > 1 && (static_state.flags & (RASTERIZATION_COPY_BIT | RASTERIZATION_FILL_BIT)) == 0)
+	{
+		attr.s -= int32_t((int64_t(attr.dsdx) * (sf - 1)) / int64_t(2 * sf));
+		attr.t -= int32_t((int64_t(attr.dtdy) * (sf - 1)) / int64_t(2 * sf));
+	}
+
 	if ((static_state.flags & RASTERIZATION_COPY_BIT) != 0)
 		setup.flags |= TRIANGLE_SETUP_SKIP_XFRAC_BIT;
 
