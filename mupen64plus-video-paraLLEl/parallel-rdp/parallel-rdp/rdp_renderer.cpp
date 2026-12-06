@@ -44,6 +44,7 @@
 namespace RDP
 {
 bool joey_gpu_time_on(); // Joey64 N64_GPU_TIME (rdp_device.cpp)
+extern std::atomic<uint32_t> joey_flush_why[5], joey_submit_why[5]; // ten ideas #1/#3 counters, defined at maintain_queues
 // ... and only where the device takes timestamps (QueryPool's own test), else each pass would log "not supported".
 static bool joey_gpu_time_on(Vulkan::Device *dev)
 {
@@ -1816,6 +1817,15 @@ bool Renderer::need_flush() const
 		LOGI("Shaded tiles is full.\n");
 #endif
 
+	if (triangle_full)
+		joey_flush_why[1].fetch_add(1, std::memory_order_relaxed);
+	else if (cache_full)
+		joey_flush_why[2].fetch_add(1, std::memory_order_relaxed);
+	else if (span_info_full)
+		joey_flush_why[3].fetch_add(1, std::memory_order_relaxed);
+	else if (max_shaded_tiles)
+		joey_flush_why[4].fetch_add(1, std::memory_order_relaxed);
+
 	return cache_full || triangle_full || span_info_full || max_shaded_tiles;
 }
 
@@ -2586,6 +2596,39 @@ void Renderer::submit_render_pass_end(Vulkan::CommandBuffer &cmd)
 	            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
 }
 
+// Joey64 (ten ideas #1 and #3, 2026-12-05): why render passes flush and why the queue submits, counted always (relaxed
+// adds, once per pass) and printed and reset on the N64_RDP_WAITSTATS=1 line. joey_flush_why: 0 every drawn pass,
+// 1 triangles full, 2 a state cache full, 3 span setups full, 4 shaded tiles full. joey_submit_why: 0 every submit with a
+// command buffer, 1 pending passes, 2 pending primitives, 3 GPU idle, 4 time since the last submit.
+std::atomic<uint32_t> joey_flush_why[5], joey_submit_why[5];
+
+// Joey64 DEV (ten ideas #1, 2026-12-05): the submit rules below as switches, to measure fewer, bigger submits on drivers
+// that pay per submit (Mali-G52's driver thread; Adreno 61x). N64_RDP_SUBMIT_US=<n>: the time rule in microseconds (1000;
+// 0 turns the rule off). N64_RDP_SUBMIT_IDLE=0: no submit just because the GPU has nothing queued. N64_RDP_SUBMIT_PASSES=<n>:
+// pending passes before a submit (8). Unset = upstream's rules.
+static int64_t joey_submit_ns()
+{
+	static const int64_t ns = [] {
+		const char *e = getenv("N64_RDP_SUBMIT_US");
+		return e && *e ? int64_t(strtoul(e, nullptr, 0)) * 1000 : int64_t(1000000);
+	}();
+	return ns;
+}
+static bool joey_submit_idle()
+{
+	static const bool on = !(getenv("N64_RDP_SUBMIT_IDLE") && *getenv("N64_RDP_SUBMIT_IDLE") == '0');
+	return on;
+}
+static unsigned joey_submit_passes()
+{
+	static const unsigned n = [] {
+		const char *e = getenv("N64_RDP_SUBMIT_PASSES");
+		unsigned v = e && *e ? unsigned(strtoul(e, nullptr, 0)) : 0;
+		return v ? v : ImplementationConstants::MaxPendingRenderPassesBeforeFlush;
+	}();
+	return n;
+}
+
 void Renderer::maintain_queues()
 {
 	// Some conditions dictate if we should flush a render pass.
@@ -2596,13 +2639,22 @@ void Renderer::maintain_queues()
 	// If we get 2 full render passes of ~256 primitives, that's also a good indication we should flush since we're getting spammed.
 	// If we have no pending submissions, the GPU is idle and there is no reason not to submit.
 	// If we haven't submitted anything in a while (1.0 ms), it's probably fine to submit again.
-	if (pending_render_passes >= ImplementationConstants::MaxPendingRenderPassesBeforeFlush ||
-	    (ssrb_live() && pending_render_passes_upscaled >= ImplementationConstants::MaxPendingRenderPassesBeforeFlush) ||
-	    pending_primitives >= Limits::MaxPrimitives ||
-	    pending_primitives_upscaled >= Limits::MaxPrimitives ||
-	    active_submissions.load(std::memory_order_relaxed) == 0 ||
-	    int64_t(Util::get_current_time_nsecs() - last_submit_ns) > 1000000)
+	const unsigned max_passes = joey_submit_passes();
+	const int64_t max_ns = joey_submit_ns();
+	unsigned why = 0;
+	if (pending_render_passes >= max_passes ||
+	    (ssrb_live() && pending_render_passes_upscaled >= max_passes))
+		why = 1;
+	else if (pending_primitives >= Limits::MaxPrimitives ||
+	         pending_primitives_upscaled >= Limits::MaxPrimitives)
+		why = 2;
+	else if (joey_submit_idle() && active_submissions.load(std::memory_order_relaxed) == 0)
+		why = 3;
+	else if (max_ns > 0 && int64_t(Util::get_current_time_nsecs() - last_submit_ns) > max_ns)
+		why = 4;
+	if (why)
 	{
+		joey_submit_why[why].fetch_add(1, std::memory_order_relaxed);
 		submit_to_queue();
 	}
 }
@@ -2674,6 +2726,7 @@ void Renderer::submit_to_queue()
 	if (is_host_coherent)
 	{
 		device->submit(stream.cmd, &fence);
+		joey_submit_why[0].fetch_add(1, std::memory_order_relaxed);
 		if (pending_host_visible_render_passes)
 			enqueue_fence_wait(fence);
 	}
@@ -2684,6 +2737,7 @@ void Renderer::submit_to_queue()
 			resolve_coherency_gpu_to_host(op, *stream.cmd);
 
 		device->submit(stream.cmd, &fence);
+		joey_submit_why[0].fetch_add(1, std::memory_order_relaxed);
 
 		if (pending_host_visible_render_passes)
 		{
@@ -3325,6 +3379,7 @@ void Renderer::flush_queues()
 		reset_context();
 		return;
 	}
+	joey_flush_why[0].fetch_add(1, std::memory_order_relaxed);
 
 	if (!is_host_coherent)
 	{
