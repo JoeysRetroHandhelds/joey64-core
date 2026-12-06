@@ -2065,9 +2065,14 @@ void* ERET_new(void)
         return get_addr_ht(state->pcaddr);
     else
     {
+        /* Joey64 (2026-12-06): bit i = register i holds a 64-bit value, bit 0 = HI or LO does (the layout of
+         * ll_entry.reg32). Upstream assigns instead of ORing, so only $ra was ever seen: ERET then entered code
+         * compiled on the promise that other registers were sign-extended 32-bit values, and their upper halves
+         * were lost. Futureshock (libdragon, 64-bit ABI) keeps two pointers packed in one register; an interrupt
+         * landing there corrupted its heap and froze it at play start. $zero is skipped so bit 0 stays HI/LO. */
         uint32_t is64 = 0;
-        for(int i=0;i<32;i++)
-            is64 = (((int)(state->regs[i]>>32)^((int)state->regs[i]>>31))!=0)<<i;
+        for(int i=1;i<32;i++)
+            is64 |= (uint32_t)((((int)(state->regs[i]>>32)^((int)state->regs[i]>>31))!=0))<<i;
 
         is64 |= (((int)(state->hi>>32)^((int)state->hi>>31))!=0);
         is64 |= (((int)(state->lo>>32)^((int)state->lo>>31))!=0);
