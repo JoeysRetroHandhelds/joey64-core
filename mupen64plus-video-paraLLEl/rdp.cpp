@@ -3982,13 +3982,16 @@ bool init()
 	retro_image_handles.resize(num_frames);
 
 	device.reset(new Device);
+	// The queue lock goes in before the device first waits for the queue (init_frame_contexts' vkDeviceWaitIdle): the
+	// queue is the frontend's too, and a wait is a use of it (parallel-n64 02053d9de, watch list 2026-12-05). It was set
+	// after, so a renderer rebuilt mid-game (fast-forward's step-down, an upscale change) waited without it.
+	device->set_queue_lock(
+			[]() { vulkan->lock_queue(vulkan->handle); },
+			[]() { vulkan->unlock_queue(vulkan->handle); });
 	device->set_context(*context);
 	load_pipeline_cache();
 	device->init_frame_contexts(num_sync_frames);
 	log_cb(RETRO_LOG_INFO, "Using %u sync frames for parallel-RDP.\n", num_sync_frames);
-	device->set_queue_lock(
-			[]() { vulkan->lock_queue(vulkan->handle); },
-			[]() { vulkan->unlock_queue(vulkan->handle); });
 
 	uintptr_t aligned_rdram = reinterpret_cast<uintptr_t>(gfx_info.RDRAM);
 	uintptr_t offset = 0;

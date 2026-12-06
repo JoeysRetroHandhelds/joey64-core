@@ -288,7 +288,9 @@ bool Context::init_device_from_instance(VkInstance instance_, VkPhysicalDevice g
 
 void Context::destroy_device()
 {
-	if (device != VK_NULL_HANDLE)
+	// Joey64: a device given to the frontend (release_device) isn't waited for here: its queue is the frontend's too,
+	// and the Device already waited for it under the frontend's queue lock (parallel-n64 02053d9de).
+	if (device != VK_NULL_HANDLE && owned_device)
 		device_table.vkDeviceWaitIdle(device);
 
 #if defined(ANDROID) && defined(HAVE_SWAPPY)
