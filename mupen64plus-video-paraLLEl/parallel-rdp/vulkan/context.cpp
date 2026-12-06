@@ -1303,6 +1303,24 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
 	}
 	else
 	{
+		// Joey64 (ten ideas #4, 2026-12-05): say whether a Vulkan 1.1 driver lists the KHR extensions Granite would use
+		// on 1.2 (timeline semaphores: no VkFence per submit and no per-submit re-pack; synchronization2). Logged always;
+		// enabled only with the dev switch N64_VK_KHR_TIMELINE=1 (Mali r32 G52, PowerVR GE8300, older Qualcomm).
+		{
+			const bool has_tl = has_extension(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
+			const bool has_s2 = has_extension(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
+			const char *e = getenv("N64_VK_KHR_TIMELINE");
+			const bool want = e && *e == '1';
+			LOGI("Joey64: Vulkan 1.1 device lists VK_KHR_timeline_semaphore %s, VK_KHR_synchronization2 %s%s.\n",
+			     has_tl ? "yes" : "no", has_s2 ? "yes" : "no",
+			     want && has_tl ? "; timeline semaphores on (N64_VK_KHR_TIMELINE=1)" : "");
+			if (want && has_tl)
+			{
+				enabled_extensions.push_back(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
+				ADD_CHAIN(ext.timeline_semaphore_features, TIMELINE_SEMAPHORE_FEATURES);
+			}
+		}
+
 		if (has_extension(VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME))
 		{
 			// Joey64: the extension must be enabled too, or vkResetQueryPoolEXT stays null on a Vulkan 1.1
@@ -1509,6 +1527,8 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
 	// Promote fallback features to core structs.
 	if (ext.host_query_reset_features.hostQueryReset)
 		ext.vk12_features.hostQueryReset = VK_TRUE;
+	if (ext.timeline_semaphore_features.timelineSemaphore)
+		ext.vk12_features.timelineSemaphore = VK_TRUE;
 
 	if (ext.storage_16bit_features.storageBuffer16BitAccess)
 		ext.vk11_features.storageBuffer16BitAccess = VK_TRUE;
@@ -1737,6 +1757,19 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
 		device_table.vkCreateRenderPass2 = device_table.vkCreateRenderPass2KHR;
 	if (!device_table.vkResetQueryPool)
 		device_table.vkResetQueryPool = device_table.vkResetQueryPoolEXT;
+	// Joey64 (ten ideas #4): on a 1.1 device with VK_KHR_timeline_semaphore the core entry points are null; use the KHR ones.
+	if (!device_table.vkWaitSemaphores)
+		device_table.vkWaitSemaphores = device_table.vkWaitSemaphoresKHR;
+	if (!device_table.vkSignalSemaphore)
+		device_table.vkSignalSemaphore = device_table.vkSignalSemaphoreKHR;
+	if (!device_table.vkGetSemaphoreCounterValue)
+		device_table.vkGetSemaphoreCounterValue = device_table.vkGetSemaphoreCounterValueKHR;
+	if (ext.vk12_features.timelineSemaphore &&
+	    (!device_table.vkWaitSemaphores || !device_table.vkGetSemaphoreCounterValue))
+	{
+		LOGE("Joey64: timeline semaphores listed but their entry points are missing; using fences.\n");
+		ext.vk12_features.timelineSemaphore = VK_FALSE;
+	}
 
 	for (int i = 0; i < QUEUE_INDEX_COUNT; i++)
 	{
