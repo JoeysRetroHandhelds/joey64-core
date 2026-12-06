@@ -73,10 +73,14 @@
 // Halfword i of a uint array (element 0 in the low bits). Stores replace the
 // lane atomically: the other half may be a pixel another invocation writes.
 #define load_u16_from_u32(arr, i) ((arr[uint(i) >> 1u] >> ((uint(i) & 1u) * 16u)) & 0xffffu)
+// Joey64 (ten ideas #2, 2026-12-05, Adreno 610-640): one atomic, not two. The invocation is this half's only writer
+// in the dispatch, so a plain read gives its current value, and XOR with old ^ new sets it without touching the other
+// half (which another invocation may be writing). An unchanged pixel needs no atomic at all.
 #define store_u16_to_u32(arr, i, v) do { \
 	uint store_u16_shift_ = (uint(i) & 1u) * 16u; \
-	atomicAnd(arr[uint(i) >> 1u], ~(0xffffu << store_u16_shift_)); \
-	atomicOr(arr[uint(i) >> 1u], (uint(v) & 0xffffu) << store_u16_shift_); \
+	uint store_u16_diff_ = ((arr[uint(i) >> 1u] >> store_u16_shift_) ^ uint(v)) & 0xffffu; \
+	if (store_u16_diff_ != 0u) \
+		atomicXor(arr[uint(i) >> 1u], store_u16_diff_ << store_u16_shift_); \
 } while (false)
 #define set_u16_in_u32(arr, i) atomicOr(arr[uint(i) >> 1u], 0xffffu << ((uint(i) & 1u) * 16u))
 // Halfwords of a packed word, element 0 in the low bits.
