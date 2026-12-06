@@ -1866,8 +1866,13 @@ bool Renderer::need_flush() const
 			stream.depth_blend_state_cache.full() ||
 			(stream.tile_info_state_cache.size() + 8 > Limits::MaxTileInfoStates);
 
+	// Joey64 (2026-12-06 fix for 0c9b6e6): the stream caches hold Limits::MaxPrimitives (512) but the tile-binning
+	// buffers and the shaders' MAX_PRIMITIVES take joey_max_prims() (256 unless N64_RDP_MAX_PRIMS is set), so a pass
+	// must flush there: with full() a pass took up to 512 triangles, the ones past 256 were never binned (whole
+	// tiles undrawn: Super Mario 64, Banjo-Kazooie, Tony Hawk 2 on the RG 476H, RG 55G1, Pocket Block, Odin 3 Portal)
+	// and their binning writes ran past the buffers.
 	bool triangle_full =
-			stream.triangle_setup.full();
+			stream.triangle_setup.size() >= joey_max_prims();
 	bool span_info_full =
 			(stream.span_info_jobs.size() * ImplementationConstants::DefaultWorkgroupSize + Limits::MaxHeight > Limits::MaxSpanSetups);
 	bool max_shaded_tiles =
