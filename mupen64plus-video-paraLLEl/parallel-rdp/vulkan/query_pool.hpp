@@ -118,7 +118,7 @@ public:
 
 	void begin();
 
-	QueryPoolHandle write_timestamp(VkCommandBuffer cmd, VkPipelineStageFlags2 stage);
+	QueryPoolHandle write_timestamp(VkCommandBuffer cmd, VkPipelineStageFlags2 stage, bool in_render_pass = false);
 
 private:
 	Device *device;
@@ -138,6 +138,9 @@ private:
 	void add_pool();
 
 	bool supports_timestamp = false;
+	// Joey64 (ten ideas #8, 2026-12-05): no hostQueryReset (Vulkan 1.1 Malis, PowerVR GE8300): each query is reset in the
+	// command buffer just before its timestamp (vkCmdResetQueryPool, core 1.0), outside render passes only.
+	bool cmd_reset = false;
 };
 
 class TimestampInterval : public Util::IntrusiveHashMapEnabled<TimestampInterval>

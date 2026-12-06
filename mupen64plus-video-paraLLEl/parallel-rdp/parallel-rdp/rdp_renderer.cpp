@@ -45,11 +45,11 @@ namespace RDP
 {
 bool joey_gpu_time_on(); // Joey64 N64_GPU_TIME (rdp_device.cpp)
 extern std::atomic<uint32_t> joey_flush_why[5], joey_submit_why[5]; // ten ideas #1/#3 counters, defined at maintain_queues
-// ... and only where the device takes timestamps (QueryPool's own test), else each pass would log "not supported".
+// ... and only where the device takes timestamps, else each pass would log "not supported". Without hostQueryReset the
+// query pool resets each query in the command buffer (ten ideas #8, 2026-12-05: Vulkan 1.1 Malis, PowerVR GE8300).
 static bool joey_gpu_time_on(Vulkan::Device *dev)
 {
-	static const bool on = joey_gpu_time_on() && dev->get_gpu_properties().limits.timestampComputeAndGraphics &&
-	                       dev->get_device_features().vk12_features.hostQueryReset;
+	static const bool on = joey_gpu_time_on() && dev->get_gpu_properties().limits.timestampComputeAndGraphics;
 	return on;
 }
 Renderer::Renderer(CommandProcessor &processor_)

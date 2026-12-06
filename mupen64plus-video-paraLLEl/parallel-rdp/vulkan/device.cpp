@@ -2595,15 +2595,15 @@ void Device::next_frame_context()
 	frame_context_begin_ts = write_calibrated_timestamp_nolock();
 }
 
-QueryPoolHandle Device::write_timestamp(VkCommandBuffer cmd, VkPipelineStageFlags2 stage)
+QueryPoolHandle Device::write_timestamp(VkCommandBuffer cmd, VkPipelineStageFlags2 stage, bool in_render_pass)
 {
 	LOCK();
-	return write_timestamp_nolock(cmd, stage);
+	return write_timestamp_nolock(cmd, stage, in_render_pass);
 }
 
-QueryPoolHandle Device::write_timestamp_nolock(VkCommandBuffer cmd, VkPipelineStageFlags2 stage)
+QueryPoolHandle Device::write_timestamp_nolock(VkCommandBuffer cmd, VkPipelineStageFlags2 stage, bool in_render_pass)
 {
-	return frame().query_pool.write_timestamp(cmd, stage);
+	return frame().query_pool.write_timestamp(cmd, stage, in_render_pass);
 }
 
 QueryPoolHandle Device::write_calibrated_timestamp()

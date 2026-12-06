@@ -23,6 +23,7 @@
 #include "query_pool.hpp"
 #include "device.hpp"
 #include <utility>
+#include <stdlib.h>
 
 namespace Vulkan
 {
@@ -324,6 +325,13 @@ QueryPool::QueryPool(Device *device_)
 	supports_timestamp = device->get_gpu_properties().limits.timestampComputeAndGraphics &&
 	                     device->get_device_features().vk12_features.hostQueryReset &&
 	                     table.vkResetQueryPool; // Joey64: never call a null entry point
+	// Joey64 (ten ideas #8): N64_GPU_TIME=1 on a driver with timestamps but no host reset resets in the command buffer.
+	if (!supports_timestamp && device->get_gpu_properties().limits.timestampComputeAndGraphics &&
+	    getenv("N64_GPU_TIME") && *getenv("N64_GPU_TIME") == '1')
+	{
+		supports_timestamp = true;
+		cmd_reset = true;
+	}
 
 	// Ignore timestampValidBits and friends for now.
 	if (supports_timestamp)
@@ -357,7 +365,8 @@ void QueryPool::begin()
 		for (unsigned j = 0; j < pool.index; j++)
 			pool.cookies[j]->signal_timestamp_ticks(pool.query_results[j]);
 
-		table.vkResetQueryPool(device->get_device(), pool.pool, 0, pool.index);
+		if (!cmd_reset)
+			table.vkResetQueryPool(device->get_device(), pool.pool, 0, pool.index);
 	}
 
 	pool_index = 0;
@@ -378,18 +387,22 @@ void QueryPool::add_pool()
 	pool.query_results.resize(pool.size);
 	pool.cookies.resize(pool.size);
 
-	table.vkResetQueryPool(device->get_device(), pool.pool, 0, pool.size);
+	if (!cmd_reset)
+		table.vkResetQueryPool(device->get_device(), pool.pool, 0, pool.size);
 
 	pools.push_back(std::move(pool));
 }
 
-QueryPoolHandle QueryPool::write_timestamp(VkCommandBuffer cmd, VkPipelineStageFlags2 stage)
+QueryPoolHandle QueryPool::write_timestamp(VkCommandBuffer cmd, VkPipelineStageFlags2 stage, bool in_render_pass)
 {
 	if (!supports_timestamp)
 	{
 		LOGI("Timestamps are not supported on this implementation.\n");
 		return {};
 	}
+	// vkCmdResetQueryPool is not allowed inside a render pass (parallel-RDP's own passes are compute, outside any).
+	if (cmd_reset && in_render_pass)
+		return {};
 
 	VK_ASSERT((stage & (stage - 1)) == 0);
 
@@ -403,6 +416,9 @@ QueryPoolHandle QueryPool::write_timestamp(VkCommandBuffer cmd, VkPipelineStageF
 
 	auto cookie = QueryPoolHandle(device->handle_pool.query.allocate(device, true));
 	pool.cookies[pool.index] = cookie;
+
+	if (cmd_reset)
+		table.vkCmdResetQueryPool(cmd, pool.pool, pool.index, 1);
 
 	if (device->get_device_features().vk13_features.synchronization2)
 		table.vkCmdWriteTimestamp2(cmd, stage, pool.pool, pool.index);
