@@ -92,7 +92,9 @@ void bleed_transparent(std::vector<uint32_t> &px, unsigned w, unsigned h)
 		}
 	if (!any)
 		return;
-	const std::vector<uint32_t> src = px;
+	// In place, no copy (audit 0.2.13 M13: a 4096x4096 replacement took 64 MB more): only fully transparent texels are
+	// written and they keep alpha 0, while only visible texels are read as neighbours, so no write is ever read back.
+	const std::vector<uint32_t> &src = px;
 	for (unsigned y = 0; y < h; y++)
 	{
 		for (unsigned x = 0; x < w; x++)

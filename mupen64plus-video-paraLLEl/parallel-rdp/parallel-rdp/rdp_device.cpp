@@ -326,30 +326,38 @@ void *CommandProcessor::enable_texpack(size_t max_bytes, size_t &bytes, TexpackI
 															   VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT,
 															   VK_IMAGE_TILING_LINEAR);
 		const bool wide = can_copy && max_bytes >= (size_t(1) << 30) && max_dim >= 16384;
-		const unsigned w = wide ? 16384u : std::min(8192u, max_dim);
-		const unsigned h = unsigned(std::min<size_t>(max_dim, max_bytes / (size_t(w) * 4)));
 		// N64_RDP_TEXPACK_GROW_MB (dev, test only): a smaller start and step, so a small pack grows the image
 		const char *genv_mb = getenv("N64_RDP_TEXPACK_GROW_MB");
 		const size_t step_mb = genv_mb ? std::max<size_t>(8, strtoul(genv_mb, nullptr, 0)) : 128;
-		const unsigned step = unsigned((step_mb << 20) / (size_t(w) * 4));
 		// (8 MB at 16384 wide is 128 rows: a taller replacement grows the image before it is placed)
 		const unsigned min_start = genv_mb ? 66u : 1026u;
 		Vulkan::LinearHostImageHandle img;
 		void *ptr = nullptr;
-		unsigned start = h;
+		unsigned w = 0, h = 0, start = 0;
 		bool grows = false;
-		if (can_copy && h > step && step >= min_start)
+		// The 16384-wide try falls back to 8192 if the driver refuses it (audit 0.2.13 M12), before the buffer.
+		for (unsigned attempt = wide ? 0u : 1u; attempt < 2 && !img; attempt++)
 		{
-			img = make_texpack_image(device, w, step, true, ptr);
-			if (img)
+			w = attempt == 0 ? 16384u : std::min(8192u, max_dim);
+			h = unsigned(std::min<size_t>(max_dim, max_bytes / (size_t(w) * 4)));
+			const unsigned step = unsigned((step_mb << 20) / (size_t(w) * 4));
+			start = h;
+			grows = false;
+			if (can_copy && h > step && step >= min_start)
 			{
-				start = step;
-				grows = true;
+				img = make_texpack_image(device, w, step, true, ptr);
+				if (img)
+				{
+					start = step;
+					grows = true;
+				}
 			}
+			// a staging fallback would need copies the loader does not make: use the buffer then
+			if (!img && h >= 4098)
+				img = make_texpack_image(device, w, h, false, ptr);
+			if (!img && attempt == 0)
+				LOGW("Texture packs: no 16384-wide replacement image here, trying 8192.\n");
 		}
-		// a staging fallback would need copies the loader does not make: use the buffer then
-		if (!img && h >= 4098)
-			img = make_texpack_image(device, w, h, false, ptr);
 		if (img)
 		{
 			texpack_image = img;
@@ -362,7 +370,7 @@ void *CommandProcessor::enable_texpack(size_t max_bytes, size_t &bytes, TexpackI
 			image->height = start;
 			image->row_pitch = img->get_row_pitch_bytes();
 			image->max_height = grows ? h : 0;
-			image->grow_rows = grows ? step : 0;
+			image->grow_rows = grows ? start : 0;
 			bytes = image->row_pitch * start;
 			LOGI("Texture packs: %ux%u replacement image (%u MB, row pitch %u), %s %u MB.\n", w, start,
 				 unsigned(bytes >> 20), unsigned(image->row_pitch), grows ? "grows to" : "fixed at",
@@ -1096,8 +1104,9 @@ unsigned CommandProcessor::texpack_rect_clamp(uint32_t tile, int32_t s, int32_t 
 	for (unsigned i = 0; i < count; i++)
 	{
 		const uint32_t ti = (tile + i) & 7;
-		if (!renderer.tile_replaced(ti))
-			continue;
+		// Every tile the draw samples, replaced or not (audit 0.2.13 M11): the centring shift moves both tiles of a 2-cycle
+		// rectangle, so a TMEM tile beside a replaced one would read up to (SF-1)/(2 SF) of a texel before texel 0 and wrap
+		// on a repeating tile. Only axes whose native samples all stay inside are clamped, as for the replaced one.
 		const TileInfo &info = renderer.get_tile(ti);
 		TileMeta meta = info.meta;
 		auto inside = [](int32_t start, int32_t step, int n, unsigned shift, uint32_t lo, uint32_t hi, unsigned mask) {
