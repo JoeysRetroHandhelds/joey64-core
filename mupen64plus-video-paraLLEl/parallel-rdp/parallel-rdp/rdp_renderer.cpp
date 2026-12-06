@@ -44,6 +44,13 @@
 namespace RDP
 {
 bool joey_gpu_time_on(); // Joey64 N64_GPU_TIME (rdp_device.cpp)
+// ... and only where the device takes timestamps (QueryPool's own test), else each pass would log "not supported".
+static bool joey_gpu_time_on(Vulkan::Device *dev)
+{
+	static const bool on = joey_gpu_time_on() && dev->get_gpu_properties().limits.timestampComputeAndGraphics &&
+	                       dev->get_device_features().vk12_features.hostQueryReset;
+	return on;
+}
 Renderer::Renderer(CommandProcessor &processor_)
 	: processor(processor_)
 {
@@ -2459,7 +2466,7 @@ void Renderer::submit_render_pass(Vulkan::CommandBuffer &cmd)
 		return;
 
 	Vulkan::QueryPoolHandle render_pass_start, render_pass_end;
-	if (caps.timestamp >= 1 || joey_gpu_time_on())
+	if (caps.timestamp >= 1 || joey_gpu_time_on(device))
 		render_pass_start = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
 	if (debug_channel)
@@ -2507,7 +2514,7 @@ void Renderer::submit_render_pass(Vulkan::CommandBuffer &cmd)
 		submit_update_upscaled_domain(cmd, ResolveStage::Post);
 	}
 
-	if (caps.timestamp >= 1 || joey_gpu_time_on())
+	if (caps.timestamp >= 1 || joey_gpu_time_on(device))
 	{
 		render_pass_end = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 		device->register_time_interval("RDP GPU", std::move(render_pass_start), std::move(render_pass_end), "render-pass");
@@ -2518,7 +2525,7 @@ void Renderer::submit_render_pass_upscaled(Vulkan::CommandBuffer &cmd, Vulkan::B
 {
 	cmd.begin_region("render-pass-upscaled");
 	Vulkan::QueryPoolHandle start_ts, end_ts;
-	if (caps.timestamp >= 1 || joey_gpu_time_on())
+	if (caps.timestamp >= 1 || joey_gpu_time_on(device))
 		start_ts = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
 	bool need_tmem_upload = !stream.tmem_upload_infos.empty();
@@ -2563,7 +2570,7 @@ void Renderer::submit_render_pass_upscaled(Vulkan::CommandBuffer &cmd, Vulkan::B
 		cmd.end_region();
 	}
 
-	if (caps.timestamp >= 1 || joey_gpu_time_on())
+	if (caps.timestamp >= 1 || joey_gpu_time_on(device))
 	{
 		end_ts = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 		device->register_time_interval("RDP GPU", std::move(start_ts), std::move(end_ts), "render-pass-upscaled");

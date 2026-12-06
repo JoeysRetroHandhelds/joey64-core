@@ -2945,7 +2945,8 @@ void Device::PerFrame::begin()
 			                      device.convert_device_timestamp_delta(start_ts, end_ts) : 1e-9 * double(end_ts - start_ts);
 			ts.timestamp_tag->accumulate_time(joey_s);
 			// Joey64 N64_GPU_TIME: the RDP's GPU intervals also go to joey64_rdp_gpu_ns.
-			if (joey_s > 0.0 && ts.tid == "RDP GPU")
+			// Only the render passes: PARALLEL_RDP_BENCH=2's nested intervals (shading, binning...) are inside them.
+			if (joey_s > 0.0 && ts.tid == "RDP GPU" && ts.timestamp_tag->get_tag().compare(0, 11, "render-pass") == 0)
 				RDP::joey_gpu_total_ns.fetch_add(uint64_t(joey_s * 1e9), std::memory_order_relaxed);
 
 			if (device.system_handles.timeline_trace_file)
