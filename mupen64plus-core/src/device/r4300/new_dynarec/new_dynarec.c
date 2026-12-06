@@ -5351,6 +5351,25 @@ static void emit_extjump_ds(intptr_t addr, int target)
   emit_extjump2(addr, target, (intptr_t)dyna_linker_ds);
 }
 
+/* Joey64 (2026-12-06, queue: idle-loop skipping, PCSX2's wait-loop rule): `sw rt,off(rs); j <the sw>; nop`, a loop that
+ * only stores the same word to the same place every lap (Paper Mario's idle loop at 80026054: 27-28% of its interrupts
+ * land there on the Flip, Duo, Odin 3 and Odin 2 Portal, N64_IDLE_STATS). Every lap after the first changes nothing, so
+ * it gets the `b .; nop` idle handling: the count goes straight to the next event. A store to a device register would
+ * repeat a write between events, hence a dev switch until measured: N64_IDLE_STORE=1 (read once, at the first compile). */
+static int idle_store_loop(int i)
+{
+  static int on = -1;
+  if (on < 0) {
+    const char *v = getenv("N64_IDLE_STORE");
+    on = v && v[0] == '1';
+    if (on) DebugMessage(M64MSG_INFO, "new_dynarec: store-and-jump-to-it loops are skipped like idle loops (N64_IDLE_STORE=1)");
+  }
+  if (!on || i < 1 || itype[i] != UJUMP || rt1[i] == 31 || source[i+1] != 0) return 0;
+  if ((ba[i]-start)>>2 != i-1 || is_ds[i-1]) return 0;
+  /* SB, SH, SW, SD: a plain store (not SWL/SWR, SC, or a coprocessor store) */
+  return itype[i-1] == STORE && (opcode[i-1] == 0x28 || opcode[i-1] == 0x29 || opcode[i-1] == 0x2b || opcode[i-1] == 0x3f);
+}
+
 static void do_cc(int i,signed char i_regmap[],int *adj,int addr,int taken,int invert)
 {
   int count;
@@ -5372,8 +5391,8 @@ static void do_cc(int i,signed char i_regmap[],int *adj,int addr,int taken,int i
     *adj=0;
   }
   count=ccadj[i];
-  if(taken==TAKEN && i==(ba[i]-start)>>2 && source[i+1]==0) {
-    // Idle loop
+  if(taken==TAKEN && ((i==(ba[i]-start)>>2 && source[i+1]==0) || idle_store_loop(i))) {
+    // Idle loop (or a store loop, idle_store_loop)
     idle=(intptr_t)out;
     emit_test(HOST_CCREG,HOST_CCREG);
 #if NEW_DYNAREC >= NEW_DYNAREC_ARM
