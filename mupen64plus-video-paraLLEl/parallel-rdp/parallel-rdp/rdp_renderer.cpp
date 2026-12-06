@@ -1959,10 +1959,80 @@ void Renderer::clear_indirect_buffer(Vulkan::CommandBuffer &cmd)
 	cmd.end_region();
 }
 
+bool Renderer::quad_ready()
+{
+	// N64_RDP_QUAD=<n>: from n x upscaling up (1 means 4); unset or 0 off. Read once.
+	static const unsigned from = [] {
+		const char *e = getenv("N64_RDP_QUAD");
+		unsigned v = e ? unsigned(strtoul(e, nullptr, 0)) : 0u;
+		return v == 1 ? 4u : v;
+	}();
+	if (from == 0 || caps.upscaling < from || caps.upscaling < 2 || quad_failed)
+		return false;
+	if (texpack_bank || caps.no_storage_8bit || caps.no_storage_16bit || debug_channel ||
+	    ImplementationConstants::TileWidth != 8 || ImplementationConstants::TileHeight != 8)
+		return false;
+	if (!quad_program)
+	{
+#include "../../joey/rasterizer_quad.inc"
+		Vulkan::ResourceLayout layout;
+		if (caps.supports_small_integer_arithmetic)
+		{
+			layout.unserialize(quad_rasterizer_refl1, sizeof(quad_rasterizer_refl1));
+			quad_program = device->request_program(quad_rasterizer_spirv1, sizeof(quad_rasterizer_spirv1), &layout);
+		}
+		else
+		{
+			layout.unserialize(quad_rasterizer_refl0, sizeof(quad_rasterizer_refl0));
+			quad_program = device->request_program(quad_rasterizer_spirv0, sizeof(quad_rasterizer_spirv0), &layout);
+		}
+		static const uint32_t count_code[] = {
+#include "../../joey/quad_count.inc"
+		};
+		Vulkan::ResourceLayout count_layout;
+		count_layout.sets[0].storage_buffer_mask = 3;
+		count_layout.sets[0].array_size[0] = 1;
+		count_layout.sets[0].array_size[1] = 1;
+		count_layout.push_constant_size = sizeof(uint32_t);
+		quad_count_program = device->request_program(count_code, sizeof(count_code), &count_layout);
+
+		Vulkan::BufferCreateInfo info = {};
+		info.size = 4 * sizeof(uint32_t) * Limits::MaxStaticRasterizationStates;
+		info.domain = Vulkan::BufferDomain::Device;
+		info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+		quad_indirect = device->create_buffer(info);
+		if (!quad_program || !quad_count_program || !quad_indirect)
+		{
+			quad_failed = true;
+			LOGE("quad shading: the programs didn't build; shading every upscaled pixel.\n");
+			return false;
+		}
+		device->set_name(*quad_indirect, "quad-indirect-dispatch-buffer");
+		LOGI("quad shading: textures and shade once per 2x2 block at %ux (N64_RDP_QUAD)\n", caps.upscaling);
+	}
+	return true;
+}
+
 void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &tmem, bool upscaling)
 {
 	cmd.begin_region("rasterization");
 	auto &instance = buffer_instances[buffer_instance];
+
+	// Quad shading: its dispatches are a quarter of each state's count (four tiles a workgroup), made on the GPU from
+	// the binning pass's counts, before this pass's own bindings (it uses set 0's first two).
+	const bool quad = upscaling && quad_ready();
+	if (quad)
+	{
+		cmd.set_program(quad_count_program);
+		cmd.set_storage_buffer(0, 0, *indirect_dispatch_buffer);
+		cmd.set_storage_buffer(0, 1, *quad_indirect);
+		const uint32_t states = uint32_t(num_raster_states());
+		cmd.push_constants(&states, 0, sizeof(states));
+		cmd.dispatch(1, 1, 1);
+		cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+		            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+		            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
+	}
 
 	cmd.set_storage_buffer(0, 0, *instance.gpu.triangle_setup.buffer);
 	cmd.set_storage_buffer(0, 1, *instance.gpu.attribute_setup.buffer);
@@ -2018,8 +2088,11 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 		{ "SMALL_TYPES", caps.supports_small_integer_arithmetic ? 1 : 0 },
 	});
 #else
-	cmd.set_program(texpack_bank ? (texpack_image ? texpack_bank->rasterizer_img : texpack_bank->rasterizer) :
-	                shader_bank->rasterizer);
+	if (quad)
+		cmd.set_program(quad_program);
+	else
+		cmd.set_program(texpack_bank ? (texpack_image ? texpack_bank->rasterizer_img : texpack_bank->rasterizer) :
+		                shader_bank->rasterizer);
 #endif
 	if (texpack_image)
 		cmd.set_texture(0, 13, texpack_image->get_view(), Vulkan::StockSampler::LinearClamp);
@@ -2040,6 +2113,8 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 		cmd.set_storage_buffer(1, 0, *tile_work_list,
 		                       i * sizeof(TileRasterWork) * caps.max_num_tile_instances,
 		                       sizeof(TileRasterWork) * caps.max_num_tile_instances);
+		if (quad)
+			cmd.set_storage_buffer(1, 1, *indirect_dispatch_buffer, 4 * sizeof(uint32_t) * i, 4 * sizeof(uint32_t));
 
 		auto &state = raster_states()[i];
 		cmd.set_specialization_constant(2, state.flags | RASTERIZATION_USE_SPECIALIZATION_CONSTANT_BIT | scale_log2_bit);
@@ -2075,7 +2150,7 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 			cmd.set_specialization_constant(2, scale_log2_bit);
 		}
 
-		cmd.dispatch_indirect(*indirect_dispatch_buffer, 4 * sizeof(uint32_t) * i);
+		cmd.dispatch_indirect(quad ? *quad_indirect : *indirect_dispatch_buffer, 4 * sizeof(uint32_t) * i);
 	}
 
 	if (caps.timestamp >= 2)

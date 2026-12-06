@@ -1,0 +1,17 @@
+#version 450
+// Joey64 dev (queue 825, N64_RDP_QUAD): the quad-shading rasterizer (rasterizer.comp's QUAD_SHADE) runs four tiles'
+// work items per workgroup, so its indirect dispatch is a quarter of each raster state's count, rounded up. Reads the
+// binning pass's indirect counts and writes that copy. Joey64 is GPL-3.0-or-later.
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Push { uint states; } push;
+layout(std430, set = 0, binding = 0) readonly buffer In { uvec4 elems[]; } counts;
+layout(std430, set = 0, binding = 1) writeonly buffer Out { uvec4 elems[]; } quarter;
+
+void main()
+{
+	uint i = gl_GlobalInvocationID.x;
+	if (i >= push.states)
+		return;
+	uvec4 c = counts.elems[i];
+	quarter.elems[i] = uvec4((c.x + 3u) >> 2u, c.y, c.z, c.w);
+}

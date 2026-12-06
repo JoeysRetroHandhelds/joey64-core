@@ -35,7 +35,35 @@ const int SCALING_FACTOR = 1 << SCALING_LOG2;
 #include "dither.h"
 #include "combiner.h"
 
+#if QUAD_SHADE
+// What a 2x2 block's first shaded pixel leaves for the other three (rasterizer.comp's QUAD_SHADE).
+struct QuadShared
+{
+	bool valid;
+	u8x4 shade;
+	i16x4 texel0;
+	i16x4 texel1;
+	i16 lod_frac;
+};
+
+// interpolate_stz's depth alone.
+int interpolate_z_only(ivec4 stzw, ivec4 dstzw_dx, ivec4 dstzw_dy, int dx, int coverage)
+{
+	int z = stzw.z + dstzw_dx.z * (dx >> SCALING_LOG2) + (dstzw_dx.z >> SCALING_LOG2) * (dx & (SCALING_FACTOR - 1));
+	int snapped_z = z >> 10;
+	int first_coverage = findLSB(coverage);
+	int yoff = first_coverage >> 1;
+	int xoff = ((first_coverage & 1) << 1) + (yoff & I16_C(1));
+	snapped_z <<= 2 + SCALING_LOG2;
+	snapped_z += xoff * (dstzw_dx.z >> 10) + yoff * (dstzw_dy.z >> 10);
+	snapped_z >>= 5 + SCALING_LOG2;
+	return clamp_z(snapped_z);
+}
+
+bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded, inout QuadShared qs)
+#else
 bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded)
+#endif
 {
 	SpanInfoOffsets span_offsets = load_span_offsets(primitive_index);
 	if ((y < (SCALING_FACTOR * span_offsets.ylo)) || (y > (span_offsets.yhi * SCALING_FACTOR + (SCALING_FACTOR - 1))))
@@ -202,13 +230,31 @@ bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded)
 	int dx = x - span_setup.interpolation_base_x;
 	int interpolation_direction = flip ? 1 : -1;
 
-	// Interpolate attributes.
-	u8x4 shade = interpolate_rgba(span_setup.rgba, attr.drgba_dx, attr.drgba_dy,
-	                              dx, coverage);
-
+	u8x4 shade;
 	ivec2 st, st_dx, st_dy;
 	int z;
 	bool perspective_overflow = false;
+	i16 lod_frac;
+	i16x4 texel0, texel1;
+
+#if QUAD_SHADE
+	// Not for what reads its own pixel's place: noise, the pipelined texel1 (the next pixel), native-res primitives.
+	bool quad_ok = SCALING_FACTOR > 1 && (setup_flags & TRIANGLE_SETUP_DISABLE_UPSCALING_BIT) == 0u &&
+	               !uses_pipelined_texel1 && (static_state_flags & RASTERIZATION_NEED_NOISE_BIT) == 0u;
+	if (quad_ok && qs.valid)
+	{
+		shade = qs.shade;
+		texel0 = qs.texel0;
+		texel1 = qs.texel1;
+		lod_frac = qs.lod_frac;
+		z = interpolate_z_only(span_setup.stzw, attr.dstzw_dx, attr.dstzw_dy, dx, coverage);
+	}
+	else
+	{
+#endif
+	// Interpolate attributes.
+	shade = interpolate_rgba(span_setup.rgba, attr.drgba_dx, attr.drgba_dy,
+	                         dx, coverage);
 
 	int tex_interpolation_direction = interpolation_direction;
 	if (SCALING_FACTOR > 1 && uses_lod)
@@ -224,14 +270,11 @@ bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded)
 	uint max_level = uint(setup_tile) >> 3u;
 	int min_lod = derived.min_lod;
 
-	i16 lod_frac;
 	if (uses_lod)
 	{
 		compute_lod_2cycle(tile0, tile1, lod_frac, max_level, min_lod, st, st_dx, st_dy, perspective_overflow,
 		                   tex_lod_en, sharpen_lod_en, detail_lod_en);
 	}
-
-	i16x4 texel0, texel1;
 
 	if (uses_texel0)
 	{
@@ -308,6 +351,17 @@ bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded)
 			                        convert_one, bilerp1, derived.factors, texel0);
 		}
 	}
+#if QUAD_SHADE
+	if (quad_ok)
+	{
+		qs.valid = true;
+		qs.shade = shade;
+		qs.texel0 = texel0;
+		qs.texel1 = texel1;
+		qs.lod_frac = lod_frac;
+	}
+	}
+#endif
 
 	int rgb_dith, alpha_dith;
 	dither_coefficients(x, y >> int(interlace_en), static_state_dither >> 2, static_state_dither & 3, rgb_dith, alpha_dith);

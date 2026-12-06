@@ -22,7 +22,15 @@
  */
 #include "small_types.h"
 
+#if QUAD_SHADE
+// Joey64 dev (queue 825, Joey 2026-11-18 "Yes, prototype it"; joey/quad_shaders.py builds it, N64_RDP_QUAD): one
+// invocation per 2x2 block of upscaled pixels and four 8x8 tiles' work items per 64-thread workgroup. The block's first
+// covered pixel interpolates shade and samples the textures; the other three reuse them with their own coverage,
+// depth, dither and combiner, so at 4x textures and shade are at 2x inside 4x edges.
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+#else
 layout(local_size_x_id = 0, local_size_y_id = 1) in;
+#endif
 
 #include "debug.h"
 #include "data_structures.h"
@@ -189,22 +197,29 @@ layout(set = 1, binding = 0, std430) readonly buffer TileWorkList
     uvec4 elems[];
 } tile_work_list;
 
-void main()
+#if QUAD_SHADE
+// This raster state's entry of the indirect dispatch buffer: .x = its work items (the dispatch is a quarter of it).
+layout(set = 1, binding = 1, std430) readonly buffer QuadCount
 {
-    uvec4 work = tile_work_list.elems[gl_WorkGroupID.x];
-    int x = int(work.x * gl_WorkGroupSize.x + gl_LocalInvocationID.x);
-    int y = int(work.y * gl_WorkGroupSize.y + gl_LocalInvocationID.y);
-    uint tile_instance = work.z;
-    uint primitive_index = work.w;
+    uvec4 counts;
+} quad_count;
 
+void shade_and_store(int x, int y, uint index, uint primitive_index, inout QuadShared qs)
+#else
+void shade_and_store(int x, int y, uint index, uint primitive_index)
+#endif
+{
     ShadedData shaded;
     i8 coverage_value;
 #if NO_STORAGE_8BIT
     uint packed_shade_alpha = 0u;
 #endif
-    uint index = tile_instance * (gl_WorkGroupSize.x * gl_WorkGroupSize.y) + gl_LocalInvocationIndex;
 
+#if QUAD_SHADE
+    if (shade_pixel(x, y, primitive_index, shaded, qs))
+#else
     if (shade_pixel(x, y, primitive_index, shaded))
+#endif
     {
         coverage_value = i8(shaded.coverage_count);
 
@@ -236,3 +251,34 @@ void main()
     coverage.elems[index] = mem_i8(coverage_value);
 #endif
 }
+
+#if QUAD_SHADE
+void main()
+{
+    uint item = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.z;
+    if (item >= quad_count.counts.x)
+        return;
+    uvec4 work = tile_work_list.elems[item];
+    // 8x8 tiles (the renderer uses this program only then): invocation (i, j) has the tile's pixels 2i..2i+1, 2j..2j+1.
+    int lx = int(gl_LocalInvocationID.x) * 2;
+    int ly = int(gl_LocalInvocationID.y) * 2;
+    int x = int(work.x) * 8 + lx;
+    int y = int(work.y) * 8 + ly;
+    uint base = work.z * 64u;
+    QuadShared qs;
+    qs.valid = false;
+    shade_and_store(x, y, base + uint(ly * 8 + lx), work.w, qs);
+    shade_and_store(x + 1, y, base + uint(ly * 8 + lx + 1), work.w, qs);
+    shade_and_store(x, y + 1, base + uint((ly + 1) * 8 + lx), work.w, qs);
+    shade_and_store(x + 1, y + 1, base + uint((ly + 1) * 8 + lx + 1), work.w, qs);
+}
+#else
+void main()
+{
+    uvec4 work = tile_work_list.elems[gl_WorkGroupID.x];
+    int x = int(work.x * gl_WorkGroupSize.x + gl_LocalInvocationID.x);
+    int y = int(work.y * gl_WorkGroupSize.y + gl_LocalInvocationID.y);
+    uint index = work.z * (gl_WorkGroupSize.x * gl_WorkGroupSize.y) + gl_LocalInvocationIndex;
+    shade_and_store(x, y, index, work.w);
+}
+#endif

@@ -452,6 +452,14 @@ private:
 	Vulkan::Program *fill_rect_program = nullptr;
 	bool fill_rect_failed = false;
 	unsigned fill_rect_count = 0;
+
+	// Joey64 dev N64_RDP_QUAD (queue 825): the upscaled shading pass through joey/rasterizer_quad.inc (textures and
+	// shade once per 2x2 block of upscaled pixels), when quad_ready().
+	bool quad_ready();
+	Vulkan::Program *quad_program = nullptr;
+	Vulkan::Program *quad_count_program = nullptr;
+	Vulkan::BufferHandle quad_indirect;
+	bool quad_failed = false;
 	void submit_render_pass(Vulkan::CommandBuffer &cmd);
 	void submit_render_pass_upscaled(Vulkan::CommandBuffer &cmd, Vulkan::Buffer *tmem_override = nullptr);
 	void submit_render_pass_end(Vulkan::CommandBuffer &cmd);
