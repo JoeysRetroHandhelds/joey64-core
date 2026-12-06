@@ -73,8 +73,60 @@ void count_formats(const std::vector<uint32_t> &px)
 	fmt_texels[k] += px.size();
 	all_texels += px.size();
 }
+// Fully transparent texels keep whatever colour the pack stored, usually black. Bilinear filtering blends that colour
+// into the visible texel beside it, so every soft edge gets a dark fringe: Paper Mario's HUD star-power bar is one small
+// piece stamped every 1-2 pixels, and with the 4.03 pack each stamp left a dark line over the one before (report 431,
+// 2026-12-06; the pieces are 160x160 squares in black, fully transparent surroundings). Give each fully transparent
+// texel that touches a visible one the average colour of its visible neighbours (alpha stays 0), as GLideNHQ does for
+// PNG packs (TxHiResLoader, "Remove black, white, etc borders along the alpha edges"). One texel deep: what a bilinear
+// read at the visible edge can reach. The worker does the same to each mip level (mip_down), else every level's
+// transparent texels are black again: the bar's 160x160 pieces are drawn about 5x minified at 4x, so from mips.
+void bleed_transparent(std::vector<uint32_t> &px, unsigned w, unsigned h)
+{
+	bool any = false;
+	for (uint32_t c : px)
+		if ((c >> 24) == 0)
+		{
+			any = true;
+			break;
+		}
+	if (!any)
+		return;
+	const std::vector<uint32_t> src = px;
+	for (unsigned y = 0; y < h; y++)
+	{
+		for (unsigned x = 0; x < w; x++)
+		{
+			if ((src[size_t(y) * w + x] >> 24) != 0)
+				continue;
+			unsigned r = 0, g = 0, b = 0, n = 0;
+			for (int dy = -1; dy <= 1; dy++)
+			{
+				const int yy = int(y) + dy;
+				if (yy < 0 || yy >= int(h))
+					continue;
+				for (int dx = -1; dx <= 1; dx++)
+				{
+					const int xx = int(x) + dx;
+					if (xx < 0 || xx >= int(w) || (dx == 0 && dy == 0))
+						continue;
+					const uint32_t c = src[size_t(yy) * w + xx];
+					if ((c >> 24) == 0)
+						continue;
+					r += c & 0xff;
+					g += (c >> 8) & 0xff;
+					b += (c >> 16) & 0xff;
+					n++;
+				}
+			}
+			if (n)
+				px[size_t(y) * w + x] = rgba(r / n, g / n, b / n, 0);
+		}
+	}
+}
 }
 
+void texpack_ghq_bleed(std::vector<uint32_t> &px, unsigned w, unsigned h) { bleed_transparent(px, w, h); }
 void texpack_ghq_fmtstats(bool on) { fmt_stats = on; }
 void texpack_ghq_fmtstats_line(char *buf, size_t len)
 {
@@ -330,6 +382,7 @@ bool texpack_ghq_lookup(uint64_t crc, unsigned fmt, unsigned siz, const uint16_t
 	default:
 		return false;
 	}
+	bleed_transparent(out, width, height);
 	if (fmt_stats)
 	{
 		if (info.pixel_type != GL_UNSIGNED_BYTE_)

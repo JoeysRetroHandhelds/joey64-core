@@ -2757,6 +2757,7 @@ static void mip_down(const std::vector<uint32_t> &src, uint32_t w, uint32_t h, s
 				o = ((r + a / 2) / a) | (((g + a / 2) / a) << 8) | (((b + a / 2) / a) << 16);
 			dst[size_t(y) * dw + x] = o | (((a + 2) / 4) << 24);
 		}
+	texpack_ghq_bleed(dst, dw, dh); // transparent texels next to visible ones get their colour (else black: dark fringes)
 }
 
 // what the renderer was last told per tile (present, offset, size, orig)

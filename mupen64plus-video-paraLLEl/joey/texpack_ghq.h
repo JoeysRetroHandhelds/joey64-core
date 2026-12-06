@@ -16,3 +16,6 @@ bool texpack_ghq_lookup(uint64_t crc, unsigned fmt, unsigned siz, const uint16_t
 // GLideN64's second key (TxUtil::checksum64strong: XXH3, palette part << 32 | texture part), tried when the Rice key
 // isn't in the pack (_loadHiresTexture); packs dumped with GLideN64's strong CRC option are keyed by it. Any thread.
 uint64_t texpack_ghq_strong(const uint8_t *src, int width, int height, int size, int rowStride, const uint8_t *palette);
+// Colour for fully transparent texels next to visible ones (alpha stays 0), so filtering doesn't pull a dark fringe in;
+// lookup does it to every replacement, the worker to every mip level it makes. Any thread.
+void texpack_ghq_bleed(std::vector<uint32_t> &px, unsigned w, unsigned h);

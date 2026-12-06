@@ -1690,10 +1690,59 @@ void Renderer::validate_draw_state() const
 	}
 }
 
+// Joey64 dev log (env N64_RDP_RECTLOG=<count>; report 431, 2026-12-06): one line for each of the first <count> texture
+// rectangles (flip setup) drawing a tile with a pack replacement: position (N64 pixels), s/t and their steps, the tile's
+// coordinates (before fixup_triangle_setup; triangles with vertical edges also pass the filter), mask/shift/clamp/mirror, format, the replacement and original sizes, cycle type and filter bits. To see
+// how Paper Mario's HUD star bar is drawn piece by piece where the pack's version shows lines between the pieces.
+// Off: one test of a static per textured rectangle.
+static int joey_rectlog_left()
+{
+	static int n = [] {
+		const char *e = getenv("N64_RDP_RECTLOG");
+		return e && *e ? int(strtol(e, nullptr, 0)) : 0;
+	}();
+	return n;
+}
+static int joey_rectlog_count;
+
 void Renderer::draw_shaded_primitive(TriangleSetup &setup, const AttributeSetup &attr)
 {
 	if (validation_iface)
 		validate_draw_state();
+
+	if ((setup.flags & TRIANGLE_SETUP_FLIP_BIT) && setup.dxhdy == 0 && setup.dxmdy == 0 && setup.dxldy == 0 &&
+	    joey_rectlog_count < joey_rectlog_left())
+	{
+		const unsigned ti = setup.tile & 7;
+		const uint32_t flags = stream.static_raster_state.flags;
+		for (unsigned k = 0; k < 2; k++)
+		{
+			const unsigned i = (ti + k) & 7;
+			if (k == 1 && !(flags & RASTERIZATION_MULTI_CYCLE_BIT))
+				break;
+			if (!tile_replace[i].bits[3])
+				continue;
+			const auto &r = tile_replace[i].bits;
+			const unsigned w = ((r[1] >> 20) & 0xfff) + 1, h = ((r[2] >> 12) & 0xfff) + 1;
+			const unsigned ow = (((r[2] >> 24) & 0xff) | (((r[3] >> 12) & 3) << 8)) + 1, oh = ((r[3] >> 14) & 0x3ff) + 1;
+			const TileInfo &t = tiles[i];
+			LOGI("rectlog %d: tile %u%s x %.2f-%.2f y %.2f-%.2f s %.3f t %.3f dsdx %.4f dtdy %.4f | tile s %.2f-%.2f t %.2f-%.2f"
+			     " mask %u/%u shift %u/%u clamp %d/%d mirror %d/%d fmt %d siz %d | rep %ux%u orig %ux%u | %s bilerp %d/%d mid %d\n",
+			     joey_rectlog_count, i, k ? " (tile+1)" : "",
+			     double(setup.xh >> 13) / 4.0, double(setup.xl >> 13) / 4.0, double(setup.yh) / 4.0, double(setup.yl) / 4.0,
+			     double(attr.s >> 16) / 32.0, double(attr.t >> 16) / 32.0, double(attr.dsdx >> 11) / 1024.0,
+			     double(attr.dtdy >> 11) / 1024.0,
+			     double(t.size.slo & 0xfff) / 4.0, double(t.size.shi & 0xfff) / 4.0, double(t.size.tlo & 0xfff) / 4.0,
+			     double(t.size.thi & 0xfff) / 4.0, t.meta.mask_s, t.meta.mask_t, t.meta.shift_s, t.meta.shift_t,
+			     int((t.meta.flags & TILE_INFO_CLAMP_S_BIT) != 0), int((t.meta.flags & TILE_INFO_CLAMP_T_BIT) != 0),
+			     int((t.meta.flags & TILE_INFO_MIRROR_S_BIT) != 0), int((t.meta.flags & TILE_INFO_MIRROR_T_BIT) != 0),
+			     int(t.meta.fmt), int(t.meta.size), w, h, ow, oh,
+			     (flags & RASTERIZATION_COPY_BIT) ? "copy" : (flags & RASTERIZATION_MULTI_CYCLE_BIT) ? "2cycle" : "1cycle",
+			     int((flags & RASTERIZATION_BILERP_0_BIT) != 0), int((flags & RASTERIZATION_BILERP_1_BIT) != 0),
+			     int((flags & RASTERIZATION_SAMPLE_MID_TEXEL_BIT) != 0));
+			joey_rectlog_count++;
+		}
+	}
 
 	fixup_triangle_setup(setup);
 
