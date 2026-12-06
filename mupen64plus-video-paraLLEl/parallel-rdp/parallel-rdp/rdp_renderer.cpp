@@ -353,7 +353,7 @@ void Renderer::init_buffers(const RendererOptions &options)
 	info.misc = Vulkan::BUFFER_MISC_ZERO_INITIALIZE_BIT;
 
 	static_assert((Limits::MaxPrimitives % 32) == 0, "MaxPrimitives must be divisble by 32.");
-	static_assert(Limits::MaxPrimitives <= (32 * 32), "MaxPrimitives must be less-or-equal than 1024.");
+	static_assert(Limits::MaxPrimitives < (32 * 32), "MaxPrimitives must be less than 1024 (group_mask shifts by the group count).");
 
 	info.size = sizeof(uint32_t) *
 	            (Limits::MaxPrimitives / 32) *
