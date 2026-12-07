@@ -87,6 +87,26 @@ void init_vi(struct vi_controller* vi, unsigned int clock, unsigned int expected
     vi->dp = dp;
 }
 
+/* Joey64: a save state carries the VI timing (count_per_scanline, delay) of the play that made it, so a state made
+ * at another VI refresh (Settings > Emulation > VI refresh, mupen64plus-virefresh) kept that one: PAL Perfect Dark
+ * set to 1500 and played on from Continue ran at the state's old rate. Put back this play's value, worked out as
+ * a VI_V_SYNC write does. A state made in this same play gets the value it already has, so nothing changes. */
+void vi_refresh_after_state(struct vi_controller* vi)
+{
+    unsigned int cps;
+    if (CountPerScanlineOverride)
+        cps = CountPerScanlineOverride;
+    else if (vi->regs[VI_V_SYNC_REG] != 0 && vi->expected_refresh_rate != 0)
+        cps = (vi->clock / vi->expected_refresh_rate) / (vi->regs[VI_V_SYNC_REG] + 1);
+    else
+        return;
+    if (cps == vi->count_per_scanline)
+        return;
+    vi->count_per_scanline = cps;
+    if (vi->regs[VI_V_SYNC_REG] != 0)
+        vi->delay = (vi->regs[VI_V_SYNC_REG] + 1) * cps;
+}
+
 void poweron_vi(struct vi_controller* vi)
 {
     memset(vi->regs, 0, VI_REGS_COUNT*sizeof(uint32_t));

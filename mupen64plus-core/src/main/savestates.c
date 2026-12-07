@@ -1569,6 +1569,9 @@ int savestates_load_m64p(struct device* dev, const void *data)
     /* reset fb state */
     poweron_fb(&dev->dp.fb);
 
+    /* Joey64: this play's VI refresh, not the one the state was made with */
+    vi_refresh_after_state(&dev->vi);
+
     dev->sp.rsp_task_locked = 0;
     dev->r4300.cp0.interrupt_unsafe_state = 0;
 
