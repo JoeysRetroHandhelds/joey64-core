@@ -868,6 +868,32 @@ std::vector<PipelineRecord> Device::get_pipeline_records()
 	return pipeline_records;
 }
 
+bool Device::begin_compute_compile(Util::Hash hash)
+{
+	std::lock_guard<std::mutex> holder{compiling_lock};
+	if (std::find(compiling.begin(), compiling.end(), hash) != compiling.end())
+		return false;
+	compiling.push_back(hash);
+	return true;
+}
+
+void Device::end_compute_compile(Util::Hash hash)
+{
+	{
+		std::lock_guard<std::mutex> holder{compiling_lock};
+		auto it = std::find(compiling.begin(), compiling.end(), hash);
+		if (it != compiling.end())
+			compiling.erase(it);
+	}
+	compiling_cond.notify_all();
+}
+
+void Device::wait_compute_compile(Util::Hash hash)
+{
+	std::unique_lock<std::mutex> holder{compiling_lock};
+	compiling_cond.wait(holder, [&]() { return std::find(compiling.begin(), compiling.end(), hash) == compiling.end(); });
+}
+
 bool Device::resolve_pipeline_record(const PipelineRecord &record, DeferredPipelineCompile &compile)
 {
 	Program *program;

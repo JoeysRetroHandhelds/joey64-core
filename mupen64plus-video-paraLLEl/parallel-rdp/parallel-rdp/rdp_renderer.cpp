@@ -4884,6 +4884,19 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 
 	cmd.set_specialization_constant_mask(0);
 	device->submit(cmd_handle);
+
+	// Joey64 (2026-12-07, low-end cold freeze): the general rasterizer first. It is by far the slowest to compile (RG353P
+	// Mali-G52 6.1 s, Pocket Block 2.4 s, the rest 10-500 ms) and the game's first draws need it, so the worker starts it
+	// the moment the game loads instead of after the small ones (lc1-353: the draw had to compile it itself 2.5 s later).
+	// Upscaled-first order is kept within it. N64_RDP_RASTER_FIRST=0 = the order above.
+	static const bool raster_first = [] { const char *e = getenv("N64_RDP_RASTER_FIRST"); return !(e && e[0] == '0'); }();
+	if (raster_first && !caps.ubershader)
+	{
+		const Vulkan::Program *r = texpack_bank ? (texpack_image ? texpack_bank->rasterizer_img : texpack_bank->rasterizer) :
+		                           shader_bank->rasterizer;
+		std::stable_partition(list.begin(), list.end(),
+		                      [r](const Vulkan::DeferredPipelineCompile &c) { return c.program == r; });
+	}
 #endif
 	return list;
 }
