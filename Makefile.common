@@ -411,6 +411,13 @@ SOURCES_C += \
 	$(ZSTD_DIR)/decompress/zstd_decompress.c \
 	$(ZSTD_DIR)/decompress/zstd_decompress_block.c
 
+# Joey64: LZ4 1.9.4 (BSD-2-Clause, mupen64plus-video-paraLLEl/joey/lz4, from lz4/lz4 5fc0630 via Dolphin's Externals).
+# The app re-packs every converted texture pack once with LZ4HC (joey64_texpack_repack), which phones unpack 4.9-5.7x
+# faster than the packs' zlib (Odin 3 Portal, RP5, 2026-12-07); GLideNHQ reads those entries (TxCache.cpp ghq_uncompress).
+SOURCES_C += \
+	$(ROOT_DIR)/mupen64plus-video-paraLLEl/joey/lz4/lz4.c \
+	$(ROOT_DIR)/mupen64plus-video-paraLLEl/joey/lz4/lz4hc.c
+
 # angrylion (mupen64plus-video-angrylion) was removed from Joey64's core: its old MAME licence is
 # non-commercial, which GPLv3 can't carry. HAVE_THR_AL stays undefined.
 

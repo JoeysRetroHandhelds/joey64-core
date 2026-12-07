@@ -29,6 +29,7 @@
 #include <unordered_map>
 #include <zlib.h>
 #include "../../../mupen64plus-video-paraLLEl/joey/zstd/zstd.h"
+#include "../../../mupen64plus-video-paraLLEl/joey/lz4/lz4.h"
 #include <memory.h>
 #include <stdlib.h>
 #include <assert.h>
@@ -42,9 +43,21 @@
 
 // Joey64: an entry marked GL_TEXFMT_GZ is zlib, or zstd in caches from GLideN64 since 88ee70ba (2026-01-07) and RMG,
 // whose zlib wrapper writes zstd frames under the same flag. Told apart by zstd's frame magic, as that wrapper's
-// uncompress does. Returns Z_OK with *destLen set, else Z_DATA_ERROR.
+// uncompress does. Joey64's own re-packed entries (joey64_texpack_repack) are "J64L", the unpacked size (u32), then an
+// LZ4 block. Returns Z_OK with *destLen set, else Z_DATA_ERROR.
 static int ghq_uncompress(uint8 *dest, uLongf *destLen, const uint8 *src, uLong srcLen)
 {
+	if (srcLen >= 8 && src[0] == 'J' && src[1] == '6' && src[2] == '4' && src[3] == 'L') {
+		uint32 raw;
+		memcpy(&raw, src + 4, 4);
+		if (raw > *destLen || srcLen - 8 > 0x7fffffffu)
+			return Z_DATA_ERROR;
+		const int got = LZ4_decompress_safe((const char *)src + 8, (char *)dest, int(srcLen - 8), int(raw));
+		if (got != int(raw))
+			return Z_DATA_ERROR;
+		*destLen = uLongf(raw);
+		return Z_OK;
+	}
 	if (srcLen >= 4 && src[0] == 0x28 && src[1] == 0xB5 && src[2] == 0x2F && src[3] == 0xFD) {
 		const size_t got = ZSTD_decompress(dest, *destLen, src, srcLen);
 		if (ZSTD_isError(got))

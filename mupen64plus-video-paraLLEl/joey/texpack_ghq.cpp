@@ -16,6 +16,8 @@
 #include <vector>
 #include <zlib.h>
 #include "zstd/zstd.h"
+#include "lz4/lz4hc.h"
+#include <algorithm>
 
 namespace
 {
@@ -390,6 +392,191 @@ bool texpack_ghq_has(uint64_t crc, unsigned fmt, unsigned siz)
 	if (!inited || !crc)
 		return false;
 	return txfilter_hirestex_has(Checksum(crc), N64FormatSize(uint16(fmt), uint16(siz))) != 0;
+}
+
+// LZ4 re-pack (research idea 2, 2026-12-07): <in> (a .hts the app made or copied in) written as <out> with every entry
+// LZ4HC: "J64L", the unpacked size (u32), then the LZ4 block, flagged GL_TEXFMT_GZ as GLideNHQ's compressed entries are
+// (ghq_uncompress tells them apart). Entries already re-packed go over as they are; one LZ4 can't make smaller is stored
+// unpacked (flag cleared). Same header, keys and order as <in>, so a game finds the same textures. Phones unpack LZ4HC
+// 4.9x (Odin 3 Portal) and 5.7x (RP5) faster than the packs' zlib, at about zlib's size. Returns the entries written, 0
+// for nothing made (unreadable, damaged, a write failed); <out> is removed then. progress gets the KB of <in> read.
+extern "C" __attribute__((visibility("default"))) int joey64_texpack_repack(const char *in, const char *out,
+                                                                           int (*progress)(int))
+{
+	const int32_t FORMAT_VERSION = 0x08000000; // TXCACHE_FORMAT_VERSION (UNDEFINED_1)
+	const uint32_t GZ = 0x80000000u;
+	const uint64_t MASK48 = (uint64_t(1) << 48) - 1;
+	FILE *f = fopen(in, "rb");
+	if (!f)
+		return 0;
+	int32_t first = 0, config = 0;
+	int64_t pos = -1;
+	bool ok = fread(&first, 4, 1, f) == 1;
+	const bool old = first != FORMAT_VERSION;
+	if (old)
+		config = first;
+	else
+		ok = ok && fread(&config, 4, 1, f) == 1;
+	ok = ok && fread(&pos, 8, 1, f) == 1 && pos > 0 && fseeko(f, pos, SEEK_SET) == 0;
+	int32_t count = 0;
+	ok = ok && fread(&count, 4, 1, f) == 1 && count > 0 && count < 50000000;
+	std::vector<std::pair<uint64_t, int64_t>> index;
+	if (ok)
+	{
+		index.resize(size_t(count));
+		for (auto &x : index)
+			if (fread(&x.first, 8, 1, f) != 1 || fread(&x.second, 8, 1, f) != 1)
+			{
+				ok = false;
+				break;
+			}
+	}
+	FILE *o = ok ? fopen(out, "wb") : nullptr;
+	if (!o)
+	{
+		fclose(f);
+		return 0;
+	}
+	auto where = [&](int64_t v) { return old ? v : int64_t(uint64_t(v) & MASK48); };
+	std::vector<size_t> order(index.size());
+	for (size_t i = 0; i < order.size(); i++)
+		order[i] = i;
+	std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return where(index[a].second) < where(index[b].second); });
+	const int64_t not_whole = -1;
+	if (!old)
+		fwrite(&FORMAT_VERSION, 4, 1, o);
+	fwrite(&config, 4, 1, o);
+	fwrite(&not_whole, 8, 1, o);
+	std::vector<uint8_t> data, raw, lz;
+	std::vector<std::pair<uint64_t, int64_t>> written(index.size());
+	int last_mb = -1;
+	for (size_t n = 0; n < order.size() && ok; n++)
+	{
+		const auto &x = index[order[n]];
+		struct
+		{
+			uint32_t width, height, format;
+			uint16_t texture_format, pixel_type;
+			uint8_t is_hires;
+			uint16_t formatsize;
+			uint32_t size;
+		} e = {};
+		if (fseeko(f, where(x.second), SEEK_SET) != 0 || fread(&e.width, 4, 1, f) != 1 || fread(&e.height, 4, 1, f) != 1 ||
+		    fread(&e.format, 4, 1, f) != 1 || fread(&e.texture_format, 2, 1, f) != 1 || fread(&e.pixel_type, 2, 1, f) != 1 ||
+		    fread(&e.is_hires, 1, 1, f) != 1 || (!old && fread(&e.formatsize, 2, 1, f) != 1) || fread(&e.size, 4, 1, f) != 1 ||
+		    e.size == 0 || e.size > (256u << 20) || e.width == 0 || e.height == 0 || e.width > 16384 || e.height > 16384)
+		{
+			ok = false;
+			break;
+		}
+		data.resize(e.size);
+		if (fread(data.data(), 1, e.size, f) != e.size)
+		{
+			ok = false;
+			break;
+		}
+		const uint8_t *put = data.data();
+		uint32_t put_size = e.size, format = e.format;
+		const bool lz4_already = e.size >= 8 && memcmp(data.data(), "J64L", 4) == 0;
+		if (!lz4_already)
+		{
+			const uint8_t *src = data.data();
+			size_t raw_size = e.size;
+			if (e.format & GZ)
+			{
+				if (e.size >= 4 && data[0] == 0x28 && data[1] == 0xB5 && data[2] == 0x2F && data[3] == 0xFD)
+				{
+					const unsigned long long want = ZSTD_getFrameContentSize(data.data(), e.size);
+					if (want == ZSTD_CONTENTSIZE_ERROR || want == ZSTD_CONTENTSIZE_UNKNOWN || want > (512ull << 20))
+					{
+						ok = false;
+						break;
+					}
+					raw.resize(size_t(want));
+					const size_t got = ZSTD_decompress(raw.data(), raw.size(), data.data(), e.size);
+					if (ZSTD_isError(got) || got != want)
+					{
+						ok = false;
+						break;
+					}
+					raw_size = got;
+				}
+				else
+				{
+					uLongf len = uLongf(e.width) * e.height * 4; // RGBA8, the largest a texture is stored as
+					raw.resize(len);
+					if (uncompress(raw.data(), &len, data.data(), e.size) != Z_OK)
+					{
+						ok = false;
+						break;
+					}
+					raw_size = len;
+				}
+				src = raw.data();
+			}
+			const int bound = LZ4_compressBound(int(raw_size));
+			lz.resize(size_t(bound) + 8);
+			const int c = LZ4_compress_HC(reinterpret_cast<const char *>(src), reinterpret_cast<char *>(lz.data()) + 8,
+			                              int(raw_size), bound, 9);
+			if (c > 0 && size_t(c) + 8 < raw_size)
+			{
+				memcpy(lz.data(), "J64L", 4);
+				const uint32_t r = uint32_t(raw_size);
+				memcpy(lz.data() + 4, &r, 4);
+				put = lz.data();
+				put_size = uint32_t(c) + 8;
+				format = e.format | GZ;
+			}
+			else
+			{
+				put = src;
+				put_size = uint32_t(raw_size);
+				format = e.format & ~GZ;
+			}
+		}
+		const int64_t at = ftello(o);
+		fwrite(&e.width, 4, 1, o);
+		fwrite(&e.height, 4, 1, o);
+		fwrite(&format, 4, 1, o);
+		fwrite(&e.texture_format, 2, 1, o);
+		fwrite(&e.pixel_type, 2, 1, o);
+		fwrite(&e.is_hires, 1, 1, o);
+		if (!old)
+			fwrite(&e.formatsize, 2, 1, o);
+		fwrite(&put_size, 4, 1, o);
+		fwrite(put, 1, put_size, o);
+		written[order[n]] = std::make_pair(x.first, old ? at : int64_t(uint64_t(at) | (uint64_t(x.second) & ~MASK48)));
+		if (ferror(o))
+			ok = false;
+		const int mb = int(ftello(f) >> 20);
+		if (progress && mb != last_mb)
+		{
+			last_mb = mb;
+			progress(mb << 10);
+		}
+	}
+	fclose(f);
+	if (ok)
+	{
+		const int64_t at = ftello(o);
+		fwrite(&count, 4, 1, o);
+		for (const auto &x : written)
+		{
+			fwrite(&x.first, 8, 1, o);
+			fwrite(&x.second, 8, 1, o);
+		}
+		fflush(o);
+		fseeko(o, old ? 4 : 8, SEEK_SET);
+		fwrite(&at, 8, 1, o);
+		ok = fflush(o) == 0 && !ferror(o);
+	}
+	ok = fclose(o) == 0 && ok;
+	if (!ok)
+	{
+		remove(out);
+		return 0;
+	}
+	return count;
 }
 
 void texpack_ghq_shutdown()
