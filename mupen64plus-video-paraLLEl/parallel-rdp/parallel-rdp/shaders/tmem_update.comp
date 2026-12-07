@@ -69,7 +69,37 @@ layout(set = 0, binding = 2, std430) buffer TMEMInstances
 #define vram16_load(i) load_u16_from_u32(vram32.data, i)
 #define tmem_load(i) load_u16_from_u32(tmem16.data, i)
 #define tmem_store(i, v) store_u16_to_u32(tmem16.data, i, v)
-#define instance_store(n, i, v) store_u16_to_u32(tile_instances.instances[n].data, i, v)
+// Joey64 (low-end plan 2, 2026-12-07, Adreno 610-640): entries x and x^1 share a 32-bit word and belong to
+// neighbouring invocations of one workgroup (2048 invocations, an even workgroup size). The odd one hands its value
+// over through shared memory and the even one writes the whole word: one plain store, no atomics. Every TMEM entry
+// and every instance entry has exactly one writer in this dispatch, so nothing else touches those words. The calls
+// sit in uniform control flow (the loop count is a push constant), as barrier() needs. Two shared buffers in turn:
+// a buffer is written again only after the next call's barrier, which every reader of it has passed.
+#define TMEM_PAIR_MAX 128u // half the largest workgroup size this shader is dispatched with (64 today)
+shared uint tmem_pair_hi[2][TMEM_PAIR_MAX];
+uint tmem_pair_turn = 0u;
+
+// Returns the 32-bit word for this pair in the even invocation; the odd one gets 0 and must not store.
+uint tmem_pair_word(uint v)
+{
+    uint lid = gl_LocalInvocationID.x;
+    uint buf = tmem_pair_turn;
+    tmem_pair_turn ^= 1u;
+    if ((lid & 1u) != 0u)
+        tmem_pair_hi[buf][lid >> 1u] = v;
+    memoryBarrierShared();
+    barrier();
+    return (lid & 1u) == 0u ? ((v & 0xffffu) | ((tmem_pair_hi[buf][lid >> 1u] & 0xffffu) << 16u)) : 0u;
+}
+
+void instance_store_pair(int n, uint v)
+{
+    uint w = tmem_pair_word(v);
+    if ((gl_LocalInvocationID.x & 1u) == 0u)
+        tile_instances.instances[n].data[gl_GlobalInvocationID.x >> 1u] = w;
+}
+#define instance_store(n, i, v) instance_store_pair(n, v)
+#define TMEM_PAIRED 1
 #else
 layout(set = 0, binding = 1, std430) buffer TMEM16Buffer
 {
@@ -618,6 +648,13 @@ void main()
         instance_store(i + 1, gl_GlobalInvocationID.x, current_tmem_value);
     }
 
+#if defined(TMEM_PAIRED)
+    // Bit 16 carries the odd entry's dirty flag; an unchanged entry still holds the value read at the start.
+    uint w = tmem_pair_word(current_tmem_value | (tmem_dirty ? 0x10000u : 0u));
+    if ((gl_LocalInvocationID.x & 1u) == 0u && (tmem_dirty || (tmem_pair_hi[tmem_pair_turn ^ 1u][gl_LocalInvocationID.x >> 1u] & 0x10000u) != 0u))
+        tmem16.data[gl_GlobalInvocationID.x >> 1u] = w;
+#else
     if (tmem_dirty)
         tmem_store(gl_GlobalInvocationID.x, current_tmem_value);
+#endif
 }
