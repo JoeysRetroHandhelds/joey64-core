@@ -1208,8 +1208,17 @@ void CommandProcessor::op_texture_rectangle(const uint32_t *words)
 		// across Paper Mario's title background with a pack (strips of 6 lines; found by the pack check's frame parity,
 		// 2026-12-06). Ending at the next line's start draws all of it; native drawing is the same (the next line's
 		// sub-scanlines all start there and stay clipped).
+		// The same for its last column (2026-12-07, player video): copy mode covers the pixel at xl, but upscaled the
+		// span ends at xl * SF, so only that pixel's first sub-column was drawn and SF - 1 stayed empty: a dark
+		// vertical line where Paper Mario's sky backdrop (two copy rectangles per 6-line strip, meeting at the scroll
+		// wrap) joins with a pack. Ending at the pixel's last sub-column draws all of it and nothing past it.
 		if ((setup.flags & TRIANGLE_SETUP_DISABLE_UPSCALING_BIT) == 0 && renderer.get_scaling_factor() > 1)
+		{
 			setup.yl = setup.yl + 1;
+			const int32_t sf_x = int32_t(renderer.get_scaling_factor());
+			setup.xl += ((sf_x - 1) << 15) / sf_x;
+			setup.xm = setup.xl;
+		}
 	}
 
 	TileMeta clamp_saved[2];
@@ -1278,8 +1287,17 @@ void CommandProcessor::op_texture_rectangle_flip(const uint32_t *words)
 		// across Paper Mario's title background with a pack (strips of 6 lines; found by the pack check's frame parity,
 		// 2026-12-06). Ending at the next line's start draws all of it; native drawing is the same (the next line's
 		// sub-scanlines all start there and stay clipped).
+		// The same for its last column (2026-12-07, player video): copy mode covers the pixel at xl, but upscaled the
+		// span ends at xl * SF, so only that pixel's first sub-column was drawn and SF - 1 stayed empty: a dark
+		// vertical line where Paper Mario's sky backdrop (two copy rectangles per 6-line strip, meeting at the scroll
+		// wrap) joins with a pack. Ending at the pixel's last sub-column draws all of it and nothing past it.
 		if ((setup.flags & TRIANGLE_SETUP_DISABLE_UPSCALING_BIT) == 0 && renderer.get_scaling_factor() > 1)
+		{
 			setup.yl = setup.yl + 1;
+			const int32_t sf_x = int32_t(renderer.get_scaling_factor());
+			setup.xl += ((sf_x - 1) << 15) / sf_x;
+			setup.xm = setup.xl;
+		}
 	}
 
 	TileMeta clamp_saved[2];
