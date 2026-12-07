@@ -394,6 +394,23 @@ SOURCES_CXX   += \
 	$(VIDEODIR_GLIDEN64)/src/GLideNHQ/TxUtil.cpp \
 	$(VIDEODIR_GLIDEN64)/src/RSP_LoadMatrix.cpp
 
+# Joey64: zstd 1.5.7's decoder only (BSD-3-Clause / GPL-2.0, mupen64plus-video-paraLLEl/joey/zstd, copied from
+# facebook/zstd f8745da via azahar's externals). GLideN64 since 88ee70ba (2026-01-07) and RMG write texture caches
+# (.hts entries and whole .htc files) as zstd; GLideNHQ here reads both zstd and zlib (TxCache.cpp ghq_uncompress).
+ZSTD_DIR = $(ROOT_DIR)/mupen64plus-video-paraLLEl/joey/zstd
+CFLAGS += -DZSTD_DISABLE_ASM
+SOURCES_C += \
+	$(ZSTD_DIR)/common/debug.c \
+	$(ZSTD_DIR)/common/entropy_common.c \
+	$(ZSTD_DIR)/common/error_private.c \
+	$(ZSTD_DIR)/common/fse_decompress.c \
+	$(ZSTD_DIR)/common/xxhash.c \
+	$(ZSTD_DIR)/common/zstd_common.c \
+	$(ZSTD_DIR)/decompress/huf_decompress.c \
+	$(ZSTD_DIR)/decompress/zstd_ddict.c \
+	$(ZSTD_DIR)/decompress/zstd_decompress.c \
+	$(ZSTD_DIR)/decompress/zstd_decompress_block.c
+
 # angrylion (mupen64plus-video-angrylion) was removed from Joey64's core: its old MAME licence is
 # non-commercial, which GPLv3 can't carry. HAVE_THR_AL stays undefined.
 
