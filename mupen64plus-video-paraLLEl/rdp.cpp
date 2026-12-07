@@ -2769,9 +2769,12 @@ static uint32_t sent[8][4];
 static unsigned frames, hits, pending_draws, textured_sum;
 // Waiting for a replacement still loading (Paper Mario player report 2026-12-07, NPCs glitching: a draw whose replacement
 // isn't loaded yet draws the N64 texture, so a new NPC or animation frame shows low-res frames among HD ones; GLideN64
-// loads on first use and never does). N64_RDP_TEXPACK_WAIT_MS: the most a frame's draws wait in all (0 = never, as before;
-// the worker takes the newest request first, so the one waited for is usually next). Counted per 600 frames: frames with a
-// draw left on the N64 texture, waits that got their replacement, waits that ran out, and the time spent waiting.
+// loads on first use and never does). N64_RDP_TEXPACK_WAIT_MS: the most a frame's draws wait in all (default 8; 0 = never,
+// as before; the worker takes the newest request first, so the one waited for is usually next). Counted per 600 frames:
+// frames with a draw left on the N64 texture, waits that got their replacement, waits that ran out, and the time spent
+// waiting. Measured 2026-12-07 (compat/texwait1.sh, PMRHD 4.03, 4x; frames showing an N64 texture, wait 0 / 4 / 8 ms):
+// Odin 3 Portal power-on 39 / 13 / 7, walking 38 / 4 / 2; Retroid Pocket 5 power-on 38 / 17 / 11, walking 30 / 6 / 3;
+// same fps and stutter counts at every setting (Odin 3 Portal 59.9 fps, 1 / 0 stutters).
 static int wait_budget_us = -1;
 static int64_t wait_left_us;
 static unsigned pending_frame, frames_pending, waits_ok, waits_out;
@@ -3145,7 +3148,7 @@ static void on_frame(unsigned textured)
 	if (wait_budget_us < 0)
 	{
 		const char *wm = getenv("N64_RDP_TEXPACK_WAIT_MS");
-		wait_budget_us = wm ? std::max(0, int(atof(wm) * 1000.0)) : 0;
+		wait_budget_us = wm ? std::max(0, int(atof(wm) * 1000.0)) : 8000;
 		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: texture packs: draws wait up to %d us a frame for a replacement still loading.\n",
 		       wait_budget_us);
 	}
