@@ -4792,8 +4792,14 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 		add();
 	}
 
-	for (unsigned upscaled = 0; upscaled < (caps.upscaling > 1 && !native_only ? 2u : 1u); upscaled++)
+	// Joey64 (2026-12-07): upscaled, the upscaled pass's pipelines go first (N64_KNOWN_UPSCALED_FIRST=0: native first, as
+	// before). A game at 2x draws with those first; built second, Pocket Block Banjo cold 2x compiled four of them in
+	// play itself, one for 2.4 s (gb2h-h2off), because the one worker was still on the native ones.
+	static const bool upscaled_first = [] { const char *e = getenv("N64_KNOWN_UPSCALED_FIRST"); return !(e && e[0] == '0'); }();
+	const unsigned passes = caps.upscaling > 1 && !native_only ? 2u : 1u;
+	for (unsigned pass = 0; pass < passes; pass++)
 	{
+		const unsigned upscaled = passes == 2 && upscaled_first ? 1u - pass : pass;
 		cmd.set_program(shader_bank->span_setup);
 		set_span_setup_constants(cmd, upscaled != 0);
 		add();
@@ -5012,7 +5018,7 @@ void Renderer::wait_pipelines_ahead()
 		return;
 	const auto limit = ahead_wait_limit();
 	const bool bounded = limit.count() > 0;
-	static const bool known_first = [] { const char *e = getenv("N64_KNOWN_FIRST"); return !(e && e[0] == '0'); }();
+	static const bool known_first = [] { const char *e = getenv("N64_KNOWN_FIRST"); return e && e[0] == '1'; }();
 	if (prebuild_job)
 	{
 		// Wait for the job threads to build the urgent entries (the worker may get to some first; either is fine).
@@ -5041,7 +5047,8 @@ void Renderer::wait_pipelines_ahead()
 	// Joey64 (2026-12-07): the known pipelines (pushed first) are waited for in full before the limit starts: every
 	// draw needs them, so one not built yet is compiled by the draw itself. Pocket Block Banjo cold 2x with the 1 s
 	// limit: first frame at 1.5 s, then one 2.4 s stall in play compiling compute 07455c268d0ed781 (gb2h-h1def).
-	// N64_KNOWN_FIRST=0 = the limit covers the known pipelines too, as before.
+	// Measured (h2/h3, Pocket Block): the 30 known take 7.2 s on the worker (5.8 s on 4 pre-build threads), so the first
+	// frame came at 7-9 s instead of 1.5-2 s for 2.4-2.7 s less stalling: off by default, N64_KNOWN_FIRST=1 turns it on.
 	if (bounded && known_first && pipelines_known_target)
 	{
 		const unsigned known = pipelines_known_target;
