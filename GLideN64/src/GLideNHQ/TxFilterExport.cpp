@@ -112,6 +112,14 @@ txfilter_dmptx_strong(uint8 *src, int width, int height, int rowStridePixel, uin
 }
 
 TAPI boolean TAPIENTRY
+txfilter_hirestex_has(Checksum r_crc64, N64FormatSize n64FmtSz)
+{
+	if (txFilter)
+		return txFilter->hirestexHas(r_crc64, n64FmtSz);
+	return 0;
+}
+
+TAPI boolean TAPIENTRY
 txfilter_reloadhirestex()
 {
   if (txFilter)

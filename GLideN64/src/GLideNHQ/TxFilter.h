@@ -82,6 +82,8 @@ public:
   boolean dmptx(uint8 *src, int width, int height, int rowStridePixel,
 				ColorFormat gfmt, N64FormatSize n64FmtSz, Checksum r_crc64, boolean isStrongCrc);
   boolean reloadhirestex();
+  // Joey64: whether hirestex could find a replacement for r_crc64 (the same keys it tries), from the index alone.
+  boolean hirestexHas(Checksum r_crc64, N64FormatSize n64FmtSz);
   void dumpcache();
 };
 

@@ -2778,6 +2778,10 @@ static unsigned frames, hits, pending_draws, textured_sum;
 static int wait_budget_us = -1;
 static int64_t wait_left_us;
 static unsigned pending_frame, frames_pending, waits_ok, waits_out;
+// The pack's index is loaded (the worker's init returned true): find() can then ask it before queueing (research idea 4,
+// 2026-12-07). Before that, every new key is queued as it always was. misses_skipped counts keys never queued.
+static std::atomic<bool> index_ready{false};
+static std::atomic<unsigned> misses_skipped{0};
 static uint64_t waited_us;
 
 static void run()
@@ -2785,7 +2789,10 @@ static void run()
 	if (!texpack_ghq_init(dir.c_str(), rom.c_str()))
 		log_cb(RETRO_LOG_WARN, "paraLLEl-RDP: texture packs: no pack for '%s' in %s.\n", rom.c_str(), dir.c_str());
 	else
+	{
 		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: texture packs: '%s' from %s.\n", rom.c_str(), dir.c_str());
+		index_ready.store(true, std::memory_order_release);
+	}
 	std::vector<uint32_t> img;
 	for (;;)
 	{
@@ -2942,6 +2949,7 @@ static void stop()
 		worker.join();
 	}
 	stopping = false;
+	index_ready.store(false);
 	queue.clear();
 	buffer_ring = Ring();
 	shelves.clear();
@@ -3017,6 +3025,7 @@ static void init(const char *romname)
 	shelves_end = 0;
 	loaded_count = 0;
 	strong_hits = 0;
+	misses_skipped = 0;
 	loaded_kb = 0;
 	failed_count = 0;
 	evicted_count = 0;
@@ -3040,6 +3049,14 @@ static Entry *find(uint64_t crc, uint16_t fmt, uint16_t siz, const KeyIn &in)
 	if (in.src)
 		e->strong = texpack_ghq_strong(in.src, in.width, in.height, in.size, in.bpl, in.pal);
 	e->last_used.store(frame_no.load(std::memory_order_relaxed), std::memory_order_relaxed);
+	if (index_ready.load(std::memory_order_acquire) && !texpack_ghq_has(crc, fmt, siz) &&
+	    !(e->strong && texpack_ghq_has(e->strong, fmt, siz)))
+	{
+		// not in the pack: never queued, and a draw never waits for it (state 2 = none)
+		e->state.store(2);
+		misses_skipped.fetch_add(1, std::memory_order_relaxed);
+		return e;
+	}
 	{
 		std::lock_guard<std::mutex> l(lock);
 		queue.emplace_back(k, e);
@@ -3173,7 +3190,8 @@ static void on_frame(unsigned textured)
 	       loaded_kb.load() >> 10, unsigned((capacity * 4) >> 20), failed_count.load(), evicted_count.load(), hits, textured_sum,
 	       pending_draws);
 	log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: texture packs: last 600 frames: %u frames drew an N64 texture while its replacement "
-	       "loaded; waits %u got it, %u ran out, %.1f ms waited in all.\n", frames_pending, waits_ok, waits_out, waited_us / 1000.0);
+	       "loaded; waits %u got it, %u ran out, %.1f ms waited in all; %u keys not in the pack never queued.\n", frames_pending,
+	       waits_ok, waits_out, waited_us / 1000.0, misses_skipped.load());
 	frames = hits = pending_draws = textured_sum = 0;
 	frames_pending = waits_ok = waits_out = 0;
 	waited_us = 0;

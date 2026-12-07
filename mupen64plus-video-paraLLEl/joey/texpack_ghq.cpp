@@ -385,6 +385,13 @@ extern "C" __attribute__((visibility("default"))) int joey64_texpack_htc(const c
 	return int(index.size());
 }
 
+bool texpack_ghq_has(uint64_t crc, unsigned fmt, unsigned siz)
+{
+	if (!inited || !crc)
+		return false;
+	return txfilter_hirestex_has(Checksum(crc), N64FormatSize(uint16(fmt), uint16(siz))) != 0;
+}
+
 void texpack_ghq_shutdown()
 {
 	if (inited)

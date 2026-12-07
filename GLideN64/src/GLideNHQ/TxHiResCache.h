@@ -61,6 +61,7 @@ public:
   bool empty() const override;
   bool add(Checksum checksum, GHQTexInfo *info, int dataSize = 0) override;
   bool get(Checksum checksum, N64FormatSize n64FmtSz, GHQTexInfo *info) override;
+  bool has(Checksum checksum, N64FormatSize n64FmtSz) const override { return checksum && isCached(checksum, n64FmtSz); }
   bool reload() override;
   void dump() override;
 };
