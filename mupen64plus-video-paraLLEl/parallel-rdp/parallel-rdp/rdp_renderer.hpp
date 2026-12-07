@@ -572,6 +572,8 @@ private:
 		std::atomic_uint next{0};
 		unsigned num_urgent = 0;
 		unsigned urgent_done = 0; // under lock
+		unsigned num_known = 0;   // the known pipelines are the list's first num_known
+		unsigned known_done = 0;  // under lock
 		std::mutex lock;
 		std::condition_variable cond;
 	};

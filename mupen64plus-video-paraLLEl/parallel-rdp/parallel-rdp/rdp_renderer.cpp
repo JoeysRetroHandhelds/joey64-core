@@ -4908,6 +4908,8 @@ void Renderer::build_pipelines_ahead(const Vulkan::PipelineRecord *records, size
 		num_urgent++;
 	}
 	pipelines_known_target = pipelines_pushed.load(std::memory_order_relaxed);
+	if (job)
+		job->num_known = job->num_urgent;
 
 	for (size_t i = 0; i < count; i++)
 	{
@@ -4965,6 +4967,8 @@ void Renderer::build_pipelines_ahead(const Vulkan::PipelineRecord *records, size
 					if (i < job->num_urgent)
 					{
 						std::lock_guard<std::mutex> holder{job->lock};
+						if (i < job->num_known)
+							job->known_done++;
 						job->urgent_done++;
 						job->cond.notify_all();
 					}
@@ -5008,12 +5012,22 @@ void Renderer::wait_pipelines_ahead()
 		return;
 	const auto limit = ahead_wait_limit();
 	const bool bounded = limit.count() > 0;
+	static const bool known_first = [] { const char *e = getenv("N64_KNOWN_FIRST"); return !(e && e[0] == '0'); }();
 	if (prebuild_job)
 	{
 		// Wait for the job threads to build the urgent entries (the worker may get to some first; either is fine).
 		auto job = prebuild_job;
 		std::unique_lock<std::mutex> holder{job->lock};
 		auto done = [&]() { return job->urgent_done >= job->num_urgent; };
+		// As below: the known ones in full first (on the job's threads, in parallel).
+		if (bounded && known_first && job->num_known)
+		{
+			const auto t0 = std::chrono::steady_clock::now();
+			job->cond.wait(holder, [&]() { return job->known_done >= job->num_known; });
+			const long ms = long(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count());
+			if (ms >= 100)
+				LOGI("paraLLEl-RDP: the %u known pipelines took %ld ms before the limit started.\n", job->num_known, ms);
+		}
 		if (!bounded)
 			job->cond.wait(holder, done);
 		else if (!job->cond.wait_for(holder, limit, done))
@@ -5028,7 +5042,6 @@ void Renderer::wait_pipelines_ahead()
 	// draw needs them, so one not built yet is compiled by the draw itself. Pocket Block Banjo cold 2x with the 1 s
 	// limit: first frame at 1.5 s, then one 2.4 s stall in play compiling compute 07455c268d0ed781 (gb2h-h1def).
 	// N64_KNOWN_FIRST=0 = the limit covers the known pipelines too, as before.
-	static const bool known_first = [] { const char *e = getenv("N64_KNOWN_FIRST"); return !(e && e[0] == '0'); }();
 	if (bounded && known_first && pipelines_known_target)
 	{
 		const unsigned known = pipelines_known_target;
