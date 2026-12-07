@@ -36,15 +36,10 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <vector>
-#include <mutex>
 
 namespace Vulkan
 {
 class Device;
-
-// Joey64: set (to the device's memory lock, held by the caller) around an image allocation; a big vkAllocateMemory
-// lets it go while the driver works (memory_allocator.cpp).
-extern thread_local std::mutex *joey64_alloc_unlock;
 
 enum class MemoryClass : uint8_t
 {

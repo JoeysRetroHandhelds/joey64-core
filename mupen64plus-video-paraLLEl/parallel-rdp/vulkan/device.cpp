@@ -3857,12 +3857,9 @@ bool Device::allocate_image_memory(DeviceAllocation *allocation, const ImageCrea
 
 		{
 			LOCK_MEMORY();
-			joey64_alloc_unlock = &lock.memory_lock; // held here: a big block's vkAllocateMemory may let it go
-			const bool ok = managers.memory.allocate_image_memory(reqs.size, reqs.alignment, mode, memory_type, image,
-			                                                      (info.misc & IMAGE_MISC_FORCE_NO_DEDICATED_BIT) != 0,
-			                                                      allocation, use_external ? &external : nullptr);
-			joey64_alloc_unlock = nullptr;
-			if (!ok)
+			if (!managers.memory.allocate_image_memory(reqs.size, reqs.alignment, mode, memory_type, image,
+			                                           (info.misc & IMAGE_MISC_FORCE_NO_DEDICATED_BIT) != 0, allocation,
+			                                           use_external ? &external : nullptr))
 			{
 				LOGE("Failed to allocate image memory (type %u, size: %u).\n",
 				     unsigned(memory_type), unsigned(reqs.size));
