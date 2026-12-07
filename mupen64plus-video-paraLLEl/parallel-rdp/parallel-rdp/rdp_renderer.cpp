@@ -4674,6 +4674,24 @@ static void compile_thread_idle(const char *who)
 #endif
 }
 
+// Joey64 (2026-12-07, low-end plan 1): how long the worker's and pre-build threads' builds take, so a warm start
+// shows whether the driver's pipeline cache spares the compiler (a cache hit should be well under 1 ms). Logged every
+// 128 builds: count, total ms, and how many fell under 1 / 1-10 / 10-100 / over 100 ms.
+static void joey_note_worker_build(std::chrono::steady_clock::duration d)
+{
+	static std::atomic<uint32_t> count{0}, buckets[4];
+	static std::atomic<uint64_t> total_us{0};
+	const uint64_t us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(d).count());
+	total_us.fetch_add(us, std::memory_order_relaxed);
+	buckets[us < 1000 ? 0 : us < 10000 ? 1 : us < 100000 ? 2 : 3].fetch_add(1, std::memory_order_relaxed);
+	const uint32_t n = count.fetch_add(1, std::memory_order_relaxed) + 1;
+	if ((n & 127) == 0)
+		LOGI("paraLLEl-RDP: background builds %u, %.0f ms in all; under 1 ms %u, 1-10 ms %u, 10-100 ms %u, over 100 ms %u.\n",
+		     n, double(total_us.load(std::memory_order_relaxed)) / 1000.0,
+		     buckets[0].load(std::memory_order_relaxed), buckets[1].load(std::memory_order_relaxed),
+		     buckets[2].load(std::memory_order_relaxed), buckets[3].load(std::memory_order_relaxed));
+}
+
 void Renderer::PipelineExecutor::perform_work(const Vulkan::DeferredPipelineCompile &compile) const
 {
 	// Skip at teardown, and skip a pipeline that is already built (ahead, or for a draw).
@@ -4684,7 +4702,9 @@ void Renderer::PipelineExecutor::perform_work(const Vulkan::DeferredPipelineComp
 	if (may_idle && may_idle->load(std::memory_order_acquire))
 		compile_thread_idle("the pipeline worker");
 	auto start_ts = device->write_calibrated_timestamp();
+	const auto joey_t0 = std::chrono::steady_clock::now();
 	Vulkan::CommandBuffer::build_compute_pipeline(device, compile, Vulkan::CommandBuffer::CompileMode::AsyncThread);
+	joey_note_worker_build(std::chrono::steady_clock::now() - joey_t0);
 	auto end_ts = device->write_calibrated_timestamp();
 	device->register_time_interval("RDP Pipeline", std::move(start_ts), std::move(end_ts),
 	                               "pipeline-compilation");

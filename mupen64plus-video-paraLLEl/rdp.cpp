@@ -34,6 +34,8 @@
 using namespace Vulkan;
 using namespace std;
 
+#include "api/m64p_types.h"
+extern "C" m64p_rom_header ROM_HEADER;
 extern retro_log_printf_t log_cb;
 
 #if defined(ANDROID)
@@ -187,6 +189,16 @@ static const size_t pipeline_list_max = 8192;
 static string pipeline_list_path;
 static vector<PipelineRecord> pipeline_list; // as loaded, or as last saved
 static size_t pipeline_records_seen;
+// Joey64 (2026-12-07, low-end plan 1): this game's own list, parallel-rdp-pipelines-<CRC1><CRC2>.bin. The pre-build
+// takes this one only: the shared list holds every game ever played (551 entries on the RG353P, 1,931 on the Pocket
+// Block), and each entry not in the driver cache (after every app, core or driver update) is a full compile, ~1.2 s of
+// an A55 each, so the RG353P spent minutes of one of its four cores building other games' pipelines (Conker uncapped
+// 1x 49 fps with it, 54 without, lecs2-353; 25-50% in the first starts, pb353). A game's first run pre-builds nothing
+// but the known pipelines; its draws ask for what they use, and the next run builds those ahead.
+// N64_RDP_PREBUILD_LIST=all builds the shared list as before.
+static string pipeline_game_path;
+static vector<PipelineRecord> pipeline_game_list;
+static size_t pipeline_game_records_seen;
 
 static uint64_t pipeline_list_checksum(const vector<PipelineRecord> &list)
 {
@@ -195,13 +207,12 @@ static uint64_t pipeline_list_checksum(const vector<PipelineRecord> &list)
 	return h.get();
 }
 
-static void load_pipeline_list()
+static void read_pipeline_list(const string &path, vector<PipelineRecord> &list)
 {
-	pipeline_list.clear();
-	pipeline_records_seen = 0;
-	if (pipeline_list_path.empty())
+	list.clear();
+	if (path.empty())
 		return;
-	FILE *f = fopen(pipeline_list_path.c_str(), "rb");
+	FILE *f = fopen(path.c_str(), "rb");
 	if (!f)
 		return;
 	PipelineListHeader header = {};
@@ -212,40 +223,46 @@ static void load_pipeline_list()
 	          header.count <= pipeline_list_max;
 	if (ok)
 	{
-		pipeline_list.resize(header.count);
+		list.resize(header.count);
 		ok = header.count == 0 ||
-		     fread(pipeline_list.data(), sizeof(PipelineRecord), header.count, f) == header.count;
+		     fread(list.data(), sizeof(PipelineRecord), header.count, f) == header.count;
 	}
 	fclose(f);
 	if (ok)
-		ok = pipeline_list_checksum(pipeline_list) == header.checksum;
+		ok = pipeline_list_checksum(list) == header.checksum;
 	if (!ok)
 	{
 		// A damaged or old list is ignored, and written again at the next save.
-		pipeline_list.clear();
-		log_cb(RETRO_LOG_WARN, "paraLLEl-RDP: ignoring a damaged pipeline list at %s.\n", pipeline_list_path.c_str());
+		list.clear();
+		log_cb(RETRO_LOG_WARN, "paraLLEl-RDP: ignoring a damaged pipeline list at %s.\n", path.c_str());
 	}
 }
 
-// Adds this run's new pipelines to the list and writes it, when there are any.
-static void save_pipeline_list()
+static void load_pipeline_list()
 {
-	if (pipeline_list_path.empty() || !device)
+	pipeline_records_seen = 0;
+	pipeline_game_records_seen = 0;
+	read_pipeline_list(pipeline_list_path, pipeline_list);
+	read_pipeline_list(pipeline_game_path, pipeline_game_list);
+}
+
+// Adds the run's new pipelines to one list and writes it, when there are any.
+static void merge_pipeline_list(const string &path, vector<PipelineRecord> &list, size_t &seen,
+                                const vector<PipelineRecord> &built, const char *what)
+{
+	if (path.empty() || built.size() == seen)
 		return;
-	vector<PipelineRecord> built = device->get_pipeline_records();
-	if (built.size() == pipeline_records_seen)
-		return;
-	pipeline_records_seen = built.size();
+	seen = built.size();
 
 	// The earlier ones first, then this run's that are new; past the cap the oldest go.
 	unordered_set<uint64_t> known;
-	for (auto &r : pipeline_list)
+	for (auto &r : list)
 		known.insert(r.pipeline_hash);
-	vector<PipelineRecord> merged = pipeline_list;
+	vector<PipelineRecord> merged = list;
 	for (auto &r : built)
 		if (known.insert(r.pipeline_hash).second)
 			merged.push_back(r);
-	if (merged.size() == pipeline_list.size())
+	if (merged.size() == list.size())
 		return;
 	if (merged.size() > pipeline_list_max)
 		merged.erase(merged.begin(), merged.begin() + (merged.size() - pipeline_list_max));
@@ -258,21 +275,30 @@ static void save_pipeline_list()
 	header.checksum = pipeline_list_checksum(merged);
 
 	// Write a temporary file and rename it, so a kill mid-write can't leave a torn list.
-	string tmp = pipeline_list_path + ".tmp";
+	string tmp = path + ".tmp";
 	FILE *f = fopen(tmp.c_str(), "wb");
 	if (!f)
 		return;
 	bool ok = fwrite(&header, sizeof(header), 1, f) == 1 &&
 	          fwrite(merged.data(), sizeof(PipelineRecord), merged.size(), f) == merged.size();
 	ok = fclose(f) == 0 && ok;
-	if (ok && rename(tmp.c_str(), pipeline_list_path.c_str()) == 0)
+	if (ok && rename(tmp.c_str(), path.c_str()) == 0)
 	{
-		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: saved pipeline list, %u pipelines (%u new).\n",
-		       unsigned(merged.size()), unsigned(merged.size() - pipeline_list.size()));
-		pipeline_list = std::move(merged);
+		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: saved %s pipeline list, %u pipelines (%u new).\n",
+		       what, unsigned(merged.size()), unsigned(merged.size() - list.size()));
+		list = std::move(merged);
 	}
 	else
 		remove(tmp.c_str());
+}
+
+static void save_pipeline_list()
+{
+	if (!device)
+		return;
+	vector<PipelineRecord> built = device->get_pipeline_records();
+	merge_pipeline_list(pipeline_list_path, pipeline_list, pipeline_records_seen, built, "shared");
+	merge_pipeline_list(pipeline_game_path, pipeline_game_list, pipeline_game_records_seen, built, "this game's");
 }
 
 // Right after the CommandProcessor is made, before any command.
@@ -282,15 +308,18 @@ static void build_pipelines_ahead()
 	// An empty list still builds the known pipelines (Renderer::known_pipelines, N64_RDP_KNOWN=0 turns those off).
 	if ((env && env[0] == '0') || !frontend)
 		return;
+	static const bool all = [] { const char *e = getenv("N64_RDP_PREBUILD_LIST"); return e && strcmp(e, "all") == 0; }();
+	// No game id (CRCs both zero): the shared list, as before.
+	const vector<PipelineRecord> &prebuild_list = all || pipeline_game_path.empty() ? pipeline_list : pipeline_game_list;
 	unsigned urgent = 0, background = 0;
 	struct timespec t0, t1;
 	clock_gettime(CLOCK_MONOTONIC, &t0);
-	frontend->build_pipelines_ahead(pipeline_list.data(), pipeline_list.size(), urgent, background);
+	frontend->build_pipelines_ahead(prebuild_list.data(), prebuild_list.size(), urgent, background);
 	clock_gettime(CLOCK_MONOTONIC, &t1);
 	const char *thr = getenv("N64_RDP_PREBUILD_THREADS");
 	double ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
-	log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: pipeline list of %u: built %u ahead in %.1f ms, %u more in the background (threads %s).\n",
-	       unsigned(pipeline_list.size()), urgent, ms, background, thr ? thr : "1");
+	log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: pipeline list of %u (%s): built %u ahead in %.1f ms, %u more in the background (threads %s).\n",
+	       unsigned(prebuild_list.size()), &prebuild_list == &pipeline_list ? "shared" : "this game's", urgent, ms, background, thr ? thr : "1");
 }
 
 static vector<uint8_t> read_whole_file(const string &path)
@@ -356,6 +385,7 @@ static void load_pipeline_cache()
 	const char *dir = nullptr;
 	pipeline_cache_path.clear();
 	pipeline_list_path.clear();
+	pipeline_game_path.clear();
 	vector<uint8_t> data;
 	if (environ_cb(RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY, &dir) && dir)
 	{
@@ -366,6 +396,12 @@ static void load_pipeline_cache()
 			snprintf(hex + 2 * i, 3, "%02x", uuid[i]);
 		pipeline_cache_path = folder + "/" + kPipelineCachePrefix + hex + ".bin";
 		pipeline_list_path = folder + "/parallel-rdp-pipelines.bin";
+		if (ROM_HEADER.CRC1 || ROM_HEADER.CRC2)
+		{
+			char game[40];
+			snprintf(game, sizeof(game), "/parallel-rdp-pipelines-%08x%08x.bin", unsigned(ROM_HEADER.CRC1), unsigned(ROM_HEADER.CRC2));
+			pipeline_game_path = folder + game;
+		}
 		data = read_whole_file(pipeline_cache_path);
 		if (data.empty())
 		{
@@ -5045,8 +5081,38 @@ void complete_frame()
 	if (TexKeys::enabled)
 		TexKeys::on_frame();
 
-	// New pipelines show up as the game reaches new effects; check every ~10 s, save only when there are new ones.
-	if (++frames_since_cache_check >= cache_check_interval)
+	// New pipelines show up as the game reaches new effects; save only when there are new ones.
+	// Joey64 (2026-12-07, low-end plan 1): by time, not frames: the first save comes 2 s after the first new pipeline,
+	// then the gap doubles per save up to 32 s. It was every 600 frames (10 s at 60, 25 s at the RG353P's 24 fps cold)
+	// doubling to 80 s, and a play closed before that (Android swipe, force-stop) lost every compile: the RG353P's cold
+	// Conker start saved nothing in 31 s, so the next start compiled the 6.2 s rasterizer again (lecs1-353 c1/w1).
+	// N64_RDP_CACHE_FRAMES=1 checks by frames as before.
+	static const bool by_frames = getenv("N64_RDP_CACHE_FRAMES") && *getenv("N64_RDP_CACHE_FRAMES") == '1';
+	if (!by_frames)
+	{
+		static auto last_save = std::chrono::steady_clock::now();
+		static std::chrono::milliseconds gap{2000};
+		if (frames_since_cache_check == 0 && pipelines_at_last_save == 0)
+		{
+			// A new game (load_pipeline_cache cleared both): start the gap again.
+			last_save = std::chrono::steady_clock::now();
+			gap = std::chrono::milliseconds(2000);
+			frames_since_cache_check = 1;
+		}
+		size_t built = device->get_pipelines_built();
+		if (built != pipelines_at_last_save)
+		{
+			auto now = std::chrono::steady_clock::now();
+			if (now - last_save >= gap && save_pipeline_cache(true))
+			{
+				pipelines_at_last_save = built;
+				last_save = now;
+				if (gap < std::chrono::milliseconds(32000))
+					gap *= 2;
+			}
+		}
+	}
+	else if (++frames_since_cache_check >= cache_check_interval)
 	{
 		frames_since_cache_check = 0;
 		static const bool every = getenv("N64_RDP_CACHE_EVERY") && *getenv("N64_RDP_CACHE_EVERY") == '1';
