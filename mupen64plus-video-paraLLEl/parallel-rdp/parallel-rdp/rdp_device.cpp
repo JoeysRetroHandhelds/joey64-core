@@ -267,6 +267,21 @@ void CommandProcessor::init_renderer()
 	}));
 	renderer.set_shader_bank(shader_bank.get());
 	vi.set_shader_bank(shader_bank.get());
+	// Names for the pipeline lists, which outlive the SPIR-V (Device::tag_program).
+	device.tag_program(shader_bank->tmem_update, "tmem_update");
+	device.tag_program(shader_bank->span_setup, "span_setup");
+	device.tag_program(shader_bank->clear_indirect_buffer, "clear_indirect_buffer");
+	device.tag_program(shader_bank->tile_binning_combined, "tile_binning_combined");
+	device.tag_program(shader_bank->ubershader, "ubershader");
+	device.tag_program(shader_bank->depth_blend, "depth_blend");
+	device.tag_program(shader_bank->rasterizer, "rasterizer");
+	device.tag_program(shader_bank->extract_vram, "extract_vram");
+	device.tag_program(shader_bank->masked_rdram_resolve, "masked_rdram_resolve");
+	device.tag_program(shader_bank->clear_write_mask, "clear_write_mask");
+	device.tag_program(shader_bank->update_upscaled_domain_post, "update_upscaled_domain_post");
+	device.tag_program(shader_bank->update_upscaled_domain_pre, "update_upscaled_domain_pre");
+	device.tag_program(shader_bank->update_upscaled_domain_resolve, "update_upscaled_domain_resolve");
+	device.tag_program(shader_bank->clear_super_sampled_write_mask, "clear_super_sampled_write_mask");
 #endif
 }
 

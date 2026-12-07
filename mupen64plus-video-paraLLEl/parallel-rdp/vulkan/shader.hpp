@@ -217,8 +217,21 @@ public:
 
 	void promote_read_write_to_read_only();
 
+	// Joey64 (2026-12-07): a name for the program that stays the same when its SPIR-V changes (a shader update), so a
+	// saved pipeline list still finds the program. 0 = none.
+	void set_tag(uint64_t value)
+	{
+		tag = value;
+	}
+
+	uint64_t get_tag() const
+	{
+		return tag;
+	}
+
 private:
 	void set_shader(ShaderStage stage, Shader *handle);
+	uint64_t tag = 0;
 	Device *device;
 	Shader *shaders[Util::ecast(ShaderStage::Count)] = {};
 	const PipelineLayout *layout = nullptr;

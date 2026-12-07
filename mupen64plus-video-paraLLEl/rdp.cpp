@@ -199,6 +199,9 @@ static size_t pipeline_records_seen;
 static string pipeline_game_path;
 static vector<PipelineRecord> pipeline_game_list;
 static size_t pipeline_game_records_seen;
+// Set when refresh_pipeline_lists rewrote a list (new hashes after a shader update, tags): the next save writes it.
+static bool pipeline_list_dirty;
+static bool pipeline_game_list_dirty;
 
 static uint64_t pipeline_list_checksum(const vector<PipelineRecord> &list)
 {
@@ -242,15 +245,17 @@ static void load_pipeline_list()
 {
 	pipeline_records_seen = 0;
 	pipeline_game_records_seen = 0;
+	pipeline_list_dirty = false;
+	pipeline_game_list_dirty = false;
 	read_pipeline_list(pipeline_list_path, pipeline_list);
 	read_pipeline_list(pipeline_game_path, pipeline_game_list);
 }
 
 // Adds the run's new pipelines to one list and writes it, when there are any.
-static void merge_pipeline_list(const string &path, vector<PipelineRecord> &list, size_t &seen,
+static void merge_pipeline_list(const string &path, vector<PipelineRecord> &list, size_t &seen, bool &dirty,
                                 const vector<PipelineRecord> &built, const char *what)
 {
-	if (path.empty() || built.size() == seen)
+	if (path.empty() || (built.size() == seen && !dirty))
 		return;
 	seen = built.size();
 
@@ -262,7 +267,7 @@ static void merge_pipeline_list(const string &path, vector<PipelineRecord> &list
 	for (auto &r : built)
 		if (known.insert(r.pipeline_hash).second)
 			merged.push_back(r);
-	if (merged.size() == list.size())
+	if (merged.size() == list.size() && !dirty)
 		return;
 	if (merged.size() > pipeline_list_max)
 		merged.erase(merged.begin(), merged.begin() + (merged.size() - pipeline_list_max));
@@ -287,6 +292,7 @@ static void merge_pipeline_list(const string &path, vector<PipelineRecord> &list
 		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: saved %s pipeline list, %u pipelines (%u new).\n",
 		       what, unsigned(merged.size()), unsigned(merged.size() - list.size()));
 		list = std::move(merged);
+		dirty = false;
 	}
 	else
 		remove(tmp.c_str());
@@ -297,8 +303,46 @@ static void save_pipeline_list()
 	if (!device)
 		return;
 	vector<PipelineRecord> built = device->get_pipeline_records();
-	merge_pipeline_list(pipeline_list_path, pipeline_list, pipeline_records_seen, built, "shared");
-	merge_pipeline_list(pipeline_game_path, pipeline_game_list, pipeline_game_records_seen, built, "this game's");
+	merge_pipeline_list(pipeline_list_path, pipeline_list, pipeline_records_seen, pipeline_list_dirty, built, "shared");
+	merge_pipeline_list(pipeline_game_path, pipeline_game_list, pipeline_game_records_seen, pipeline_game_list_dirty,
+	                    built, "this game's");
+}
+
+// Joey64 (2026-12-07): brings a loaded list up to this run's shaders. Records by tag get this run's pipeline hashes
+// (after a shader-changing update), records of earlier builds by SPIR-V hash get their program's tag, so the list
+// outlives the next update; doubles go. Records this run can't resolve (a texture pack's programs before a pack
+// loads, another renderer setting) stay as they are.
+static unsigned refresh_pipeline_list(vector<PipelineRecord> &list, bool &dirty)
+{
+	unordered_set<uint64_t> kept;
+	vector<PipelineRecord> out;
+	out.reserve(list.size());
+	unsigned changed = 0;
+	for (PipelineRecord r : list)
+	{
+		const PipelineRecord before = r;
+		device->refresh_pipeline_record(r);
+		if (memcmp(&before, &r, sizeof(r)) != 0)
+			changed++;
+		if (kept.insert(r.pipeline_hash).second)
+			out.push_back(r);
+		else
+			changed++;
+	}
+	if (changed)
+	{
+		list.swap(out);
+		dirty = true;
+	}
+	return changed;
+}
+
+static void refresh_pipeline_lists()
+{
+	unsigned a = refresh_pipeline_list(pipeline_list, pipeline_list_dirty);
+	unsigned b = refresh_pipeline_list(pipeline_game_list, pipeline_game_list_dirty);
+	if (a || b)
+		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: pipeline lists brought up to these shaders: %u shared, %u this game's.\n", a, b);
 }
 
 // Right after the CommandProcessor is made, before any command.
@@ -4798,6 +4842,7 @@ bool init()
 	frontend_rdram_size = rdram_size;
 	if (!create_frontend())
 		return false;
+	refresh_pipeline_lists();
 	build_pipelines_ahead();
 
 	timeline_value = 0;

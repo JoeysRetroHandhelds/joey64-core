@@ -69,9 +69,21 @@ Renderer::~Renderer()
 	pipeline_worker.reset();
 }
 
+static void tag_texpack_bank(Vulkan::Device *device, const TexpackShaderBank *bank)
+{
+	if (bank)
+	{
+		device->tag_program(bank->ubershader, "texpack.ubershader");
+		device->tag_program(bank->rasterizer, "texpack.rasterizer");
+		device->tag_program(bank->ubershader_img, "texpack.ubershader_img");
+		device->tag_program(bank->rasterizer_img, "texpack.rasterizer_img");
+	}
+}
+
 void Renderer::set_texpack(const TexpackShaderBank *bank, Vulkan::BufferHandle texels,
                            Vulkan::LinearHostImageHandle image)
 {
+	tag_texpack_bank(device, bank);
 	texpack_bank = bank;
 	texpack_texels = std::move(texels);
 	texpack_image = std::move(image);
@@ -2070,6 +2082,8 @@ bool Renderer::quad_ready()
 		count_layout.sets[0].array_size[1] = 1;
 		count_layout.push_constant_size = sizeof(uint32_t);
 		quad_count_program = device->request_program(count_code, sizeof(count_code), &count_layout);
+		device->tag_program(quad_program, "joey.quad_rasterizer");
+		device->tag_program(quad_count_program, "joey.quad_count");
 
 		Vulkan::BufferCreateInfo info = {};
 		info.size = 4 * sizeof(uint32_t) * Limits::MaxStaticRasterizationStates;
@@ -3797,6 +3811,7 @@ bool Renderer::fill_rect_ready()
 		layout.sets[0].array_size[0] = 1;
 		layout.push_constant_size = 6 * sizeof(uint32_t);
 		fill_rect_program = device->request_program(code, sizeof(code), &layout);
+		device->tag_program(fill_rect_program, "joey.fill_rect");
 		if (!fill_rect_program)
 		{
 			fill_rect_failed = true;

@@ -835,7 +835,8 @@ void Device::record_pipeline(const DeferredPipelineCompile &compile)
 {
 	PipelineRecord r = {};
 	r.pipeline_hash = compile.hash;
-	r.program_hash = compile.program->get_hash();
+	// The program's tag where it has one (a shader update keeps the tag, not the SPIR-V hash).
+	r.program_hash = compile.program->get_tag() ? compile.program->get_tag() : compile.program->get_hash();
 	for (unsigned i = 0; i < 4; i++)
 		r.static_words[i] = compile.static_state.words[i];
 	for (unsigned i = 0; i < VULKAN_NUM_TOTAL_SPEC_CONSTANTS; i++)
@@ -894,12 +895,49 @@ void Device::wait_compute_compile(Util::Hash hash)
 	compiling_cond.wait(holder, [&]() { return std::find(compiling.begin(), compiling.end(), hash) == compiling.end(); });
 }
 
+void Device::tag_program(Program *program, const char *name)
+{
+	if (!program || program->get_tag())
+		return;
+	Util::Hasher h;
+	h.string("joey64-program-tag");
+	h.string(name);
+	uint64_t tag = h.get();
+	program->set_tag(tag);
+	std::lock_guard<std::mutex> holder{tagged_programs_lock};
+	tagged_programs[tag] = program;
+}
+
+bool Device::refresh_pipeline_record(PipelineRecord &record)
+{
+	DeferredPipelineCompile compile;
+	if (!resolve_pipeline_record(record, compile))
+		return false;
+	record.pipeline_hash = compile.hash;
+	if (compile.program->get_tag())
+		record.program_hash = compile.program->get_tag();
+	return true;
+}
+
 bool Device::resolve_pipeline_record(const PipelineRecord &record, DeferredPipelineCompile &compile)
 {
 	Program *program;
 	{
 		LOCK_CACHE();
 		program = programs.find(record.program_hash);
+	}
+	// A record by tag: the same program after a shader update, whose pipeline hash is new (Joey64 2026-12-07; the
+	// lists were thrown away by every shader-changing update, so the first starts after one built nothing ahead).
+	bool by_tag = false;
+	if (!program)
+	{
+		std::lock_guard<std::mutex> holder{tagged_programs_lock};
+		auto it = tagged_programs.find(record.program_hash);
+		if (it != tagged_programs.end())
+		{
+			program = it->second;
+			by_tag = true;
+		}
 	}
 	// Only programs this run has made already (parallel-RDP makes all of its own at start).
 	if (!program || !program->get_shader(ShaderStage::Compute) || !program->get_pipeline_layout())
@@ -917,7 +955,7 @@ bool Device::resolve_pipeline_record(const PipelineRecord &record, DeferredPipel
 	compile.subgroup_size_tag = record.subgroup_size_tag;
 	compile.cache = pipeline_cache;
 	CommandBuffer::update_hash_compute_pipeline(compile);
-	return compile.hash == record.pipeline_hash;
+	return by_tag || compile.hash == record.pipeline_hash;
 }
 
 void Device::flush_pipeline_cache()
