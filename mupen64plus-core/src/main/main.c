@@ -1506,8 +1506,12 @@ m64p_error main_run(void)
     else
         disable_extra_mem = ForceDisableExtraMem;
 
-    if (count_per_op <= 0)
+    if (count_per_op <= 0) {
         count_per_op = ROM_SETTINGS.countperop;
+        /* the game's own fraction (mupen64plus.ini CountPerOpDenomPot) only with its own CountPerOp */
+        if (count_per_op_denom_pot == 0)
+            count_per_op_denom_pot = ROM_SETTINGS.countperopdenompot;
+    }
 
     if (count_per_op_denom_pot > 20)
         count_per_op_denom_pot = 20;

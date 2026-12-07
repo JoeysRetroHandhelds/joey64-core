@@ -111,6 +111,7 @@ typedef struct
    unsigned char players; /* Local players 0-4, 2/3/4 way Netplay indicated by 5/6/7. */
    unsigned char rumble; /* 0 - No, 1 - Yes boolean for rumble support. */
    unsigned char countperop;
+   unsigned char countperopdenompot;
    unsigned char disableextramem;
    unsigned char transferpak; /* 0 - No, 1 - Yes boolean for transferpak support. */
    unsigned char mempak; /* 0 - No, 1 - Yes boolean for mempak support. */
@@ -139,6 +140,7 @@ typedef struct
 #define ROMDATABASE_ENTRY_AIDMAMODIFIER BIT(13)
 #define ROMDATABASE_ENTRY_FORCEALIGNMENTOFPIDMA BIT(14)
 #define ROMDATABASE_ENTRY_SKIPPIDMAPASTRDRAM BIT(15)
+#define ROMDATABASE_ENTRY_COUNTEROPDENOM BIT(16)
 
 typedef struct _romdatabase_search
 {

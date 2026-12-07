@@ -288,6 +288,7 @@ m64p_error open_rom(const unsigned char* romimage, unsigned int size)
         ROM_SETTINGS.mempak = entry->mempak;
         ROM_SETTINGS.biopak = entry->biopak;
         ROM_SETTINGS.countperop = entry->countperop;
+        ROM_SETTINGS.countperopdenompot = entry->countperopdenompot;
         ROM_SETTINGS.disableextramem = entry->disableextramem;
         ROM_SETTINGS.sidmaduration = entry->sidmaduration;
         ROM_SETTINGS.aidmamodifier = entry->aidmamodifier;
@@ -306,6 +307,7 @@ m64p_error open_rom(const unsigned char* romimage, unsigned int size)
         ROM_SETTINGS.mempak = 1;
         ROM_SETTINGS.biopak = 0;
         ROM_SETTINGS.countperop = DEFAULT_COUNT_PER_OP;
+        ROM_SETTINGS.countperopdenompot = 0;
         ROM_SETTINGS.disableextramem = DEFAULT_DISABLE_EXTRA_MEM;
         ROM_SETTINGS.sidmaduration = DEFAULT_SI_DMA_DURATION;
         ROM_SETTINGS.aidmamodifier = DEFAULT_AI_DMA_MODIFIER;
@@ -442,6 +444,7 @@ m64p_error open_disk(void)
         ROM_SETTINGS.mempak = entry->mempak;
         ROM_SETTINGS.biopak = entry->biopak;
         ROM_SETTINGS.countperop = entry->countperop;
+        ROM_SETTINGS.countperopdenompot = entry->countperopdenompot;
         ROM_SETTINGS.disableextramem = entry->disableextramem;
         ROM_SETTINGS.sidmaduration = entry->sidmaduration;
         ROM_SETTINGS.aidmamodifier = entry->aidmamodifier;
@@ -461,6 +464,7 @@ m64p_error open_disk(void)
         ROM_SETTINGS.mempak = 1;
         ROM_SETTINGS.biopak = 0;
         ROM_SETTINGS.countperop = DEFAULT_COUNT_PER_OP;
+        ROM_SETTINGS.countperopdenompot = 0;
         ROM_SETTINGS.disableextramem = DEFAULT_DISABLE_EXTRA_MEM;
         ROM_SETTINGS.sidmaduration = DEFAULT_SI_DMA_DURATION;
         ROM_SETTINGS.aidmamodifier = DEFAULT_AI_DMA_MODIFIER;
@@ -678,6 +682,12 @@ static size_t romdatabase_resolve_round(void)
             entry->entry.set_flags |= ROMDATABASE_ENTRY_COUNTEROP;
         }
 
+        if (!isset_bitmask(entry->entry.set_flags, ROMDATABASE_ENTRY_COUNTEROPDENOM) &&
+            isset_bitmask(ref->set_flags, ROMDATABASE_ENTRY_COUNTEROPDENOM)) {
+            entry->entry.countperopdenompot = ref->countperopdenompot;
+            entry->entry.set_flags |= ROMDATABASE_ENTRY_COUNTEROPDENOM;
+        }
+
         if (!isset_bitmask(entry->entry.set_flags, ROMDATABASE_ENTRY_FORCEALIGNMENTOFPIDMA) &&
             isset_bitmask(ref->set_flags, ROMDATABASE_ENTRY_FORCEALIGNMENTOFPIDMA)) {
             entry->entry.forcealignmentofpidma = ref->forcealignmentofpidma;
@@ -823,6 +833,7 @@ void romdatabase_open(void)
             search->entry.players = 4;
             search->entry.rumble = 1;
             search->entry.countperop = DEFAULT_COUNT_PER_OP;
+            search->entry.countperopdenompot = 0;
             search->entry.disableextramem = DEFAULT_DISABLE_EXTRA_MEM;
             search->entry.cheats = NULL;
             search->entry.transferpak = 0;
@@ -941,11 +952,20 @@ void romdatabase_open(void)
             }
             else if(!strcmp(l.name, "CountPerOp"))
             {
-                if (string_to_int(l.value, &value) && value > 0 && value <= 4) {
+                if (string_to_int(l.value, &value) && value > 0 && value <= 16) { /* up to 16: a fraction (CountPerOpDenomPot) needs more than 4 */
                     search->entry.countperop = value;
                     search->entry.set_flags |= ROMDATABASE_ENTRY_COUNTEROP;
                 } else {
                     DebugMessage(M64MSG_WARNING, "ROM Database: Invalid CountPerOp on line %i", lineno);
+                }
+            }
+            else if(!strcmp(l.name, "CountPerOpDenomPot"))
+            {
+                if (string_to_int(l.value, &value) && value >= 0 && value <= 3) {
+                    search->entry.countperopdenompot = value;
+                    search->entry.set_flags |= ROMDATABASE_ENTRY_COUNTEROPDENOM;
+                } else {
+                    DebugMessage(M64MSG_WARNING, "ROM Database: Invalid CountPerOpDenomPot on line %i", lineno);
                 }
             }
             else if (!strcmp(l.name, "SkipPiDmaPastRdram"))

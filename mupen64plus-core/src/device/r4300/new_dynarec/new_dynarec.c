@@ -280,6 +280,17 @@ static __thread struct ll_entry **drc_rec_list[8];
 static __thread struct ll_entry *drc_rec_entry[8];
 #endif
 #define CLOCK_DIVIDER g_dev.r4300.cp0.count_per_op
+/* Cycles for n instructions: n * CountPerOp / 2^CountPerOpDenomPot, rounded up (Joey64 2026-12-07). Every cycle
+ * amount the recompiler emits goes through it; upstream divided only do_cc's block count by the denominator, so a
+ * fractional CountPerOp counted some paths at the full rate (Nightmare Creatures at 3/1 ran slower than at 2/0).
+ * With no denominator it is n * CountPerOp, as before. */
+static inline int cyc(int n)
+{
+  const unsigned pot = g_dev.r4300.cp0.count_per_op_denom_pot;
+  int64_t v = (int64_t)(n < 0 ? -n : n) * CLOCK_DIVIDER;
+  if (pot) v = (v + ((int64_t)1 << pot) - 1) >> pot;
+  return n < 0 ? -(int)v : (int)v;
+}
 
 struct regstat
 {
@@ -5107,8 +5118,8 @@ static void load_needed_regs(signed char i_regmap[],signed char next_regmap[])
 static void load_regs_entry(int t)
 {
   int hr;
-  if(is_ds[t]) emit_addimm(HOST_CCREG,CLOCK_DIVIDER,HOST_CCREG);
-  else if(ccadj[t]) emit_addimm(HOST_CCREG,-ccadj[t]*CLOCK_DIVIDER,HOST_CCREG);
+  if(is_ds[t]) emit_addimm(HOST_CCREG,cyc(1),HOST_CCREG);
+  else if(ccadj[t]) emit_addimm(HOST_CCREG,-cyc(ccadj[t]),HOST_CCREG);
   if(regs[t].regmap_entry[HOST_CCREG]!=CCREG) {
     emit_storereg(CCREG,HOST_CCREG);
   }
@@ -5410,22 +5421,18 @@ static void do_cc(int i,signed char i_regmap[],int *adj,int addr,int taken,int i
 #else
     emit_cmovs(&const_zero,HOST_CCREG);
 #endif
-    emit_addimm(HOST_CCREG,CLOCK_DIVIDER*2,HOST_CCREG);
+    emit_addimm(HOST_CCREG,cyc(2),HOST_CCREG);
     jaddr=(intptr_t)out;
     emit_jmp(0);
   }
   else if(*adj==0||invert) {
-    if(g_dev.r4300.cp0.count_per_op_denom_pot) {
-      count += (1 << g_dev.r4300.cp0.count_per_op_denom_pot) - 1;
-      count >>= g_dev.r4300.cp0.count_per_op_denom_pot;
-    }
-    emit_addimm_and_set_flags(CLOCK_DIVIDER*(count+2),HOST_CCREG);
+    emit_addimm_and_set_flags(cyc(count+2),HOST_CCREG);
     jaddr=(intptr_t)out;
     emit_jns(0);
   }
   else
   {
-    emit_cmpimm(HOST_CCREG,-(int)CLOCK_DIVIDER*(count+2));
+    emit_cmpimm(HOST_CCREG,-cyc(count+2));
     jaddr=(intptr_t)out;
     emit_jns(0);
   }
@@ -5650,9 +5657,9 @@ static void do_ccstub(int n)
   }
   // Update cycle count
   assert(branch_regs[i].regmap[HOST_CCREG]==CCREG||branch_regs[i].regmap[HOST_CCREG]==-1);
-  if(stubs[n][3]) emit_addimm(HOST_CCREG,CLOCK_DIVIDER*stubs[n][3],HOST_CCREG);
+  if(stubs[n][3]) emit_addimm(HOST_CCREG,cyc(stubs[n][3]),HOST_CCREG);
   emit_call((intptr_t)cc_interrupt);
-  if(stubs[n][3]) emit_addimm(HOST_CCREG,-(int)CLOCK_DIVIDER*stubs[n][3],HOST_CCREG);
+  if(stubs[n][3]) emit_addimm(HOST_CCREG,-cyc(stubs[n][3]),HOST_CCREG);
   if(stubs[n][6]==TAKEN) {
     if(internal_branch(branch_regs[i].is32,ba[i]))
       load_needed_regs(branch_regs[i].regmap,regs[(ba[i]-start)>>2].regmap_entry);
@@ -5703,7 +5710,7 @@ static void do_cop1stub(int n)
   }
 
   emit_movimm(start+(i*4)+ds,0); // Get PC
-  emit_addimm(HOST_CCREG,CLOCK_DIVIDER*ccadj[i],HOST_CCREG); // CHECK: is this right?  There should probably be an extra cycle...
+  emit_addimm(HOST_CCREG,cyc(ccadj[i]),HOST_CCREG); // CHECK: is this right?  There should probably be an extra cycle...
   emit_jmp((intptr_t)fp_exception);
 }
 
@@ -5778,13 +5785,13 @@ static void do_readstub(int n)
   int ds=i_regs!=&regs[i];
 
 #if NEW_DYNAREC == NEW_DYNAREC_X86
-  emit_pushimm(CLOCK_DIVIDER*(stubs[n][6]+1));
+  emit_pushimm(cyc(stubs[n][6]+1));
   emit_pushimm((start+(i+1)*4)+ds);
   emit_call((intptr_t)ftable);
   emit_addimm(ESP,8,ESP);
 #else
   emit_movimm((start+(i+1)*4)+ds,ARG1_REG);
-  emit_movimm(CLOCK_DIVIDER*(stubs[n][6]+1),ARG2_REG);
+  emit_movimm(cyc(stubs[n][6]+1),ARG2_REG);
   emit_call((intptr_t)ftable);
 #endif
 
@@ -5884,13 +5891,13 @@ static void inline_readstub(int type, int i, u_int addr_const, char addr, struct
   int ds=i_regs!=&regs[i];
 
 #if NEW_DYNAREC == NEW_DYNAREC_X86
-  emit_pushimm(CLOCK_DIVIDER*(adj+1));
+  emit_pushimm(cyc(adj+1));
   emit_pushimm((start+(i+1)*4)+ds);
   emit_call((intptr_t)ftable);
   emit_addimm(ESP,8,ESP);
 #else
   emit_movimm((start+(i+1)*4)+ds,ARG1_REG);
-  emit_movimm(CLOCK_DIVIDER*(adj+1),ARG2_REG);
+  emit_movimm(cyc(adj+1),ARG2_REG);
   emit_call((intptr_t)ftable);
 #endif
 
@@ -6002,13 +6009,13 @@ static void do_writestub(int n)
   int ds=i_regs!=&regs[i];
 
 #if NEW_DYNAREC == NEW_DYNAREC_X86
-  emit_pushimm(CLOCK_DIVIDER*(stubs[n][6]+1));
+  emit_pushimm(cyc(stubs[n][6]+1));
   emit_pushimm((start+(i+1)*4)+ds);
   emit_call((intptr_t)ftable);
   emit_addimm(ESP,8,ESP);
 #else
   emit_movimm((start+(i+1)*4)+ds,ARG1_REG);
-  emit_movimm(CLOCK_DIVIDER*(stubs[n][6]+1),ARG2_REG);
+  emit_movimm(cyc(stubs[n][6]+1),ARG2_REG);
   emit_call((intptr_t)ftable);
 #endif
 
@@ -6093,13 +6100,13 @@ static void inline_writestub(int type, int i, u_int addr_const, char addr, struc
   int ds=i_regs!=&regs[i];
 
 #if NEW_DYNAREC == NEW_DYNAREC_X86
-  emit_pushimm(CLOCK_DIVIDER*(adj+1));
+  emit_pushimm(cyc(adj+1));
   emit_pushimm((start+(i+1)*4)+ds);
   emit_call((intptr_t)ftable);
   emit_addimm(ESP,8,ESP);
 #else
   emit_movimm((start+(i+1)*4)+ds,ARG1_REG);
-  emit_movimm(CLOCK_DIVIDER*(adj+1),ARG2_REG);
+  emit_movimm(cyc(adj+1),ARG2_REG);
   emit_call((intptr_t)ftable);
 #endif
 
@@ -6151,13 +6158,13 @@ static void cop0_assemble(int i,struct regstat *i_regs)
 
         //Always update the count even if it's only necessary when (copr==CP0_COUNT_REG||copr==CP0_RANDOM_REG)
 #if NEW_DYNAREC == NEW_DYNAREC_X86
-        emit_pushimm(CLOCK_DIVIDER*ccadj[i]);
+        emit_pushimm(cyc(ccadj[i]));
         emit_pushimm(copr);
         emit_call((intptr_t)MFC0_new);
         emit_addimm(ESP,8,ESP);
 #else
         emit_movimm(copr,ARG1_REG);
-        emit_movimm(CLOCK_DIVIDER*ccadj[i],ARG2_REG);
+        emit_movimm(cyc(ccadj[i]),ARG2_REG);
         emit_call((intptr_t)MFC0_new);
 #endif
 
@@ -6185,13 +6192,13 @@ static void cop0_assemble(int i,struct regstat *i_regs)
     // Always update the pcaddr even if it's only necessary when (copr==CP0_COUNT_REG||copr==CP0_STATUS_REG)
 #if NEW_DYNAREC == NEW_DYNAREC_X86
     emit_pushimm(start+i*4);
-    emit_pushimm(CLOCK_DIVIDER*(ccadj[i]+(copr==CP0_STATUS_REG)));
+    emit_pushimm(cyc(ccadj[i]+(copr==CP0_STATUS_REG)));
     emit_pushimm(copr);
     emit_call((intptr_t)MTC0_new);
     emit_addimm(ESP,12,ESP);
 #else
     emit_movimm(copr,ARG1_REG);
-    emit_movimm(CLOCK_DIVIDER*(ccadj[i]+(copr==CP0_STATUS_REG)),ARG2_REG);
+    emit_movimm(cyc(ccadj[i]+(copr==CP0_STATUS_REG)),ARG2_REG);
     emit_movimm(start+i*4,ARG3_REG);
     emit_call((intptr_t)MTC0_new);
 #endif
@@ -6243,13 +6250,13 @@ static void cop0_assemble(int i,struct regstat *i_regs)
       save_regs(reglist);
 
 #if NEW_DYNAREC == NEW_DYNAREC_X86
-      emit_pushimm(CLOCK_DIVIDER*ccadj[i]);
+      emit_pushimm(cyc(ccadj[i]));
       emit_pushimm(start+i*4);
       emit_call((intptr_t)TLBWI_new);
       emit_addimm(ESP,8,ESP);
 #else
       emit_movimm(start+i*4,ARG1_REG);
-      emit_movimm(CLOCK_DIVIDER*ccadj[i],ARG2_REG);
+      emit_movimm(cyc(ccadj[i]),ARG2_REG);
       emit_call((intptr_t)TLBWI_new);
 #endif
 
@@ -6266,13 +6273,13 @@ static void cop0_assemble(int i,struct regstat *i_regs)
       save_regs(reglist);
 
 #if NEW_DYNAREC == NEW_DYNAREC_X86
-      emit_pushimm(CLOCK_DIVIDER*ccadj[i]);
+      emit_pushimm(cyc(ccadj[i]));
       emit_pushimm(start+i*4);
       emit_call((intptr_t)TLBWR_new);
       emit_addimm(ESP,8,ESP);
 #else
       emit_movimm(start+i*4,ARG1_REG);
-      emit_movimm(CLOCK_DIVIDER*ccadj[i],ARG2_REG);
+      emit_movimm(cyc(ccadj[i]),ARG2_REG);
       emit_call((intptr_t)TLBWR_new);
 #endif
 
@@ -6283,7 +6290,7 @@ static void cop0_assemble(int i,struct regstat *i_regs)
       assert(!is_delayslot);
       int count=ccadj[i];
       if(i_regs->regmap[HOST_CCREG]!=CCREG) emit_loadreg(CCREG,HOST_CCREG);
-      emit_addimm(HOST_CCREG,CLOCK_DIVIDER*count,HOST_CCREG);
+      emit_addimm(HOST_CCREG,cyc(count),HOST_CCREG);
       emit_jmp((intptr_t)jump_eret);
     }
   }
@@ -7878,7 +7885,7 @@ static void syscall_assemble(int i,struct regstat *i_regs)
   assert(ccreg==HOST_CCREG);
   assert(!is_delayslot);
   emit_movimm(start+i*4,0); // Get PC
-  emit_addimm(HOST_CCREG,CLOCK_DIVIDER*ccadj[i],HOST_CCREG); // CHECK: is this right?  There should probably be an extra cycle...
+  emit_addimm(HOST_CCREG,cyc(ccadj[i]),HOST_CCREG); // CHECK: is this right?  There should probably be an extra cycle...
   emit_jmp((intptr_t)jump_syscall);
 }
 
@@ -8076,7 +8083,7 @@ static void ujump_assemble(int i,struct regstat *i_regs)
   #endif
   do_cc(i,branch_regs[i].regmap,&adj,ba[i],TAKEN,0);
   if(i!=(ba[i]-start)>>2 || source[i+1]!=0) {
-    if(adj) emit_addimm(cc,CLOCK_DIVIDER*(ccadj[i]+2-adj),cc);
+    if(adj) emit_addimm(cc,(cyc(ccadj[i]+2)-cyc(adj)),cc);
     load_regs_bt(branch_regs[i].regmap,branch_regs[i].is32,branch_regs[i].dirty,ba[i]);
     if(internal_branch(branch_regs[i].is32,ba[i]))
       assem_debug("branch: internal");
@@ -8184,7 +8191,7 @@ static void rjump_assemble(int i,struct regstat *i_regs)
   //do_cc(i,branch_regs[i].regmap,&adj,-1,TAKEN);
   //if(adj) emit_addimm(cc,2*(ccadj[i]+2-adj),cc); // ??? - Shouldn't happen
   //assert(adj==0);
-  emit_addimm_and_set_flags(CLOCK_DIVIDER*(ccadj[i]+2),HOST_CCREG);
+  emit_addimm_and_set_flags(cyc(ccadj[i]+2),HOST_CCREG);
   add_stub(CC_STUB,(intptr_t)out,jump_vaddr_reg[rs],0,i,-1,TAKEN,0);
   emit_jns(0);
   //load_regs_bt(branch_regs[i].regmap,branch_regs[i].is32,branch_regs[i].dirty,-1);
@@ -8289,7 +8296,7 @@ static void cjump_assemble(int i,struct regstat *i_regs)
     if(unconditional) {
       do_cc(i,branch_regs[i].regmap,&adj,ba[i],TAKEN,0);
       if(i!=(ba[i]-start)>>2 || source[i+1]!=0) {
-        if(adj) emit_addimm(cc,CLOCK_DIVIDER*(ccadj[i]+2-adj),cc);
+        if(adj) emit_addimm(cc,(cyc(ccadj[i]+2)-cyc(adj)),cc);
         load_regs_bt(branch_regs[i].regmap,branch_regs[i].is32,branch_regs[i].dirty,ba[i]);
         if(branch_internal)
           assem_debug("branch: internal");
@@ -8308,7 +8315,7 @@ static void cjump_assemble(int i,struct regstat *i_regs)
       }
     }
     else if(nop) {
-      emit_addimm_and_set_flags(CLOCK_DIVIDER*(ccadj[i]+2),cc);
+      emit_addimm_and_set_flags(cyc(ccadj[i]+2),cc);
       intptr_t jaddr=(intptr_t)out;
       emit_jns(0);
       add_stub(CC_STUB,jaddr,(intptr_t)out,0,i,start+i*4+8,NOTTAKEN,0);
@@ -8316,7 +8323,7 @@ static void cjump_assemble(int i,struct regstat *i_regs)
     else {
       intptr_t taken=0,nottaken=0,nottaken1=0;
       do_cc(i,branch_regs[i].regmap,&adj,-1,0,invert);
-      if(adj&&!invert) emit_addimm(cc,CLOCK_DIVIDER*(ccadj[i]+2-adj),cc);
+      if(adj&&!invert) emit_addimm(cc,(cyc(ccadj[i]+2)-cyc(adj)),cc);
       if(!only32)
       {
         assert(s1h>=0);
@@ -8411,7 +8418,7 @@ static void cjump_assemble(int i,struct regstat *i_regs)
         #ifdef CORTEX_A8_BRANCH_PREDICTION_HACK
         if(match&&(!branch_internal||!is_ds[(ba[i]-start)>>2])) {
           if(adj) {
-            emit_addimm(cc,-CLOCK_DIVIDER*adj,cc);
+            emit_addimm(cc,-cyc(adj),cc);
             add_to_linker((intptr_t)out,ba[i],branch_internal);
           }else{
             emit_addnop(13);
@@ -8421,7 +8428,7 @@ static void cjump_assemble(int i,struct regstat *i_regs)
         }else
         #endif
         {
-          if(adj) emit_addimm(cc,-(int)CLOCK_DIVIDER*adj,cc);
+          if(adj) emit_addimm(cc,-cyc(adj),cc);
           store_regs_bt(branch_regs[i].regmap,branch_regs[i].is32,branch_regs[i].dirty,ba[i]);
           load_regs_bt(branch_regs[i].regmap,branch_regs[i].is32,branch_regs[i].dirty,ba[i]);
           if(branch_internal)
@@ -8441,7 +8448,7 @@ static void cjump_assemble(int i,struct regstat *i_regs)
 
       if(nottaken1) set_jump_target(nottaken1,(intptr_t)out);
       if(adj) {
-        if(!invert) emit_addimm(cc,CLOCK_DIVIDER*adj,cc);
+        if(!invert) emit_addimm(cc,cyc(adj),cc);
       }
     } // (!unconditional)
   } // if(ooo)
@@ -8547,7 +8554,7 @@ static void cjump_assemble(int i,struct regstat *i_regs)
       do_cc(i,i_regmap,&adj,ba[i],TAKEN,0);
       if(i!=(ba[i]-start)>>2 || source[i+1]!=0) {
         assem_debug("cycle count (adj)");
-        if(adj) emit_addimm(cc,CLOCK_DIVIDER*(ccadj[i]+2-adj),cc);
+        if(adj) emit_addimm(cc,(cyc(ccadj[i]+2)-cyc(adj)),cc);
         load_regs_bt(branch_regs[i].regmap,branch_regs[i].is32,branch_regs[i].dirty,ba[i]);
         if(branch_internal)
           assem_debug("branch: internal");
@@ -8580,7 +8587,7 @@ static void cjump_assemble(int i,struct regstat *i_regs)
       if(cc==-1&&!likely[i]) {
         // Cycle count isn't in a register, temporarily load it then write it out
         emit_loadreg(CCREG,HOST_CCREG);
-        emit_addimm_and_set_flags(CLOCK_DIVIDER*(ccadj[i]+2),HOST_CCREG);
+        emit_addimm_and_set_flags(cyc(ccadj[i]+2),HOST_CCREG);
         intptr_t jaddr=(intptr_t)out;
         emit_jns(0);
         add_stub(CC_STUB,jaddr,(intptr_t)out,0,i,start+i*4+8,NOTTAKEN,0);
@@ -8589,7 +8596,7 @@ static void cjump_assemble(int i,struct regstat *i_regs)
       else{
         cc=get_reg(i_regmap,CCREG);
         assert(cc==HOST_CCREG);
-        emit_addimm_and_set_flags(CLOCK_DIVIDER*(ccadj[i]+2),cc);
+        emit_addimm_and_set_flags(cyc(ccadj[i]+2),cc);
         intptr_t jaddr=(intptr_t)out;
         emit_jns(0);
         add_stub(CC_STUB,jaddr,(intptr_t)out,0,i,start+i*4+8,likely[i]?NULLDS:NOTTAKEN,0);
@@ -8686,7 +8693,7 @@ static void sjump_assemble(int i,struct regstat *i_regs)
     if(unconditional) {
       do_cc(i,branch_regs[i].regmap,&adj,ba[i],TAKEN,0);
       if(i!=(ba[i]-start)>>2 || source[i+1]!=0) {
-        if(adj) emit_addimm(cc,CLOCK_DIVIDER*(ccadj[i]+2-adj),cc);
+        if(adj) emit_addimm(cc,(cyc(ccadj[i]+2)-cyc(adj)),cc);
         load_regs_bt(branch_regs[i].regmap,branch_regs[i].is32,branch_regs[i].dirty,ba[i]);
         if(branch_internal)
           assem_debug("branch: internal");
@@ -8705,7 +8712,7 @@ static void sjump_assemble(int i,struct regstat *i_regs)
       }
     }
     else if(nevertaken) {
-      emit_addimm_and_set_flags(CLOCK_DIVIDER*(ccadj[i]+2),cc);
+      emit_addimm_and_set_flags(cyc(ccadj[i]+2),cc);
       intptr_t jaddr=(intptr_t)out;
       emit_jns(0);
       add_stub(CC_STUB,jaddr,(intptr_t)out,0,i,start+i*4+8,NOTTAKEN,0);
@@ -8713,7 +8720,7 @@ static void sjump_assemble(int i,struct regstat *i_regs)
     else {
       intptr_t nottaken=0;
       do_cc(i,branch_regs[i].regmap,&adj,-1,0,invert);
-      if(adj&&!invert) emit_addimm(cc,CLOCK_DIVIDER*(ccadj[i]+2-adj),cc);
+      if(adj&&!invert) emit_addimm(cc,(cyc(ccadj[i]+2)-cyc(adj)),cc);
       if(!only32)
       {
         assert(s1h>=0);
@@ -8771,7 +8778,7 @@ static void sjump_assemble(int i,struct regstat *i_regs)
         #ifdef CORTEX_A8_BRANCH_PREDICTION_HACK
         if(match&&(!branch_internal||!is_ds[(ba[i]-start)>>2])) {
           if(adj) {
-            emit_addimm(cc,-CLOCK_DIVIDER*adj,cc);
+            emit_addimm(cc,-cyc(adj),cc);
             add_to_linker((intptr_t)out,ba[i],branch_internal);
           }else{
             emit_addnop(13);
@@ -8781,7 +8788,7 @@ static void sjump_assemble(int i,struct regstat *i_regs)
         }else
         #endif
         {
-          if(adj) emit_addimm(cc,-(int)CLOCK_DIVIDER*adj,cc);
+          if(adj) emit_addimm(cc,-cyc(adj),cc);
           store_regs_bt(branch_regs[i].regmap,branch_regs[i].is32,branch_regs[i].dirty,ba[i]);
           load_regs_bt(branch_regs[i].regmap,branch_regs[i].is32,branch_regs[i].dirty,ba[i]);
           if(branch_internal)
@@ -8800,7 +8807,7 @@ static void sjump_assemble(int i,struct regstat *i_regs)
       }
 
       if(adj) {
-        if(!invert) emit_addimm(cc,CLOCK_DIVIDER*adj,cc);
+        if(!invert) emit_addimm(cc,cyc(adj),cc);
       }
     } // (!unconditional)
   } // if(ooo)
@@ -8875,7 +8882,7 @@ static void sjump_assemble(int i,struct regstat *i_regs)
       do_cc(i,i_regmap,&adj,ba[i],TAKEN,0);
       if(i!=(ba[i]-start)>>2 || source[i+1]!=0) {
         assem_debug("cycle count (adj)");
-        if(adj) emit_addimm(cc,CLOCK_DIVIDER*(ccadj[i]+2-adj),cc);
+        if(adj) emit_addimm(cc,(cyc(ccadj[i]+2)-cyc(adj)),cc);
         load_regs_bt(branch_regs[i].regmap,branch_regs[i].is32,branch_regs[i].dirty,ba[i]);
         if(branch_internal)
           assem_debug("branch: internal");
@@ -8907,7 +8914,7 @@ static void sjump_assemble(int i,struct regstat *i_regs)
       if(cc==-1&&!likely[i]) {
         // Cycle count isn't in a register, temporarily load it then write it out
         emit_loadreg(CCREG,HOST_CCREG);
-        emit_addimm_and_set_flags(CLOCK_DIVIDER*(ccadj[i]+2),HOST_CCREG);
+        emit_addimm_and_set_flags(cyc(ccadj[i]+2),HOST_CCREG);
         intptr_t jaddr=(intptr_t)out;
         emit_jns(0);
         add_stub(CC_STUB,jaddr,(intptr_t)out,0,i,start+i*4+8,NOTTAKEN,0);
@@ -8916,7 +8923,7 @@ static void sjump_assemble(int i,struct regstat *i_regs)
       else{
         cc=get_reg(i_regmap,CCREG);
         assert(cc==HOST_CCREG);
-        emit_addimm_and_set_flags(CLOCK_DIVIDER*(ccadj[i]+2),cc);
+        emit_addimm_and_set_flags(cyc(ccadj[i]+2),cc);
         intptr_t jaddr=(intptr_t)out;
         emit_jns(0);
         add_stub(CC_STUB,jaddr,(intptr_t)out,0,i,start+i*4+8,likely[i]?NULLDS:NOTTAKEN,0);
@@ -8982,7 +8989,7 @@ static void fjump_assemble(int i,struct regstat *i_regs)
     assem_debug("cycle count (adj)");
     if(1) {
       intptr_t nottaken=0;
-      if(adj&&!invert) emit_addimm(cc,CLOCK_DIVIDER*(ccadj[i]+2-adj),cc);
+      if(adj&&!invert) emit_addimm(cc,(cyc(ccadj[i]+2)-cyc(adj)),cc);
       if(1) {
         assert(fs>=0);
         emit_testimm(fs,0x800000);
@@ -9009,7 +9016,7 @@ static void fjump_assemble(int i,struct regstat *i_regs)
       } // if(!only32)
 
       if(invert) {
-        if(adj) emit_addimm(cc,-(int)CLOCK_DIVIDER*adj,cc);
+        if(adj) emit_addimm(cc,-cyc(adj),cc);
         #ifdef CORTEX_A8_BRANCH_PREDICTION_HACK
         else if(match) emit_addnop(13);
         #endif
@@ -9030,7 +9037,7 @@ static void fjump_assemble(int i,struct regstat *i_regs)
       }
 
       if(adj) {
-        if(!invert) emit_addimm(cc,CLOCK_DIVIDER*adj,cc);
+        if(!invert) emit_addimm(cc,cyc(adj),cc);
       }
     } // (!unconditional)
   } // if(ooo)
@@ -9082,7 +9089,7 @@ static void fjump_assemble(int i,struct regstat *i_regs)
     do_cc(i,i_regmap,&adj,ba[i],TAKEN,0);
     if(i!=(ba[i]-start)>>2 || source[i+1]!=0) {
       assem_debug("cycle count (adj)");
-      if(adj) emit_addimm(cc,CLOCK_DIVIDER*(ccadj[i]+2-adj),cc);
+      if(adj) emit_addimm(cc,(cyc(ccadj[i]+2)-cyc(adj)),cc);
       load_regs_bt(branch_regs[i].regmap,branch_regs[i].is32,branch_regs[i].dirty,ba[i]);
       if(branch_internal)
         assem_debug("branch: internal");
@@ -9113,7 +9120,7 @@ static void fjump_assemble(int i,struct regstat *i_regs)
       if(cc==-1&&!likely[i]) {
         // Cycle count isn't in a register, temporarily load it then write it out
         emit_loadreg(CCREG,HOST_CCREG);
-        emit_addimm_and_set_flags(CLOCK_DIVIDER*(ccadj[i]+2),HOST_CCREG);
+        emit_addimm_and_set_flags(cyc(ccadj[i]+2),HOST_CCREG);
         intptr_t jaddr=(intptr_t)out;
         emit_jns(0);
         add_stub(CC_STUB,jaddr,(intptr_t)out,0,i,start+i*4+8,NOTTAKEN,0);
@@ -9122,7 +9129,7 @@ static void fjump_assemble(int i,struct regstat *i_regs)
       else{
         cc=get_reg(i_regmap,CCREG);
         assert(cc==HOST_CCREG);
-        emit_addimm_and_set_flags(CLOCK_DIVIDER*(ccadj[i]+2),cc);
+        emit_addimm_and_set_flags(cyc(ccadj[i]+2),cc);
         intptr_t jaddr=(intptr_t)out;
         emit_jns(0);
         add_stub(CC_STUB,jaddr,(intptr_t)out,0,i,start+i*4+8,likely[i]?NULLDS:NOTTAKEN,0);
@@ -9419,7 +9426,7 @@ static void pagespan_assemble(int i,struct regstat *i_regs)
   }
 
   assert(i_regs->regmap[HOST_CCREG]==CCREG);
-  emit_addimm(HOST_CCREG,CLOCK_DIVIDER*(ccadj[i]+1),HOST_CCREG);
+  emit_addimm(HOST_CCREG,cyc(ccadj[i]+1),HOST_CCREG);
   wb_dirtys(regs[i].regmap,regs[i].is32,regs[i].dirty);
   if(likely[i]||unconditional)
   {
@@ -9447,7 +9454,7 @@ static void pagespan_assemble(int i,struct regstat *i_regs)
     // Not-taken path
     if(nottaken1) set_jump_target((intptr_t)nottaken1,(intptr_t)out);
     set_jump_target((intptr_t)nottaken,(intptr_t)out);
-    emit_addimm(HOST_CCREG,CLOCK_DIVIDER*(ccadj[i]+2),HOST_CCREG);
+    emit_addimm(HOST_CCREG,cyc(ccadj[i]+2),HOST_CCREG);
     wb_dirtys(regs[i].regmap,regs[i].is32,regs[i].dirty);
     emit_test(HOST_CCREG,HOST_CCREG);
     intptr_t jaddr=(intptr_t)out;
@@ -9490,7 +9497,7 @@ static void pagespan_ds(void)
   head->clean_addr=(void *)out;
   (void)ll_add(jump_in+page,vaddr,(void *)out,(void *)out,start,copy,slen*4);
   assert(regs[0].regmap_entry[HOST_CCREG]==CCREG);
-  emit_addimm(HOST_CCREG,CLOCK_DIVIDER,HOST_CCREG);
+  emit_addimm(HOST_CCREG,cyc(1),HOST_CCREG);
   if(regs[0].regmap[HOST_CCREG]!=CCREG)
     wb_register(CCREG,regs[0].regmap_entry,regs[0].wasdirty,regs[0].was32);
   if(regs[0].regmap[HOST_BTREG]!=BTREG)
@@ -12862,7 +12869,7 @@ static int new_recompile_block_once(int addr)
         store_regs_bt(regs[i-1].regmap,regs[i-1].is32,regs[i-1].dirty,start+i*4);
         if(regs[i-1].regmap[HOST_CCREG]!=CCREG)
           emit_loadreg(CCREG,HOST_CCREG);
-        emit_addimm(HOST_CCREG,CLOCK_DIVIDER*(ccadj[i-1]+1),HOST_CCREG);
+        emit_addimm(HOST_CCREG,cyc(ccadj[i-1]+1),HOST_CCREG);
       }
       else if(!likely[i-2])
       {
@@ -12885,7 +12892,7 @@ static int new_recompile_block_once(int addr)
     store_regs_bt(regs[i-1].regmap,regs[i-1].is32,regs[i-1].dirty,start+i*4);
     if(regs[i-1].regmap[HOST_CCREG]!=CCREG)
       emit_loadreg(CCREG,HOST_CCREG);
-    emit_addimm(HOST_CCREG,CLOCK_DIVIDER*(ccadj[i-1]+1),HOST_CCREG);
+    emit_addimm(HOST_CCREG,cyc(ccadj[i-1]+1),HOST_CCREG);
     add_to_linker((intptr_t)out,start+i*4,0);
     emit_jmp(0);
   }

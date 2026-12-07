@@ -11387,6 +11387,8 @@ char inifile[] =
 "SaveType=None\n"
 "Mempak=Yes\n"
 "Rumble=Yes\n"
+"CountPerOp=5\n"
+"CountPerOpDenomPot=2\n"
 "\n"
 "[60A2CFF1515D4C7902DDE32A6E01D411]\n"
 "GoodName=Nightmare Creatures (U) [b1]\n"
