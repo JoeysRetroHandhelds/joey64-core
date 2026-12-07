@@ -28,6 +28,7 @@
 #include <fstream>
 #include <unordered_map>
 #include <zlib.h>
+#include "../../../mupen64plus-video-paraLLEl/joey/zstd/zstd.h"
 #include <memory.h>
 #include <stdlib.h>
 #include <assert.h>
@@ -38,6 +39,21 @@
 #include "TxDbg.h"
 
 #define TXCACHE_FORMAT_VERSION UNDEFINED_1
+
+// Joey64: an entry marked GL_TEXFMT_GZ is zlib, or zstd in caches from GLideN64 since 88ee70ba (2026-01-07) and RMG,
+// whose zlib wrapper writes zstd frames under the same flag. Told apart by zstd's frame magic, as that wrapper's
+// uncompress does. Returns Z_OK with *destLen set, else Z_DATA_ERROR.
+static int ghq_uncompress(uint8 *dest, uLongf *destLen, const uint8 *src, uLong srcLen)
+{
+	if (srcLen >= 4 && src[0] == 0x28 && src[1] == 0xB5 && src[2] == 0x2F && src[3] == 0xFD) {
+		const size_t got = ZSTD_decompress(dest, *destLen, src, srcLen);
+		if (ZSTD_isError(got))
+			return Z_DATA_ERROR;
+		*destLen = uLongf(got);
+		return Z_OK;
+	}
+	return uncompress(dest, destLen, src, srcLen);
+}
 
 class TxCacheImpl
 {
@@ -299,7 +315,7 @@ bool TxMemoryCache::get(Checksum checksum, N64FormatSize n64FmtSz, GHQTexInfo *i
 	if (info->format & GL_TEXFMT_GZ) {
 		uLongf destLen = _gzdestLen;
 		uint8 *dest = (_gzdest0 == info->data) ? _gzdest1 : _gzdest0;
-		if (uncompress(dest, &destLen, info->data, ((*itMap).second)->size) != Z_OK) {
+		if (ghq_uncompress(dest, &destLen, info->data, ((*itMap).second)->size) != Z_OK) {
 			DBG_INFO(80, wst("Error: zlib decompression failed!\n"));
 			return false;
 		}
@@ -714,7 +730,7 @@ bool TxFileStorage::readData(GHQTexInfo & info)
 	/* zlib decompress it */
 	if (info.format & GL_TEXFMT_GZ) {
 		uLongf destLen = _gzdestLen;
-		if (uncompress(_gzdest1, &destLen, _gzdest0, dataSize) != Z_OK) {
+		if (ghq_uncompress(_gzdest1, &destLen, _gzdest0, dataSize) != Z_OK) {
 			DBG_INFO(80, wst("Error: zlib decompression failed!\n"));
 			return false;
 		}

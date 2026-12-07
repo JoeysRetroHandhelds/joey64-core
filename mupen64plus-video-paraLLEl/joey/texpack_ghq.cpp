@@ -15,6 +15,7 @@
 #include <set>
 #include <vector>
 #include <zlib.h>
+#include "zstd/zstd.h"
 
 namespace
 {
@@ -194,6 +195,79 @@ extern "C" __attribute__((visibility("default"))) int joey64_texpack_build(const
 	return n;
 }
 
+// A .htc read as a stream: gzip (GLideN64 before 88ee70ba), or zstd frames (GLideN64 since 2026-01-07 and RMG: their
+// zlib wrapper's gzwrite writes zstd with no gzip header). Told apart by zstd's frame magic at the start.
+struct HtcIn
+{
+	gzFile gz = nullptr;
+	FILE *f = nullptr;
+	ZSTD_DStream *ds = nullptr;
+	std::vector<uint8_t> buf;
+	ZSTD_inBuffer in = {};
+	bool end = false, bad = false;
+
+	bool open(const char *path)
+	{
+		FILE *t = fopen(path, "rb");
+		if (!t)
+			return false;
+		uint8_t m[4] = {};
+		const bool zstd = fread(m, 1, 4, t) == 4 && m[0] == 0x28 && m[1] == 0xB5 && m[2] == 0x2F && m[3] == 0xFD;
+		if (zstd)
+		{
+			f = t;
+			fseeko(f, 0, SEEK_SET);
+			ds = ZSTD_createDStream();
+			buf.resize(1 << 20);
+			in = {buf.data(), 0, 0};
+			return ds != nullptr;
+		}
+		fclose(t);
+		gz = gzopen(path, "rb");
+		if (gz)
+			gzbuffer(gz, 1 << 20);
+		return gz != nullptr;
+	}
+	// Bytes read into p, fewer than n at the end or on damage.
+	int read(void *p, unsigned n)
+	{
+		if (gz)
+			return gzread(gz, p, n);
+		ZSTD_outBuffer out = {p, n, 0};
+		while (out.pos < n && !bad)
+		{
+			const size_t before = out.pos;
+			if (ZSTD_isError(ZSTD_decompressStream(ds, &out, &in)))
+			{
+				bad = true;
+				break;
+			}
+			if (out.pos < n && out.pos == before && in.pos == in.size)
+			{
+				const size_t got = fread(buf.data(), 1, buf.size(), f);
+				if (got == 0)
+				{
+					end = true;
+					break;
+				}
+				in = {buf.data(), got, 0};
+			}
+		}
+		return int(out.pos);
+	}
+	bool eof() const { return gz ? gzeof(gz) != 0 : end && !bad; }
+	int64_t offset() const { return gz ? int64_t(gzoffset(gz)) : int64_t(ftello(f)); }
+	~HtcIn()
+	{
+		if (gz)
+			gzclose(gz);
+		if (f)
+			fclose(f);
+		if (ds)
+			ZSTD_freeDStream(ds);
+	}
+};
+
 // .htc packs (queue 5ab, Joey 2026-11-28: "Support HTC packs"): GLideN64's zlib cache, which it loads whole into RAM.
 // The app converts one once into a .hts, entry by entry, so play reads it from disk like any other pack. Each entry's
 // bytes go over unchanged (still zlib'd as GL_TEXFMT_GZ); only the layout around them is the .hts one (TxFileStorage
@@ -206,17 +280,13 @@ extern "C" __attribute__((visibility("default"))) int joey64_texpack_htc(const c
                                                                          int (*progress)(int))
 {
 	const int32_t FORMAT_VERSION = 0x08000000; // TXCACHE_FORMAT_VERSION (UNDEFINED_1)
-	gzFile in = gzopen(htc, "rb");
-	if (!in)
+	HtcIn in;
+	if (!in.open(htc))
 		return 0;
-	gzbuffer(in, 1 << 20);
 	FILE *o = fopen(out, "wb");
 	if (!o)
-	{
-		gzclose(in);
 		return 0;
-	}
-	auto rd = [&](void *p, unsigned n) { return gzread(in, p, n) == int(n); };
+	auto rd = [&](void *p, unsigned n) { return in.read(p, n) == int(n); };
 	int32_t first = 0, config = 0;
 	bool ok = rd(&first, 4);
 	const bool old = first != FORMAT_VERSION;
@@ -240,8 +310,8 @@ extern "C" __attribute__((visibility("default"))) int joey64_texpack_htc(const c
 	while (ok)
 	{
 		uint64_t crc;
-		const int got = gzread(in, &crc, 8);
-		if (got == 0 && gzeof(in))
+		const int got = in.read(&crc, 8);
+		if (got == 0 && in.eof())
 			break; // the end, between entries
 		struct
 		{
@@ -281,7 +351,7 @@ extern "C" __attribute__((visibility("default"))) int joey64_texpack_htc(const c
 			fwrite(data.data(), 1, data.size(), o);
 			index.emplace_back(crc, old ? at : int64_t(uint64_t(at) | (uint64_t(e.formatsize) << 48)));
 		}
-		const int kb = int(gzoffset(in) >> 10);
+		const int kb = int(in.offset() >> 10);
 		if (progress && kb / 1024 != last_kb / 1024)
 		{
 			last_kb = kb;
@@ -290,7 +360,6 @@ extern "C" __attribute__((visibility("default"))) int joey64_texpack_htc(const c
 		if (ferror(o))
 			break;
 	}
-	gzclose(in);
 	bool written = !damaged && !index.empty() && !ferror(o);
 	if (written)
 	{
