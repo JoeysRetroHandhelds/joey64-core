@@ -4880,6 +4880,19 @@ void Renderer::build_pipelines_ahead(const Vulkan::PipelineRecord *records, size
 		if (strtoul(env, nullptr, 0) >= 2)
 			job = std::make_shared<PrebuildJob>();
 
+	{
+		// Which they are, by Granite's hash (as "Stalled compile" names them), to match a stall in play to the list.
+		std::string names;
+		char one[24];
+		for (auto &compile : known)
+		{
+			snprintf(one, sizeof(one), " %016llx", (unsigned long long)compile.hash);
+			names += one;
+		}
+		if (!names.empty())
+			LOGI("paraLLEl-RDP: known pipelines:%s\n", names.c_str());
+	}
+
 	for (auto &compile : known)
 	{
 		if (job)
@@ -4894,6 +4907,7 @@ void Renderer::build_pipelines_ahead(const Vulkan::PipelineRecord *records, size
 		}
 		num_urgent++;
 	}
+	pipelines_known_target = pipelines_pushed.load(std::memory_order_relaxed);
 
 	for (size_t i = 0; i < count; i++)
 	{
@@ -5010,6 +5024,20 @@ void Renderer::wait_pipelines_ahead()
 	}
 	unsigned target = pipelines_ahead_target;
 	auto done = [this, target]() { return pipelines_done.load(std::memory_order_acquire) >= target; };
+	// Joey64 (2026-12-07): the known pipelines (pushed first) are waited for in full before the limit starts: every
+	// draw needs them, so one not built yet is compiled by the draw itself. Pocket Block Banjo cold 2x with the 1 s
+	// limit: first frame at 1.5 s, then one 2.4 s stall in play compiling compute 07455c268d0ed781 (gb2h-h1def).
+	// N64_KNOWN_FIRST=0 = the limit covers the known pipelines too, as before.
+	static const bool known_first = [] { const char *e = getenv("N64_KNOWN_FIRST"); return !(e && e[0] == '0'); }();
+	if (bounded && known_first && pipelines_known_target)
+	{
+		const unsigned known = pipelines_known_target;
+		const auto t0 = std::chrono::steady_clock::now();
+		pipeline_worker->wait([this, known]() { return pipelines_done.load(std::memory_order_acquire) >= known; });
+		const long ms = long(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count());
+		if (ms >= 100)
+			LOGI("paraLLEl-RDP: the %u known pipelines took %ld ms before the limit started.\n", known, ms);
+	}
 	if (!bounded)
 		pipeline_worker->wait(done);
 	else if (!pipeline_worker->wait_for(limit, done))

@@ -561,6 +561,7 @@ private:
 	std::atomic_bool pipeline_worker_stop{false};
 	std::atomic_bool pipeline_worker_may_idle{false};
 	unsigned pipelines_ahead_target = 0;
+	unsigned pipelines_known_target = 0; // the known pipelines are the first this many on the worker
 
 	// EXPERIMENT (N64_RDP_PREBUILD_THREADS=<n>, n >= 2): last session's pipeline list is built on n threads of
 	// its own at launch instead of on the single pipeline worker (Dolphin uses more compile threads at start).
