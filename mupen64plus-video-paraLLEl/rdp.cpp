@@ -345,9 +345,14 @@ static void refresh_pipeline_lists()
 		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: pipeline lists brought up to these shaders: %u shared, %u this game's.\n", a, b);
 }
 
+static bool save_pipeline_cache(bool background);
+
 // Right after the CommandProcessor is made, before any command.
 static void build_pipelines_ahead()
 {
+	// The Preparing graphics wait (N64_RDP_PREPARE=1) saves the driver cache and the lists as it goes: no frame ends
+	// during it, so a quit or a kill mid-wait lost every compile (RG353P pg1-353: each start began cold again).
+	joey_prepare_tick = [] { save_pipeline_cache(true); };
 	const char *env = getenv("N64_RDP_PREBUILD");
 	// An empty list still builds the known pipelines (Renderer::known_pipelines, N64_RDP_KNOWN=0 turns those off).
 	if ((env && env[0] == '0') || !frontend)
@@ -442,7 +447,7 @@ static void load_pipeline_cache()
 		pipeline_list_path = folder + "/parallel-rdp-pipelines.bin";
 		if (ROM_HEADER.CRC1 || ROM_HEADER.CRC2)
 		{
-			char game[40];
+			char game[64]; // "/parallel-rdp-pipelines-" + 16 hex + ".bin" is 44 (40 cut the name short, 6de509e)
 			snprintf(game, sizeof(game), "/parallel-rdp-pipelines-%08x%08x.bin", unsigned(ROM_HEADER.CRC1), unsigned(ROM_HEADER.CRC2));
 			pipeline_game_path = folder + game;
 		}

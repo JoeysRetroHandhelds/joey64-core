@@ -108,6 +108,9 @@ public:
 	virtual void report_rdp_crash(ValidationError err, const char *msg) = 0;
 };
 
+// Joey64: called every few seconds during the Preparing graphics wait (rdp.cpp saves the pipeline cache there).
+extern void (*joey_prepare_tick)();
+
 class Renderer : public Vulkan::DebugChannelInterface
 {
 public:

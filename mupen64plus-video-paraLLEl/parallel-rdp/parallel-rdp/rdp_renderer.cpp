@@ -4692,8 +4692,38 @@ static void compile_thread_idle(const char *who)
 // Joey64 (2026-12-07, low-end plan 1): how long the worker's and pre-build threads' builds take, so a warm start
 // shows whether the driver's pipeline cache spares the compiler (a cache hit should be well under 1 ms). Logged every
 // 128 builds: count, total ms, and how many fell under 1 / 1-10 / 10-100 / over 100 ms.
+// Joey64 (2026-12-07, approved prepgfx mockup, "Approved, build it"): the Preparing graphics wait. With N64_RDP_PREPARE=1
+// (the app sets it) the first frame waits for the whole pre-build list, the background part too, so the first start
+// after a shader-changing update plays at full speed; the app shows a window with this progress and a Skip button
+// while a real compile (over 150 ms, not a driver-cache hit) is going on. joey64_rdp_prepare(): done (bits 0-15), total
+// (16-31), state (32-39: 0 not waiting, 1 waiting, 2 waiting with real compiles). joey64_rdp_prepare_skip(): stop
+// waiting; what is left builds while the game runs, as before.
+static std::atomic<uint32_t> joey_prep_done{0}, joey_prep_total{0}, joey_prep_compiles{0};
+static std::atomic<int> joey_prep_state{0};
+static std::atomic<bool> joey_prep_skip{false};
+void (*joey_prepare_tick)() = nullptr;
+
+extern "C" __attribute__((visibility("default"))) uint64_t joey64_rdp_prepare()
+{
+	const uint64_t done = std::min<uint32_t>(joey_prep_done.load(std::memory_order_relaxed), 0xffff);
+	const uint64_t total = std::min<uint32_t>(joey_prep_total.load(std::memory_order_relaxed), 0xffff);
+	const uint64_t state = uint64_t(joey_prep_state.load(std::memory_order_acquire)) & 0xff;
+	return done | (total << 16) | (state << 32);
+}
+
+extern "C" __attribute__((visibility("default"))) void joey64_rdp_prepare_skip()
+{
+	joey_prep_skip.store(true, std::memory_order_release);
+}
+
 static void joey_note_worker_build(std::chrono::steady_clock::duration d)
 {
+	if (joey_prep_state.load(std::memory_order_acquire) != 0 && d >= std::chrono::milliseconds(150))
+	{
+		joey_prep_compiles.fetch_add(1, std::memory_order_relaxed);
+		int waiting = 1;
+		joey_prep_state.compare_exchange_strong(waiting, 2, std::memory_order_acq_rel);
+	}
 	static std::atomic<uint32_t> count{0}, buckets[4];
 	static std::atomic<uint64_t> total_us{0};
 	const uint64_t us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(d).count());
@@ -5067,6 +5097,56 @@ void Renderer::wait_pipelines_ahead()
 {
 	if (!pipeline_worker)
 		return;
+	static const bool prepare = [] { const char *e = getenv("N64_RDP_PREPARE"); return e && e[0] == '1'; }();
+	if (prepare && !prebuild_job)
+	{
+		// Everything pushed so far: the known pipelines, this game's list and its background part.
+		const unsigned target = pipelines_pushed.load(std::memory_order_relaxed);
+		if (pipelines_done.load(std::memory_order_acquire) < target)
+		{
+			joey_prep_skip.store(false, std::memory_order_relaxed);
+			joey_prep_compiles.store(0, std::memory_order_relaxed);
+			joey_prep_total.store(target, std::memory_order_relaxed);
+			joey_prep_done.store(pipelines_done.load(std::memory_order_acquire), std::memory_order_relaxed);
+			joey_prep_state.store(1, std::memory_order_release);
+			const auto t0 = std::chrono::steady_clock::now();
+			auto finished = [this, target]() {
+				return pipelines_done.load(std::memory_order_acquire) >= target || joey_prep_skip.load(std::memory_order_acquire);
+			};
+			// Woken after each build, and every 100 ms for the progress and a Skip; the cache saved every 3 s and the
+			// progress logged every 5 s.
+			auto last_tick = t0, last_log = t0;
+			while (!pipeline_worker->wait_for(std::chrono::milliseconds(100), finished))
+			{
+				const unsigned now_done = pipelines_done.load(std::memory_order_acquire);
+				joey_prep_done.store(now_done, std::memory_order_relaxed);
+				const auto now = std::chrono::steady_clock::now();
+				if (joey_prepare_tick && now - last_tick >= std::chrono::seconds(3))
+				{
+					last_tick = now;
+					joey_prepare_tick();
+				}
+				if (now - last_log >= std::chrono::seconds(5))
+				{
+					last_log = now;
+					LOGI("paraLLEl-RDP: preparing, %u of %u pipelines after %ld ms, %u real compiles.\n", now_done, target,
+					     long(std::chrono::duration_cast<std::chrono::milliseconds>(now - t0).count()),
+					     joey_prep_compiles.load(std::memory_order_relaxed));
+				}
+			}
+			if (joey_prepare_tick)
+				joey_prepare_tick();
+			const unsigned done = pipelines_done.load(std::memory_order_acquire);
+			joey_prep_done.store(done, std::memory_order_relaxed);
+			joey_prep_state.store(0, std::memory_order_release);
+			const long ms = long(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count());
+			LOGI("paraLLEl-RDP: prepared %u of %u pipelines before the first frame in %ld ms, %u real compiles%s.\n",
+			     std::min(done, target), target, ms, joey_prep_compiles.load(std::memory_order_relaxed),
+			     done < target ? " (skipped: the rest build while the game runs)" : "");
+		}
+		pipeline_worker_may_idle.store(true, std::memory_order_release);
+		return;
+	}
 	const auto limit = ahead_wait_limit();
 	const bool bounded = limit.count() > 0;
 	static const bool known_first = [] { const char *e = getenv("N64_KNOWN_FIRST"); return e && e[0] == '1'; }();
