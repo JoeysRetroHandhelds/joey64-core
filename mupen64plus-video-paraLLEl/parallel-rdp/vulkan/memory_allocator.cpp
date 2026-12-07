@@ -45,6 +45,8 @@ static bool joey64_vk_alloc_log()
 
 namespace Vulkan
 {
+thread_local std::mutex *joey64_alloc_unlock = nullptr;
+
 static bool allocation_mode_supports_bda(AllocationMode mode)
 {
 	switch (mode)
@@ -793,7 +795,18 @@ bool DeviceAllocator::internal_allocate(
 	{
 		GRANITE_SCOPED_TIMELINE_EVENT_FILE(device->get_system_handles().timeline_trace_file, "vkAllocateMemory");
 		const auto alloc_start = std::chrono::steady_clock::now();
+		// Joey64 (2026-12-07): a big image block is allocated with the device's memory lock let go (the caller set
+		// joey64_alloc_unlock, see Device::create_image), so other threads' allocations and the frame's garbage collect
+		// don't wait on it. Pocket Block, Paper Mario 4x: the pack image's 256 MB took 600-880 ms here and the frame
+		// froze as long, also with the image made on the loader thread (allocab1). Nothing of this allocator's state is
+		// held across the call. N64_ALLOC_UNLOCKED=0 = as before.
+		static const bool may_unlock = [] { const char *e = getenv("N64_ALLOC_UNLOCKED"); return !(e && e[0] == '0'); }();
+		std::mutex *unlocked = may_unlock && size >= (64u << 20) ? joey64_alloc_unlock : nullptr;
+		if (unlocked)
+			unlocked->unlock();
 		res = table->vkAllocateMemory(device->get_device(), &info, nullptr, &device_memory);
+		if (unlocked)
+			unlocked->lock();
 		// azahar-rf 5cf9e6f5f: a 256 MB block took 100 ms on an Adreno 722. A slow one mid-game is a hitch, so it
 		// goes in the session log always (joey64, 2026-12-05).
 		const double alloc_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - alloc_start).count();
