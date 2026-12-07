@@ -3148,7 +3148,7 @@ static void on_frame(unsigned textured)
 	if (wait_budget_us < 0)
 	{
 		const char *wm = getenv("N64_RDP_TEXPACK_WAIT_MS");
-		wait_budget_us = wm ? std::max(0, int(atof(wm) * 1000.0)) : 8000;
+		wait_budget_us = (wm && wm[0]) ? std::max(0, int(atof(wm) * 1000.0)) : 8000;
 		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: texture packs: draws wait up to %d us a frame for a replacement still loading.\n",
 		       wait_budget_us);
 	}
