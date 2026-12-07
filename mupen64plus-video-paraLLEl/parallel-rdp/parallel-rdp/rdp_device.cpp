@@ -371,6 +371,7 @@ void *CommandProcessor::enable_texpack(size_t max_bytes, size_t &bytes, TexpackI
 			image->row_pitch = img->get_row_pitch_bytes();
 			image->max_height = grows ? h : 0;
 			image->grow_rows = grows ? start : 0;
+			texpack_grow_width = grows ? w : 0;
 			bytes = image->row_pitch * start;
 			LOGI("Texture packs: %ux%u replacement image (%u MB, row pitch %u), %s %u MB.\n", w, start,
 				 unsigned(bytes >> 20), unsigned(image->row_pitch), grows ? "grows to" : "fixed at",
@@ -417,10 +418,27 @@ void *CommandProcessor::texpack_grow(unsigned height, unsigned copy_rows, size_t
 	(void)give_up;
 	return nullptr;
 #else
+	// Joey64 (2026-12-07, azahar-rf idea 5): the taller image is made here, on the loader thread, not on the command
+	// thread, which the game's frames wait on. Pocket Block, Paper Mario 4x: "slow vkAllocateMemory, 704.0 ms for
+	// 256.0 MB" as the image grew, one 0.7 s freeze (lz4stage5). Granite's device locks its allocator, so this is safe
+	// from another thread. N64_RDP_TEXPACK_GROW_HERE=0 = made on the command thread, as before.
+	static const bool make_here = [] { const char *e = getenv("N64_RDP_TEXPACK_GROW_HERE"); return !(e && e[0] == '0'); }();
+	Vulkan::LinearHostImageHandle made;
+	void *made_ptr = nullptr;
+	if (make_here && texpack_grow_width)
+	{
+		const auto t0 = std::chrono::steady_clock::now();
+		made = make_texpack_image(device, texpack_grow_width, height, true, made_ptr);
+		const long ms = long(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count());
+		LOGI("Texture packs: the %ux%u image made on the loader thread in %ld ms%s.\n", texpack_grow_width, height, ms,
+		     made ? "" : " (failed; the command thread tries)");
+	}
 	std::unique_lock<std::mutex> l(texpack_grow_lock);
 	texpack_grow_req = {};
 	texpack_grow_req.height = height;
 	texpack_grow_req.copy_rows = copy_rows;
+	texpack_grow_req.made = std::move(made);
+	texpack_grow_req.made_ptr = made_ptr;
 	texpack_grow_req.pending = true;
 	texpack_grow_wanted.store(true, std::memory_order_release);
 	unsigned waited_after_give_up = 0;
@@ -476,12 +494,16 @@ void CommandProcessor::texpack_grow_run()
 {
 #ifndef PARALLEL_RDP_SHADER_DIR
 	unsigned height, copy_rows;
+	Vulkan::LinearHostImageHandle made;
+	void *made_ptr = nullptr;
 	{
 		std::lock_guard<std::mutex> l(texpack_grow_lock);
 		if (!texpack_grow_req.pending || texpack_grow_req.done)
 			return;
 		height = texpack_grow_req.height;
 		copy_rows = texpack_grow_req.copy_rows;
+		made = std::move(texpack_grow_req.made);
+		made_ptr = texpack_grow_req.made_ptr;
 	}
 	void *ptr = nullptr;
 	size_t pitch = 0;
@@ -490,7 +512,14 @@ void CommandProcessor::texpack_grow_run()
 	if (old && height > old->get_image().get_height())
 	{
 		const unsigned w = old->get_image().get_width();
-		auto img = make_texpack_image(device, w, height, true, ptr);
+		Vulkan::LinearHostImageHandle img;
+		if (made && made->get_image().get_width() == w && made->get_image().get_height() == height)
+		{
+			img = std::move(made);
+			ptr = made_ptr;
+		}
+		else
+			img = make_texpack_image(device, w, height, true, ptr);
 		if (img)
 		{
 			auto cmd = device.request_command_buffer();

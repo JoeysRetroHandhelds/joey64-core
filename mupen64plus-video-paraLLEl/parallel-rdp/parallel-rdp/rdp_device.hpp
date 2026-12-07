@@ -270,7 +270,11 @@ private:
 		void *ptr = nullptr;
 		size_t row_pitch = 0;
 		Vulkan::Fence fence;
+		// The taller image made on the asking (loader) thread, so the command thread only copies and swaps.
+		Vulkan::LinearHostImageHandle made;
+		void *made_ptr = nullptr;
 	};
+	unsigned texpack_grow_width = 0; // the growing image's width, set once at enable_texpack
 	std::mutex texpack_grow_lock;
 	std::condition_variable texpack_grow_cv;
 	TexpackGrow texpack_grow_req;
