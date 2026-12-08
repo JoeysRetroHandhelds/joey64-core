@@ -24,7 +24,7 @@
 #include "command_buffer.hpp"
 #include <atomic>
 #include <android/log.h>
-#define JOEY_CC_LOG(...) __android_log_print(ANDROID_LOG_INFO, "core", __VA_ARGS__)
+#define JOEY_CC_LOG(...) __android_log_print(ANDROID_LOG_ERROR, "core", __VA_ARGS__)
 #include <stdlib.h>
 #include "device.hpp"
 #include "format.hpp"
