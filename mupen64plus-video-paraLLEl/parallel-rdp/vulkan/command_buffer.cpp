@@ -23,6 +23,8 @@
 #define NOMINMAX
 #include "command_buffer.hpp"
 #include <atomic>
+#include <android/log.h>
+#define JOEY_CC_LOG(...) __android_log_print(ANDROID_LOG_INFO, "core", __VA_ARGS__)
 #include <stdlib.h>
 #include "device.hpp"
 #include "format.hpp"
@@ -1062,7 +1064,7 @@ static void joey_cc_count(bool tried, bool hit, int64_t ns)
 	uint32_t mi = misses.load(std::memory_order_relaxed);
 	uint32_t total = s + h + mi;
 	if (total <= 8 || (total & 31) == 0)
-		LOGI("paraLLEl-RDP: cache control lookups %u: skipped %u, driver hit %u (%.1f us avg), miss %u (%.1f us avg), slowest %.1f us\n",
+		JOEY_CC_LOG("paraLLEl-RDP: cache control lookups %u: skipped %u, driver hit %u (%.1f us avg), miss %u (%.1f us avg), slowest %.1f us\n",
 		     total, s, h, h ? 1e-3 * double(hit_ns.load(std::memory_order_relaxed)) / h : 0.0,
 		     mi, mi ? 1e-3 * double(miss_ns.load(std::memory_order_relaxed)) / mi : 0.0,
 		     1e-3 * double(max_ns.load(std::memory_order_relaxed)));
