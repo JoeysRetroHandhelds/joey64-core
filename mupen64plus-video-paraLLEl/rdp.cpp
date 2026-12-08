@@ -3198,7 +3198,25 @@ static void init(const char *romname)
 	}
 	size_t bytes = 0;
 	warm_read(); // before the image: its last size pre-sizes it
-	const size_t last = size_t(warm_img_w) * 4 * warm_img_h;
+	size_t last = size_t(warm_img_w) * 4 * warm_img_h;
+	// Fit the warm list (2026-12-08 morning): at least what the whole list needs at the warm-up's 88% (its cost as
+	// warm_queue counts it), up to the app's cap (N64_RDP_TEXPACK_MB: 512 MB on 8 GB devices, 1 GB on 12 GB). The image
+	// grows only for what a scene can't fit, so a pack bigger than 256 MB (Super Smash Bros. Reloaded: ~1240 on the list,
+	// 930 warmed) stayed at 256 MB and loaded the rest mid-play: 4-15 low-res frames. N64_RDP_TEXPACK_WARMFIT=0 (dev): off.
+	const char *wfit = getenv("N64_RDP_TEXPACK_WARMFIT");
+	if (!(wfit && wfit[0] == '0') && !warm_list.empty())
+	{
+		uint64_t need = 0;
+		for (const WarmRec &r : warm_list)
+			need += uint64_t(r.texels) * 16 / 3;
+		need = need * 100 / 88;
+		if (need > last)
+		{
+			log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: texture packs: the warm list needs %u MB (last size %u MB).\n",
+			       unsigned(need >> 20), unsigned(last >> 20));
+			last = size_t(std::min<uint64_t>(need, uint64_t(mb) << 20));
+		}
+	}
 	texels = static_cast<uint32_t *>(frontend->enable_texpack(mb << 20, bytes, &image, last));
 	if (!texels)
 	{
