@@ -1046,6 +1046,9 @@ i16x4 sample_replacement(TileInfo tile, uvec4 rep, ivec2 st, bool bilinear, bool
 #if defined(TEXPACK_NEAREST) && TEXPACK_NEAREST
 	bilinear = false; // dev measurement: what the bilinear path costs
 #endif
+	// The same coordinates without the N64 clamp, for the clamped edges below.
+	ivec2 st_free = ivec2(clamp_and_shift_coord(false, st.x, int(tile.slo), int(tile.shi), int(tile.shift_s)),
+	                      clamp_and_shift_coord(false, st.y, int(tile.tlo), int(tile.thi), int(tile.shift_t)));
 	st.x = clamp_and_shift_coord((tile.flags & TILE_INFO_CLAMP_S_BIT) != 0, st.x, int(tile.slo), int(tile.shi), int(tile.shift_s));
 	st.y = clamp_and_shift_coord((tile.flags & TILE_INFO_CLAMP_T_BIT) != 0, st.y, int(tile.tlo), int(tile.thi), int(tile.shift_t));
 
@@ -1055,12 +1058,27 @@ i16x4 sample_replacement(TileInfo tile, uvec4 rep, ivec2 st, bool bilinear, bool
 	// [0, span - 1]), so the replacement is clamped too: else a bilinear read past the last texel's centre, which an
 	// upscaled replacement makes (up to half an N64 texel), blends in the far edge from the wrap gutter (pack check
 	// layer 3, 2026-12-06; GLideN64 clamps such textures to the edge).
+	// A tile with no mask never wraps either (set_tile turns its clamp on): most HUD and menu rectangles. It was left
+	// out of this test (code review 2026-12-08), so the edge reads below missed them.
 	ivec2 span = ivec2(((int(tile.shi) >> 2) - (int(tile.slo) >> 2)) & 0x3ff, ((int(tile.thi) >> 2) - (int(tile.tlo) >> 2)) & 0x3ff) + 1;
-	bvec2 clamped = bvec2((tile.flags & TILE_INFO_CLAMP_S_BIT) != 0 && span.x <= (1 << int(tile.mask_s)),
-	                      (tile.flags & TILE_INFO_CLAMP_T_BIT) != 0 && span.y <= (1 << int(tile.mask_t)));
+	bvec2 clamped = bvec2((tile.flags & TILE_INFO_CLAMP_S_BIT) != 0 && (tile.mask_s == 0 || span.x <= (1 << int(tile.mask_s))),
+	                      (tile.flags & TILE_INFO_CLAMP_T_BIT) != 0 && (tile.mask_t == 0 || span.y <= (1 << int(tile.mask_t))));
 	bvec2 repeat = bvec2(tile.mask_s != 0 && !clamped.x, tile.mask_t != 0 && !clamped.y);
 	bvec2 mirror = bvec2((tile.flags & TILE_INFO_MIRROR_S_BIT) != 0, (tile.flags & TILE_INFO_MIRROR_T_BIT) != 0);
 	vec2 u = vec2(st) * (1.0 / 32.0);
+	// A clamped axis stops at the first and last N64 texel's centre, which is right for the N64's own texels, but an
+	// upscaled draw's samples between that centre and the rect's edge then all read the replacement at that centre:
+	// its outer half texel (scale / 2 replacement texels) never shows, cutting round art flat at the edges (Paper
+	// Mario's partner rank orbs and Star Energy stars with PMRHD at 4x, 2026-12-08; GLideN64 draws them whole). The
+	// replacement is read out to the rect's edge instead, half a texel past each end centre; texpack_wrapf still
+	// clamps to the replacement's own edge texels, so nothing from the gutter comes in. A point read takes texel i as
+	// [i, i + 1) (floor), so it goes on to the span's far edge; stopping half a texel short dropped the replacement's
+	// last scale / 2 columns and rows there.
+	vec2 edge_lo = vec2(bilinear ? -0.5 : 0.0), edge_hi = vec2(span) - (bilinear ? 0.5 : 1.0 / 32.0);
+	if (clamped.x)
+		u.x = clamp(float(st_free.x) * (1.0 / 32.0), edge_lo.x, edge_hi.x);
+	if (clamped.y)
+		u.y = clamp(float(st_free.y) * (1.0 / 32.0), edge_lo.y, edge_hi.y);
 
 	i16x4 accum;
 #if defined(TEXPACK_IMAGE) && TEXPACK_IMAGE

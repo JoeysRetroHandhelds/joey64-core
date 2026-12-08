@@ -1230,7 +1230,11 @@ void CommandProcessor::op_texture_rectangle(const uint32_t *words)
 	{
 		// Bilinear reads take a whole s as a texel's centre, point reads as its corner (floor): from the native sample,
 		// a sub-pixel's centre is (k + 1/2) / SF - 1/2 of a step away for the first, (k + 1/2) / SF for the second.
-		const bool bil = (static_state.flags & RASTERIZATION_BILERP_0_BIT) != 0;
+		// The filter mode (sample type), as sample_replacement reads it; bi_lerp_0 only picks filtering over colour
+		// conversion and is on in point mode too (code review 2026-12-08: point-sampled replaced rectangles were
+		// centred as bilinear, half an N64 texel up and left, their last replacement columns and rows never drawn).
+		const bool bil = (static_state.flags & RASTERIZATION_BILERP_0_BIT) != 0 &&
+		                 (static_state.flags & RASTERIZATION_SAMPLE_MODE_BIT) != 0;
 		attr.s += bil ? -int32_t((int64_t(attr.dsdx) * (sf - 1)) / int64_t(2 * sf)) : int32_t(int64_t(attr.dsdx) / int64_t(2 * sf));
 		attr.t += bil ? -int32_t((int64_t(attr.dtdy) * (sf - 1)) / int64_t(2 * sf)) : int32_t(int64_t(attr.dtdy) / int64_t(2 * sf));
 	}
@@ -1310,7 +1314,8 @@ void CommandProcessor::op_texture_rectangle_flip(const uint32_t *words)
 	const unsigned sf = renderer.get_scaling_factor();
 	if (rect_replaced && sf > 1 && (static_state.flags & (RASTERIZATION_COPY_BIT | RASTERIZATION_FILL_BIT)) == 0)
 	{
-		const bool bil = (static_state.flags & RASTERIZATION_BILERP_0_BIT) != 0; // as op_texture_rectangle
+		const bool bil = (static_state.flags & RASTERIZATION_BILERP_0_BIT) != 0 &&
+		                 (static_state.flags & RASTERIZATION_SAMPLE_MODE_BIT) != 0; // as op_texture_rectangle
 		attr.t += bil ? -int32_t((int64_t(attr.dtdx) * (sf - 1)) / int64_t(2 * sf)) : int32_t(int64_t(attr.dtdx) / int64_t(2 * sf));
 		attr.s += bil ? -int32_t((int64_t(attr.dsdy) * (sf - 1)) / int64_t(2 * sf)) : int32_t(int64_t(attr.dsdy) / int64_t(2 * sf));
 	}
