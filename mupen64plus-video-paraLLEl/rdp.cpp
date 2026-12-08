@@ -1612,7 +1612,7 @@ static bool enabled;
 static vector<uint64_t> stamp;   // per page: 0 clean, else the timeline value covering its last draw
 static vector<uint8_t> open_;    // per page: drawn since the last SyncFull
 static vector<uint32_t> open_list;
-static uint32_t color_addr, color_size, color_width, depth_addr, scissor_yl;
+static uint32_t color_addr, color_size, color_width, depth_addr, scissor_yl, scissor_yl_sub;
 static bool depth_write, fill_copy;
 static unsigned waits, waits_total, checks;
 static const size_t pages = 0x800000 >> 12;
@@ -1673,7 +1673,10 @@ static void mark(uint32_t start, uint32_t end)
 static void draw(bool zbuffered)
 {
 	uint32_t stride = color_size ? (color_width << (color_size - 1)) : (color_width >> 1);
-	uint32_t rows = scissor_yl + 1;
+	// parallel-RDP writes back rows 0 .. ((yhi - 1) >> 2) (Renderer::update_deduced_height): with a whole-line scissor
+	// (OoT: yhi 960) that is 240 rows, not 241; the extra row was the bytes right after OoT's depth buffer, which its
+	// DMAs fill every frame (2026-12-08).
+	uint32_t rows = scissor_yl_sub ? ((scissor_yl_sub - 1) >> 2) + 1 : 0;
 	if (stride)
 		mark(color_addr, color_addr + rows * stride);
 	if (zbuffered && depth_write)
@@ -1689,7 +1692,7 @@ static void track(RDP::Op op, uint32_t w1, uint32_t w2)
 	case RDP::Op::SetMaskImage:
 		depth_addr = w2 & 0x00FFFFFF; break;
 	case RDP::Op::SetScissor:
-		scissor_yl = (w2 & 0xFFF) >> 2; break;
+		scissor_yl = (w2 & 0xFFF) >> 2; scissor_yl_sub = w2 & 0xFFF; break;
 	case RDP::Op::SetOtherModes:
 		depth_write = ((w1 >> 20) & 2) == 0 && ((w2 >> 5) & 1); fill_copy = ((w1 >> 20) & 2) != 0; break;
 	case RDP::Op::FillTriangle: case RDP::Op::TextureTriangle: case RDP::Op::ShadeTriangle: case RDP::Op::ShadeTextureTriangle:
