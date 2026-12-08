@@ -2224,6 +2224,8 @@ static std::unordered_map<Key, size_t, KeyHash> warm_index; // key -> place in w
 static std::vector<char> warm_gone; // per place: the pack didn't have it (left out at the next save)
 static unsigned warm_dirty, warm_queued, warm_found, warm_added;
 static unsigned warm_left; // worker only: warm-up jobs not taken yet
+// The replacement image's size at the last save (J64TWRM2), for the pre-size: width, and the tallest it was.
+static uint32_t warm_img_w, warm_img_h;
 static std::chrono::steady_clock::time_point warm_t0, warm_saved_at;
 
 static void warm_read()
@@ -2232,6 +2234,7 @@ static void warm_read()
 	warm_index.clear();
 	warm_gone.clear();
 	warm_dirty = warm_queued = warm_found = warm_added = warm_left = 0;
+	warm_img_w = warm_img_h = 0;
 	const char *p = getenv("N64_RDP_TEXPACK_WARM");
 	warm_path = p ? p : "";
 	if (warm_path.empty())
@@ -2240,8 +2243,13 @@ static void warm_read()
 	{
 		char magic[8];
 		uint32_t n = 0;
-		if (fread(magic, 1, 8, f) == 8 && memcmp(magic, "J64TWRM1", 8) == 0 && fread(&n, 4, 1, f) == 1 && n <= warm_max)
+		const bool v2 = fread(magic, 1, 8, f) == 8 && memcmp(magic, "J64TWRM2", 8) == 0;
+		const bool v1 = !v2 && memcmp(magic, "J64TWRM1", 8) == 0;
+		uint32_t wh[2] = {};
+		if ((v1 || v2) && fread(&n, 4, 1, f) == 1 && n <= warm_max && (!v2 || fread(wh, 4, 2, f) == 2))
 		{
+			warm_img_w = wh[0];
+			warm_img_h = wh[1];
 			warm_list.resize(n);
 			if (n && fread(warm_list.data(), sizeof(WarmRec), n, f) != n)
 				warm_list.clear();
@@ -2303,7 +2311,12 @@ static void warm_save()
 	if (f)
 	{
 		const uint32_t n = uint32_t(out.size());
-		ok = fwrite("J64TWRM1", 1, 8, f) == 8 && fwrite(&n, 4, 1, f) == 1 &&
+		// the tallest the image was in this play or the last one, at the same width
+		if (image.width && image.width != warm_img_w)
+			warm_img_w = image.width, warm_img_h = 0;
+		warm_img_h = std::max(warm_img_h, uint32_t(image.height));
+		const uint32_t wh[2] = { warm_img_w, warm_img_h };
+		ok = fwrite("J64TWRM2", 1, 8, f) == 8 && fwrite(&n, 4, 1, f) == 1 && fwrite(wh, 4, 2, f) == 2 &&
 		     (n == 0 || fwrite(out.data(), sizeof(WarmRec), n, f) == n);
 		ok = fclose(f) == 0 && ok;
 	}
@@ -2649,6 +2662,8 @@ static bool grow(uint32_t cls)
 	image.row_pitch = pitch;
 	capacity = std::min(pitch * h / 4, size_t(1) << 28);
 	grown_count++;
+	if (!warm_path.empty() && h > warm_img_h)
+		warm_dirty++; // the pre-size remembers it
 	log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: texture packs: replacement image now %ux%u (%u MB), took %u ms.\n",
 		   image.width, h, unsigned((pitch * h) >> 20),
 		   unsigned(std::chrono::duration_cast<std::chrono::milliseconds>(clk::now() - t0).count()));
@@ -3143,7 +3158,9 @@ static void init(const char *romname)
 		carve_on = !(cv && cv[0] == '0');
 	}
 	size_t bytes = 0;
-	texels = static_cast<uint32_t *>(frontend->enable_texpack(mb << 20, bytes, &image));
+	warm_read(); // before the image: its last size pre-sizes it
+	const size_t last = size_t(warm_img_w) * 4 * warm_img_h;
+	texels = static_cast<uint32_t *>(frontend->enable_texpack(mb << 20, bytes, &image, last));
 	if (!texels)
 	{
 		log_cb(RETRO_LOG_WARN, "paraLLEl-RDP: texture packs: could not make the replacement buffer.\n");
@@ -3168,7 +3185,6 @@ static void init(const char *romname)
 	memset(sent, 0, sizeof(sent));
 	dir = d;
 	rom = romname;
-	warm_read();
 	warm_saved_at = std::chrono::steady_clock::now();
 	warm_queue();
 	worker = std::thread(run);
