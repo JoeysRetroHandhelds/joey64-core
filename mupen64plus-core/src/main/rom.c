@@ -183,11 +183,12 @@ static void fix_intro_blackout(uint8_t* rom, size_t len)
  * maths in floats and never read perspNorm, so the hacks look right there; the real RSP (parallel-RSP, cxd4, a real
  * N64) gets wrong depths and warped triangles: SM64 Last Impact's file-select pad and its SELECT A FILE sign are cut
  * along a line under the floor on every LLE setup and every driver. The Origami64 console-compatibility page gives
- * the fix: a positive far. Done here in memory after the MD5, as fix_bad_setcombine does: far becomes 0x7FFF, the
- * largest positive, which keeps the depth curve nearly as it was (near 100: depth 0.9926 - 199/d against
- * 1.0061 - 201/d) and clips only past 32767 units. Matched only in SM64-based ROMs (game code NSM), past the first
- * 1 MB + 4 KB, 4-byte aligned, the 0A 01 form with a 0x80xxxxxx camera function and 0 < near < 2000; vanilla SM64
- * has no negative far. N64_FAR_FIX=0 turns it off. */
+ * the fix: a positive far, 0x7F7F (32639). Done here in memory after the MD5, as fix_bad_setcombine does. 0x7F7F
+ * rather than 0x7FFF: perspNorm is 131072 / (near + far), so far 32767 with near 100 gives 3.99, cut to 3, and the
+ * file select kept more stray dotted lines than with 32639 or 26986 (both 4; RP5, lifar3-rp5). The depth curve stays
+ * nearly as it was (near 100: 0.9926 - 199/d before, 1.0061 - 201/d after) and only geometry past 32639 is clipped.
+ * Matched only in SM64-based ROMs (game code NSM), past the first 1 MB + 4 KB, 4-byte aligned, the 0A 01 form with a
+ * 0x80xxxxxx camera function and 0 < near < 2000; vanilla SM64 has no negative far. N64_FAR_FIX=0 turns it off. */
 static void fix_negative_far(uint8_t* rom, size_t len)
 {
     const char* e = getenv("N64_FAR_FIX");
@@ -207,11 +208,11 @@ static void fix_negative_far(uint8_t* rom, size_t len)
         if (fov < 1 || fov > 179 || near_ <= 0 || near_ >= 2000 || far_ >= 0)
             continue;
         rom[i + 6] = 0x7F;
-        rom[i + 7] = 0xFF;
+        rom[i + 7] = 0x7F;
         ++n;
     }
     if (n > 0)
-        DebugMessage(M64MSG_INFO, "Joey64: %u camera frustums with a negative far plane set to far 32767", (unsigned)n);
+        DebugMessage(M64MSG_INFO, "Joey64: %u camera frustums with a negative far plane set to far 32639", (unsigned)n);
 }
 
 /* Copies the source block of memory to the destination block of memory while
