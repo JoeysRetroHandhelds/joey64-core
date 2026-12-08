@@ -1615,6 +1615,9 @@ static vector<uint32_t> open_list;
 static uint32_t color_addr, color_size, color_width, depth_addr, scissor_yl, scissor_yl_sub;
 static bool depth_write, fill_copy;
 static unsigned waits, waits_total, checks;
+// Dev (2026-12-08): which of the waits came from parallel-RSP's own DMA (release audit 0.2.14 finding 2): those
+// are the races option A (no RSP hook) would leave open. Logged with an [RSP] tag.
+static unsigned rsp_checks, rsp_waits;
 static const size_t pages = 0x800000 >> 12;
 // Narrow mode (dev, N64_RDP_ASYNC_GUARD=2; low-end plan 3, 2026-12-08): per page, the byte range [lo, hi) the marked
 // draws cover since the page was last clean, so a DMA that shares a page with a framebuffer but touches none of its
@@ -1741,6 +1744,8 @@ static void guard(uint32_t addr, uint32_t len)
 		else stamp[p] = 0;
 	}
 	checks++;
+	const bool from_rsp = rdram_dma_guard_src != 0;
+	if (from_rsp) rsp_checks++;
 	if (!need_all && !need)
 	{
 		if (skipped)
@@ -1761,6 +1766,13 @@ static void guard(uint32_t addr, uint32_t len)
 	}
 	frontend->wait_for_timeline(need);
 	waits++; waits_total++;
+	if (from_rsp)
+	{
+		rsp_waits++;
+		if (log_cb && (rsp_waits <= 8 || (rsp_waits & (rsp_waits - 1)) == 0))
+			log_cb(RETRO_LOG_WARN, "paraLLEl-RDP: async guard [RSP]: microcode DMA into %06x (+%x) waited for the GPU%s (%u RSP waits of %u RSP DMAs checked); colour image %06x w %u size %u, depth %06x\n",
+			       addr, len, need_all ? " (drawn since the last SyncFull)" : "", rsp_waits, rsp_checks, color_addr, color_width, color_size, depth_addr);
+	}
 	if (log_cb && (waits_total <= 8 || (waits_total & (waits_total - 1)) == 0))
 	{
 		if (narrow)
