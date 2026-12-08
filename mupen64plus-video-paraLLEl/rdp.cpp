@@ -1606,6 +1606,7 @@ static void track(RDP::Op op, uint32_t w1, uint32_t w2)
 // by the late copy-back. The guard marks the 4 KB pages each draw can write (colour and depth rows 0 to the scissor's
 // bottom, as the copy-back covers), stamps them with a timeline value at SyncFull, and a cart, RSP or SI DMA into such
 // a page waits for that stamp (or for everything, for a page drawn since the last SyncFull). CPU stores aren't covered.
+extern "C" int rdram_dma_guard_src; // rdram.c: 1 while parallel-RSP's own DMA calls the guard
 namespace AGuard
 {
 static bool enabled;
