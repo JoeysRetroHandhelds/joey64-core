@@ -955,7 +955,9 @@ static u_int genjmp(intptr_t addr)
   if(offset<-134217728LL||offset>=134217728LL)
   {
     int n;
-    for(n=0;n<sizeof(jump_table_symbols)/4;n++)
+    /* Joey64 (2026-12-08, parallel-n64 PR 826): count entries, not 4-byte words; the entries are 8 bytes here, so
+     * the scan ran past the table and could match whatever followed it. */
+    for(n=0;n<(int)(sizeof(jump_table_symbols)/sizeof(jump_table_symbols[0]));n++)
     {
       if(addr==jump_table_symbols[n])
       {
