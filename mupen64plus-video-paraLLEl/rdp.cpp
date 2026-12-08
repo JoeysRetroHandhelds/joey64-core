@@ -2276,7 +2276,13 @@ static void warm_queue()
 	// the list, and the other half loaded mid-play: 4-20 low-res frames at 8 ms; the whole list, 191 MB in ~305 ms on
 	// the RG477M, gave 0 low-res frames there, on the Odin 2 Portal and on the RP5). N64_RDP_TEXPACK_WARM_MB (dev): a
 	// lower cap.
-	uint64_t budget = uint64_t(capacity) * 4 * 3 / 4;
+	// N64_RDP_TEXPACK_WARM_PCT (dev, 50-95, default 75): the share of the image (the cost below counts a full mip chain
+	// for every replacement, so the image fills less than this: 189 MB counted was 119 MB of textures on the Odin 2 Portal)
+	unsigned pct = 75;
+	if (const char *wp = getenv("N64_RDP_TEXPACK_WARM_PCT"))
+		if (atoi(wp) >= 50 && atoi(wp) <= 95)
+			pct = unsigned(atoi(wp));
+	uint64_t budget = uint64_t(capacity) * 4 * pct / 100;
 	if (const char *wmb = getenv("N64_RDP_TEXPACK_WARM_MB"))
 		if (atoi(wmb) > 0)
 			budget = std::min<uint64_t>(budget, uint64_t(atoi(wmb)) << 20);
