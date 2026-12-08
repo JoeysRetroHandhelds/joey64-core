@@ -1,5 +1,6 @@
 #include "../state.hpp"
 #include <string.h>
+#include <stdlib.h>
 
 #ifdef PARALLEL_INTEGRATION
 #include "../rsp_1.1.h"
@@ -278,7 +279,10 @@ extern "C"
 #endif
 
 		// Async parallel-RDP: wait for RDP writes still to come to these pages before writing over them.
-		if (rdram_dma_guard)
+		// Dev (low-end, 2026-12-08): N64_RDP_ASYNC_GUARD_RSP=0 leaves the microcode's DMA out of the guard (as before the
+		// 0.2.14 release audit), to measure what this hook costs async Mali (Banjo / OoT 26-57% slower than 0.2.13).
+		static const int rsp_guard = !(getenv("N64_RDP_ASYNC_GUARD_RSP") && getenv("N64_RDP_ASYNC_GUARD_RSP")[0] == '0');
+		if (rdram_dma_guard && rsp_guard)
 			rdram_dma_guard(dest & 0x7FFFFC, (count + 1) * (length + skip));
 
 		unsigned i = 0;
