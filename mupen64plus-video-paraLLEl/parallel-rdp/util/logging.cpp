@@ -48,6 +48,27 @@ void set_thread_logging_interface(LoggingInterface *iface)
 	logging_iface = iface;
 }
 
+#if defined(ANDROID) && !defined(_WIN32)
+static AndroidLogHook android_hook;
+
+void set_android_log_hook(AndroidLogHook hook)
+{
+	android_hook = hook;
+}
+
+void android_log(int prio, const char *fmt, ...)
+{
+	char buf[1024];
+	va_list va;
+	va_start(va, fmt);
+	vsnprintf(buf, sizeof(buf), fmt, va);
+	va_end(va);
+	AndroidLogHook hook = android_hook;
+	if (!hook || !hook(prio, buf))
+		__android_log_print(prio, "Granite", "%s", buf);
+}
+#endif
+
 #ifdef _WIN32
 void debug_output_log(const char *tag, const char *fmt, ...)
 {

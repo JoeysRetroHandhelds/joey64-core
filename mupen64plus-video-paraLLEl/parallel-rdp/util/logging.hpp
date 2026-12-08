@@ -64,9 +64,18 @@ void debug_output_log(const char *tag, const char *fmt, ...);
 } while(false)
 #elif defined(ANDROID)
 #include <android/log.h>
-#define LOGE_FALLBACK(...) do { __android_log_print(ANDROID_LOG_ERROR, "Granite", __VA_ARGS__); } while(0)
-#define LOGW_FALLBACK(...) do { __android_log_print(ANDROID_LOG_WARN, "Granite", __VA_ARGS__); } while(0)
-#define LOGI_FALLBACK(...) do { __android_log_print(ANDROID_LOG_INFO, "Granite", __VA_ARGS__); } while(0)
+namespace Util
+{
+// Joey64 (2026-12-08): Granite's lines go to a hook when one is set (the core's libretro log, so the host's session
+// log file has them and a device whose logcat keeps only errors, the Odin 3 Portal, still shows them); the hook
+// returns false (no log callback yet) and the line goes to logcat under "Granite" as before.
+typedef bool (*AndroidLogHook)(int prio, const char *line);
+void set_android_log_hook(AndroidLogHook hook);
+void android_log(int prio, const char *fmt, ...);
+}
+#define LOGE_FALLBACK(...) do { ::Util::android_log(ANDROID_LOG_ERROR, __VA_ARGS__); } while(0)
+#define LOGW_FALLBACK(...) do { ::Util::android_log(ANDROID_LOG_WARN, __VA_ARGS__); } while(0)
+#define LOGI_FALLBACK(...) do { ::Util::android_log(ANDROID_LOG_INFO, __VA_ARGS__); } while(0)
 #else
 #define LOGE_FALLBACK(...)                        \
 	do                                            \

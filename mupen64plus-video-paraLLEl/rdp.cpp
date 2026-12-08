@@ -35,6 +35,23 @@ using namespace Vulkan;
 using namespace std;
 
 extern retro_log_printf_t log_cb;
+
+#if defined(ANDROID)
+// Granite's own lines (chroma key, fill fast path, async guard waits, device set-up) through the libretro log, so the
+// host's session log has them on every device (they went straight to logcat, which the Odin 3 Portal keeps errors of
+// only). Set when the core is loaded; until the frontend gives a log callback they still go to logcat.
+static bool granite_to_core_log(int prio, const char *line)
+{
+	retro_log_printf_t cb = log_cb;
+	if (!cb)
+		return false;
+	enum retro_log_level level = prio >= ANDROID_LOG_ERROR ? RETRO_LOG_ERROR : prio == ANDROID_LOG_WARN ? RETRO_LOG_WARN : RETRO_LOG_INFO;
+	size_t n = strlen(line);
+	cb(level, n && line[n - 1] == '\n' ? "Granite: %s" : "Granite: %s\n", line);
+	return true;
+}
+static const bool granite_log_hooked = (Util::set_android_log_hook(granite_to_core_log), true);
+#endif
 extern retro_environment_t environ_cb;
 extern "C" void *g_rdram_alias;
 // N64_RDP_CPUCOPY: foir's CPU copy of the RDP (foir/cpucopy.h). Stage 1 compares only (N64_RDP_CPUCOPY_VERIFY=1).
