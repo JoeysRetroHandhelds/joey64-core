@@ -22,6 +22,7 @@
 
 #include "fence.hpp"
 #include "device.hpp"
+#include "wait_retry.hpp"
 
 namespace Vulkan
 {
@@ -59,14 +60,14 @@ void FenceHolder::wait()
 		info.semaphoreCount = 1;
 		info.pSemaphores = &timeline_semaphore;
 		info.pValues = &timeline_value;
-		if (table.vkWaitSemaphores(device->get_device(), &info, UINT64_MAX) != VK_SUCCESS)
+		if (joey_wait_semaphores(table, device->get_device(), &info) != VK_SUCCESS)
 			LOGE("Failed to wait for timeline semaphore!\n");
 		else
 			observed_wait = true;
 	}
 	else
 	{
-		if (table.vkWaitForFences(device->get_device(), 1, &fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS)
+		if (joey_wait_fences(table, device->get_device(), 1, &fence) != VK_SUCCESS)
 			LOGE("Failed to wait for fence!\n");
 		else
 			observed_wait = true;

@@ -22,6 +22,7 @@
 
 #define NOMINMAX
 #include "device.hpp"
+#include "wait_retry.hpp"
 #include <stdlib.h>
 
 // Joey64 dev switch N64_VK_ALLOC_LOG=1: log GPU memory allocations of 1 MB and up (what parallel-RDP holds on
@@ -2854,14 +2855,14 @@ void Device::PerFrame::begin()
 		{
 			info.pSemaphores = sems;
 			info.pValues = values;
-			table.vkWaitSemaphores(vkdevice, &info, UINT64_MAX);
+			joey_wait_semaphores(table, vkdevice, &info);
 		}
 	}
 
 	// If we're using timeline semaphores, these paths should never be hit (or only for swapchain maintenance1).
 	if (!wait_and_recycle_fences.empty())
 	{
-		table.vkWaitForFences(vkdevice, wait_and_recycle_fences.size(), wait_and_recycle_fences.data(), VK_TRUE, UINT64_MAX);
+		joey_wait_fences(table, vkdevice, uint32_t(wait_and_recycle_fences.size()), wait_and_recycle_fences.data());
 		table.vkResetFences(vkdevice, wait_and_recycle_fences.size(), wait_and_recycle_fences.data());
 		for (auto &fence : wait_and_recycle_fences)
 			managers.fence.recycle_fence(fence);
