@@ -149,7 +149,7 @@ extern "C"
 
 		// Force alignment.
 		length = (length + 0x7) & ~0x7;
-		*rsp->cp0.cr[CP0_REGISTER_DMA_CACHE] &= ~0x3;
+		*rsp->cp0.cr[CP0_REGISTER_DMA_CACHE] &= ~0x7; // SP memory address in 8-byte units (hardware; parallel-rsp PR 14)
 		*rsp->cp0.cr[CP0_REGISTER_DMA_DRAM] &= ~0x7;
 
 		// Check length.
@@ -259,7 +259,7 @@ extern "C"
 
 		// Force alignment.
 		length = (length + 0x7) & ~0x7;
-		*rsp->cp0.cr[CP0_REGISTER_DMA_CACHE] &= ~0x3;
+		*rsp->cp0.cr[CP0_REGISTER_DMA_CACHE] &= ~0x7; // SP memory address in 8-byte units (hardware; parallel-rsp PR 14)
 		*rsp->cp0.cr[CP0_REGISTER_DMA_DRAM] &= ~0x7;
 
 		// Check length.
