@@ -827,6 +827,17 @@ void CommandProcessor::op_set_scissor(const uint32_t *words)
 
 void CommandProcessor::op_set_other_modes(const uint32_t *words)
 {
+	// Joey64 (2026-12-08): colour-combiner chroma key (other modes bit 8, G_MDSFT_COMBKEY) isn't emulated here
+	// (parallel-rdp PR 78 adds it). Log the first time a game turns it on, so device runs and player logs say which
+	// games would need the port.
+	{
+		static bool key_logged;
+		if ((words[0] & (1u << 8)) && !key_logged)
+		{
+			key_logged = true;
+			LOGW("RDP: the game turned on the colour-combiner chroma key (not emulated).\n");
+		}
+	}
 	STATE_MASK(static_state.flags, bool(words[0] & (1 << 19)), RASTERIZATION_PERSPECTIVE_CORRECT_BIT);
 	STATE_MASK(static_state.flags, bool(words[0] & (1 << 18)), RASTERIZATION_DETAIL_LOD_ENABLE_BIT);
 	STATE_MASK(static_state.flags, bool(words[0] & (1 << 17)), RASTERIZATION_SHARPEN_LOD_ENABLE_BIT);
