@@ -22,6 +22,7 @@
 
 #define NOMINMAX
 #include "command_buffer.hpp"
+#include <atomic>
 #include <stdlib.h>
 #include "device.hpp"
 #include "format.hpp"
@@ -1035,6 +1036,38 @@ void CommandBuffer::end_render_pass()
 	begin_compute();
 }
 
+// Joey64 (queue "azahar-rf second pass" (1)): count compute variant lookups that must not compile on the spot.
+// tried=false: cache control off, so the variant goes straight to the worker (ubershader meanwhile).
+// tried=true: the driver was asked with FAIL_ON_PIPELINE_COMPILE_REQUIRED; hit = it had the pipeline.
+static void joey_cc_count(bool tried, bool hit, int64_t ns)
+{
+	static std::atomic<uint32_t> skipped{0}, hits{0}, misses{0};
+	static std::atomic<int64_t> hit_ns{0}, miss_ns{0}, max_ns{0};
+	if (!tried)
+		skipped.fetch_add(1, std::memory_order_relaxed);
+	else if (hit)
+	{
+		hits.fetch_add(1, std::memory_order_relaxed);
+		hit_ns.fetch_add(ns, std::memory_order_relaxed);
+	}
+	else
+	{
+		misses.fetch_add(1, std::memory_order_relaxed);
+		miss_ns.fetch_add(ns, std::memory_order_relaxed);
+	}
+	int64_t m = max_ns.load(std::memory_order_relaxed);
+	while (ns > m && !max_ns.compare_exchange_weak(m, ns, std::memory_order_relaxed)) {}
+	uint32_t s = skipped.load(std::memory_order_relaxed);
+	uint32_t h = hits.load(std::memory_order_relaxed);
+	uint32_t mi = misses.load(std::memory_order_relaxed);
+	uint32_t total = s + h + mi;
+	if (total <= 8 || (total & 31) == 0)
+		LOGI("paraLLEl-RDP: cache control lookups %u: skipped %u, driver hit %u (%.1f us avg), miss %u (%.1f us avg), slowest %.1f us\n",
+		     total, s, h, h ? 1e-3 * double(hit_ns.load(std::memory_order_relaxed)) / h : 0.0,
+		     mi, mi ? 1e-3 * double(miss_ns.load(std::memory_order_relaxed)) / mi : 0.0,
+		     1e-3 * double(max_ns.load(std::memory_order_relaxed)));
+}
+
 static void log_compile_time(const char *tag, Hash hash,
                              int64_t time_ns, VkResult result,
                              CommandBuffer::CompileMode mode)
@@ -1095,6 +1128,7 @@ Pipeline CommandBuffer::build_compute_pipeline(Device *device, const DeferredPip
 	    (device->get_workarounds().broken_pipeline_cache_control ||
 	     !device->get_device_features().vk13_features.pipelineCreationCacheControl))
 	{
+		joey_cc_count(false, false, 0);
 		return {};
 	}
 
@@ -1178,6 +1212,8 @@ Pipeline CommandBuffer::build_compute_pipeline(Device *device, const DeferredPip
 	}
 	auto end_ts = Util::get_current_time_nsecs();
 	log_compile_time("compute", compile.hash, end_ts - start_ts, vr, mode);
+	if (mode == CompileMode::FailOnCompileRequired)
+		joey_cc_count(true, vr == VK_SUCCESS && compute_pipeline != VK_NULL_HANDLE, end_ts - start_ts);
 
 	if (vr != VK_SUCCESS || compute_pipeline == VK_NULL_HANDLE)
 	{

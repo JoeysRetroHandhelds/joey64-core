@@ -968,8 +968,15 @@ void Device::init_workarounds()
 	else if (ext.driver_id == VK_DRIVER_ID_QUALCOMM_PROPRIETARY_KHR)
 	{
 		// Seems broken on this driver too. Compilation stutter galore ...
-		LOGW("Disabling pipeline cache control.\n");
-		workarounds.broken_pipeline_cache_control = true;
+		// Joey64 test switch: N64_QCOM_CACHE_CONTROL=1 keeps it on (azahar-rf uses it on this driver).
+		const char *qcc = getenv("N64_QCOM_CACHE_CONTROL");
+		if (qcc && qcc[0] == '1')
+			LOGI("Keeping pipeline cache control on the Qualcomm driver (N64_QCOM_CACHE_CONTROL=1).\n");
+		else
+		{
+			LOGW("Disabling pipeline cache control.\n");
+			workarounds.broken_pipeline_cache_control = true;
+		}
 	}
 
 	if (sync2_workarounds)
