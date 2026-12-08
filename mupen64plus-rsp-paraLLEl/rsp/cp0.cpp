@@ -499,7 +499,6 @@ extern "C"
 				nat_emit(PRSP_EV_CMD_END, cur, end, st, h);
 			}
 #endif
-			*rsp->cp0.cr[CP0_REGISTER_CMD_END] = val & 0xfffffff8u;
 			*rsp->cp0.cr[CP0_REGISTER_CMD_END] = val & 0x00fffff8u; // Joey64 (queue 5y, Alien Sun): the RDP command addresses are 24 bits
 
 #ifdef PARALLEL_INTEGRATION
