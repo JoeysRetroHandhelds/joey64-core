@@ -74,7 +74,7 @@ enum { GB_CART_FINGERPRINT_OFFSET = 0x134 };
 enum { DD_DISK_ID_OFFSET = 0x43670 };
 
 static const char* savestate_magic = "M64+SAVE";
-static const int savestate_latest_version = 0x00010900;  /* 1.9 */
+static const int savestate_latest_version = 0x00010A00;  /* 1.10 */
 static const unsigned char pj64_magic[4] = { 0xC8, 0xA6, 0xD8, 0x23 };
 
 static savestates_job job = savestates_job_nothing;
@@ -953,7 +953,8 @@ int savestates_load_m64p(struct device* dev, const void *data)
     dev->ai.fifo[1].length = GETDATA(curr, uint32_t);
     dev->ai.fifo[0].duration  = GETDATA(curr, uint32_t);
     dev->ai.fifo[0].length = GETDATA(curr, uint32_t);
-    /* best effort initialization of fifo addresses...
+    /* best effort initialization of fifo addresses for states older than 1.10, which did not save them
+     * (mupen64plus-core PR 1210; since 1.10 they are read with the extra state below)...
      * You might get a small sound "pop" because address might be wrong.
      * Proper initialization requires changes to savestate format
      */
@@ -1498,6 +1499,15 @@ int savestates_load_m64p(struct device* dev, const void *data)
             /* extra cp0 and cp2 state */
             *r4300_cp0_latch(&dev->r4300.cp0) = GETDATA(curr, uint64_t);
             *r4300_cp2_latch(&dev->r4300.cp2) = GETDATA(curr, uint64_t);
+        }
+
+        /* Joey64 (2026-12-08, mupen64plus-core PR 1210): the addresses of the two queued AI DMAs. Older states keep
+         * the best effort above (both set to AI_DRAM_ADDR), which could play a wrong buffer after a load: slots, quit
+         * and recovery states, rewind, netplay rollback. Same-instance run-ahead already restored them from ra_side. */
+        if (version >= 0x00010A00)
+        {
+            dev->ai.fifo[0].address = GETDATA(curr, uint32_t);
+            dev->ai.fifo[1].address = GETDATA(curr, uint32_t);
         }
     }
     else
@@ -2688,6 +2698,10 @@ int savestates_save_m64p(const struct device* dev, void *data)
     /* cp0 and cp2 latch (since 1.9) */
     PUTDATA(curr, uint64_t, *r4300_cp0_latch((struct cp0*)&dev->r4300.cp0));
     PUTDATA(curr, uint64_t, *r4300_cp2_latch((struct cp2*)&dev->r4300.cp2));
+
+    /* addresses of the two queued AI DMAs (since 1.10, mupen64plus-core PR 1210) */
+    PUTDATA(curr, uint32_t, dev->ai.fifo[0].address);
+    PUTDATA(curr, uint32_t, dev->ai.fifo[1].address);
 
     init_work(&save->work, savestates_save_m64p_work);
     queue_work(&save->work);
