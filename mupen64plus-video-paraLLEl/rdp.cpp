@@ -2207,7 +2207,7 @@ static std::atomic<unsigned> strong_hits; // found by the strong CRC (the Rice k
 
 // Warm-up (Joey 2026-12-08, "Yes, build it": texture packs warm up the way the pipeline lists do): the replacements this
 // device's plays of the game asked for, in the order they were first asked for, are kept in N64_RDP_TEXPACK_WARM (the
-// app names one file per game and pack). At start the first of them, up to 3/4 of the replacement image, are queued
+// app names one file per game and pack). At start the first of them, up to 88% of the replacement image, are queued
 // before the game draws, so its opening scenes find them loaded instead of drawing the N64 texture while they load. A
 // draw that wants one still waiting is queued again at the front. The first play of a pack has no list. A key the pack
 // no longer has is dropped at the next save. N64_RDP_TEXPACK_WARMUP=0 (dev): the list is kept, nothing is queued.
@@ -2270,15 +2270,14 @@ static void warm_queue()
 	const char *w = getenv("N64_RDP_TEXPACK_WARMUP");
 	if (warm_list.empty() || (w && w[0] == '0'))
 		return;
-	// At most 3/4 of the image, which is pre-sized to the last play's size, so the warm-up doesn't grow it mid-start (a grow
-	// costs ~40 ms) and a quarter is left for what the scenes add. A first play with a list but no last size: 96 MB of the
-	// 128 MB start. Was 96 MB always (2026-12-08 morning, Paper Mario intro, LZ4 pack: that was ~half of the 650-700 on
-	// the list, and the other half loaded mid-play: 4-20 low-res frames at 8 ms; the whole list, 191 MB in ~305 ms on
-	// the RG477M, gave 0 low-res frames there, on the Odin 2 Portal and on the RP5). N64_RDP_TEXPACK_WARM_MB (dev): a
-	// lower cap.
-	// N64_RDP_TEXPACK_WARM_PCT (dev, 50-95, default 75): the share of the image (the cost below counts a full mip chain
-	// for every replacement, so the image fills less than this: 189 MB counted was 119 MB of textures on the Odin 2 Portal)
-	unsigned pct = 75;
+	// At most 88% of the image, which is pre-sized to the last play's size, so the warm-up doesn't grow it mid-start (a
+	// grow costs ~40 ms); a list with no last size: 88% of the 128 MB start. The cost below counts a full mip chain for
+	// every replacement, so less is used (189 MB counted was 119 MB of textures). Was 96 MB (2026-12-08 morning, Paper
+	// Mario intro, LZ4 pack: about half of the 650-700 on the list; the rest loaded mid-play, 4-20 low-res frames at the
+	// 8 ms budget on the Odin 2 Portal, RG477M and RP5). 75% left the last 40 of 695 out: 2 low-res frames at one late
+	// scene, 30 evicted; 88% took all 694 (206 MB counted, 421 ms on the Odin 2 Portal): 0 low-res frames, 0-2 ms
+	// waited, 1 evicted. N64_RDP_TEXPACK_WARM_PCT (dev, 50-95) sets the share, N64_RDP_TEXPACK_WARM_MB (dev) a lower cap.
+	unsigned pct = 88;
 	if (const char *wp = getenv("N64_RDP_TEXPACK_WARM_PCT"))
 		if (atoi(wp) >= 50 && atoi(wp) <= 95)
 			pct = unsigned(atoi(wp));
