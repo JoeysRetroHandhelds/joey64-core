@@ -296,13 +296,14 @@ static Vulkan::LinearHostImageHandle make_texpack_image(Vulkan::Device &device, 
 }
 #endif
 
-void *CommandProcessor::enable_texpack(size_t max_bytes, size_t &bytes, TexpackImage *image)
+void *CommandProcessor::enable_texpack(size_t max_bytes, size_t &bytes, TexpackImage *image, size_t start_bytes)
 {
 	bytes = 0;
 	if (image)
 		*image = {};
 #ifdef PARALLEL_RDP_SHADER_DIR
 	(void)max_bytes;
+	(void)start_bytes;
 	return nullptr;
 #else
 	if (!is_supported || texpack_bank)
@@ -345,12 +346,36 @@ void *CommandProcessor::enable_texpack(size_t max_bytes, size_t &bytes, TexpackI
 			grows = false;
 			if (can_copy && h > step && step >= min_start)
 			{
-				img = make_texpack_image(device, w, step, true, ptr);
-				if (img)
+				// pre-size: the last play's size in whole steps (N64_RDP_TEXPACK_PRESIZE=0, dev: off)
+				const char *penv = getenv("N64_RDP_TEXPACK_PRESIZE");
+				unsigned want = step;
+				if (start_bytes && !(penv && penv[0] == '0'))
 				{
-					start = step;
-					grows = true;
+					const size_t rows = (start_bytes + size_t(w) * 4 - 1) / (size_t(w) * 4);
+					want = unsigned(std::min<size_t>(h, (rows + step - 1) / step * step));
+					want = std::max(want, step);
 				}
+				if (want > step)
+				{
+					img = make_texpack_image(device, w, want, true, ptr);
+					if (img)
+						LOGI("Texture packs: pre-sized to %u MB, this game's last size.\n",
+							 unsigned((size_t(w) * 4 * want) >> 20));
+					else
+						LOGW("Texture packs: a %u MB start was refused, starting at one step.\n",
+							 unsigned((size_t(w) * 4 * want) >> 20));
+				}
+				if (img)
+					start = want;
+				else
+				{
+					img = make_texpack_image(device, w, step, true, ptr);
+					start = step;
+				}
+				if (img)
+					grows = start < h;
+				else
+					start = h;
 			}
 			// a staging fallback would need copies the loader does not make: use the buffer then
 			if (!img && h >= 4098)
@@ -370,7 +395,7 @@ void *CommandProcessor::enable_texpack(size_t max_bytes, size_t &bytes, TexpackI
 			image->height = start;
 			image->row_pitch = img->get_row_pitch_bytes();
 			image->max_height = grows ? h : 0;
-			image->grow_rows = grows ? start : 0;
+			image->grow_rows = grows ? unsigned((step_mb << 20) / (size_t(w) * 4)) : 0;
 			bytes = image->row_pitch * start;
 			LOGI("Texture packs: %ux%u replacement image (%u MB, row pitch %u), %s %u MB.\n", w, start,
 				 unsigned(bytes >> 20), unsigned(image->row_pitch), grows ? "grows to" : "fixed at",

@@ -2302,6 +2302,9 @@ struct Entry
 	uint32_t carve = 0;            // worker only: not a replacement but a carved column (its id; size = its shelves' height)
 	Key key{};
 	uint64_t strong = 0;           // GLideN64's strong CRC of the texture, the worker's second try (set before queueing)
+	bool warm = false;             // queued by the warm-up at start (set before queueing)
+	bool bumped = false;           // render thread: a draw asked for it while its warm-up job waited, so it was queued again
+	bool warm_done = false;        // worker only: its warm-up job has been counted
 };
 // What a key was computed from (hiresKey), for the strong CRC of a texture seen for the first time: RDRAM is read
 // then, as GLideN64 does at the same draw; the worker runs later, when RDRAM may hold something else.
@@ -2341,6 +2344,159 @@ static std::atomic<unsigned> halved_count;
 static bool hot8_on;
 static std::atomic<unsigned> us_worst;
 static std::atomic<unsigned> strong_hits; // found by the strong CRC (the Rice key wasn't in the pack)
+
+// Warm-up (Joey 2026-12-08, "Yes, build it": texture packs warm up the way the pipeline lists do): the replacements this
+// device's plays of the game asked for, in the order they were first asked for, are kept in N64_RDP_TEXPACK_WARM (the
+// app names one file per game and pack). At start the first of them, up to 88% of the replacement image, are queued
+// before the game draws, so its opening scenes find them loaded instead of drawing the N64 texture while they load. A
+// draw that wants one still waiting is queued again at the front. The first play of a pack has no list. A key the pack
+// no longer has is dropped at the next save. N64_RDP_TEXPACK_WARMUP=0 (dev): the list is kept, nothing is queued.
+struct WarmRec
+{
+	uint64_t crc;
+	uint16_t fmt, siz;
+	uint32_t texels; // the replacement's size, for the start budget
+	uint64_t strong;
+};
+static_assert(sizeof(WarmRec) == 24, "the warm-up file's record is 24 bytes");
+static const uint32_t warm_max = 16384;
+static std::string warm_path;
+static std::vector<WarmRec> warm_list; // the file's list, then the worker's additions (worker only once it runs)
+static std::unordered_map<Key, size_t, KeyHash> warm_index; // key -> place in warm_list
+static std::vector<char> warm_gone; // per place: the pack didn't have it (left out at the next save)
+static unsigned warm_dirty, warm_queued, warm_found, warm_added;
+static unsigned warm_left; // worker only: warm-up jobs not taken yet
+// The replacement image's size at the last save (J64TWRM2), for the pre-size: width, and the tallest it was.
+static uint32_t warm_img_w, warm_img_h;
+static std::chrono::steady_clock::time_point warm_t0, warm_saved_at;
+
+static void warm_read()
+{
+	warm_list.clear();
+	warm_index.clear();
+	warm_gone.clear();
+	warm_dirty = warm_queued = warm_found = warm_added = warm_left = 0;
+	warm_img_w = warm_img_h = 0;
+	const char *p = getenv("N64_RDP_TEXPACK_WARM");
+	warm_path = p ? p : "";
+	if (warm_path.empty())
+		return;
+	if (FILE *f = fopen(warm_path.c_str(), "rb"))
+	{
+		char magic[8];
+		uint32_t n = 0;
+		const bool v2 = fread(magic, 1, 8, f) == 8 && memcmp(magic, "J64TWRM2", 8) == 0;
+		const bool v1 = !v2 && memcmp(magic, "J64TWRM1", 8) == 0;
+		uint32_t wh[2] = {};
+		if ((v1 || v2) && fread(&n, 4, 1, f) == 1 && n <= warm_max && (!v2 || fread(wh, 4, 2, f) == 2))
+		{
+			warm_img_w = wh[0];
+			warm_img_h = wh[1];
+			warm_list.resize(n);
+			if (n && fread(warm_list.data(), sizeof(WarmRec), n, f) != n)
+				warm_list.clear();
+		}
+		fclose(f);
+	}
+	for (size_t i = 0; i < warm_list.size(); i++)
+		warm_index.emplace(Key{ warm_list[i].crc, warm_list[i].fmt, warm_list[i].siz }, i);
+	warm_gone.assign(warm_list.size(), 0);
+}
+
+// Render thread, before the worker starts: the list's first replacements into the queue, the first asked for at the
+// back (the worker takes the newest first, and a draw's own requests go behind it, so they come before these).
+static void warm_queue()
+{
+	const char *w = getenv("N64_RDP_TEXPACK_WARMUP");
+	if (warm_list.empty() || (w && w[0] == '0'))
+		return;
+	// At most 88% of the image, which is pre-sized to the last play's size, so the warm-up doesn't grow it mid-start (a
+	// grow costs ~40 ms); a list with no last size: 88% of the 128 MB start. The cost below counts a full mip chain for
+	// every replacement, so less is used (189 MB counted was 119 MB of textures). Was 96 MB (2026-12-08 morning, Paper
+	// Mario intro, LZ4 pack: about half of the 650-700 on the list; the rest loaded mid-play, 4-20 low-res frames at the
+	// 8 ms budget on the Odin 2 Portal, RG477M and RP5). 75% left the last 40 of 695 out: 2 low-res frames at one late
+	// scene, 30 evicted; 88% took all 694 (206 MB counted, 421 ms on the Odin 2 Portal): 0 low-res frames, 0-2 ms
+	// waited, 1 evicted. N64_RDP_TEXPACK_WARM_PCT (dev, 50-95) sets the share, N64_RDP_TEXPACK_WARM_MB (dev) a lower cap.
+	unsigned pct = 88;
+	if (const char *wp = getenv("N64_RDP_TEXPACK_WARM_PCT"))
+		if (atoi(wp) >= 50 && atoi(wp) <= 95)
+			pct = unsigned(atoi(wp));
+	uint64_t budget = uint64_t(capacity) * 4 * pct / 100;
+	if (const char *wmb = getenv("N64_RDP_TEXPACK_WARM_MB"))
+		if (atoi(wmb) > 0)
+			budget = std::min<uint64_t>(budget, uint64_t(atoi(wmb)) << 20);
+	uint64_t used = 0;
+	size_t n = 0;
+	for (; n < warm_list.size(); n++)
+	{
+		const uint64_t cost = uint64_t(warm_list[n].texels) * 16 / 3; // RGBA8 with its mip chain
+		if (used + cost > budget)
+			break;
+		used += cost;
+	}
+	for (size_t i = n; i-- > 0;)
+	{
+		const WarmRec &r = warm_list[i];
+		const Key k = { r.crc, r.fmt, r.siz };
+		Entry *e = &entries[k];
+		e->key = k;
+		e->strong = r.strong;
+		e->warm = true;
+		queue.emplace_back(k, e);
+	}
+	warm_queued = warm_left = unsigned(n);
+	warm_t0 = std::chrono::steady_clock::now();
+	log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: texture packs: warm-up: the first %u of %u replacements this game used before "
+	       "(%u MB) queued before the first frame.\n", unsigned(n), unsigned(warm_list.size()), unsigned(used >> 20));
+}
+
+// Worker (or stop, after it ended): the list without the keys the pack didn't have, written whole and renamed in.
+static void warm_save()
+{
+	if (warm_path.empty() || !warm_dirty)
+		return;
+	std::vector<WarmRec> out;
+	out.reserve(warm_list.size());
+	for (size_t i = 0; i < warm_list.size() && out.size() < warm_max; i++)
+		if (!warm_gone[i])
+			out.push_back(warm_list[i]);
+	const std::string tmp = warm_path + ".part";
+	FILE *f = fopen(tmp.c_str(), "wb");
+	bool ok = f != nullptr;
+	if (f)
+	{
+		const uint32_t n = uint32_t(out.size());
+		// the tallest the image was in this play or the last one, at the same width
+		if (image.width && image.width != warm_img_w)
+			warm_img_w = image.width, warm_img_h = 0;
+		warm_img_h = std::max(warm_img_h, uint32_t(image.height));
+		const uint32_t wh[2] = { warm_img_w, warm_img_h };
+		ok = fwrite("J64TWRM2", 1, 8, f) == 8 && fwrite(&n, 4, 1, f) == 1 && fwrite(wh, 4, 2, f) == 2 &&
+		     (n == 0 || fwrite(out.data(), sizeof(WarmRec), n, f) == n);
+		ok = fclose(f) == 0 && ok;
+	}
+	if (ok && rename(tmp.c_str(), warm_path.c_str()) == 0)
+		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: texture packs: warm-up list saved, %u replacements (%u new this play).\n",
+		       unsigned(out.size()), warm_added);
+	else
+	{
+		remove(tmp.c_str());
+		log_cb(RETRO_LOG_WARN, "paraLLEl-RDP: texture packs: could not write the warm-up list %s.\n", warm_path.c_str());
+	}
+	warm_dirty = 0;
+	warm_saved_at = std::chrono::steady_clock::now();
+}
+
+// Worker: a job's warm-up count, once per entry (a bumped entry has two jobs).
+static void warm_taken(Entry *e)
+{
+	if (!e->warm || e->warm_done)
+		return;
+	e->warm_done = true;
+	if (warm_left && --warm_left == 0)
+		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: texture packs: warm-up done, %u of %u loaded in %.0f ms.\n", warm_found,
+		       warm_queued, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - warm_t0).count());
+}
 static bool full_logged;
 static std::atomic<uint32_t> frame_no{1}; // render thread counts frames, the worker reads them
 // Worker only. A ring of positions [0, len): the buffer, or one image shelf (x positions).
@@ -2661,6 +2817,8 @@ static bool grow(uint32_t cls)
 	image.row_pitch = pitch;
 	capacity = std::min(pitch * h / 4, size_t(1) << 28);
 	grown_count++;
+	if (!warm_path.empty() && h > warm_img_h)
+		warm_dirty++; // the pre-size remembers it
 	log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: texture packs: replacement image now %ux%u (%u MB), took %u ms.\n",
 		   image.width, h, unsigned((pitch * h) >> 20),
 		   unsigned(std::chrono::duration_cast<std::chrono::milliseconds>(clk::now() - t0).count()));
@@ -2945,6 +3103,11 @@ static void run()
 			job = queue.back(); // newest first: what is on screen now
 			queue.pop_back();
 		}
+		if (job.second->warm && job.second->state.load() != 0)
+		{
+			warm_taken(job.second); // its other job (a draw's, or the warm-up's) loaded it already
+			continue;
+		}
 		unsigned w = 0, h = 0;
 		int state = 2;
 		using clk = std::chrono::steady_clock;
@@ -3060,6 +3223,32 @@ static void run()
 		}
 		// The texels are in the (coherent) buffer before a draw can see state 1, and that draw is submitted after.
 		job.second->state.store(state, std::memory_order_release);
+		if (!warm_path.empty())
+		{
+			auto wi = warm_index.find(job.first);
+			if (wi == warm_index.end())
+			{
+				// asked for by a draw and in the pack: on the list for the next start
+				if (found && warm_list.size() < warm_max)
+				{
+					warm_index.emplace(job.first, warm_list.size());
+					warm_list.push_back({ job.first.crc, job.first.fmt, job.first.siz, uint32_t(size_t(w) * h), job.second->strong });
+					warm_gone.push_back(0);
+					warm_added++;
+					warm_dirty++;
+				}
+			}
+			else if (!found && !warm_gone[wi->second])
+			{
+				warm_gone[wi->second] = 1; // the pack doesn't have it (any more)
+				warm_dirty++;
+			}
+			if (job.second->warm && found)
+				warm_found++;
+			warm_taken(job.second);
+			if (warm_dirty && (warm_dirty >= 64 || std::chrono::steady_clock::now() - warm_saved_at > std::chrono::seconds(10)))
+				warm_save();
+		}
 		{
 			std::lock_guard<std::mutex> l(lock); // a waiting draw checks the state under lock: no lost wake-up
 		}
@@ -3087,6 +3276,7 @@ static void stop()
 		}
 		wake.notify_all();
 		worker.join();
+		warm_save();
 	}
 	stopping = false;
 	index_ready.store(false);
@@ -3147,7 +3337,27 @@ static void init(const char *romname)
 		carve_on = !(cv && cv[0] == '0');
 	}
 	size_t bytes = 0;
-	texels = static_cast<uint32_t *>(frontend->enable_texpack(mb << 20, bytes, &image));
+	warm_read(); // before the image: its last size pre-sizes it
+	size_t last = size_t(warm_img_w) * 4 * warm_img_h;
+	// Fit the warm list (2026-12-08 morning): at least what the whole list needs at the warm-up's 88% (its cost as
+	// warm_queue counts it), up to the app's cap (N64_RDP_TEXPACK_MB: 512 MB on 8 GB devices, 1 GB on 12 GB). The image
+	// grows only for what a scene can't fit, so a pack bigger than 256 MB (Super Smash Bros. Reloaded: ~1240 on the list,
+	// 930 warmed) stayed at 256 MB and loaded the rest mid-play: 4-15 low-res frames. N64_RDP_TEXPACK_WARMFIT=0 (dev): off.
+	const char *wfit = getenv("N64_RDP_TEXPACK_WARMFIT");
+	if (!(wfit && wfit[0] == '0') && !warm_list.empty())
+	{
+		uint64_t need = 0;
+		for (const WarmRec &r : warm_list)
+			need += uint64_t(r.texels) * 16 / 3;
+		need = need * 100 / 88;
+		if (need > last)
+		{
+			log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: texture packs: the warm list needs %u MB (last size %u MB).\n",
+			       unsigned(need >> 20), unsigned(last >> 20));
+			last = size_t(std::min<uint64_t>(need, uint64_t(mb) << 20));
+		}
+	}
+	texels = static_cast<uint32_t *>(frontend->enable_texpack(mb << 20, bytes, &image, last));
 	if (!texels)
 	{
 		log_cb(RETRO_LOG_WARN, "paraLLEl-RDP: texture packs: could not make the replacement buffer.\n");
@@ -3173,6 +3383,8 @@ static void init(const char *romname)
 	memset(sent, 0, sizeof(sent));
 	dir = d;
 	rom = romname;
+	warm_saved_at = std::chrono::steady_clock::now();
+	warm_queue();
 	worker = std::thread(run);
 	enabled = true;
 }
@@ -3247,6 +3459,16 @@ static void apply(const uint32_t *tiles, unsigned count, Entry *const *e, const 
 		if (s == 0)
 		{
 			pending_draws++;
+			if (e[t]->warm && !e[t]->bumped)
+			{
+				// its warm-up job may be far down the queue: a draw wants it now
+				e[t]->bumped = true;
+				{
+					std::lock_guard<std::mutex> l(lock);
+					queue.emplace_back(e[t]->key, e[t]);
+				}
+				wake.notify_one();
+			}
 			pending_frame++;
 		}
 		if (s != 1 || orig[t][0] == 0 || orig[t][1] == 0 || orig[t][0] > 1024 || orig[t][1] > 1024)

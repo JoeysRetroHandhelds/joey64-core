@@ -178,7 +178,10 @@ public:
 		size_t row_pitch = 0; // bytes
 		unsigned max_height = 0, grow_rows = 0; // grow_rows: one 128 MB step
 	};
-	void *enable_texpack(size_t max_bytes, size_t &bytes, TexpackImage *image = nullptr);
+	// start_bytes (pre-size, 2026-12-08): how big the image grew in this game and pack's last play (the warm-up file):
+	// it starts that big, in whole steps, so the play doesn't grow it again mid-game (a grow costs ~40 ms, and froze
+	// a Mali for seconds); 0, or a refused allocation: the one-step start.
+	void *enable_texpack(size_t max_bytes, size_t &bytes, TexpackImage *image = nullptr, size_t start_bytes = 0);
 	// Any thread: make bytes [offset, offset + size) of the image (from the returned pointer) visible to the GPU.
 	void texpack_flush(size_t offset, size_t size);
 	// Loader thread: a taller image (same width) holding the first copy_rows rows of the current one, swapped in for
