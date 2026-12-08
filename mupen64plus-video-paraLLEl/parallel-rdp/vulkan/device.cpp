@@ -22,7 +22,6 @@
 
 #define NOMINMAX
 #include "device.hpp"
-#include <android/log.h>
 #include <stdlib.h>
 
 // Joey64 dev switch N64_VK_ALLOC_LOG=1: log GPU memory allocations of 1 MB and up (what parallel-RDP holds on
@@ -972,15 +971,15 @@ void Device::init_workarounds()
 		// Joey64 test switch: N64_QCOM_CACHE_CONTROL=1 keeps it on (azahar-rf uses it on this driver).
 		const char *qcc = getenv("N64_QCOM_CACHE_CONTROL");
 		if (qcc && qcc[0] == '1')
-			__android_log_print(ANDROID_LOG_ERROR, "core", "paraLLEl-RDP: Keeping pipeline cache control on the Qualcomm driver (N64_QCOM_CACHE_CONTROL=1).\n");
+			LOGW("paraLLEl-RDP: Keeping pipeline cache control on the Qualcomm driver (N64_QCOM_CACHE_CONTROL=1).\n");
 		else
 		{
-			__android_log_print(ANDROID_LOG_ERROR, "core", "paraLLEl-RDP: Disabling pipeline cache control on the Qualcomm driver.\n");
+			LOGW("paraLLEl-RDP: Disabling pipeline cache control on the Qualcomm driver.\n");
 			workarounds.broken_pipeline_cache_control = true;
 		}
 	}
 
-	__android_log_print(ANDROID_LOG_ERROR, "core", "paraLLEl-RDP: Vulkan driver id %d, device API 1.%u, 1.3 cache control feature %d, pipeline cache control %s.\n", int(ext.driver_id), VK_API_VERSION_MINOR(ext.device_api_core_version), int(ext.vk13_features.pipelineCreationCacheControl), workarounds.broken_pipeline_cache_control ? "off (workaround)" : "allowed");
+	LOGI("paraLLEl-RDP: Vulkan driver id %d, device API 1.%u, 1.3 cache control feature %d, pipeline cache control %s.\n", int(ext.driver_id), VK_API_VERSION_MINOR(ext.device_api_core_version), int(ext.vk13_features.pipelineCreationCacheControl), workarounds.broken_pipeline_cache_control ? "off (workaround)" : "allowed");
 	if (sync2_workarounds)
 	{
 		LOGW("Enabling workaround for sync2 access mask bugs.\n");

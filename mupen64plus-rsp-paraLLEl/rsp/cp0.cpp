@@ -13,6 +13,9 @@ extern unsigned DMA_poll_count;
 extern bool yield_halt;
 } // namespace RSP
 extern "C" int joey64_rsp_dma_yield; // rsp_core.c: the last yield was a DMA poll
+// rdram.c: async parallel-RDP's DMA guard (NULL unless parallel-RDP set it). Release audit 0.2.14 (finding 2): the
+// microcode's own DMA into RDRAM was the one write path the guard didn't see.
+extern "C" void (*rdram_dma_guard)(uint32_t dram_addr, uint32_t length);
 #endif
 
 using namespace RSP;
@@ -273,6 +276,10 @@ extern "C"
 		fprintf(stderr, "DMA WRITE: (0x%x <- 0x%x) len %u, count %u, skip %u\n", dest & 0x7ffffc, source & 0x1ffc,
 		        length, count + 1, skip);
 #endif
+
+		// Async parallel-RDP: wait for RDP writes still to come to these pages before writing over them.
+		if (rdram_dma_guard)
+			rdram_dma_guard(dest & 0x7FFFFC, (count + 1) * (length + skip));
 
 		unsigned i = 0;
 		do
