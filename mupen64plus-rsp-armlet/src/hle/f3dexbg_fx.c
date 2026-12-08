@@ -8,6 +8,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "f3dex2_fx_int.h"

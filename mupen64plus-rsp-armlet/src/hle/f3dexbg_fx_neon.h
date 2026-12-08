@@ -282,6 +282,13 @@ static void fn_chunk(const struct fx2_vctx *vc, const struct fbg_ctx *bc, const 
 void fbg_lit_pass(const struct fx2_vctx *vc, const struct fbg_ctx *bc, const struct fbg_vin *in, unsigned n, struct fx2_vtx *out)
 {
     unsigned base;
+    static int scalar = -1;                  /* development: FBG_SCALAR=1 runs the scalar reference instead (to split a verify mismatch) */
+    if (scalar < 0)
+        scalar = getenv("FBG_SCALAR") != NULL;
+    if (scalar) {
+        fbg_lit_pass_scalar(vc, bc, in, n, out);
+        return;
+    }
     for (base = 0; base < n; base += FBG_CHUNK)
         fn_chunk(vc, bc, in + base, n - base < FBG_CHUNK ? n - base : FBG_CHUNK, out + base);
 }

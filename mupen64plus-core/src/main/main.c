@@ -1779,7 +1779,8 @@ m64p_error main_run(void)
                 no_compiled_jump,
                 randomize_interrupt,
                 g_start_address,
-                &g_dev.ai, &audio_out_backend_libretro, ((float)ROM_SETTINGS.aidmamodifier / 100.0),
+                &g_dev.ai, &audio_out_backend_libretro, /* dev (2026-12-08, Pikachu audio): N64_AI_DMA_MOD=<percent> overrides the database's AiDmaModifier */
+                ((float)((getenv("N64_AI_DMA_MOD") && *getenv("N64_AI_DMA_MOD")) ? (unsigned)atoi(getenv("N64_AI_DMA_MOD")) : ROM_SETTINGS.aidmamodifier) / 100.0),
                 si_dma_duration,
                 /* dev (Joey64 master list item 26): N64_PI_DMA_ALIGN=0|1 overrides the database / unknown-ROM rule */
                 (((getenv("N64_PI_DMA_ALIGN") && *getenv("N64_PI_DMA_ALIGN")) ? (atoi(getenv("N64_PI_DMA_ALIGN")) != 0)

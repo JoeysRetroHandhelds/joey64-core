@@ -84,6 +84,10 @@ ifeq ($(HAVE_PARALLEL_RSP),1)
   COREFLAGS += -DJOEY64_ARMLET
 endif
 endif
+# development: JOEY64_NO_NATIVE_NEON=1 builds parallel-RSP's vector multiplies through SSE2NEON (RSP_NO_NATIVE_NEON), to check 502d881 against arMLEt's verify
+ifeq ($(JOEY64_NO_NATIVE_NEON),1)
+  CXXFLAGS  += -DRSP_NO_NATIVE_NEON
+endif
 
 GIT_VERSION := " $(shell git rev-parse --short HEAD || echo unknown)"
 ifneq ($(GIT_VERSION)," unknown")

@@ -234,8 +234,24 @@ void init_audio_libretro(unsigned max_audio_frames)
 #endif
 }
 
+#ifdef __ANDROID__
+#include <android/log.h>
+#include <stdlib.h>
+#include <time.h>
+/* development (2026-12-08, the Pikachu audio shortfall): N64_AUDIO_LOG=1 logs every DAC rate change and, every 5 s of wall time, the frames the game gave (and their length at GameFreq) and the frames sent on */
+static int audlog = -1;
+static unsigned long long audlog_in, audlog_out, audlog_calls;
+static double audlog_in_sec;
+static struct timespec audlog_t0;
+static unsigned audlog_rate_changes;
+#endif
 static void aiDacrateChanged(void *user_data, unsigned int frequency)
 {
+#ifdef __ANDROID__
+   if (audlog < 0) { const char *e = getenv("N64_AUDIO_LOG"); audlog = e && e[0] == '1'; }
+   if (audlog && audlog_rate_changes++ < 40)
+      __android_log_print(ANDROID_LOG_INFO, "core", "audio log: DAC rate change %u: %u Hz (was %d)", audlog_rate_changes, frequency, GameFreq);
+#endif
    GameFreq        = frequency;
    BytesPerSecond  = frequency * 4;
    CountsPerSecond = VI_INTR_TIME * 60 /* TODO/FIXME - dehardcode */;
@@ -271,6 +287,25 @@ static void aiLenChanged(void* user_data, const void* buffer, size_t size)
    int16_t *raw_data = (int16_t*)buffer;
    size_t frames     = size / 4;
    uint8_t *p        = (uint8_t*)buffer;
+#ifdef __ANDROID__
+   if (audlog < 0) { const char *e = getenv("N64_AUDIO_LOG"); audlog = e && e[0] == '1'; }
+   if (audlog)
+   {
+      struct timespec t;
+      double dt;
+      clock_gettime(CLOCK_MONOTONIC, &t);
+      if (!audlog_t0.tv_sec) audlog_t0 = t;
+      audlog_in += frames; audlog_in_sec += (double)frames / GameFreq; audlog_calls++;
+      audlog_out += (unsigned long long)((double)frames * 44100.0 / GameFreq);
+      dt = (t.tv_sec - audlog_t0.tv_sec) + (t.tv_nsec - audlog_t0.tv_nsec) / 1e9;
+      if (dt >= 5.0)
+      {
+         __android_log_print(ANDROID_LOG_INFO, "core", "audio log: %.2f s: %llu calls, %llu frames in at %d Hz = %.3f s of game audio (%.1f %% of wall time), ~%llu out (%.0f Hz)",
+               dt, audlog_calls, audlog_in, GameFreq, audlog_in_sec, 100.0 * audlog_in_sec / dt, audlog_out, audlog_out / dt);
+         audlog_t0 = t; audlog_in = audlog_out = audlog_calls = 0; audlog_in_sec = 0;
+      }
+   }
+#endif
 
    /* Byte swap - handles endianness and channel order from N64 format */
    for (i = 0; i < size; i += 4)
