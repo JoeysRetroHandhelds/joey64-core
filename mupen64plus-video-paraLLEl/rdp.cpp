@@ -2207,7 +2207,7 @@ static std::atomic<unsigned> strong_hits; // found by the strong CRC (the Rice k
 
 // Warm-up (Joey 2026-12-08, "Yes, build it": texture packs warm up the way the pipeline lists do): the replacements this
 // device's plays of the game asked for, in the order they were first asked for, are kept in N64_RDP_TEXPACK_WARM (the
-// app names one file per game and pack). At start the first of them, up to 96 MB (half the replacement memory on small ones), are queued
+// app names one file per game and pack). At start the first of them, up to 3/4 of the replacement image, are queued
 // before the game draws, so its opening scenes find them loaded instead of drawing the N64 texture while they load. A
 // draw that wants one still waiting is queued again at the front. The first play of a pack has no list. A key the pack
 // no longer has is dropped at the next save. N64_RDP_TEXPACK_WARMUP=0 (dev): the list is kept, nothing is queued.
@@ -2270,8 +2270,16 @@ static void warm_queue()
 	const char *w = getenv("N64_RDP_TEXPACK_WARMUP");
 	if (warm_list.empty() || (w && w[0] == '0'))
 		return;
-	// at most 96 MB: the image starts at 128 MB and grows only for what a scene draws (a grow mid-start costs ~40 ms)
-	const uint64_t budget = std::min<uint64_t>(uint64_t(capacity) * 4 / 2, uint64_t(96) << 20);
+	// At most 3/4 of the image, which is pre-sized to the last play's size, so the warm-up doesn't grow it mid-start (a grow
+	// costs ~40 ms) and a quarter is left for what the scenes add. A first play with a list but no last size: 96 MB of the
+	// 128 MB start. Was 96 MB always (2026-12-08 morning, Paper Mario intro, LZ4 pack: that was ~half of the 650-700 on
+	// the list, and the other half loaded mid-play: 4-20 low-res frames at 8 ms; the whole list, 191 MB in ~305 ms on
+	// the RG477M, gave 0 low-res frames there, on the Odin 2 Portal and on the RP5). N64_RDP_TEXPACK_WARM_MB (dev): a
+	// lower cap.
+	uint64_t budget = uint64_t(capacity) * 4 * 3 / 4;
+	if (const char *wmb = getenv("N64_RDP_TEXPACK_WARM_MB"))
+		if (atoi(wmb) > 0)
+			budget = std::min<uint64_t>(budget, uint64_t(atoi(wmb)) << 20);
 	uint64_t used = 0;
 	size_t n = 0;
 	for (; n < warm_list.size(); n++)
