@@ -176,6 +176,44 @@ static void fix_intro_blackout(uint8_t* rom, size_t len)
     (void)n;
 }
 
+/* Joey64 (2026-12-08): SM64 hacks built with old SM64 Editor versions (v1.9.3S and its era) set the camera frustum's
+ * far plane to a negative number: geo layout command 0A 01 <fov> <near> 96 96 <fn>, far = -26986. libultra's
+ * guPerspective then gives perspNorm 0xFFFF (it does so whenever near + far <= 2), and the game hands that to the
+ * microcode (G_MW_PERSPNORM), which scales W by it before its fixed-point reciprocal. HLE renderers do the vertex
+ * maths in floats and never read perspNorm, so the hacks look right there; the real RSP (parallel-RSP, cxd4, a real
+ * N64) gets wrong depths and warped triangles: SM64 Last Impact's file-select pad and its SELECT A FILE sign are cut
+ * along a line under the floor on every LLE setup and every driver. The Origami64 console-compatibility page gives
+ * the fix: a positive far. Done here in memory after the MD5, as fix_bad_setcombine does: far becomes 0x7FFF, the
+ * largest positive, which keeps the depth curve nearly as it was (near 100: depth 0.9926 - 199/d against
+ * 1.0061 - 201/d) and clips only past 32767 units. Matched only in SM64-based ROMs (game code NSM), past the first
+ * 1 MB + 4 KB, 4-byte aligned, the 0A 01 form with a 0x80xxxxxx camera function and 0 < near < 2000; vanilla SM64
+ * has no negative far. N64_FAR_FIX=0 turns it off. */
+static void fix_negative_far(uint8_t* rom, size_t len)
+{
+    const char* e = getenv("N64_FAR_FIX");
+    size_t i, n = 0;
+    if (e != NULL && !strcmp(e, "0"))
+        return;
+    if (len < 0x40 || rom[0x3B] != 'N' || rom[0x3C] != 'S' || rom[0x3D] != 'M')
+        return;
+    for (i = 0x101000; i + 12 <= len; i += 4)
+    {
+        int fov, near_, far_;
+        if (rom[i] != 0x0A || rom[i + 1] != 0x01 || rom[i + 8] != 0x80)
+            continue;
+        fov = (int16_t)(rom[i + 2] << 8 | rom[i + 3]);
+        near_ = (int16_t)(rom[i + 4] << 8 | rom[i + 5]);
+        far_ = (int16_t)(rom[i + 6] << 8 | rom[i + 7]);
+        if (fov < 1 || fov > 179 || near_ <= 0 || near_ >= 2000 || far_ >= 0)
+            continue;
+        rom[i + 6] = 0x7F;
+        rom[i + 7] = 0xFF;
+        ++n;
+    }
+    if (n > 0)
+        DebugMessage(M64MSG_INFO, "Joey64: %u camera frustums with a negative far plane set to far 32767", (unsigned)n);
+}
+
 /* Copies the source block of memory to the destination block of memory while
  * switching the endianness of .v64 and .n64 images to the .z64 format, which
  * is native to the Nintendo 64. The data extraction routines and MD5 hashing
@@ -265,6 +303,7 @@ m64p_error open_rom(const unsigned char* romimage, unsigned int size)
 
     fix_bad_setcombine((uint8_t*)mem_base_u32(g_mem_base, MM_CART_ROM), g_rom_size);
     fix_intro_blackout((uint8_t*)mem_base_u32(g_mem_base, MM_CART_ROM), g_rom_size);
+    fix_negative_far((uint8_t*)mem_base_u32(g_mem_base, MM_CART_ROM), g_rom_size);
 
     /* add some useful properties to ROM_PARAMS */
     ROM_PARAMS.systemtype = rom_country_code_to_system_type(ROM_HEADER.Country_code);
