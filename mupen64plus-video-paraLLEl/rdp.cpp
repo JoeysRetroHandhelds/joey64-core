@@ -4912,6 +4912,12 @@ const VkApplicationInfo *parallel_get_application_info(void)
 {
 	const char *v11 = getenv("N64_VK11");
 	parallel_app_info.apiVersion = (v11 && *v11 == '1') ? VK_API_VERSION_1_1 : VK_API_VERSION_1_2;
+	// Joey64 test switch: N64_VK13=1 asks for 1.3, so Granite chains the 1.3 features (pipelineCreationCacheControl:
+	// a variant the VkPipelineCache already has is used at once instead of the ubershader). rdp.cpp's own
+	// loader check still lowers it where the loader is older.
+	const char *v13 = getenv("N64_VK13");
+	if (v13 && *v13 == '1' && !(v11 && *v11 == '1'))
+		parallel_app_info.apiVersion = VK_API_VERSION_1_3;
 	return &parallel_app_info;
 }
 

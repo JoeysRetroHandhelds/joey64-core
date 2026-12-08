@@ -980,8 +980,7 @@ void Device::init_workarounds()
 		}
 	}
 
-	__android_log_print(ANDROID_LOG_ERROR, "core", "paraLLEl-RDP: Vulkan driver id %d, pipeline cache control %s.\n",
-	                    int(ext.driver_id), workarounds.broken_pipeline_cache_control ? "off (workaround)" : "allowed");
+	__android_log_print(ANDROID_LOG_ERROR, "core", "paraLLEl-RDP: Vulkan driver id %d, device API 1.%u, 1.3 cache control feature %d, pipeline cache control %s.\n", int(ext.driver_id), VK_API_VERSION_MINOR(ext.device_api_core_version), int(ext.vk13_features.pipelineCreationCacheControl), workarounds.broken_pipeline_cache_control ? "off (workaround)" : "allowed");
 	if (sync2_workarounds)
 	{
 		LOGW("Enabling workaround for sync2 access mask bugs.\n");
