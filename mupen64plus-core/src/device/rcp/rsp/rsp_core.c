@@ -56,6 +56,7 @@ static void do_sp_dma(struct rsp_core* sp, const struct sp_dma* dma)
 
     if (dma->dir == SP_DMA_READ)
     {
+        if (rdram_dma_guard) rdram_dma_guard(dramaddr, count * (length + skip));
         for(j=0; j<count; j++) {
             for(i=0; i<length; i++) {
                 dram[(dramaddr^S8) & 0x7fffff] = spmem[(memaddr^S8) & 0xfff];

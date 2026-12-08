@@ -1583,6 +1583,129 @@ static void track(RDP::Op op, uint32_t w1, uint32_t w2)
 }
 }
 
+// Async DMA guard (on by default, N64_RDP_ASYNC_GUARD=0 = off; 2026-12-07; Hey You, Pikachu! on Mali): plain async parallel-RDP copies what
+// it drew back to RDRAM on a worker whenever the GPU gets there, so a DMA the game makes after a frame into memory that
+// frame drew into (Pikachu frees its Z buffer at a scene change and loads a compressed file there) can be overwritten
+// by the late copy-back. The guard marks the 4 KB pages each draw can write (colour and depth rows 0 to the scissor's
+// bottom, as the copy-back covers), stamps them with a timeline value at SyncFull, and a cart, RSP or SI DMA into such
+// a page waits for that stamp (or for everything, for a page drawn since the last SyncFull). CPU stores aren't covered.
+namespace AGuard
+{
+static bool enabled;
+static vector<uint64_t> stamp;   // per page: 0 clean, else the timeline value covering its last draw
+static vector<uint8_t> open_;    // per page: drawn since the last SyncFull
+static vector<uint32_t> open_list;
+static uint32_t color_addr, color_size, color_width, depth_addr, scissor_yl;
+static bool depth_write, fill_copy;
+static unsigned waits, waits_total, checks;
+static const size_t pages = 0x800000 >> 12;
+
+static void init()
+{
+	const char *e = getenv("N64_RDP_ASYNC_GUARD");
+	enabled = !(e && e[0] == '0');
+	stamp.assign(enabled ? pages : 0, 0);
+	open_.assign(enabled ? pages : 0, 0);
+	open_list.clear();
+	waits = waits_total = checks = 0;
+	if (enabled && log_cb)
+		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: async DMA guard on.\n");
+}
+
+static void mark(uint32_t start, uint32_t end)
+{
+	if (start >= 0x800000 || end <= start)
+		return;
+	if (end > 0x800000)
+		end = 0x800000;
+	for (uint32_t p = start >> 12; p <= ((end - 1) >> 12); p++)
+		if (!open_[p]) { open_[p] = 1; open_list.push_back(p); }
+}
+
+static void draw(bool zbuffered)
+{
+	uint32_t stride = color_size ? (color_width << (color_size - 1)) : (color_width >> 1);
+	uint32_t rows = scissor_yl + 1;
+	if (stride)
+		mark(color_addr, color_addr + rows * stride);
+	if (zbuffered && depth_write)
+		mark(depth_addr, depth_addr + rows * color_width * 2);
+}
+
+static void track(RDP::Op op, uint32_t w1, uint32_t w2)
+{
+	switch (op)
+	{
+	case RDP::Op::SetColorImage:
+		color_addr = w2 & 0x00FFFFFF; color_size = (w1 >> 19) & 3; color_width = (w1 & 0x3FF) + 1; break;
+	case RDP::Op::SetMaskImage:
+		depth_addr = w2 & 0x00FFFFFF; break;
+	case RDP::Op::SetScissor:
+		scissor_yl = (w2 & 0xFFF) >> 2; break;
+	case RDP::Op::SetOtherModes:
+		depth_write = ((w1 >> 20) & 2) == 0 && ((w2 >> 5) & 1); fill_copy = ((w1 >> 20) & 2) != 0; break;
+	case RDP::Op::FillTriangle: case RDP::Op::TextureTriangle: case RDP::Op::ShadeTriangle: case RDP::Op::ShadeTextureTriangle:
+	case RDP::Op::TextureRectangle: case RDP::Op::TextureRectangleFlip: case RDP::Op::FillRectangle:
+		draw(false); break;
+	case RDP::Op::FillZBufferTriangle: case RDP::Op::TextureZBufferTriangle: case RDP::Op::ShadeZBufferTriangle:
+	case RDP::Op::ShadeTextureZBufferTriangle:
+		draw(true); break;
+	default: break;
+	}
+}
+
+static void on_sync_full()
+{
+	if (open_list.empty() || !frontend)
+		return;
+	uint64_t v = frontend->signal_timeline();
+	for (uint32_t p : open_list) { stamp[p] = v; open_[p] = 0; }
+	open_list.clear();
+}
+
+static void guard(uint32_t addr, uint32_t len)
+{
+	if (!enabled || !frontend || !len)
+		return;
+	addr &= 0x7fffff;
+	uint32_t end = addr + len > 0x800000 ? 0x800000 : addr + len;
+	uint64_t need = 0;
+	bool need_all = false;
+	for (uint32_t p = addr >> 12; p <= ((end - 1) >> 12); p++)
+	{
+		if (open_[p]) need_all = true;
+		else if (stamp[p] && !frontend->timeline_reached(stamp[p])) need = std::max(need, stamp[p]);
+		else stamp[p] = 0;
+	}
+	checks++;
+	if (!need_all && !need)
+		return;
+	if (need_all)
+	{
+		uint64_t v = frontend->signal_timeline();
+		for (uint32_t p : open_list) { stamp[p] = v; open_[p] = 0; }
+		open_list.clear();
+		need = v;
+	}
+	frontend->wait_for_timeline(need);
+	waits++; waits_total++;
+	if (log_cb && (waits_total <= 8 || (waits_total & (waits_total - 1)) == 0))
+		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: async guard: DMA into %06x (+%x) waited for the GPU%s (%u waits so far)\n",
+		       addr, len, need_all ? " (drawn since the last SyncFull)" : "", waits_total);
+}
+}
+
+void dma_guard(uint32_t addr, uint32_t len)
+{
+	if (!synchronous)
+		AGuard::guard(addr, len);
+}
+
+bool dma_guard_on()
+{
+	return AGuard::enabled && !synchronous;
+}
+
 bool smart_on()
 {
 	return Smart::enabled && synchronous && frontend;
@@ -4040,6 +4163,8 @@ void process_commands()
 		}
 		if (Smart::enabled && synchronous)
 			Smart::track(RDP::Op(command), w1, cmd_data[2 * cmd_cur + 1]);
+		else if (AGuard::enabled && !synchronous)
+			AGuard::track(RDP::Op(command), w1, cmd_data[2 * cmd_cur + 1]);
 		if (Dup::enabled)
 			Dup::track(RDP::Op(command), w1, cmd_data[2 * cmd_cur + 1]);
 
@@ -4050,6 +4175,8 @@ void process_commands()
 				Smart::on_sync_full();
 			else if (synchronous && frontend)
 				frontend->wait_for_timeline(frontend->signal_timeline());
+			else if (AGuard::enabled)
+				AGuard::on_sync_full();
 			*gfx_info.MI_INTR_REG |= DP_INTERRUPT;
 			gfx_info.CheckInterrupts();
 			syncs_since_frame_context++;
@@ -4204,6 +4331,7 @@ bool init()
 	width = 0;
 	height = 0;
 	Smart::init(gfx_info.RDRAM, rdram_size, device->get_device_features().supports_external_memory_host);
+	AGuard::init();
 	// Repeat-frame skipping hashes RDRAM, which smart sync may have protected: only with its alias, or without it.
 	const char *dup = getenv("N64_RDP_SKIP_DUP");
 	Dup::enabled = !(dup && *dup == '0') && (!Smart::enabled || g_rdram_alias);

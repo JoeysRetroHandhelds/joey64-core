@@ -35,6 +35,7 @@
 #include "device/rcp/mi/mi_controller.h"
 #include "device/rcp/rdp/rdp_core.h"
 #include "device/rcp/ri/ri_controller.h"
+#include "device/rdram/rdram.h"
 
 #define __STDC_FORMAT_MACROS
 #include <inttypes.h>
@@ -151,6 +152,7 @@ static void dma_pi_write(struct pi_controller* pi)
                      cart_addr, dram_addr, length);
         cycles = 0x100;
     } else {
+        if (rdram_dma_guard) rdram_dma_guard(dram_addr, length);
         cycles = handler->dma_write(opaque, dram, dram_addr, cart_addr, length);
         post_framebuffer_write(&pi->dp->fb, dram_addr, length);
     }

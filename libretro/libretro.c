@@ -56,6 +56,7 @@
 #include "main/netplay.h"
 #include "plugin/plugin.h"
 #include "device/rcp/pi/pi_controller.h"
+#include "device/rdram/rdram.h"
 #include "device/rcp/rdp/rdp_core.h"
 #include "device/pif/pif.h"
 #include <time.h>
@@ -626,6 +627,7 @@ static void reinit_gfx_plugin(void)
             vulkan = NULL;
         }
         parallel_set_vulkan_interface(vulkan);
+        rdram_dma_guard = parallel_dma_guard;
 
         // On first context init, the ROM is not loaded yet, so defer initialization of the plugin.
         // On context destroy/resets however, just initialize right away.

@@ -66,6 +66,7 @@ static void copy_pif_rdram(struct si_controller* si)
         }
     }
     else if (si->dma_dir == SI_DMA_READ) {
+        if (rdram_dma_guard) rdram_dma_guard(dram_addr, PIF_RAM_SIZE);
         for(i = 0; i < (PIF_RAM_SIZE / 4); ++i) {
             dram[i] = tohl(pif_ram[i]);
         }

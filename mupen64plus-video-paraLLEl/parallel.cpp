@@ -68,6 +68,11 @@ extern "C" void parallel_smart_settle(void)
 	RDP::smart_settle();
 }
 
+extern "C" void parallel_dma_guard(uint32_t addr, uint32_t len)
+{
+	RDP::dma_guard(addr, len);
+}
+
 extern "C" void parallel_ra_settle(void)
 {
 	RDP::ra_settle();

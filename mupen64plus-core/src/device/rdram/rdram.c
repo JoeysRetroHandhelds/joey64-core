@@ -28,6 +28,9 @@
 #include "device/r4300/r4300_core.h"
 #include "device/rcp/ri/ri_controller.h"
 
+/* Joey64: async parallel-RDP DMA guard, see rdram.h */
+void (*rdram_dma_guard)(uint32_t dram_addr, uint32_t length);
+
 #include <string.h>
 
 #define RDRAM_BCAST_ADDRESS_MASK UINT32_C(0x00080000)
