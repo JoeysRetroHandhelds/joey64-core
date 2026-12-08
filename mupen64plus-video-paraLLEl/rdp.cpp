@@ -1616,17 +1616,26 @@ static uint32_t color_addr, color_size, color_width, depth_addr, scissor_yl;
 static bool depth_write, fill_copy;
 static unsigned waits, waits_total, checks;
 static const size_t pages = 0x800000 >> 12;
+// Narrow mode (dev, N64_RDP_ASYNC_GUARD=2; low-end plan 3, 2026-12-08): per page, the byte range [lo, hi) the marked
+// draws cover since the page was last clean, so a DMA that shares a page with a framebuffer but touches none of its
+// bytes doesn't wait (on weak Mali the page guard costs Banjo / OoT 27-38 ms a frame).
+static bool narrow;
+static vector<uint16_t> lo_, hi_;
+static unsigned skipped_total;
 
 static void init()
 {
 	const char *e = getenv("N64_RDP_ASYNC_GUARD");
 	enabled = !(e && e[0] == '0');
+	narrow = enabled && e && e[0] == '2';
 	stamp.assign(enabled ? pages : 0, 0);
 	open_.assign(enabled ? pages : 0, 0);
+	lo_.assign(narrow ? pages : 0, 0x1000);
+	hi_.assign(narrow ? pages : 0, 0);
 	open_list.clear();
-	waits = waits_total = checks = 0;
+	waits = waits_total = checks = skipped_total = 0;
 	if (enabled && log_cb)
-		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: async DMA guard on.\n");
+		log_cb(RETRO_LOG_INFO, narrow ? "paraLLEl-RDP: async DMA guard on (narrow, dev).\n" : "paraLLEl-RDP: async DMA guard on.\n");
 }
 
 static void mark(uint32_t start, uint32_t end)
@@ -1636,7 +1645,24 @@ static void mark(uint32_t start, uint32_t end)
 	if (end > 0x800000)
 		end = 0x800000;
 	for (uint32_t p = start >> 12; p <= ((end - 1) >> 12); p++)
+	{
+		if (narrow)
+		{
+			// First draw since the last SyncFull: if the page's earlier draws have all landed, start its range afresh.
+			if (!open_[p] && (!stamp[p] || (frontend && frontend->timeline_reached(stamp[p]))))
+			{
+				stamp[p] = 0;
+				lo_[p] = 0x1000;
+				hi_[p] = 0;
+			}
+			uint32_t base = p << 12;
+			uint32_t a = start > base ? start - base : 0;
+			uint32_t b = end < base + 0x1000 ? end - base : 0x1000;
+			if (a < lo_[p]) lo_[p] = uint16_t(a);
+			if (b > hi_[p]) hi_[p] = uint16_t(b);
+		}
 		if (!open_[p]) { open_[p] = 1; open_list.push_back(p); }
+	}
 }
 
 static void draw(bool zbuffered)
@@ -1688,15 +1714,36 @@ static void guard(uint32_t addr, uint32_t len)
 	uint32_t end = addr + len > 0x800000 ? 0x800000 : addr + len;
 	uint64_t need = 0;
 	bool need_all = false;
+	bool skipped = false;
 	for (uint32_t p = addr >> 12; p <= ((end - 1) >> 12); p++)
 	{
+		if (narrow && (open_[p] || stamp[p]))
+		{
+			uint32_t base = p << 12;
+			uint32_t a = addr > base ? addr - base : 0;
+			uint32_t b = end < base + 0x1000 ? end - base : 0x1000;
+			if (b <= lo_[p] || a >= hi_[p])
+			{
+				skipped = true; // shares the page, touches no drawn byte
+				continue;
+			}
+		}
 		if (open_[p]) need_all = true;
 		else if (stamp[p] && !frontend->timeline_reached(stamp[p])) need = std::max(need, stamp[p]);
 		else stamp[p] = 0;
 	}
 	checks++;
 	if (!need_all && !need)
+	{
+		if (skipped)
+		{
+			skipped_total++;
+			if (log_cb && (skipped_total <= 8 || (skipped_total & (skipped_total - 1)) == 0))
+				log_cb(RETRO_LOG_WARN, "paraLLEl-RDP: async guard (narrow): DMA into %06x (+%x) shares a drawn page, no drawn byte: no wait (%u so far)\n",
+				       addr, len, skipped_total);
+		}
 		return;
+	}
 	if (need_all)
 	{
 		uint64_t v = frontend->signal_timeline();
@@ -1707,7 +1754,7 @@ static void guard(uint32_t addr, uint32_t len)
 	frontend->wait_for_timeline(need);
 	waits++; waits_total++;
 	if (log_cb && (waits_total <= 8 || (waits_total & (waits_total - 1)) == 0))
-		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: async guard: DMA into %06x (+%x) waited for the GPU%s (%u waits so far)\n",
+		log_cb(RETRO_LOG_WARN, "paraLLEl-RDP: async guard: DMA into %06x (+%x) waited for the GPU%s (%u waits so far)\n",
 		       addr, len, need_all ? " (drawn since the last SyncFull)" : "", waits_total);
 }
 }
