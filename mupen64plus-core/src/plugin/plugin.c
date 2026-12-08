@@ -357,7 +357,12 @@ static m64p_error plugin_start_rsp(void)
     rsp_info.CheckInterrupts = EmptyFunc;
     rsp_info.ProcessDlistList = gfx.processDList;
     rsp_info.ProcessAlistList = audio.processAList;
-    rsp_info.ProcessRdpList = rsp_process_rdp_list; /* N64_RDP_TIMING: fed to the model first, then the plugin */
+    {
+        /* N64_RDP_TIMING: fed to the model first, then the plugin. Off, the RSP gets the plugin's own callback, so arMLEt's
+         * task-level path can see parallel-RDP is called directly (rdp_direct) */
+        const char* t = getenv("N64_RDP_TIMING");
+        rsp_info.ProcessRdpList = (t && t[0] == '1') ? rsp_process_rdp_list : gfx.processRDPList;
+    }
     rsp_info.ShowCFB = gfx.showCFB;
 
     /* call the RSP plugin  */
