@@ -1063,7 +1063,7 @@ static void joey_cc_count(bool tried, bool hit, int64_t ns)
 	uint32_t h = hits.load(std::memory_order_relaxed);
 	uint32_t mi = misses.load(std::memory_order_relaxed);
 	uint32_t total = s + h + mi;
-	if (total <= 8 || (total & 31) == 0)
+	if (total <= 4 || (total & 1023) == 0)
 		JOEY_CC_LOG("paraLLEl-RDP: cache control lookups %u: skipped %u, driver hit %u (%.1f us avg), miss %u (%.1f us avg), slowest %.1f us\n",
 		     total, s, h, h ? 1e-3 * double(hit_ns.load(std::memory_order_relaxed)) / h : 0.0,
 		     mi, mi ? 1e-3 * double(miss_ns.load(std::memory_order_relaxed)) / mi : 0.0,
