@@ -194,9 +194,15 @@ bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded)
 			// at the sub-pixel's centre, as GLideN64 samples (else up to (SF - 1) / (2 SF) of a texel past the
 			// last one at the right and bottom edges, wrapping in the other edge). t steps by 1/SF texel per
 			// upscaled row when dtdy is 1, as copy mode draws nearly always.
-			st_fine -= ivec2((16 * (SCALING_FACTOR - 1)) >> SCALING_LOG2);
+			// Filtered or point read as the game's filter mode says, as GLideN64 does in copy mode too (code review
+			// 2026-12-08: always filtered before). Bilinear reads take a whole st as a texel's centre, point reads as
+			// its corner, so the centring differs as in op_texture_rectangle.
+			if (sample_quad)
+				st_fine -= ivec2((16 * (SCALING_FACTOR - 1)) >> SCALING_LOG2);
+			else
+				st_fine += ivec2(16 >> SCALING_LOG2);
 			const float d = 32.0 / float(SCALING_FACTOR);
-			i16x4 c = sample_replacement(tile_info0, rep0, st_fine, true, false, i16x4(0), vec4(d, 0.0, 0.0, d));
+			i16x4 c = sample_replacement(tile_info0, rep0, st_fine, sample_quad, false, i16x4(0), vec4(d, 0.0, 0.0, d));
 			ivec4 ci = clamp(ivec4(c), ivec4(0), ivec4(255));
 			texel0 = ((ci.r >> 3) << 11) | ((ci.g >> 3) << 6) | ((ci.b >> 3) << 1) | (ci.a >= 128 ? 1 : 0);
 		}
@@ -294,8 +300,11 @@ bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded)
 #endif
 #ifdef TEXPACK
 		uvec4 rep0 = load_tile_replace(tile_info_index0);
+		// Filtered only when the game filters (code review 2026-12-08). A point-sampled palette texture also takes the
+		// 2 x 2 path in sample_texture, but reads one texel through the four TLUT banks, so it stays a point read; the
+		// replacement was filtered there (GLideN64 follows the filter mode alone).
 		if (rep0.w != 0u && int(tile_info0.fmt) != TEXTURE_FORMAT_YUV)
-			texel0 = sample_replacement(tile_info0, rep0, st, bilerp0 && (sample_quad || tlut), !bilerp0, derived.factors,
+			texel0 = sample_replacement(tile_info0, rep0, st, bilerp0 && sample_quad, !bilerp0, derived.factors,
 			                            (rep0.w & 2u) != 0u ? texpack_st_derivs(span_setup.stzw, attr.dstzw_dx, attr.dstzw_dy, dx, perspective) : vec4(0.0));
 		else
 #endif
@@ -348,7 +357,7 @@ bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded)
 #ifdef TEXPACK
 			uvec4 rep1 = load_tile_replace(tile_info_index1);
 			if (rep1.w != 0u && !convert_one && int(tile_info1.fmt) != TEXTURE_FORMAT_YUV)
-				texel1 = sample_replacement(tile_info1, rep1, st, bilerp1 && (sample_quad || tlut), !bilerp1, derived.factors,
+				texel1 = sample_replacement(tile_info1, rep1, st, bilerp1 && sample_quad, !bilerp1, derived.factors,
 				                            (rep1.w & 2u) != 0u ? texpack_st_derivs(span_setup.stzw, attr.dstzw_dx, attr.dstzw_dy, dx, perspective) : vec4(0.0));
 			else
 #endif
