@@ -1,5 +1,6 @@
 #include "../state.hpp"
 #include <string.h>
+#include <stdlib.h>
 
 #ifdef PARALLEL_INTEGRATION
 #include "../rsp_1.1.h"
@@ -16,6 +17,7 @@ extern "C" int joey64_rsp_dma_yield; // rsp_core.c: the last yield was a DMA pol
 // rdram.c: async parallel-RDP's DMA guard (NULL unless parallel-RDP set it). Release audit 0.2.14 (finding 2): the
 // microcode's own DMA into RDRAM was the one write path the guard didn't see.
 extern "C" void (*rdram_dma_guard)(uint32_t dram_addr, uint32_t length);
+extern "C" int rdram_dma_guard_src;
 #endif
 
 using namespace RSP;
@@ -278,8 +280,15 @@ extern "C"
 #endif
 
 		// Async parallel-RDP: wait for RDP writes still to come to these pages before writing over them.
-		if (rdram_dma_guard)
+		// Dev (low-end, 2026-12-08): N64_RDP_ASYNC_GUARD_RSP=0 leaves the microcode's DMA out of the guard (as before the
+		// 0.2.14 release audit), to measure what this hook costs async Mali (Banjo / OoT 26-57% slower than 0.2.13).
+		static const int rsp_guard = !(getenv("N64_RDP_ASYNC_GUARD_RSP") && getenv("N64_RDP_ASYNC_GUARD_RSP")[0] == '0');
+		if (rdram_dma_guard && rsp_guard)
+		{
+			rdram_dma_guard_src = 1;
 			rdram_dma_guard(dest & 0x7FFFFC, (count + 1) * (length + skip));
+			rdram_dma_guard_src = 0;
+		}
 
 		unsigned i = 0;
 		do

@@ -1606,27 +1606,48 @@ static void track(RDP::Op op, uint32_t w1, uint32_t w2)
 // by the late copy-back. The guard marks the 4 KB pages each draw can write (colour and depth rows 0 to the scissor's
 // bottom, as the copy-back covers), stamps them with a timeline value at SyncFull, and a cart, RSP or SI DMA into such
 // a page waits for that stamp (or for everything, for a page drawn since the last SyncFull). CPU stores aren't covered.
+extern "C" int rdram_dma_guard_src; // rdram.c: 1 while parallel-RSP's own DMA calls the guard
 namespace AGuard
 {
 static bool enabled;
 static vector<uint64_t> stamp;   // per page: 0 clean, else the timeline value covering its last draw
 static vector<uint8_t> open_;    // per page: drawn since the last SyncFull
 static vector<uint32_t> open_list;
-static uint32_t color_addr, color_size, color_width, depth_addr, scissor_yl;
+static uint32_t color_addr, color_size, color_width, depth_addr, scissor_yl, scissor_yl_sub;
 static bool depth_write, fill_copy;
 static unsigned waits, waits_total, checks;
+// Dev (2026-12-08): which of the waits came from parallel-RSP's own DMA (release audit 0.2.14 finding 2): those
+// are the races option A (no RSP hook) would leave open. Logged with an [RSP] tag.
+static unsigned rsp_checks, rsp_waits;
 static const size_t pages = 0x800000 >> 12;
+// Narrow mode (the default since 2026-12-08, Joey picked option B; N64_RDP_ASYNC_GUARD=1 = 0.2.14's whole-page guard):
+// per page, the 64-byte blocks the marked draws cover since the page was last clean, so a DMA that shares a page with a
+// framebuffer but touches none of its bytes doesn't wait (the page guard made Banjo / OoT on weak Mali 0.2.14 26-57%
+// slower than 0.2.13; narrow runs at guard-off speed and passed the Banjo freeze gate on the RG477M).
+static bool narrow;
+static vector<uint64_t> mask_;   // narrow: 64-byte blocks of the page the marked draws cover
+static unsigned skipped_total;
 
 static void init()
 {
 	const char *e = getenv("N64_RDP_ASYNC_GUARD");
 	enabled = !(e && e[0] == '0');
+	narrow = enabled && !(e && e[0] == '1'); // default since 2026-12-08 (Joey: option B); N64_RDP_ASYNC_GUARD=1 = the 0.2.14 page guard
 	stamp.assign(enabled ? pages : 0, 0);
 	open_.assign(enabled ? pages : 0, 0);
+	mask_.assign(narrow ? pages : 0, 0);
 	open_list.clear();
-	waits = waits_total = checks = 0;
+	waits = waits_total = checks = skipped_total = 0;
 	if (enabled && log_cb)
-		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: async DMA guard on.\n");
+		log_cb(RETRO_LOG_INFO, narrow ? "paraLLEl-RDP: async DMA guard on (narrow).\n" : "paraLLEl-RDP: async DMA guard on (whole pages, N64_RDP_ASYNC_GUARD=1).\n");
+}
+
+// Bits for the 64-byte blocks bytes [a, b) of a page touch (0 <= a < b <= 0x1000).
+static inline uint64_t block_mask(uint32_t a, uint32_t b)
+{
+	uint32_t f = a >> 6, l = (b - 1) >> 6;
+	uint64_t hi = l >= 63 ? ~0ull : ((2ull << l) - 1);
+	return hi & ~((1ull << f) - 1);
 }
 
 static void mark(uint32_t start, uint32_t end)
@@ -1636,13 +1657,31 @@ static void mark(uint32_t start, uint32_t end)
 	if (end > 0x800000)
 		end = 0x800000;
 	for (uint32_t p = start >> 12; p <= ((end - 1) >> 12); p++)
+	{
+		if (narrow)
+		{
+			// First draw since the last SyncFull: if the page's earlier draws have all landed, start its range afresh.
+			if (!open_[p] && (!stamp[p] || (frontend && frontend->timeline_reached(stamp[p]))))
+			{
+				stamp[p] = 0;
+				mask_[p] = 0;
+			}
+			uint32_t base = p << 12;
+			uint32_t a = start > base ? start - base : 0;
+			uint32_t b = end < base + 0x1000 ? end - base : 0x1000;
+			mask_[p] |= block_mask(a, b);
+		}
 		if (!open_[p]) { open_[p] = 1; open_list.push_back(p); }
+	}
 }
 
 static void draw(bool zbuffered)
 {
 	uint32_t stride = color_size ? (color_width << (color_size - 1)) : (color_width >> 1);
-	uint32_t rows = scissor_yl + 1;
+	// parallel-RDP writes back rows 0 .. ((yhi - 1) >> 2) (Renderer::update_deduced_height): with a whole-line scissor
+	// (OoT: yhi 960) that is 240 rows, not 241; the extra row was the bytes right after OoT's depth buffer, which its
+	// DMAs fill every frame (2026-12-08).
+	uint32_t rows = scissor_yl_sub ? ((scissor_yl_sub - 1) >> 2) + 1 : 0;
 	if (stride)
 		mark(color_addr, color_addr + rows * stride);
 	if (zbuffered && depth_write)
@@ -1658,7 +1697,7 @@ static void track(RDP::Op op, uint32_t w1, uint32_t w2)
 	case RDP::Op::SetMaskImage:
 		depth_addr = w2 & 0x00FFFFFF; break;
 	case RDP::Op::SetScissor:
-		scissor_yl = (w2 & 0xFFF) >> 2; break;
+		scissor_yl = (w2 & 0xFFF) >> 2; scissor_yl_sub = w2 & 0xFFF; break;
 	case RDP::Op::SetOtherModes:
 		depth_write = ((w1 >> 20) & 2) == 0 && ((w2 >> 5) & 1); fill_copy = ((w1 >> 20) & 2) != 0; break;
 	case RDP::Op::FillTriangle: case RDP::Op::TextureTriangle: case RDP::Op::ShadeTriangle: case RDP::Op::ShadeTextureTriangle:
@@ -1688,15 +1727,38 @@ static void guard(uint32_t addr, uint32_t len)
 	uint32_t end = addr + len > 0x800000 ? 0x800000 : addr + len;
 	uint64_t need = 0;
 	bool need_all = false;
+	bool skipped = false;
 	for (uint32_t p = addr >> 12; p <= ((end - 1) >> 12); p++)
 	{
+		if (narrow && (open_[p] || stamp[p]))
+		{
+			uint32_t base = p << 12;
+			uint32_t a = addr > base ? addr - base : 0;
+			uint32_t b = end < base + 0x1000 ? end - base : 0x1000;
+			if (!(mask_[p] & block_mask(a, b)))
+			{
+				skipped = true; // shares the page, touches no drawn byte
+				continue;
+			}
+		}
 		if (open_[p]) need_all = true;
 		else if (stamp[p] && !frontend->timeline_reached(stamp[p])) need = std::max(need, stamp[p]);
 		else stamp[p] = 0;
 	}
 	checks++;
+	const bool from_rsp = rdram_dma_guard_src != 0;
+	if (from_rsp) rsp_checks++;
 	if (!need_all && !need)
+	{
+		if (skipped)
+		{
+			skipped_total++;
+			if (log_cb && (skipped_total <= 8 || (skipped_total & (skipped_total - 1)) == 0))
+				log_cb(RETRO_LOG_WARN, "paraLLEl-RDP: async guard (narrow): DMA into %06x (+%x) shares a drawn page, no drawn byte: no wait (%u so far)\n",
+				       addr, len, skipped_total);
+		}
 		return;
+	}
 	if (need_all)
 	{
 		uint64_t v = frontend->signal_timeline();
@@ -1706,9 +1768,23 @@ static void guard(uint32_t addr, uint32_t len)
 	}
 	frontend->wait_for_timeline(need);
 	waits++; waits_total++;
+	if (from_rsp)
+	{
+		rsp_waits++;
+		if (log_cb && (rsp_waits <= 8 || (rsp_waits & (rsp_waits - 1)) == 0))
+			log_cb(RETRO_LOG_WARN, "paraLLEl-RDP: async guard [RSP]: microcode DMA into %06x (+%x) waited for the GPU%s (%u RSP waits of %u RSP DMAs checked); colour image %06x w %u size %u, depth %06x\n",
+			       addr, len, need_all ? " (drawn since the last SyncFull)" : "", rsp_waits, rsp_checks, color_addr, color_width, color_size, depth_addr);
+	}
 	if (log_cb && (waits_total <= 8 || (waits_total & (waits_total - 1)) == 0))
-		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: async guard: DMA into %06x (+%x) waited for the GPU%s (%u waits so far)\n",
-		       addr, len, need_all ? " (drawn since the last SyncFull)" : "", waits_total);
+	{
+		if (narrow)
+			log_cb(RETRO_LOG_WARN, "paraLLEl-RDP: async guard: DMA into %06x (+%x) waited for the GPU%s (%u waits so far); page mask %016llx, colour image %06x w %u size %u, depth %06x\n",
+			       addr, len, need_all ? " (drawn since the last SyncFull)" : "", waits_total,
+			       (unsigned long long)mask_[addr >> 12], color_addr, color_width, color_size, depth_addr);
+		else
+			log_cb(RETRO_LOG_WARN, "paraLLEl-RDP: async guard: DMA into %06x (+%x) waited for the GPU%s (%u waits so far)\n",
+			       addr, len, need_all ? " (drawn since the last SyncFull)" : "", waits_total);
+	}
 }
 }
 

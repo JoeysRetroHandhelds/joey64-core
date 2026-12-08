@@ -85,5 +85,6 @@ void write_rdram_dram(void* opaque, uint32_t address, uint32_t value, uint32_t m
 /* Joey64: async parallel-RDP's DMA guard (set by libretro.c for parallel-RDP; NULL otherwise). A PI, SP or SI DMA
  * into RDRAM calls it first, so it can wait for RDP writes still to come to those pages. */
 extern void (*rdram_dma_guard)(uint32_t dram_addr, uint32_t length);
+extern int rdram_dma_guard_src;
 
 #endif
