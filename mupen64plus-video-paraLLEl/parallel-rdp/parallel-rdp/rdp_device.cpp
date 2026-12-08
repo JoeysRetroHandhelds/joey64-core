@@ -827,15 +827,14 @@ void CommandProcessor::op_set_scissor(const uint32_t *words)
 
 void CommandProcessor::op_set_other_modes(const uint32_t *words)
 {
-	// Joey64 (2026-12-08): colour-combiner chroma key (other modes bit 8, G_MDSFT_COMBKEY) isn't emulated here
-	// (parallel-rdp PR 78 adds it). Log the first time a game turns it on, so device runs and player logs say which
-	// games would need the port.
+	// Joey64 (2026-12-08): colour-combiner chroma key (other modes bit 8, G_MDSFT_COMBKEY), emulated since the port of
+	// parallel-rdp PR 78. Log the first time a game turns it on, so device runs and player logs say which games use it.
 	{
 		static bool key_logged;
 		if ((words[0] & (1u << 8)) && !key_logged)
 		{
 			key_logged = true;
-			LOGW("RDP: the game turned on the colour-combiner chroma key (not emulated).\n");
+			LOGW("RDP: the game turned on the colour-combiner chroma key.\n");
 		}
 	}
 	STATE_MASK(static_state.flags, bool(words[0] & (1 << 19)), RASTERIZATION_PERSPECTIVE_CORRECT_BIT);
@@ -849,6 +848,7 @@ void CommandProcessor::op_set_other_modes(const uint32_t *words)
 	STATE_MASK(static_state.flags, bool(words[0] & (1 << 11)), RASTERIZATION_BILERP_0_BIT);
 	STATE_MASK(static_state.flags, bool(words[0] & (1 << 10)), RASTERIZATION_BILERP_1_BIT);
 	STATE_MASK(static_state.flags, bool(words[0] & (1 << 9)), RASTERIZATION_CONVERT_ONE_BIT);
+	STATE_MASK(static_state.flags, bool(words[0] & (1 << 8)), RASTERIZATION_KEY_ENABLE_BIT);
 	STATE_MASK(depth_blend.flags, bool(words[1] & (1 << 14)), DEPTH_BLEND_FORCE_BLEND_BIT);
 	STATE_MASK(static_state.flags, bool(words[1] & (1 << 13)), RASTERIZATION_ALPHA_CVG_SELECT_BIT);
 	STATE_MASK(static_state.flags, bool(words[1] & (1 << 12)), RASTERIZATION_CVG_TIMES_ALPHA_BIT);

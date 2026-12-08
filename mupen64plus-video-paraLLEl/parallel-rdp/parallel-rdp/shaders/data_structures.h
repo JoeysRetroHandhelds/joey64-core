@@ -66,6 +66,7 @@ const int RASTERIZATION_UPSCALING_LOG2_BIT_OFFSET = 26;
 const int RASTERIZATION_NEED_NOISE_BIT = 1 << 28;
 const int RASTERIZATION_USE_STATIC_TEXTURE_SIZE_FORMAT_BIT = 1 << 29;
 const int RASTERIZATION_USE_SPECIALIZATION_CONSTANT_BIT = 1 << 30;
+const uint RASTERIZATION_KEY_ENABLE_BIT = 1u << 31;
 
 const int DEPTH_BLEND_DEPTH_TEST_BIT = 1 << 0;
 const int DEPTH_BLEND_DEPTH_UPDATE_BIT = 1 << 1;
@@ -217,11 +218,14 @@ struct DerivedSetupMem
 #if NO_STORAGE_16BIT
 	uint dz_dz_compressed_min_lod;
 	uvec2 factors;
+	uvec2 key_width; // chroma key widths, 4 x u16 packed (parallel-rdp PR 78; offset 56 as on the CPU side)
 #else
 	mem_u16 dz;
 	mem_u16 dz_compressed_min_lod;
 
 	mem_i16x4 factors;
+
+	mem_u16x4 key_width;
 #endif
 };
 #else
@@ -246,6 +250,8 @@ struct DerivedSetupMem
 	mem_u8 min_lod;
 
 	mem_i16x4 factors;
+
+	mem_u16x4 key_width;
 };
 #endif
 
@@ -273,6 +279,8 @@ struct DerivedSetup
 	u8 min_lod;
 
 	i16x4 factors;
+
+	u16x4 key_width;
 };
 #endif
 

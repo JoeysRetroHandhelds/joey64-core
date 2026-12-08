@@ -33,6 +33,7 @@ DerivedSetup load_derived_setup(uint index)
 	uint dz_word = derived_setup.elems[index].dz_dz_compressed_min_lod;
 	uint dz_compressed_min_lod = dz_word >> 16u;
 	uvec2 f = derived_setup.elems[index].factors;
+	uvec2 kw = derived_setup.elems[index].key_width;
 #else
 	uint dz_compressed_min_lod = uint(derived_setup.elems[index].dz_compressed_min_lod);
 #endif
@@ -52,12 +53,14 @@ DerivedSetup load_derived_setup(uint index)
 			u16(unpack_mem_u16(dz_word, 0)),
 			unpack_mem_u8(dz_compressed_min_lod, 0),
 			unpack_mem_u8(dz_compressed_min_lod, 1),
-			i16x4(unpack_mem_i16(f.x, 0), unpack_mem_i16(f.x, 1), unpack_mem_i16(f.y, 0), unpack_mem_i16(f.y, 1)));
+			i16x4(unpack_mem_i16(f.x, 0), unpack_mem_i16(f.x, 1), unpack_mem_i16(f.y, 0), unpack_mem_i16(f.y, 1)),
+			u16x4(unpack_mem_u16(kw.x, 0), unpack_mem_u16(kw.x, 1), unpack_mem_u16(kw.y, 0), unpack_mem_u16(kw.y, 1)));
 #else
 			u16(derived_setup.elems[index].dz),
 			unpack_mem_u8(dz_compressed_min_lod, 0),
 			unpack_mem_u8(dz_compressed_min_lod, 1),
-			i16x4(derived_setup.elems[index].factors));
+			i16x4(derived_setup.elems[index].factors),
+			u16x4(derived_setup.elems[index].key_width));
 #endif
 #else
 	return DerivedSetup(
@@ -75,7 +78,8 @@ DerivedSetup load_derived_setup(uint index)
 			u16(derived_setup.elems[index].dz),
 			u8(derived_setup.elems[index].dz_compressed),
 			u8(derived_setup.elems[index].min_lod),
-			i16x4(derived_setup.elems[index].factors));
+			i16x4(derived_setup.elems[index].factors),
+			u16x4(derived_setup.elems[index].key_width));
 #endif
 #endif
 }
