@@ -2182,6 +2182,8 @@ static std::unordered_map<Key, Entry, KeyHash> entries; // render thread only (p
 static std::thread worker;
 static std::mutex lock;
 static std::condition_variable wake;
+// Signalled (under lock) whenever the worker finishes a job, for draws that wait for their replacement (wait_budget_us).
+static std::condition_variable loaded_cv;
 static std::vector<std::pair<Key, Entry *>> queue;
 static bool stopping;
 static std::atomic<unsigned> loaded_count, loaded_kb, failed_count, evicted_count;
@@ -2910,13 +2912,32 @@ static uint32_t sent[8][4];
 // textured: textured draws summed here over the 600 frames, from each frame's count (TexKeys' own count restarts every
 // 60 frames while N64_RDP_TEXKEYS writes its log, which made this line's "of M" wrong).
 static unsigned frames, hits, pending_draws, textured_sum;
+// Waiting for a replacement still loading (Paper Mario player report 2026-12-07, NPCs glitching: a draw whose replacement
+// isn't loaded yet draws the N64 texture, so a new NPC or animation frame shows low-res frames among HD ones; GLideN64
+// loads on first use and never does). N64_RDP_TEXPACK_WAIT_MS: the most a frame's draws wait in all (default 8; 0 = never,
+// as before; the worker takes the newest request first, so the one waited for is usually next). Counted per 600 frames:
+// frames with a draw left on the N64 texture, waits that got their replacement, waits that ran out, and the time spent
+// waiting. Measured 2026-12-07 (compat/texwait1.sh, PMRHD 4.03, 4x; frames showing an N64 texture, wait 0 / 4 / 8 ms):
+// Odin 3 Portal power-on 39 / 13 / 7, walking 38 / 4 / 2; Retroid Pocket 5 power-on 38 / 17 / 11, walking 30 / 6 / 3;
+// same fps and stutter counts at every setting (Odin 3 Portal 59.9 fps, 1 / 0 stutters).
+static int wait_budget_us = -1;
+static int64_t wait_left_us;
+static unsigned pending_frame, frames_pending, waits_ok, waits_out;
+// The pack's index is loaded (the worker's init returned true): find() can then ask it before queueing (research idea 4,
+// 2026-12-07). Before that, every new key is queued as it always was. misses_skipped counts keys never queued.
+static std::atomic<bool> index_ready{false};
+static std::atomic<unsigned> misses_skipped{0};
+static uint64_t waited_us;
 
 static void run()
 {
 	if (!texpack_ghq_init(dir.c_str(), rom.c_str()))
 		log_cb(RETRO_LOG_WARN, "paraLLEl-RDP: texture packs: no pack for '%s' in %s.\n", rom.c_str(), dir.c_str());
 	else
+	{
 		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: texture packs: '%s' from %s.\n", rom.c_str(), dir.c_str());
+		index_ready.store(true, std::memory_order_release);
+	}
 	std::vector<uint32_t> img;
 	for (;;)
 	{
@@ -3075,6 +3096,10 @@ static void run()
 			if (warm_dirty && (warm_dirty >= 64 || std::chrono::steady_clock::now() - warm_saved_at > std::chrono::seconds(10)))
 				warm_save();
 		}
+		{
+			std::lock_guard<std::mutex> l(lock); // a waiting draw checks the state under lock: no lost wake-up
+		}
+		loaded_cv.notify_all();
 		if (debug_on)
 		{
 			const uint64_t all = us(t0, clk::now()), look = us(t0, t1);
@@ -3101,6 +3126,7 @@ static void stop()
 		warm_save();
 	}
 	stopping = false;
+	index_ready.store(false);
 	queue.clear();
 	buffer_ring = Ring();
 	shelves.clear();
@@ -3178,6 +3204,7 @@ static void init(const char *romname)
 	shelves_end = 0;
 	loaded_count = 0;
 	strong_hits = 0;
+	misses_skipped = 0;
 	loaded_kb = 0;
 	failed_count = 0;
 	evicted_count = 0;
@@ -3203,6 +3230,14 @@ static Entry *find(uint64_t crc, uint16_t fmt, uint16_t siz, const KeyIn &in)
 	if (in.src)
 		e->strong = texpack_ghq_strong(in.src, in.width, in.height, in.size, in.bpl, in.pal);
 	e->last_used.store(frame_no.load(std::memory_order_relaxed), std::memory_order_relaxed);
+	if (index_ready.load(std::memory_order_acquire) && !texpack_ghq_has(crc, fmt, siz) &&
+	    !(e->strong && texpack_ghq_has(e->strong, fmt, siz)))
+	{
+		// not in the pack: never queued, and a draw never waits for it (state 2 = none)
+		e->state.store(2);
+		misses_skipped.fetch_add(1, std::memory_order_relaxed);
+		return e;
+	}
 	{
 		std::lock_guard<std::mutex> l(lock);
 		queue.emplace_back(k, e);
@@ -3234,6 +3269,22 @@ static void apply(const uint32_t *tiles, unsigned count, Entry *const *e, const 
 			wake.notify_one();
 			s = 0;
 		}
+		if (s == 0 && wait_left_us > 0)
+		{
+			const auto t0 = std::chrono::steady_clock::now();
+			{
+				std::unique_lock<std::mutex> l(lock);
+				loaded_cv.wait_for(l, std::chrono::microseconds(wait_left_us), [&] { return e[t]->state.load() != 0; });
+			}
+			const int64_t spent = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+			wait_left_us -= spent;
+			waited_us += uint64_t(spent);
+			s = e[t]->state.load();
+			if (s == 0)
+				waits_out++;
+			else
+				waits_ok++;
+		}
 		if (s == 0)
 		{
 			pending_draws++;
@@ -3247,6 +3298,7 @@ static void apply(const uint32_t *tiles, unsigned count, Entry *const *e, const 
 				}
 				wake.notify_one();
 			}
+			pending_frame++;
 		}
 		if (s != 1 || orig[t][0] == 0 || orig[t][1] == 0 || orig[t][0] > 1024 || orig[t][1] > 1024)
 			continue;
@@ -3301,6 +3353,17 @@ static void on_frame(unsigned textured)
 	frame_no.fetch_add(1, std::memory_order_relaxed);
 	frontend->texpack_grow_poll();
 	textured_sum += textured;
+	if (wait_budget_us < 0)
+	{
+		const char *wm = getenv("N64_RDP_TEXPACK_WAIT_MS");
+		wait_budget_us = (wm && wm[0]) ? std::max(0, int(atof(wm) * 1000.0)) : 8000;
+		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: texture packs: draws wait up to %d us a frame for a replacement still loading.\n",
+		       wait_budget_us);
+	}
+	wait_left_us = wait_budget_us;
+	if (pending_frame)
+		frames_pending++;
+	pending_frame = 0;
 	if (wset_on < 0)
 	{
 		const char *w = getenv("N64_RDP_TEXPACK_WSET");
@@ -3317,7 +3380,12 @@ static void on_frame(unsigned textured)
 	       "evicted; last 600 frames: %u of %u textured draws replaced, %u waiting.\n", loaded_count.load(), strong_hits.load(),
 	       loaded_kb.load() >> 10, unsigned((capacity * 4) >> 20), failed_count.load(), evicted_count.load(), hits, textured_sum,
 	       pending_draws);
+	log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: texture packs: last 600 frames: %u frames drew an N64 texture while its replacement "
+	       "loaded; waits %u got it, %u ran out, %.1f ms waited in all; %u keys not in the pack never queued.\n", frames_pending,
+	       waits_ok, waits_out, waited_us / 1000.0, misses_skipped.load());
 	frames = hits = pending_draws = textured_sum = 0;
+	frames_pending = waits_ok = waits_out = 0;
+	waited_us = 0;
 	if (const char *f = getenv("N64_RDP_TEXPACK_FMTSTATS"))
 		if (f[0] == '1')
 		{

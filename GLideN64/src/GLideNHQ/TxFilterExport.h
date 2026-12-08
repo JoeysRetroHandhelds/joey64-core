@@ -222,6 +222,9 @@ txfilter_filter(uint8 *src, int srcwidth, int srcheight, uint16 srcformat,
 TAPI boolean TAPIENTRY
 txfilter_hirestex(uint64 g64crc, Checksum r_crc64, uint16 *palette, N64FormatSize n64FmtSz, GHQTexInfo *info);
 
+TAPI boolean TAPIENTRY
+txfilter_hirestex_has(Checksum r_crc64, N64FormatSize n64FmtSz);
+
 TAPI uint64 TAPIENTRY
 txfilter_checksum(uint8 *src, int width, int height, int size, int rowStride, uint8 *palette);
 

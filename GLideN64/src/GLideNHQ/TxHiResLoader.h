@@ -52,6 +52,8 @@ public:
 	virtual bool empty() const = 0;
 	virtual bool add(Checksum checksum, GHQTexInfo *info, int dataSize = 0) = 0;
 	virtual bool get(Checksum checksum, N64FormatSize n64FmtSz, GHQTexInfo *info) = 0;
+	// Joey64: whether get could find it, without reading it (the cache's index only). Loaders that can't tell say yes.
+	virtual bool has(Checksum checksum, N64FormatSize n64FmtSz) const { return true; }
 	virtual bool reload() = 0;
 	virtual void dump() = 0;
 };
