@@ -1620,9 +1620,10 @@ static unsigned waits, waits_total, checks;
 // are the races option A (no RSP hook) would leave open. Logged with an [RSP] tag.
 static unsigned rsp_checks, rsp_waits;
 static const size_t pages = 0x800000 >> 12;
-// Narrow mode (dev, N64_RDP_ASYNC_GUARD=2; low-end plan 3, 2026-12-08): per page, the byte range [lo, hi) the marked
-// draws cover since the page was last clean, so a DMA that shares a page with a framebuffer but touches none of its
-// bytes doesn't wait (on weak Mali the page guard costs Banjo / OoT 27-38 ms a frame).
+// Narrow mode (the default since 2026-12-08, Joey picked option B; N64_RDP_ASYNC_GUARD=1 = 0.2.14's whole-page guard):
+// per page, the 64-byte blocks the marked draws cover since the page was last clean, so a DMA that shares a page with a
+// framebuffer but touches none of its bytes doesn't wait (the page guard made Banjo / OoT on weak Mali 0.2.14 26-57%
+// slower than 0.2.13; narrow runs at guard-off speed and passed the Banjo freeze gate on the RG477M).
 static bool narrow;
 static vector<uint64_t> mask_;   // narrow: 64-byte blocks of the page the marked draws cover
 static unsigned skipped_total;
@@ -1631,14 +1632,14 @@ static void init()
 {
 	const char *e = getenv("N64_RDP_ASYNC_GUARD");
 	enabled = !(e && e[0] == '0');
-	narrow = enabled && e && e[0] == '2';
+	narrow = enabled && !(e && e[0] == '1'); // default since 2026-12-08 (Joey: option B); N64_RDP_ASYNC_GUARD=1 = the 0.2.14 page guard
 	stamp.assign(enabled ? pages : 0, 0);
 	open_.assign(enabled ? pages : 0, 0);
 	mask_.assign(narrow ? pages : 0, 0);
 	open_list.clear();
 	waits = waits_total = checks = skipped_total = 0;
 	if (enabled && log_cb)
-		log_cb(RETRO_LOG_INFO, narrow ? "paraLLEl-RDP: async DMA guard on (narrow, dev).\n" : "paraLLEl-RDP: async DMA guard on.\n");
+		log_cb(RETRO_LOG_INFO, narrow ? "paraLLEl-RDP: async DMA guard on (narrow).\n" : "paraLLEl-RDP: async DMA guard on (whole pages, N64_RDP_ASYNC_GUARD=1).\n");
 }
 
 // Bits for the 64-byte blocks bytes [a, b) of a page touch (0 <= a < b <= 0x1000).
