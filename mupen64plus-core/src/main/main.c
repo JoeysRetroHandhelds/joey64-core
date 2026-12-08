@@ -1017,7 +1017,9 @@ static void load_dd_rom(uint8_t* rom, size_t* rom_size, uint8_t* disk_region)
     memset(&dd_rom, 0, sizeof(dd_rom));
 
     if (open_rom_file_storage(&dd_rom, dd_ipl_rom_filename) != file_ok) {
-        DebugMessage(M64MSG_ERROR, "Failed to load DD IPL ROM: %s. Disabling 64DD", dd_ipl_rom_filename);
+        /* Joey64: says when the disk is a development one, so the app asks for IPL_DEV.n64 / IPL.n64, not Japan v1.2 */
+        DebugMessage(M64MSG_ERROR, "Failed to load DD IPL ROM: %s%s. Disabling 64DD", dd_ipl_rom_filename,
+                     *disk_region == DDREGION_DEV ? " (development disk)" : "");
         goto no_dd;
     }
 
