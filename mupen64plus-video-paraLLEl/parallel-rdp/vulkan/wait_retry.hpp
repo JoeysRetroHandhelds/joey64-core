@@ -11,6 +11,7 @@
 #include "vulkan_headers.hpp"
 #include "logging.hpp"
 #include <time.h>
+#include <atomic>
 
 namespace Vulkan
 {
@@ -21,13 +22,14 @@ static inline uint64_t joey_wait_retry_now_ns()
 	return uint64_t(ts.tv_sec) * 1000000000ull + uint64_t(ts.tv_nsec);
 }
 
-static inline void joey_wait_retry_note(const char *what, VkResult r, unsigned tries)
+// first = what the driver's first wait returned, r = the last one (0 = done).
+static inline void joey_wait_retry_note(const char *what, VkResult first, VkResult r, unsigned tries)
 {
-	static unsigned noted;
-	if (noted < 5 || (noted & 1023) == 0)
-		LOGW("Joey64: %s came back early (%d) before the GPU was done; waited again (%u tries) (%u so far).\n",
-		     what, int(r), tries, noted + 1);
-	noted++;
+	static std::atomic<unsigned> noted{0};
+	const unsigned k = noted.fetch_add(1, std::memory_order_relaxed);
+	if (k < 5 || (k & 1023) == 0)
+		LOGW("Joey64: %s came back early (%d) before the GPU was done; waited again: %d after %u tries (%u so far).\n",
+		     what, int(first), int(r), tries, k + 1);
 }
 
 static inline VkResult joey_wait_fences(const VolkDeviceTable &table, VkDevice device, uint32_t count,
@@ -35,14 +37,17 @@ static inline VkResult joey_wait_fences(const VolkDeviceTable &table, VkDevice d
 {
 	const uint64_t start = joey_wait_retry_now_ns();
 	unsigned tries = 0;
+	VkResult first = VK_SUCCESS;
 	for (;;)
 	{
 		VkResult r = table.vkWaitForFences(device, count, fences, VK_TRUE, UINT64_MAX);
+		if (tries == 0)
+			first = r;
 		tries++;
 		if (r == VK_SUCCESS || r == VK_ERROR_DEVICE_LOST || joey_wait_retry_now_ns() - start > 10000000000ull)
 		{
 			if (tries > 1)
-				joey_wait_retry_note("vkWaitForFences", r, tries);
+				joey_wait_retry_note("vkWaitForFences", first, r, tries);
 			return r;
 		}
 	}
@@ -53,14 +58,17 @@ static inline VkResult joey_wait_semaphores(const VolkDeviceTable &table, VkDevi
 {
 	const uint64_t start = joey_wait_retry_now_ns();
 	unsigned tries = 0;
+	VkResult first = VK_SUCCESS;
 	for (;;)
 	{
 		VkResult r = table.vkWaitSemaphores(device, info, UINT64_MAX);
+		if (tries == 0)
+			first = r;
 		tries++;
 		if (r == VK_SUCCESS || r == VK_ERROR_DEVICE_LOST || joey_wait_retry_now_ns() - start > 10000000000ull)
 		{
 			if (tries > 1)
-				joey_wait_retry_note("vkWaitSemaphores", r, tries);
+				joey_wait_retry_note("vkWaitSemaphores", first, r, tries);
 			return r;
 		}
 	}
