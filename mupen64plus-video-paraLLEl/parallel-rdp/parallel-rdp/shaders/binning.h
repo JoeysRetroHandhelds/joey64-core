@@ -50,7 +50,11 @@ ivec4 madd_32_64(ivec4 a, int b, int c, out ivec4 hi_bits)
 	imulExtended(a, ivec4(b), hi, lo);
 	uvec4 carry;
 	lo = ivec4(uaddCarry(lo, uvec4(c), carry));
-	hi += ivec4(carry);
+	// Joey64: c is signed, so its sign extension goes into the high word with the carry. Without it an edge starting
+	// left of x = 0 and moving right (negative c, positive product) read as a 64-bit overflow, and the primitive was
+	// binned over the whole scissor width. The CPU's tile estimate (64-bit, right) then let a pass run past the tile
+	// instance buffers; the tiles binned past the end read zeros (black, depth 0) in whole binning groups.
+	hi += ivec4(carry) + ivec4(c >> 31);
 	hi_bits = hi;
 	return lo;
 }
