@@ -1036,6 +1036,7 @@ static void task_init(struct hle_task *t, struct armlet_ctx *c, const struct hle
     t->log = 1;
 }
 
+uint32_t armlet_fbg_mask;
 static int native_run(struct armlet_ctx *c, const struct hle_ucode *uc, int record, int interp)
 {
     struct hle_task t;
@@ -1064,6 +1065,7 @@ static int native_run(struct armlet_ctx *c, const struct hle_ucode *uc, int reco
         prsp_native_record(1);
     }
     prsp_native_sandbox(1);
+    if (!interp && !K.interp) armlet_fbg_mask = 0;
     rc = interp || K.interp ? hle_interp_task(&t) : uc->fam->run(&t, uc);
     if (rc == HLE_OK && prsp_poll_yielded()) {
         /* Joey64: one of Joey64's poll yields (parallel.cpp: SP_STATUS polled to the time-out, or the same DMA 256 times) set HALT in the middle: the JIT would have stopped the
@@ -1263,6 +1265,17 @@ static int hle_run_locked(struct armlet_ctx *c, const struct hle_ucode *uc)
             count_reason("the interpreter oracle declined");
         } else {
             K.verified++;
+            {   /* development (Joey64 2026-12-09): F3DEXBG features by result, bits 0-5 positional/directional/texgen/linear/lean/odd, 8+ the light count */
+                static struct { uint32_t m; unsigned ok, bad; } fm[64];
+                static unsigned nfm;
+                unsigned q;
+                for (q = 0; q < nfm && fm[q].m != armlet_fbg_mask; q++) {}
+                if (q == nfm && nfm < 64) { fm[q].m = armlet_fbg_mask; fm[q].ok = fm[q].bad = 0; nfm++; }
+                if (q < nfm) { if (r.count) fm[q].bad++; else fm[q].ok++; }
+                if (r.count) armlet_log(M64MSG_ERROR, "hle: fbg features of the differing task: %08x", armlet_fbg_mask);
+                if (K.verified % 200 == 0)
+                    for (q = 0; q < nfm; q++) armlet_log(M64MSG_ERROR, "hle: fbg features %08x: %u same, %u differ", fm[q].m, fm[q].ok, fm[q].bad);
+            }
             if (r.count) {
                 K.mismatches++;
                 if (!K.quiet)

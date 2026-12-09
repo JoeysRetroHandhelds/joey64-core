@@ -50,6 +50,8 @@ static inline void fbg_ld_ctx(const struct hle_task *t, unsigned nlights, struct
 }
 
 /* The lit G_VTX (w0, w1 resolved to va: the vertices in RDRAM; lean: they are read from there, else from DMEM where the DMA of the microcode put them; dl: RDRAM address of the display list's current chunk, the input buffer's contents in the lean mode). Returns NULL or the reason the task declines. */
+/* development (FBG_FEAT, Joey64 2026-12-09): the features the task's lit vertex commands used, for the verify report (hle_core.c) */
+extern uint32_t armlet_fbg_mask;
 static inline const char *fbg_cmd_vtx(struct hle_task *t, uint32_t w0, uint32_t va, int lean, uint32_t dl)
 {
     unsigned n = (w0 >> 12) & 0xff, size = hle_dm16(t, F2_LIGHTS_SIZE - 1), nl = size / FBG_LIGHT_STRIDE, endslot, first, s4, i, v0;
@@ -114,6 +116,8 @@ static inline const char *fbg_cmd_vtx(struct hle_task *t, uint32_t w0, uint32_t 
     }
     fx2_vtx_xform(&c, in, n, out);
     fbg_ld_ctx(t, nl, &bc);
+    armlet_fbg_mask |= (bc.positional ? 1u : 2u) | ((c.mode & FX2_TEXGEN) ? 4u : 0u) | ((c.mode & FX2_TEXGEN_LINEAR) ? 8u : 0u) | (lean ? 16u : 0u) | ((n & 1) ? 32u : 0u)
+                       | (1u << (8 + (nl > 22 ? 22 : nl)));
     fbg_lit_pass(&c, &bc, bin, n, out);
     for (i = 0; i < n; i++)
         f2_st_vtx(t, first + F2_VSTRIDE * i, &out[i]);
