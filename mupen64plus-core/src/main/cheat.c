@@ -70,17 +70,83 @@ static uint8_t read_address_8bit(struct r4300_core* r4300, uint32_t address)
     return *(uint8_t*)(((unsigned char*)r4300->rdram->dram + ((address & 0xFFFFFF)^S8)));
 }
 
+/* Cheats are rewritten every VI. A write of the value memory already holds changes nothing for the game, but its
+ * invalidate dropped the compiled code of the whole page each VI whenever the cheat patches code (widescreen, 60 fps,
+ * HUD codes), so that page was recompiled every frame. Such writes are skipped, write and invalidate both; a write
+ * that changes memory still invalidates exactly as before.
+ * Dev switch N64_CHEAT_STATS=1: one log line every 600 VIs with the write counts and the pages that held code. */
+static int cheat_stats_enabled = -1;
+static unsigned cheat_stat_vis, cheat_stat_writes, cheat_stat_skipped, cheat_stat_skipped_code,
+                cheat_stat_invalidations, cheat_stat_inv_pages;
+
+static int cheat_stats_on(void)
+{
+    if (cheat_stats_enabled < 0) {
+        const char* e = getenv("N64_CHEAT_STATS");
+        cheat_stats_enabled = e && e[0] == '1';
+    }
+    return cheat_stats_enabled;
+}
+
+/* pages in [address, address+size) whose code is compiled (invalid_code clear): the pages an invalidate drops */
+static unsigned cheat_code_pages(struct r4300_core* r4300, uint32_t address, size_t size)
+{
+    uint32_t i, begin = address >> 12, end = (uint32_t)(address + size - 1) >> 12;
+    unsigned n = 0;
+    for (i = begin; i <= end; ++i)
+        if (r4300->cached_interp.invalid_code[i] == 0)
+            n++;
+    return n;
+}
+
+static void cheat_stat_write(struct r4300_core* r4300, uint32_t address, size_t size, int skipped)
+{
+    cheat_stat_writes++;
+    if (skipped) {
+        cheat_stat_skipped++;
+        if (cheat_code_pages(r4300, address, size))
+            cheat_stat_skipped_code++;
+    } else {
+        cheat_stat_invalidations++;
+        cheat_stat_inv_pages += cheat_code_pages(r4300, address, size);
+    }
+}
+
+static void cheat_stats_vi(void)
+{
+    if (!cheat_stats_on() || ++cheat_stat_vis < 600)
+        return;
+    DebugMessage(M64MSG_INFO, "cheats: %u VIs: %u writes, %u no-op writes skipped (%u on pages with compiled code), "
+                 "%u invalidations, %u invalidated pages with compiled code",
+                 cheat_stat_vis, cheat_stat_writes, cheat_stat_skipped, cheat_stat_skipped_code,
+                 cheat_stat_invalidations, cheat_stat_inv_pages);
+    cheat_stat_vis = cheat_stat_writes = cheat_stat_skipped = cheat_stat_skipped_code = 0;
+    cheat_stat_invalidations = cheat_stat_inv_pages = 0;
+}
+
 static void update_address_16bit(struct r4300_core* r4300, uint32_t address, uint16_t new_value)
 {
-    *(uint16_t*)(((unsigned char*)r4300->rdram->dram + ((address & 0xFFFFFF)^S16))) = new_value;
+    uint16_t* p = (uint16_t*)(((unsigned char*)r4300->rdram->dram + ((address & 0xFFFFFF)^S16)));
     /* mask out bit 24 which is used by GS codes to specify 8/16 bits */
-    address &= 0xfeffffff;
-    invalidate_r4300_cached_code(r4300, address, 2);
+    uint32_t inv_address = address & 0xfeffffff;
+    if (*p == new_value) {
+        if (cheat_stats_on()) cheat_stat_write(r4300, inv_address, 2, 1);
+        return;
+    }
+    if (cheat_stats_on()) cheat_stat_write(r4300, inv_address, 2, 0);
+    *p = new_value;
+    invalidate_r4300_cached_code(r4300, inv_address, 2);
 }
 
 static void update_address_8bit(struct r4300_core* r4300, uint32_t address, uint8_t new_value)
 {
-    *(uint8_t*)(((unsigned char*)r4300->rdram->dram + ((address & 0xFFFFFF)^S8))) = new_value;
+    uint8_t* p = (uint8_t*)(((unsigned char*)r4300->rdram->dram + ((address & 0xFFFFFF)^S8)));
+    if (*p == new_value) {
+        if (cheat_stats_on()) cheat_stat_write(r4300, address, 1, 1);
+        return;
+    }
+    if (cheat_stats_on()) cheat_stat_write(r4300, address, 1, 0);
+    *p = new_value;
     invalidate_r4300_cached_code(r4300, address, 1);
 }
 
@@ -211,6 +277,8 @@ void cheat_apply_cheats(struct cheat_ctx* ctx, struct r4300_core* r4300, int ent
     
     if (list_empty(&ctx->active_cheats))
         return;
+
+    cheat_stats_vi();
 
     list_for_each_entry_t(cheat, &ctx->active_cheats, cheat_t, list) {
         if (cheat->enabled)
