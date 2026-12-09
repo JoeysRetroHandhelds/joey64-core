@@ -2923,3 +2923,23 @@ void event_set_gameshark(int active)
     // notify front-end application that gameshark button state has changed
     StateChanged(M64CORE_INPUT_GAMESHARK, GamesharkActive);
 }
+
+/* Joey64 (host freeze check): the N64 CPU as it stands between frames, read by the host on the emulation thread after
+ * retro_run. out[0] the PC (where the frame's last VI event found the CPU), out[1] CP0 Status, out[2] MI_INTR,
+ * out[3] MI_INTR_MASK. A game locked in a loop shows the same few PCs frame after frame; a VI interrupt left pending
+ * with interrupts off says the CPU no longer takes interrupts. Returns how many values were written (at most n). */
+__attribute__((visibility("default"))) int joey64_cpu_probe(uint32_t *out, int n)
+{
+    uint32_t v[4];
+    int i, k;
+    if (!out || n <= 0)
+        return 0;
+    v[0] = *r4300_pc(&g_dev.r4300);
+    v[1] = r4300_cp0_regs(&g_dev.r4300.cp0)[CP0_STATUS_REG];
+    v[2] = g_dev.mi.regs[MI_INTR_REG];
+    v[3] = g_dev.mi.regs[MI_INTR_MASK_REG];
+    k = n < 4 ? n : 4;
+    for (i = 0; i < k; ++i)
+        out[i] = v[i];
+    return k;
+}
