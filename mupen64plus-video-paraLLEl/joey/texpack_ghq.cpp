@@ -394,6 +394,13 @@ bool texpack_ghq_has(uint64_t crc, unsigned fmt, unsigned siz)
 	return txfilter_hirestex_has(Checksum(crc), N64FormatSize(uint16(fmt), uint16(siz))) != 0;
 }
 
+bool texpack_ghq_has_exact(uint64_t crc, unsigned fmt, unsigned siz)
+{
+	if (!inited || !crc)
+		return false;
+	return txfilter_hirestex_has_exact(Checksum(crc), N64FormatSize(uint16(fmt), uint16(siz))) != 0;
+}
+
 // LZ4 re-pack (research idea 2, 2026-12-07): <in> (a .hts the app made or copied in) written as <out> with every entry
 // LZ4HC: "J64L", the unpacked size (u32), then the LZ4 block, flagged GL_TEXFMT_GZ as GLideNHQ's compressed entries are
 // (ghq_uncompress tells them apart). Entries already re-packed go over as they are; one LZ4 can't make smaller is stored

@@ -84,6 +84,8 @@ public:
   boolean reloadhirestex();
   // Joey64: whether hirestex could find a replacement for r_crc64 (the same keys it tries), from the index alone.
   boolean hirestexHas(Checksum r_crc64, N64FormatSize n64FmtSz);
+  // Joey64: whether the index has r_crc64 itself (no palette-only or texture-only fallback).
+  boolean hirestexHasExact(Checksum r_crc64, N64FormatSize n64FmtSz);
   void dumpcache();
 };
 
