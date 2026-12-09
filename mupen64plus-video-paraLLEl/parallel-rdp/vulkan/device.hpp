@@ -284,6 +284,17 @@ public:
 	// Joey64: pipelines created this run (keeps counting past the record list's cap).
 	size_t get_pipelines_built() const { return pipelines_built.load(std::memory_order_relaxed); }
 	bool resolve_pipeline_record(const PipelineRecord &record, DeferredPipelineCompile &compile);
+	// Joey64: names a program for the pipeline lists (Program::set_tag), and brings a saved record up to this run's
+	// shaders: its pipeline hash recomputed, its program by tag. False when this run has no such program.
+	void tag_program(Program *program, const char *name);
+	bool refresh_pipeline_record(PipelineRecord &record);
+	// Joey64 (2026-12-07, low-end cold freeze): compute pipelines being compiled right now, by hash. A draw that needs
+	// one the pipeline worker is already compiling waits for it instead of compiling a second copy beside it (RG353P:
+	// the 6.1 s general rasterizer compiled twice at once on a cold start). begin returns false when another thread has
+	// it; wait then blocks until that one is done.
+	bool begin_compute_compile(Util::Hash hash);
+	void end_compute_compile(Util::Hash hash);
+	void wait_compute_compile(Util::Hash hash);
 
 	// Frame-pushing interface.
 	void next_frame_context();
@@ -782,7 +793,12 @@ private:
 	VkPipelineCache pipeline_cache = VK_NULL_HANDLE;
 	std::mutex pipeline_records_lock;
 	std::vector<PipelineRecord> pipeline_records;
+	std::mutex tagged_programs_lock;
+	std::unordered_map<uint64_t, Program *> tagged_programs;
 	std::atomic<size_t> pipelines_built{0};
+	std::mutex compiling_lock;
+	std::condition_variable compiling_cond;
+	std::vector<Util::Hash> compiling;
 
 	void init_pipeline_cache();
 	void flush_pipeline_cache();

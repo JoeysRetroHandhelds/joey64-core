@@ -32,6 +32,7 @@
 #include "indirect_layout.hpp"
 #include "timer.hpp"
 #include <string.h>
+#include <chrono>
 
 using namespace Util;
 
@@ -1120,6 +1121,39 @@ static void log_compile_time(const char *tag, Hash hash,
 Pipeline CommandBuffer::build_compute_pipeline(Device *device, const DeferredPipelineCompile &compile,
                                                CompileMode mode)
 {
+	// Joey64 (2026-12-07, low-end cold freeze): one compile per pipeline at a time. A draw (sync) that finds the worker
+	// already compiling this pipeline waits for that compile and takes its result; the worker (async) skips one a draw
+	// is compiling. RG353P cold Conker: the 6.1 s general rasterizer was compiled by the draw while the worker had it
+	// too (lc1-353). The wait comes before the cache read lock below. N64_RDP_DUP_COMPILE=1 = side by side as before.
+	static const bool dup_ok = [] { const char *e = getenv("N64_RDP_DUP_COMPILE"); return e && e[0] == '1'; }();
+	struct CompileMark
+	{
+		Device *device = nullptr;
+		Util::Hash hash = 0;
+		~CompileMark() { if (device) device->end_compute_compile(hash); }
+	} mark;
+	if (!dup_ok && mode != CompileMode::FailOnCompileRequired)
+	{
+		const auto waited_from = std::chrono::steady_clock::now();
+		while (!device->begin_compute_compile(compile.hash))
+		{
+			if (mode == CompileMode::AsyncThread)
+				return {};
+			device->wait_compute_compile(compile.hash);
+			auto done = compile.program->get_pipeline(compile.hash);
+			if (done.pipeline != VK_NULL_HANDLE)
+			{
+				double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - waited_from).count();
+				if (ms >= 5.0)
+					LOGW("Waited %.1f ms for the worker's compile (compute, %016llx) instead of a second one.\n",
+					     ms, static_cast<unsigned long long>(compile.hash));
+				return done;
+			}
+		}
+		mark.device = device;
+		mark.hash = compile.hash;
+	}
+
 	// This can be called from outside a CommandBuffer content, so need to hold lock.
 	Util::RWSpinLockReadHolder holder{device->lock.read_only_cache};
 

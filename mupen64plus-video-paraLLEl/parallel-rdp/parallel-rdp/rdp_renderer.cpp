@@ -69,9 +69,21 @@ Renderer::~Renderer()
 	pipeline_worker.reset();
 }
 
+static void tag_texpack_bank(Vulkan::Device *device, const TexpackShaderBank *bank)
+{
+	if (bank)
+	{
+		device->tag_program(bank->ubershader, "texpack.ubershader");
+		device->tag_program(bank->rasterizer, "texpack.rasterizer");
+		device->tag_program(bank->ubershader_img, "texpack.ubershader_img");
+		device->tag_program(bank->rasterizer_img, "texpack.rasterizer_img");
+	}
+}
+
 void Renderer::set_texpack(const TexpackShaderBank *bank, Vulkan::BufferHandle texels,
                            Vulkan::LinearHostImageHandle image)
 {
+	tag_texpack_bank(device, bank);
 	texpack_bank = bank;
 	texpack_texels = std::move(texels);
 	texpack_image = std::move(image);
@@ -2070,6 +2082,8 @@ bool Renderer::quad_ready()
 		count_layout.sets[0].array_size[1] = 1;
 		count_layout.push_constant_size = sizeof(uint32_t);
 		quad_count_program = device->request_program(count_code, sizeof(count_code), &count_layout);
+		device->tag_program(quad_program, "joey.quad_rasterizer");
+		device->tag_program(quad_count_program, "joey.quad_count");
 
 		Vulkan::BufferCreateInfo info = {};
 		info.size = 4 * sizeof(uint32_t) * Limits::MaxStaticRasterizationStates;
@@ -3797,6 +3811,7 @@ bool Renderer::fill_rect_ready()
 		layout.sets[0].array_size[0] = 1;
 		layout.push_constant_size = 6 * sizeof(uint32_t);
 		fill_rect_program = device->request_program(code, sizeof(code), &layout);
+		device->tag_program(fill_rect_program, "joey.fill_rect");
 		if (!fill_rect_program)
 		{
 			fill_rect_failed = true;
@@ -4674,6 +4689,57 @@ static void compile_thread_idle(const char *who)
 #endif
 }
 
+// Joey64 (2026-12-07, low-end plan 1): how long the worker's and pre-build threads' builds take, so a warm start
+// shows whether the driver's pipeline cache spares the compiler (a cache hit should be well under 1 ms). Logged every
+// 128 builds: count, total ms, and how many fell under 1 / 1-10 / 10-100 / over 100 ms.
+// Joey64 (2026-12-07, approved prepgfx mockup, "Approved, build it"): the Preparing graphics wait. With N64_RDP_PREPARE=1
+// (the app sets it) the first frame waits for the whole pre-build list, the background part too, so the first start
+// after a shader-changing update plays at full speed; the app shows a window with this progress and a Skip button
+// while a real compile (over 150 ms, not a driver-cache hit) is going on. joey64_rdp_prepare(): done (bits 0-15), total
+// (16-31), state (32-39: 0 not waiting, 1 waiting, 2 waiting with real compiles). joey64_rdp_prepare_skip(): stop
+// waiting; what is left builds while the game runs, as before.
+static std::atomic<uint32_t> joey_prep_done{0}, joey_prep_total{0}, joey_prep_compiles{0};
+// N64_RDP_PREPARE_THREADS helpers: on while the wait lasts; builds they made.
+static std::atomic<bool> joey_prep_helping{false};
+static std::atomic<uint32_t> joey_prep_helped{0};
+static std::atomic<int> joey_prep_state{0};
+static std::atomic<bool> joey_prep_skip{false};
+void (*joey_prepare_tick)() = nullptr;
+
+extern "C" __attribute__((visibility("default"))) uint64_t joey64_rdp_prepare()
+{
+	const uint64_t done = std::min<uint32_t>(joey_prep_done.load(std::memory_order_relaxed), 0xffff);
+	const uint64_t total = std::min<uint32_t>(joey_prep_total.load(std::memory_order_relaxed), 0xffff);
+	const uint64_t state = uint64_t(joey_prep_state.load(std::memory_order_acquire)) & 0xff;
+	return done | (total << 16) | (state << 32);
+}
+
+extern "C" __attribute__((visibility("default"))) void joey64_rdp_prepare_skip()
+{
+	joey_prep_skip.store(true, std::memory_order_release);
+}
+
+static void joey_note_worker_build(std::chrono::steady_clock::duration d)
+{
+	if (joey_prep_state.load(std::memory_order_acquire) != 0 && d >= std::chrono::milliseconds(150))
+	{
+		joey_prep_compiles.fetch_add(1, std::memory_order_relaxed);
+		int waiting = 1;
+		joey_prep_state.compare_exchange_strong(waiting, 2, std::memory_order_acq_rel);
+	}
+	static std::atomic<uint32_t> count{0}, buckets[4];
+	static std::atomic<uint64_t> total_us{0};
+	const uint64_t us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(d).count());
+	total_us.fetch_add(us, std::memory_order_relaxed);
+	buckets[us < 1000 ? 0 : us < 10000 ? 1 : us < 100000 ? 2 : 3].fetch_add(1, std::memory_order_relaxed);
+	const uint32_t n = count.fetch_add(1, std::memory_order_relaxed) + 1;
+	if ((n & 127) == 0)
+		LOGI("paraLLEl-RDP: background builds %u, %.0f ms in all; under 1 ms %u, 1-10 ms %u, 10-100 ms %u, over 100 ms %u.\n",
+		     n, double(total_us.load(std::memory_order_relaxed)) / 1000.0,
+		     buckets[0].load(std::memory_order_relaxed), buckets[1].load(std::memory_order_relaxed),
+		     buckets[2].load(std::memory_order_relaxed), buckets[3].load(std::memory_order_relaxed));
+}
+
 void Renderer::PipelineExecutor::perform_work(const Vulkan::DeferredPipelineCompile &compile) const
 {
 	// Skip at teardown, and skip a pipeline that is already built (ahead, or for a draw).
@@ -4684,7 +4750,9 @@ void Renderer::PipelineExecutor::perform_work(const Vulkan::DeferredPipelineComp
 	if (may_idle && may_idle->load(std::memory_order_acquire))
 		compile_thread_idle("the pipeline worker");
 	auto start_ts = device->write_calibrated_timestamp();
+	const auto joey_t0 = std::chrono::steady_clock::now();
 	Vulkan::CommandBuffer::build_compute_pipeline(device, compile, Vulkan::CommandBuffer::CompileMode::AsyncThread);
+	joey_note_worker_build(std::chrono::steady_clock::now() - joey_t0);
 	auto end_ts = device->write_calibrated_timestamp();
 	device->register_time_interval("RDP Pipeline", std::move(start_ts), std::move(end_ts),
 	                               "pipeline-compilation");
@@ -4864,6 +4932,19 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 
 	cmd.set_specialization_constant_mask(0);
 	device->submit(cmd_handle);
+
+	// Joey64 (2026-12-07, low-end cold freeze): the general rasterizer first. It is by far the slowest to compile (RG353P
+	// Mali-G52 6.1 s, Pocket Block 2.4 s, the rest 10-500 ms) and the game's first draws need it, so the worker starts it
+	// the moment the game loads instead of after the small ones (lc1-353: the draw had to compile it itself 2.5 s later).
+	// Upscaled-first order is kept within it. N64_RDP_RASTER_FIRST=0 = the order above.
+	static const bool raster_first = [] { const char *e = getenv("N64_RDP_RASTER_FIRST"); return !(e && e[0] == '0'); }();
+	if (raster_first && !caps.ubershader)
+	{
+		const Vulkan::Program *r = texpack_bank ? (texpack_image ? texpack_bank->rasterizer_img : texpack_bank->rasterizer) :
+		                           shader_bank->rasterizer;
+		std::stable_partition(list.begin(), list.end(),
+		                      [r](const Vulkan::DeferredPipelineCompile &c) { return c.program == r; });
+	}
 #endif
 	return list;
 }
@@ -5019,6 +5100,107 @@ void Renderer::wait_pipelines_ahead()
 {
 	if (!pipeline_worker)
 		return;
+	static const bool prepare = [] { const char *e = getenv("N64_RDP_PREPARE"); return e && e[0] == '1'; }();
+	if (prepare && !prebuild_job)
+	{
+		// Everything pushed so far: the known pipelines, this game's list and its background part.
+		const unsigned target = pipelines_pushed.load(std::memory_order_relaxed);
+		if (pipelines_done.load(std::memory_order_acquire) < target)
+		{
+			joey_prep_skip.store(false, std::memory_order_relaxed);
+			joey_prep_compiles.store(0, std::memory_order_relaxed);
+			joey_prep_total.store(target, std::memory_order_relaxed);
+			joey_prep_done.store(pipelines_done.load(std::memory_order_acquire), std::memory_order_relaxed);
+			joey_prep_state.store(1, std::memory_order_release);
+			const auto t0 = std::chrono::steady_clock::now();
+			// Joey64 (2026-12-08): more threads take the list's builds beside the worker while the game waits for them (it
+			// does nothing else then): every other core, up to 3 (RG353P, GoldenEye after an update: 106 s with the worker
+			// alone, 35 s with 3 more, 40 s with 2). N64_RDP_PREPARE_THREADS=<n> sets the number (0 = none). They run at
+			// nice 5 so the window keeps a core, stop when the wait ends or Skip is pressed (after the build in hand) and
+			// are joined at teardown with the pre-build threads.
+			static const unsigned prep_threads = [] {
+				if (const char *e = getenv("N64_RDP_PREPARE_THREADS"))
+					return std::min(unsigned(strtoul(e, nullptr, 0)), 7u);
+				const unsigned cores = std::thread::hardware_concurrency();
+				return cores > 1 ? std::min(cores - 1, 3u) : 0u;
+			}();
+			if (prep_threads)
+			{
+				joey_prep_helped.store(0, std::memory_order_relaxed);
+				joey_prep_helping.store(true, std::memory_order_release);
+				for (unsigned i = 0; i < prep_threads; i++)
+				{
+					prebuild_threads.emplace_back([this]() {
+#if defined(__linux__) || defined(__ANDROID__)
+						setpriority(PRIO_PROCESS, 0, 5);
+#endif
+						const unsigned n = pipeline_worker->help([this]() {
+							return !joey_prep_helping.load(std::memory_order_acquire) ||
+							       joey_prep_skip.load(std::memory_order_acquire) ||
+							       pipeline_worker_stop.load(std::memory_order_acquire);
+						});
+						joey_prep_helped.fetch_add(n, std::memory_order_relaxed);
+					});
+				}
+				LOGI("paraLLEl-RDP: preparing with %u more threads beside the worker (nice 5).\n", prep_threads);
+			}
+			auto finished = [this, target]() {
+				return pipelines_done.load(std::memory_order_acquire) >= target || joey_prep_skip.load(std::memory_order_acquire);
+			};
+			// Woken after each build, and every 100 ms for the progress and a Skip; the cache saved every 3 s and the
+			// progress logged every 5 s.
+			auto last_tick = t0, last_log = t0;
+			unsigned joey_seen_done = pipelines_done.load(std::memory_order_acquire);
+			auto joey_seen_at = t0;
+			while (!pipeline_worker->wait_for(std::chrono::milliseconds(100), finished))
+			{
+				const unsigned now_done = pipelines_done.load(std::memory_order_acquire);
+				joey_prep_done.store(now_done, std::memory_order_relaxed);
+				const auto now = std::chrono::steady_clock::now();
+				// Joey64 (2026-12-08): no build finished for 150 ms = a real compile is going on: the window shows now, not when
+				// that compile ends (the general rasterizer, built first, takes ~6 s on the RG353P: the screen stayed black).
+				if (now_done != joey_seen_done)
+				{
+					joey_seen_done = now_done;
+					joey_seen_at = now;
+				}
+				else if (now - joey_seen_at >= std::chrono::milliseconds(150))
+				{
+					int waiting = 1;
+					joey_prep_state.compare_exchange_strong(waiting, 2, std::memory_order_acq_rel);
+				}
+				if (joey_prepare_tick && now - last_tick >= std::chrono::seconds(3))
+				{
+					last_tick = now;
+					joey_prepare_tick();
+				}
+				if (now - last_log >= std::chrono::seconds(5))
+				{
+					last_log = now;
+					LOGI("paraLLEl-RDP: preparing, %u of %u pipelines after %ld ms, %u real compiles.\n", now_done, target,
+					     long(std::chrono::duration_cast<std::chrono::milliseconds>(now - t0).count()),
+					     joey_prep_compiles.load(std::memory_order_relaxed));
+				}
+			}
+			if (joey_prepare_tick)
+				joey_prepare_tick();
+			if (prep_threads)
+			{
+				joey_prep_helping.store(false, std::memory_order_release);
+				LOGI("paraLLEl-RDP: preparing: %u of the builds made by the %u more threads (so far).\n",
+				     joey_prep_helped.load(std::memory_order_relaxed), prep_threads);
+			}
+			const unsigned done = pipelines_done.load(std::memory_order_acquire);
+			joey_prep_done.store(done, std::memory_order_relaxed);
+			joey_prep_state.store(0, std::memory_order_release);
+			const long ms = long(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count());
+			LOGI("paraLLEl-RDP: prepared %u of %u pipelines before the first frame in %ld ms, %u real compiles%s.\n",
+			     std::min(done, target), target, ms, joey_prep_compiles.load(std::memory_order_relaxed),
+			     done < target ? " (skipped: the rest build while the game runs)" : "");
+		}
+		pipeline_worker_may_idle.store(true, std::memory_order_release);
+		return;
+	}
 	const auto limit = ahead_wait_limit();
 	const bool bounded = limit.count() > 0;
 	static const bool known_first = [] { const char *e = getenv("N64_KNOWN_FIRST"); return e && e[0] == '1'; }();
