@@ -225,6 +225,9 @@ txfilter_hirestex(uint64 g64crc, Checksum r_crc64, uint16 *palette, N64FormatSiz
 TAPI boolean TAPIENTRY
 txfilter_hirestex_has(Checksum r_crc64, N64FormatSize n64FmtSz);
 
+TAPI boolean TAPIENTRY
+txfilter_hirestex_has_exact(Checksum r_crc64, N64FormatSize n64FmtSz);
+
 TAPI uint64 TAPIENTRY
 txfilter_checksum(uint8 *src, int width, int height, int size, int rowStride, uint8 *palette);
 

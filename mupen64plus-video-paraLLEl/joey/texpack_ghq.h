@@ -18,6 +18,9 @@ bool texpack_ghq_lookup(uint64_t crc, unsigned fmt, unsigned siz, const uint16_t
 // Whether the pack's index has a replacement for this key (the keys texpack_ghq_lookup tries), without reading it.
 // Safe beside a lookup on another thread once init has returned: the index isn't changed after loading.
 bool texpack_ghq_has(uint64_t crc, unsigned fmt, unsigned siz);
+// Whether the index has this key itself, without the palette-only and texture-only fallbacks texpack_ghq_has also
+// tries (telling which of two keys a pack was dumped with). Same threading as texpack_ghq_has.
+bool texpack_ghq_has_exact(uint64_t crc, unsigned fmt, unsigned siz);
 uint64_t texpack_ghq_strong(const uint8_t *src, int width, int height, int size, int rowStride, const uint8_t *palette);
 // Colour for fully transparent texels next to visible ones (alpha stays 0), so filtering doesn't pull a dark fringe in;
 // lookup does it to every replacement, the worker to every mip level it makes. Any thread.

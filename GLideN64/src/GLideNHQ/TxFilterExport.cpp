@@ -120,6 +120,14 @@ txfilter_hirestex_has(Checksum r_crc64, N64FormatSize n64FmtSz)
 }
 
 TAPI boolean TAPIENTRY
+txfilter_hirestex_has_exact(Checksum r_crc64, N64FormatSize n64FmtSz)
+{
+	if (txFilter)
+		return txFilter->hirestexHasExact(r_crc64, n64FmtSz);
+	return 0;
+}
+
+TAPI boolean TAPIENTRY
 txfilter_reloadhirestex()
 {
   if (txFilter)

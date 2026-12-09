@@ -670,6 +670,18 @@ TxFilter::hirestexHas(Checksum r_crc64, N64FormatSize n64FmtSz)
 }
 
 boolean
+TxFilter::hirestexHasExact(Checksum r_crc64, N64FormatSize n64FmtSz)
+{
+#if HIRES_TEXTURE
+	if (!(_options & HIRESTEXTURES_MASK) || !r_crc64 || !_txHiResLoader)
+		return 0;
+	return _txHiResLoader->has(r_crc64, n64FmtSz);
+#else
+	return 0;
+#endif
+}
+
+boolean
 TxFilter::reloadhirestex()
 {
 	DBG_INFO(80, wst("Reload hires textures from texture pack.\n"));

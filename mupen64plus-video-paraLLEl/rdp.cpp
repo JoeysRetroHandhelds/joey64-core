@@ -2381,6 +2381,7 @@ struct Entry
 	bool warm = false;             // queued by the warm-up at start (set before queueing)
 	bool bumped = false;           // render thread: a draw asked for it while its warm-up job waited, so it was queued again
 	bool warm_done = false;        // worker only: its warm-up job has been counted
+	bool rice = false;             // render thread: used as a Rice Video key (alt_used counts it once)
 };
 // What a key was computed from (hiresKey), for the strong CRC of a texture seen for the first time: RDRAM is read
 // then, as GLideN64 does at the same draw; the worker runs later, when RDRAM may hold something else.
@@ -2394,6 +2395,7 @@ struct KeyHash
 	size_t operator()(const Key &k) const { return size_t(k.crc * 0x9E3779B97F4A7C15ull) ^ (size_t(k.fmt) << 3) ^ k.siz; }
 };
 static std::unordered_map<Key, Entry, KeyHash> entries; // render thread only (pointers stay valid)
+static std::unordered_set<Key, KeyHash> alt_seen;       // render thread: GLideN64 keys already probed (alt_mode)
 
 static std::thread worker;
 static std::mutex lock;
@@ -2420,6 +2422,21 @@ static std::atomic<unsigned> halved_count;
 static bool hot8_on;
 static std::atomic<unsigned> us_worst;
 static std::atomic<unsigned> strong_hits; // found by the strong CRC (the Rice key wasn't in the pack)
+// Rice Video's palette keys (Joey 2026-12-08 "Yes, do it", the alternative CRC gap of the second pack review). For a
+// 4-bit texture with palette N, Rice Video takes the palette CRC from TLUT entry 32 N, not 16 N: RDP_Texture.h already
+// points PalAddress at palette N and TextureManager.cpp adds palette << 4 again (with its default, no full TMEM). Packs
+// it dumped are keyed that way; GLideN64 has txHresAltCRC for them (off by default, "Alternative CRC calculation (for
+// old Rice Video packs)": TexFilterPalette + (palette << 5)). Trying that key on every miss could give a draw with
+// palette N what a GLideN64-dumped pack has for palette 2N (entry 32 N is where palette 2N starts), so a pack has to
+// show it is keyed that way first. Every 4-bit texture with palette > 0 whose two keys differ is looked up once by
+// both (exact keys, no fallbacks). With 4 found by Rice Video's key and 8 times more than by GLideN64's, Rice Video's
+// key is tried first for the rest of the game (GLideN64 with the option on uses only it; GLideN64's key still when
+// the pack lacks it); with 4 found by GLideN64's and 8 times more than by Rice Video's, the probing stops. Dev:
+// N64_RDP_TEXPACK_ALTCRC=1 tries Rice Video's key from the start, 0 never.
+enum { ALT_PROBE, ALT_ON, ALT_OFF };
+static int alt_mode;
+static unsigned alt_norm, alt_rice; // probed textures found by GLideN64's key / Rice Video's
+static unsigned alt_used;           // replacements found by Rice Video's key and used
 
 // Warm-up (Joey 2026-12-08, "Yes, build it": texture packs warm up the way the pipeline lists do): the replacements this
 // device's plays of the game asked for, in the order they were first asked for, are kept in N64_RDP_TEXPACK_WARM (the
@@ -3452,6 +3469,16 @@ static void init(const char *romname)
 	loaded_count = 0;
 	strong_hits = 0;
 	misses_skipped = 0;
+	alt_mode = ALT_PROBE;
+	alt_norm = alt_rice = alt_used = 0;
+	alt_seen.clear();
+	if (const char *a = getenv("N64_RDP_TEXPACK_ALTCRC"))
+		if (a[0] == '0' || a[0] == '1')
+		{
+			alt_mode = a[0] == '1' ? ALT_ON : ALT_OFF;
+			log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: texture packs: Rice Video palette keys %s (N64_RDP_TEXPACK_ALTCRC).\n",
+			       a[0] == '1' ? "always tried first" : "never tried");
+		}
 	loaded_kb = 0;
 	failed_count = 0;
 	evicted_count = 0;
@@ -3491,6 +3518,52 @@ static Entry *find(uint64_t crc, uint16_t fmt, uint16_t siz, const KeyIn &in)
 	}
 	wake.notify_one();
 	return e;
+}
+
+// A 4-bit texture with palette > 0 whose Rice Video key (alt) differs from GLideN64's (k, its entry e): the entry to
+// use (alt_mode above). switched: this lookup found the pack keyed the Rice Video way (the caller re-picks its slots).
+static Entry *alt_pick(Entry *e, const Key &k, uint64_t alt, bool &switched)
+{
+	if (alt_mode == ALT_OFF || !index_ready.load(std::memory_order_acquire))
+		return e;
+	if (alt_mode == ALT_PROBE)
+	{
+		if (alt_seen.size() < 65536 && alt_seen.insert(k).second)
+		{
+			alt_norm += texpack_ghq_has_exact(k.crc, k.fmt, k.siz) ? 1 : 0;
+			alt_rice += texpack_ghq_has_exact(alt, k.fmt, k.siz) ? 1 : 0;
+			if (alt_rice >= 4 && alt_rice >= 8 * alt_norm)
+			{
+				alt_mode = ALT_ON;
+				switched = true;
+				log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: texture packs: the pack has Rice Video's palette keys (%u 4-bit textures with a "
+				       "palette found by them, %u by GLideN64's): tried first from now on.\n", alt_rice, alt_norm);
+			}
+			else if (alt_norm >= 4 && alt_norm >= 8 * alt_rice)
+			{
+				alt_mode = ALT_OFF;
+				alt_seen.clear();
+				log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: texture packs: the pack has GLideN64's palette keys (%u 4-bit textures with a "
+				       "palette found by them, %u by Rice Video's): Rice Video's not tried.\n", alt_norm, alt_rice);
+			}
+		}
+		if (alt_mode != ALT_ON)
+			return e;
+	}
+	// Only the Rice Video key itself: its texture-only fallback is GLideN64's key's too (e has it), and a key the pack
+	// lacks gets no entry (one whose palette keeps changing would add one a frame). No strong CRC for Rice Video keys:
+	// packs keyed by it are GLideN64 dumps.
+	if (!texpack_ghq_has_exact(alt, k.fmt, k.siz))
+		return e;
+	Entry *a = find(alt, k.fmt, k.siz, KeyIn());
+	if (a->state.load() == 2)
+		return e;
+	if (!a->rice)
+	{
+		a->rice = true;
+		alt_used++;
+	}
+	return a;
 }
 
 // Before a textured draw: the draw's tiles get their replacement (when loaded), every other tile none.
@@ -3630,6 +3703,10 @@ static void on_frame(unsigned textured)
 	log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: texture packs: last 600 frames: %u frames drew an N64 texture while its replacement "
 	       "loaded; waits %u got it, %u ran out, %.1f ms waited in all; %u keys not in the pack never queued.\n", frames_pending,
 	       waits_ok, waits_out, waited_us / 1000.0, misses_skipped.load());
+	if (alt_mode != ALT_PROBE || alt_norm || alt_rice)
+		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: texture packs: Rice Video palette keys %s (4-bit textures with a palette found by "
+		       "GLideN64's key %u, by Rice Video's %u); %u replacements found by Rice Video's.\n",
+		       alt_mode == ALT_ON ? "on" : alt_mode == ALT_OFF ? "off" : "probing", alt_norm, alt_rice, alt_used);
 	frames = hits = pending_draws = textured_sum = 0;
 	frames_pending = waits_ok = waits_out = 0;
 	waited_us = 0;
@@ -3718,6 +3795,7 @@ static Rec cached[2];
 static uint32_t cached_tile[2];
 static TexPack::Entry *cached_entry[2]; // texture packs: the pack entry for cached[t]
 static TexPack::KeyIn key_in[2];        // texture packs: what hiresKey computed cached[t] from
+static uint64_t alt_crc[2];             // texture packs: cached[t]'s Rice Video key when it differs (else 0)
 
 // ---- GLideNHQ TxUtil.cpp (C paths) ----
 static uint32_t RiceCRC32(const uint8_t *src, int width, int height, int size, int rowStride)
@@ -3781,7 +3859,9 @@ static uint8_t CalculateMaxCI4b(const uint8_t *src, uint32_t width, uint32_t hei
 	return val;
 }
 
-static uint64_t checksum64(const uint8_t *src, int width, int height, int size, int rowStride, const uint8_t *pal)
+// alt_pal (4-bit only): *alt gets the key with the palette CRC taken from there instead (Rice Video's, TexPack alt_mode).
+static uint64_t checksum64(const uint8_t *src, int width, int height, int size, int rowStride, const uint8_t *pal,
+                           const uint8_t *alt_pal = nullptr, uint64_t *alt = nullptr)
 {
 	uint64_t crc64Ret = 0;
 	if (pal)
@@ -3798,6 +3878,8 @@ static uint64_t checksum64(const uint8_t *src, int width, int height, int size, 
 			crc32 = RiceCRC32(src, width, height, 0, rowStride);
 			cimax = CalculateMaxCI4b(src, width, height, rowStride);
 			crc64Ret = uint64_t(RiceCRC32(pal, cimax + 1, 1, 2, 32)) << 32 | crc32;
+			if (alt_pal && alt)
+				*alt = uint64_t(RiceCRC32(alt_pal, cimax + 1, 1, 2, 32)) << 32 | crc32;
 			break;
 		}
 	}
@@ -3924,6 +4006,7 @@ static bool hiresKey(uint32_t t, uint32_t ti, const uint32_t *rect_words, Rec &r
 	calcTileSizes(ti, sz, rect_words);
 	LoadInfo &info = loadInfo[tile.tmem & 511];
 	char why[200];
+	alt_crc[t & 1] = 0;
 	if (info.texAddress == 0)
 	{
 		if (out)
@@ -3964,9 +4047,15 @@ static bool hiresKey(uint32_t t, uint32_t ti, const uint32_t *rect_words, Rec &r
 			bpl = int(dxt << 3);
 		}
 	}
-	const uint8_t *pal = nullptr;
+	const uint8_t *pal = nullptr, *alt_pal = nullptr;
 	if (tile.size < SIZ_16b && (textureLUT != 0 || tile.format == FMT_CI))
+	{
 		pal = reinterpret_cast<const uint8_t *>(tile.size == SIZ_8b ? palette : palette + (tile.palette << 4));
+		// Rice Video's key (TexPack alt_mode): the palette CRC from entry palette << 5, as GLideN64's txHresAltCRC
+		// (entry 480 at most: its 16 entries stay inside the 512)
+		if (tile.size == SIZ_4b && tile.palette != 0 && (TexPack::enabled || out))
+			alt_pal = reinterpret_cast<const uint8_t *>(palette + (tile.palette << 5));
+	}
 	// GLideN64 reads RDRAM unchecked; skip what would run past it (and degenerate sizes the CRC can't take)
 	// (a line under 4 bytes still reads 4 bytes from bytesPerLine - 4, before the line, as GLideNHQ does)
 	const int bytesPerLine = width << tile.size >> 1;
@@ -3983,7 +4072,9 @@ static bool hiresKey(uint32_t t, uint32_t ti, const uint32_t *rect_words, Rec &r
 		return false;
 	}
 	lookups++;
-	rec.crc = checksum64(mem + addr, width, height, int(tile.size), bpl, pal);
+	uint64_t alt = 0;
+	rec.crc = checksum64(mem + addr, width, height, int(tile.size), bpl, pal, alt_pal, &alt);
+	alt_crc[t & 1] = alt != rec.crc ? alt : 0;
 	TexPack::KeyIn &in = key_in[t & 1];
 	in.src = reinterpret_cast<const uint8_t *>(mem) + addr;
 	in.pal = pal;
@@ -4003,9 +4094,12 @@ static bool hiresKey(uint32_t t, uint32_t ti, const uint32_t *rect_words, Rec &r
 		k.fb = 0;
 		if (detail.find(k) == detail.end())
 		{
-			snprintf(why, sizeof(why), "addr %06x w %d h %d bpl %d lt %u tile %u tmem %u pal %u uls %u ult %u lw %u lh %u tw %u lsz %u dxt %u",
+			const int n = snprintf(why, sizeof(why), "addr %06x w %d h %d bpl %d lt %u tile %u tmem %u pal %u uls %u ult %u lw %u lh %u tw %u lsz %u dxt %u",
 			         addr, width, height, bpl, unsigned(info.loadType), ti, tile.tmem, tile.palette, info.uls, info.ult,
 			         info.width, info.height, info.texWidth, unsigned(info.size), info.dxt);
+			// the Rice Video key too (TexPack alt_mode); " rice" is added when a pack's replacement came by it
+			if (alt_crc[t & 1] && n > 0 && size_t(n) < sizeof(why))
+				snprintf(why + n, sizeof(why) - size_t(n), " alt %016llx", (unsigned long long)alt_crc[t & 1]);
 			detail.emplace(k, why);
 		}
 	}
@@ -4030,6 +4124,22 @@ static bool uses_texel1(bool one_cycle)
 
 static void count(const Rec &r) { counts[r]++; }
 
+// Slot t's texture has a Rice Video key (alt_crc): the pack entry to use instead of e, its GLideN64-key entry.
+static TexPack::Entry *rice_pick(uint32_t t, TexPack::Entry *e, bool &switched)
+{
+	TexPack::Entry *r = TexPack::alt_pick(e, TexPack::Key{ cached[t].crc, cached[t].fmt, cached[t].siz }, alt_crc[t],
+	                                     switched);
+	if (out && r != e)
+	{
+		Rec k = cached[t];
+		k.fb = 0;
+		auto d = detail.find(k);
+		if (d != detail.end() && d->second.find(" rice") == std::string::npos)
+			d->second += " rice";
+	}
+	return r;
+}
+
 static void draw(uint32_t tile, uint8_t kind, const uint32_t *rect_words)
 {
 	draws_tex++;
@@ -4037,6 +4147,7 @@ static void draw(uint32_t tile, uint8_t kind, const uint32_t *rect_words)
 		copy8++;
 	const bool two = cycleType <= 1 && uses_texel1(cycleType == 0); // combiner reads TEXEL1: GLideN64 updates slot 1
 	const uint32_t ti[2] = { tile, (tile + 1) & 7 };
+	bool switched = false;
 	for (uint32_t t = 0; t < (two ? 2u : 1u); t++)
 	{
 		if (dirty || !have[t] || cached_tile[t] != ti[t])
@@ -4050,6 +4161,8 @@ static void draw(uint32_t tile, uint8_t kind, const uint32_t *rect_words)
 			cached_tile[t] = ti[t];
 			cached_entry[t] = (have[t] && TexPack::enabled && !cached[t].fb) ?
 			                  TexPack::find(cached[t].crc, cached[t].fmt, cached[t].siz, key_in[t]) : nullptr;
+			if (cached_entry[t] && alt_crc[t])
+				cached_entry[t] = rice_pick(t, cached_entry[t], switched);
 		}
 		if (have[t] && out)
 		{
@@ -4061,6 +4174,10 @@ static void draw(uint32_t tile, uint8_t kind, const uint32_t *rect_words)
 			draws_nokey++;
 	}
 	dirty = false;
+	if (switched) // the pack was just found keyed the Rice Video way: both slots pick again from their GLideN64-key entry
+		for (uint32_t s = 0; s < 2; s++)
+			if (have[s] && alt_crc[s] && cached_entry[s])
+				cached_entry[s] = rice_pick(s, TexPack::find(cached[s].crc, cached[s].fmt, cached[s].siz, key_in[s]), switched);
 	if (TexPack::enabled)
 	{
 		TexPack::Entry *e[2] = { have[0] ? cached_entry[0] : nullptr, (two && have[1]) ? cached_entry[1] : nullptr };
