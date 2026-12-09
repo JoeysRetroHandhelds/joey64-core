@@ -231,7 +231,9 @@ static void fn_chunk(const struct fx2_vctx *vc, const struct fbg_ctx *bc, const 
             lam16 = vmovn_s32(lam);
             for (k = 0; k < 3; k++) {
                 int16x4_t tc = fn_p16(top->col[FBG_GE][k], top->col[FBG_GO][k]), c1 = fn_p16(bc->s[bc->top - 1].col[FBG_GE][k], bc->s[bc->top - 1].col[FBG_GO][k]);
-                B_->run[k] = fn_mac3(vmull_s16(tc, vdup_n_s16(MUT(104, 0x7fff, 0x7ffe))), vmull_s16(c1, lam16), vdupq_n_s32(0));
+                /* (Joey64: overlay A, Conker's own text, takes the ambient as it is: col << 15 and no rounding constant) */
+                B_->run[k] = bc->amb_whole ? fn_mac3(vshll_n_s16(tc, 15), vmull_s16(c1, lam16), vdupq_n_s32(-0x4000))
+                                        : fn_mac3(vmull_s16(tc, vdup_n_s16(MUT(104, 0x7fff, 0x7ffe))), vmull_s16(c1, lam16), vdupq_n_s32(0));
             }
         }
     }

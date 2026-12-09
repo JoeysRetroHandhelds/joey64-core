@@ -29,6 +29,7 @@ static inline void fbg_ld_ctx(const struct hle_task *t, unsigned nlights, struct
     unsigned g, m, k;
     c->top = nlights + 1;
     c->positional = (hle_dm16(t, F2_GEOM) >> MUT(120, 6, 5)) & 1;
+    c->amb_whole = 0;
     for (m = 0; m <= c->top; m++) {
         unsigned S = F2_LIGHT_BASE + FBG_LIGHT_STRIDE * m;
         c->s[m].atten = hle_dm8(t, S - 12);
@@ -54,7 +55,7 @@ static inline void fbg_ld_ctx(const struct hle_task *t, unsigned nlights, struct
 extern uint32_t armlet_fbg_mask;
 static inline const char *fbg_cmd_vtx(struct hle_task *t, uint32_t w0, uint32_t va, int lean, uint32_t dl)
 {
-    unsigned n = (w0 >> 12) & 0xff, size = hle_dm16(t, F2_LIGHTS_SIZE - 1), nl = size / FBG_LIGHT_STRIDE, endslot, first, s4, i, v0;
+    unsigned n = (w0 >> 12) & 0xff, size = hle_dm16(t, F2_LIGHTS_SIZE - 1), nl = size / FBG_LIGHT_STRIDE, endslot, first, s4, i, v0, amb_whole = 0;
     struct fx2_vctx c;
     struct fbg_ctx bc;
     static struct fx2_vin in[34];
@@ -65,6 +66,15 @@ static inline const char *fbg_cmd_vtx(struct hle_task *t, uint32_t w0, uint32_t 
         return "G_VTX with an unusual count";
     if (size % FBG_LIGHT_STRIDE || !(nl & 1) || nl > FBG_MAX_LIGHTS)
         return "F3DEXBG: unusual light count";
+    {   /* Joey64: Conker has two lighting overlays, its own text's (A) and the G_LOAD_UCODE text's (B); B scales the ambient colour by
+           0x7fff before the top light, A doesn't. Told apart by the word each puts at IMEM 0x464, read in RDRAM where the light overlay's
+           descriptor loads it from (the descriptor's IMEM address carries the 0x1000 IMEM bit). */
+        uint32_t ov = hle_rd32(t, hle_dm32(t, f2L->desc_light) + 0x464 - (hle_dm16(t, f2L->desc_light + 6) & 0xfff));
+        if (ov == 0x4a684214u)
+            amb_whole = 1;                              /* A: vaddc v8, v8, v8[3] */
+        else if (ov != 0x4bffef40u)                     /* B: vmulf v29, v29, v31[15] (the ambient x 0x7fff) */
+            return "F3DEXBG: unknown lighting overlay";
+    }
     if (!hle_dm8(t, F2_LIGHTS_VALID)) {                 /* the lights have changed: the setup normalises the directions, as in F3DEX2 (the slots are 48 bytes apart) */
         struct fx2_mtx mv;
         int8_t raw[FBG_SLOTS][3], o[FBG_SLOTS][3];
@@ -116,6 +126,7 @@ static inline const char *fbg_cmd_vtx(struct hle_task *t, uint32_t w0, uint32_t 
     }
     fx2_vtx_xform(&c, in, n, out);
     fbg_ld_ctx(t, nl, &bc);
+    bc.amb_whole = amb_whole;
     armlet_fbg_mask |= (bc.positional ? 1u : 2u) | ((c.mode & FX2_TEXGEN) ? 4u : 0u) | ((c.mode & FX2_TEXGEN_LINEAR) ? 8u : 0u) | (lean ? 16u : 0u) | ((n & 1) ? 32u : 0u)
                        | (1u << (8 + (nl > 22 ? 22 : nl)));
     fbg_lit_pass(&c, &bc, bin, n, out);

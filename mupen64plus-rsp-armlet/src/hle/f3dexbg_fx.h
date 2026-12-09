@@ -36,6 +36,7 @@ struct fbg_slot {
 struct fbg_ctx {
     unsigned top;                                   /* nlights + 1: the slot of the ambient colour; the lights are the slots top .. 2 (direction of slot m, colour of slot m - 1) */
     unsigned positional;                            /* geometry mode bit 6 (G_LIGHTING_POSITIONAL): the lights are attenuated by their distance and lambert-weighted, else the attenuated colours are added */
+    unsigned amb_whole;                             /* Joey64: the lighting overlay of Conker's own text (A) takes the ambient colour as it is; the loaded text's (B) scales it by 0x7fff */
     struct fbg_slot s[FBG_SLOTS];
     /* the reconstruction of the view-space position from the clip coordinates: p * k per axis (32-bit k = khi:klo), z + zoff first */
     int16_t khi[2][4], klo[2][4];

@@ -115,7 +115,7 @@ static void light_vertex(const struct fx2_vctx *vc, const struct fbg_ctx *bc, un
         const struct fbg_slot *top = &bc->s[bc->top];
         lam = dotn(n, top->d[g], 1) & MUT(112, 0xffff, 0x7fff);
         for (k = 0; k < 3; k++)
-            acc[k] = hle_macf(hle_mulf(top->col[g][k], MUT(104, 0x7fff, 0x7ffe)), bc->s[bc->top - 1].col[g][k], (int16_t)lam);
+            acc[k] = hle_macf(bc->amb_whole ? (hle_acc)top->col[g][k] << 16 : hle_mulf(top->col[g][k], MUT(104, 0x7fff, 0x7ffe)), bc->s[bc->top - 1].col[g][k], (int16_t)lam);
         for (k = 0; k < 3; k++)
             run[k] = hle_sclamp(acc[k]);
     }
