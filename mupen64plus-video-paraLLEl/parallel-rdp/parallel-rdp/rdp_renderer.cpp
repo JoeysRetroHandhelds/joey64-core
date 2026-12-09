@@ -4699,6 +4699,9 @@ static void compile_thread_idle(const char *who)
 // (16-31), state (32-39: 0 not waiting, 1 waiting, 2 waiting with real compiles). joey64_rdp_prepare_skip(): stop
 // waiting; what is left builds while the game runs, as before.
 static std::atomic<uint32_t> joey_prep_done{0}, joey_prep_total{0}, joey_prep_compiles{0};
+// N64_RDP_PREPARE_THREADS helpers: on while the wait lasts; builds they made.
+static std::atomic<bool> joey_prep_helping{false};
+static std::atomic<uint32_t> joey_prep_helped{0};
 static std::atomic<int> joey_prep_state{0};
 static std::atomic<bool> joey_prep_skip{false};
 void (*joey_prepare_tick)() = nullptr;
@@ -5110,6 +5113,30 @@ void Renderer::wait_pipelines_ahead()
 			joey_prep_done.store(pipelines_done.load(std::memory_order_acquire), std::memory_order_relaxed);
 			joey_prep_state.store(1, std::memory_order_release);
 			const auto t0 = std::chrono::steady_clock::now();
+			// Joey64 dev N64_RDP_PREPARE_THREADS=<n> (2026-12-08): n more threads take the list's builds beside the worker
+			// while the game waits for them (it does nothing else then). They stop when the wait ends or Skip is pressed
+			// (after the build in hand) and are joined at teardown with the pre-build threads.
+			static const unsigned prep_threads = [] {
+				const char *e = getenv("N64_RDP_PREPARE_THREADS");
+				return e ? std::min(unsigned(strtoul(e, nullptr, 0)), 7u) : 0u;
+			}();
+			if (prep_threads)
+			{
+				joey_prep_helped.store(0, std::memory_order_relaxed);
+				joey_prep_helping.store(true, std::memory_order_release);
+				for (unsigned i = 0; i < prep_threads; i++)
+				{
+					prebuild_threads.emplace_back([this]() {
+						const unsigned n = pipeline_worker->help([this]() {
+							return !joey_prep_helping.load(std::memory_order_acquire) ||
+							       joey_prep_skip.load(std::memory_order_acquire) ||
+							       pipeline_worker_stop.load(std::memory_order_acquire);
+						});
+						joey_prep_helped.fetch_add(n, std::memory_order_relaxed);
+					});
+				}
+				LOGI("paraLLEl-RDP: preparing with %u more threads beside the worker.\n", prep_threads);
+			}
 			auto finished = [this, target]() {
 				return pipelines_done.load(std::memory_order_acquire) >= target || joey_prep_skip.load(std::memory_order_acquire);
 			};
@@ -5136,6 +5163,12 @@ void Renderer::wait_pipelines_ahead()
 			}
 			if (joey_prepare_tick)
 				joey_prepare_tick();
+			if (prep_threads)
+			{
+				joey_prep_helping.store(false, std::memory_order_release);
+				LOGI("paraLLEl-RDP: preparing: %u of the builds made by the %u more threads (so far).\n",
+				     joey_prep_helped.load(std::memory_order_relaxed), prep_threads);
+			}
 			const unsigned done = pipelines_done.load(std::memory_order_acquire);
 			joey_prep_done.store(done, std::memory_order_relaxed);
 			joey_prep_state.store(0, std::memory_order_release);

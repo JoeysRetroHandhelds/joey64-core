@@ -95,6 +95,32 @@ public:
 		to_thread_cond.notify_one();
 	}
 
+	// Joey64 (2026-12-08, the Preparing graphics wait): another thread takes queued work too, the same work the worker
+	// does, until the queue is empty (or holds only the stop marker) or [stop] holds. Returns how many it did.
+	template <typename Stop>
+	unsigned help(Stop &&stop)
+	{
+		Util::register_thread_index(0);
+		unsigned n = 0;
+		while (!stop())
+		{
+			T value;
+			{
+				std::lock_guard<std::mutex> holder{to_thread_mutex};
+				if (work_queue.empty() || executor.is_sentinel(work_queue.front()))
+					break;
+				value = std::move(work_queue.front());
+				work_queue.pop_front();
+			}
+			executor.perform_work(value);
+			std::lock_guard<std::mutex> holder{to_main_mutex};
+			executor.notify_work_locked(value);
+			to_main_cond.notify_all();
+			n++;
+		}
+		return n;
+	}
+
 private:
 	std::thread thr;
 	std::mutex to_thread_mutex;
