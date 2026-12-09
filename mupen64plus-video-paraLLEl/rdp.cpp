@@ -578,7 +578,7 @@ static bool joey_vi_published; // a game's area has been given to the app (the f
 // Steady size (N64_VI_TRIM_STEADY=1, set by the app per game): a new area about the size of the one shown only moves
 // the cut, so the picture keeps its size and shape. Resident Evil 2 moves its area a few pixels at every camera cut
 // (about 20 areas, 2% apart either way; players' logs 2026-11-30/12-02), and each one re-trimmed made the picture grow
-// or shrink and change shape (0.93-1.04) a few times a minute (player report via Joey, 2026-12-02).
+// or shrink and change shape (0.93-1.04) a few times a minute (player report, 2026-12-02).
 static bool joey_vi_steady;
 // The kept sizes held: each area published that wasn't a move, the 4 newest, so the game's picture comes back at
 // its size after a menu or film in another area.
@@ -688,7 +688,7 @@ static uint32_t early_last;
 // 0x1657a0 shares its page with the framebuffer at 0x165900, 555 waits per 600 SyncFulls at 4x).
 static bool emulate;
 static unsigned faults_emulated;
-// Precise mode without the open window (Joey 2026-11-16, "close it"; N64_RDP_SMART_OPEN=1 gives the old way): a dynarec
+// Precise mode without the open window (2026-11-16; N64_RDP_SMART_OPEN=1 gives the old way): a dynarec
 // access that misses the drawn bytes unlocks the page for real when the GPU work it was locked for is already done (no
 // wait, nothing stale), else is done through the alias (emulate_access) with the page left locked, else (an
 // instruction emulate_access can't do) waits. The open window let anything read the page's drawn bytes for 0.5 ms
@@ -709,7 +709,7 @@ static unsigned mask_stores, mask_store_hits, mask_load_hits;
 static uint32_t color_addr, color_width, color_size, depth_addr;
 static uint32_t scissor_yh, scissor_yl;
 static bool depth_write;
-// Lock only down to parallel-RDP's deduced height: the rows a draw writes back (2026-11-18, Joey: always on;
+// Lock only down to parallel-RDP's deduced height: the rows a draw writes back (2026-11-18, always on;
 // DK64 +22% and Banjo-Kazooie ~2x uncapped on the Odin 2 Portal, compat 21/21 on five devices).
 // N64_RDP_SMART_PRIM_ROWS=0 goes back to locking down to the scissor's bottom edge.
 static bool prim_rows;
@@ -1705,7 +1705,7 @@ static unsigned waits, waits_total, checks;
 // are the races option A (no RSP hook) would leave open. Logged with an [RSP] tag.
 static unsigned rsp_checks, rsp_waits;
 static const size_t pages = 0x800000 >> 12;
-// Narrow mode (the default since 2026-12-08, Joey picked option B; N64_RDP_ASYNC_GUARD=1 = 0.2.14's whole-page guard):
+// Narrow mode (the default since 2026-12-08, picked option B; N64_RDP_ASYNC_GUARD=1 = 0.2.14's whole-page guard):
 // per page, the 64-byte blocks the marked draws cover since the page was last clean, so a DMA that shares a page with a
 // framebuffer but touches none of its bytes doesn't wait (the page guard made Banjo / OoT on weak Mali 0.2.14 26-57%
 // slower than 0.2.13; narrow runs at guard-off speed and passed the Banjo freeze gate on the RG477M).
@@ -1717,7 +1717,7 @@ static void init()
 {
 	const char *e = getenv("N64_RDP_ASYNC_GUARD");
 	enabled = !(e && e[0] == '0');
-	narrow = enabled && !(e && e[0] == '1'); // default since 2026-12-08 (Joey: option B); N64_RDP_ASYNC_GUARD=1 = the 0.2.14 page guard
+	narrow = enabled && !(e && e[0] == '1'); // default since 2026-12-08 (option B); N64_RDP_ASYNC_GUARD=1 = the 0.2.14 page guard
 	stamp.assign(enabled ? pages : 0, 0);
 	open_.assign(enabled ? pages : 0, 0);
 	mask_.assign(narrow ? pages : 0, 0);
@@ -1919,14 +1919,14 @@ void ra_settle()
 // what that same frame drew (often or sometimes), so their pictures went blocky.
 // N64_RA_NATIVE_HIDDEN=3 (automatic): only the shown extra frame (bits 0 and 3), and only once 600 of them in a row
 // showed rows no draw of that same frame touched (Dup's tracking); the first one that did turns it off for good.
-// Mode 3 also covers the opposite games (Joey 2026-11-21, "Build it, test first"): once mode 3 is off and 600 shown
+// Mode 3 also covers the opposite games (2026-11-21): once mode 3 is off and 600 shown
 // extra frames in a row drew what they showed (Smash: every frame; DK64: none), the hidden real frames are drawn at
 // native size instead (mode 1's choice), since what those games show is the extra frame's own drawing. The first
 // shown frame after that whose picture changed without its own drawing (it would show the real frame's native
 // drawing) is held (the last picture stays one refresh) and turns this off for good. Before it starts, such a frame
 // only starts the count again. Odin 3 Portal Smash capped with mode 1: GPU busy 22.1 -> 18.1% (game 59), 29.0 ->
 // 24.7% (91), the same pictures; Flip 19.9 -> 26.7 fps and 15.0 -> 19.7. N64_RA_NATIVE_REAL=0 turns this part off.
-// Mode 3 is the default (Joey 2026-11-09, after all 14 quick-set games showed the same pictures at 4x on the Thor);
+// Mode 3 is the default (2026-11-09, after all 14 quick-set games showed the same pictures at 4x on the Thor);
 // N64_RA_NATIVE_HIDDEN=0 turns it off. Without run-ahead no frame has bit 3, so nothing changes.
 // Set at each retro_run, before the frame's commands, so it applies in command order.
 namespace RaNative
@@ -2501,13 +2501,13 @@ static std::atomic<uint64_t> us_lookup, us_mips, us_write;
 static std::atomic<unsigned> halved_count;
 // The shortest time a replacement must go undrawn before the worker may take it out. It was 8 frames: a replacement
 // drawn 8 frames ago and taken out showed as the N64 texture until it loaded again, and with the room full that
-// repeated, the texture flickering between the pack's and the N64's (Joey 2026-11-29: "prioritize Fixing texture
+// repeated, the texture flickering between the pack's and the N64's (2026-11-29: "prioritize Fixing texture
 // pack flicker to not happen"). Now a replacement drawn in the last 2 s stays; a new one that finds no room comes in
 // at half size, and again, until it fits. N64_RDP_TEXPACK_HOT8=1 (dev) brings back the 8-frame pass.
 static bool hot8_on;
 static std::atomic<unsigned> us_worst;
 static std::atomic<unsigned> strong_hits; // found by the strong CRC (the Rice key wasn't in the pack)
-// Rice Video's palette keys (Joey 2026-12-08 "Yes, do it", the alternative CRC gap of the second pack review). For a
+// Rice Video's palette keys (2026-12-08, the alternative CRC gap of the second pack review). For a
 // 4-bit texture with palette N, Rice Video takes the palette CRC from TLUT entry 32 N, not 16 N: RDP_Texture.h already
 // points PalAddress at palette N and TextureManager.cpp adds palette << 4 again (with its default, no full TMEM). Packs
 // it dumped are keyed that way; GLideN64 has txHresAltCRC for them (off by default, "Alternative CRC calculation (for
@@ -2523,7 +2523,7 @@ static int alt_mode;
 static unsigned alt_norm, alt_rice; // probed textures found by GLideN64's key / Rice Video's
 static unsigned alt_used;           // replacements found by Rice Video's key and used
 
-// Warm-up (Joey 2026-12-08, "Yes, build it": texture packs warm up the way the pipeline lists do): the replacements this
+// Warm-up (2026-12-08: texture packs warm up the way the pipeline lists do): the replacements this
 // device's plays of the game asked for, in the order they were first asked for, are kept in N64_RDP_TEXPACK_WARM (the
 // app names one file per game and pack). At start the first of them, up to 88% of the replacement image, are queued
 // before the game draws, so its opening scenes find them loaded instead of drawing the N64 texture while they load. A
@@ -2963,7 +2963,7 @@ static Shelf *carve(Shelf &tall, uint32_t cls, uint32_t sw, uint32_t &x, uint32_
 	return a == SIZE_MAX ? nullptr : (x = uint32_t(a), &subs[first]);
 }
 
-// Worker, image path (Joey 2026-12-06, "Grow as needed"): the image made taller by at least cls rows, in 128 MB steps up
+// Worker, image path (2026-12-06): the image made taller by at least cls rows, in 128 MB steps up
 // to its cap, keeping every placed replacement where it is (same width, the used rows copied on the GPU). After the
 // first refusal it stays at its size.
 static std::atomic<unsigned> grown_count;
@@ -3748,7 +3748,7 @@ static void apply(const uint32_t *tiles, unsigned count, Entry *const *e, const 
 	}
 }
 
-// Dev (N64_RDP_TEXPACK_WSET=1; queue "Replacement image sized to the pack", Joey 2026-11-29 "Yes, measure first"): the
+// Dev (N64_RDP_TEXPACK_WSET=1; queue "Replacement image sized to the pack", 2026-11-29): the
 // pack's working set, every 120 frames (2 s at 60): the MB of loaded replacements drawn in those 2 s, and how many
 // textures were wanted in them but not in the image (evicted, no room); the peak of each goes in the 600-frame line.
 // Walks every entry (render thread, which owns the map), so dev only.
@@ -5143,7 +5143,7 @@ static void joey_note_vi_area(uint32_t h_start_reg, uint32_t v_start_reg, uint32
 			       (h_start_reg >> 16) & 0x3ff, h_start_reg & 0x3ff, (v_start_reg >> 16) & 0x3ff, v_start_reg & 0x3ff,
 			       v_sync_reg & 0x3ff, t[0], t[1], t[2], t[3]);
 	}
-	// The game's first area counts at once (Joey 2026-11-17: the picture "starts smaller then expands" at boot: it
+	// The game's first area counts at once (2026-11-17: the picture "starts smaller then expands" at boot: it
 	// showed with its border for the 20 pictures, 1.2 s in Mario Kart 64's logo); nothing was shown before it.
 	const bool first = !joey_vi_published && (t[0] | t[1] | t[2] | t[3]) != 0;
 	if (first || (joey_vi_held < 20 && ++joey_vi_held == 20))

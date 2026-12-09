@@ -3291,7 +3291,7 @@ void Renderer::resolve_coherency_host_to_gpu(Vulkan::CommandBuffer &cmd)
 	// frame's VI fetch, which rewrote the upscaled picture from them (Paper Mario at 4x on the Thor showed a frame of
 	// the other scene about 300 times a minute). In stream order the copies come after that fetch.
 	// Smart sync and async mode hit the same: the CPU no longer waits for the GPU at a SyncFull, so these memcpys
-	// landed under the frame still being drawn into those pages. Star Wars Racer at 4x (Odin 3 Portal, Joey's Thor
+	// landed under the frame still being drawn into those pages. Star Wars Racer at 4x (Odin 3 Portal, a Thor
 	// state) showed ~20 half-drawn frames in 30 s (walls and floor, no pod, track or HUD), Turnip and the stock driver
 	// alike; in stream order: none, at the same speed (6.1 ms a frame). Full sync waits for the GPU first, so it never
 	// needed this.
@@ -4809,8 +4809,8 @@ void Renderer::set_depth_blend_constants(Vulkan::CommandBuffer &cmd, uint32_t fm
 // N64_RDP_KNOWN=0: off.
 //
 // Joey64 run-ahead: with super-sampled read-back on, an upscaled game draws no 1x pass until run-ahead's native hidden
-// frames start (600 clean frames in, rdp.cpp set_hidden_frame), and on Adreno, where the pre-build is off (Joey
-// 2026-11-07), those then compiled on the spot: span setup, tile binning, the generic rasterizer (173 ms) and depth
+// frames start (600 clean frames in, rdp.cpp set_hidden_frame), and on Adreno, where the pre-build is off
+// (2026-11-07), those then compiled on the spot: span setup, tile binning, the generic rasterizer (173 ms) and depth
 // blend, one 282 ms frame on the Odin 3 Portal, 472 ms on the RP5 (N64_RDP_PIPE_LOG, 2026-11-30). So the first
 // run-ahead frame at an upscale queues them on the worker in the background; nothing waits for them. Where the
 // pre-build ran they are built already and nothing is queued. N64_RA_PREWARM=0: off.

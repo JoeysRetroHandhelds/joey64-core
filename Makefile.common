@@ -372,7 +372,7 @@ SOURCES_CXX   += \
 	$(VIDEODIR_GLIDEN64)/src/Log.cpp
 
 # Joey64: xBRZ (GPL-3.0) is left out of the core; its texture enhancement modes enhance nothing, and Joey64 never
-# asks for them (Joey 2026-11-11: "drop xBRZ from the core").
+# asks for them (2026-11-11).
 CXXFLAGS += -DJOEY64_NO_XBRZ
 
 SOURCES_CXX   += \

@@ -2940,7 +2940,7 @@ void *drc_interp_block(void)
   return get_addr_ht(hs->pcaddr);
 }
 
-/* Joey64 (2026-11-07, README order item 7 step 3, Joey: "Try the thread anyway"): compile thread,
+/* Joey64 (2026-11-07, README order item 7 step 3): compile thread,
  * N64_DRC_THREAD=1 (off by default). Every compile runs on one worker thread, so the compiler's globals have a
  * single owner. A new block in RDRAM is queued: the emulation thread snapshots its code (16 KB) and keeps going
  * in the interpreter (drc_interp_block); the worker compiles from the snapshot through pass 8 (assembly into the

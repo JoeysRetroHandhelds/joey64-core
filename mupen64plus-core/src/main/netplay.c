@@ -182,7 +182,7 @@ static struct { int have; uint32_t r, h; int off_r; uint8_t n; uint32_t at[12]; 
 static int l_own_local = 1;
 static int np_after(uint32_t a, uint32_t b) { return (int32_t)(a - b) > 0; }
 
-//Joey64 (2026-11-24, rollback prototype; Joey: "Yes, prototype it"; dev switch N64_NETPLAY_ROLLBACK=<counts>, 2-60):
+//Joey64 (2026-11-24, rollback prototype; dev switch N64_NETPLAY_ROLLBACK=<counts>, 2-60):
 //an input not here yet is guessed (that player's newest one heard) instead of waited for, up to <counts> past the
 //first count still missing. Every input used, heard or guessed, is kept by count in l_hist. When one heard later
 //differs from the guess used, l_rb_bad keeps the earliest such count; the app then loads the state it took before

@@ -23,7 +23,7 @@
 #include "small_types.h"
 
 #if QUAD_SHADE
-// Joey64 dev (queue 825, Joey 2026-11-18 "Yes, prototype it"; joey/quad_shaders.py builds it, N64_RDP_QUAD): one
+// Joey64 dev (queue 825, 2026-11-18; joey/quad_shaders.py builds it, N64_RDP_QUAD): one
 // invocation per 2x2 block of upscaled pixels and four 8x8 tiles' work items per 64-thread workgroup. The block's first
 // covered pixel interpolates shade and samples the textures; the other three reuse them with their own coverage,
 // depth, dither and combiner, so at 4x textures and shade are at 2x inside 4x edges.

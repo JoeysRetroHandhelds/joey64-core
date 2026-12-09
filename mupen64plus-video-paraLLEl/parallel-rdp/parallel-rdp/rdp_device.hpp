@@ -170,7 +170,7 @@ public:
 	// image: where the driver allows it, the replacements go into a linear-tiled host-visible RGBA8 image instead
 	// (sampled with hardware bilinear; N64_RDP_TEXPACK_IMAGE=0 keeps the buffer): then image->width/height/row_pitch
 	// describe it, the returned pointer is its first texel, and the loader calls texpack_flush after each write.
-	// Growth (Joey 2026-12-06, "Grow as needed"): where the driver can copy linear images, the image starts at 128 MB
+	// Growth (2026-12-06): where the driver can copy linear images, the image starts at 128 MB
 	// and max_height says how tall texpack_grow may make it (max_bytes, the device's largest image); 0: it can't grow.
 	struct TexpackImage
 	{

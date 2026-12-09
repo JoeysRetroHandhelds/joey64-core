@@ -332,7 +332,7 @@ void *CommandProcessor::enable_texpack(size_t max_bytes, size_t &bytes, TexpackI
 	if (image && !(env && env[0] == '0'))
 	{
 		const unsigned max_dim = device.get_gpu_properties().limits.maxImageDimension2D;
-		// Growth (Joey 2026-12-06): start at 128 MB and grow by 128 MB as the pack needs, up to max_bytes, where the
+		// Growth (2026-12-06): start at 128 MB and grow by 128 MB as the pack needs, up to max_bytes, where the
 		// driver can copy linear RGBA8 images (N64_RDP_TEXPACK_GROW=0, dev: the whole max_bytes at start, as before).
 		// A cap of 1 GB or more takes a 16384-wide image where the GPU allows one (8192 x 16384 is 512 MB).
 		const char *genv = getenv("N64_RDP_TEXPACK_GROW");

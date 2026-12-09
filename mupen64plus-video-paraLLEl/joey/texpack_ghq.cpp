@@ -158,7 +158,7 @@ bool texpack_ghq_init(const char *dir, const char *romname)
 	return inited;
 }
 
-// The app's background conversion (Joey 2026-11-15, approved mockup texpacks4: PNG packs are made into a .hts outside
+// The app's background conversion (2026-11-15, approved mockup texpacks4: PNG packs are made into a .hts outside
 // play). GLideN64 calls its info callback once per texture it adds ("[%d] total mem..."), with the count so far; that
 // count goes to the app's progress callback, which may also hold this thread (the app waits there while a game runs).
 namespace
@@ -270,7 +270,7 @@ struct HtcIn
 	}
 };
 
-// .htc packs (queue 5ab, Joey 2026-11-28: "Support HTC packs"): GLideN64's zlib cache, which it loads whole into RAM.
+// .htc packs (queue 5ab, 2026-11-28): GLideN64's zlib cache, which it loads whole into RAM.
 // The app converts one once into a .hts, entry by entry, so play reads it from disk like any other pack. Each entry's
 // bytes go over unchanged (still zlib'd as GL_TEXFMT_GZ); only the layout around them is the .hts one (TxFileStorage
 // in TxCache.cpp): a header, the entries, then the index (count, then checksum and offset per entry), with the index's
