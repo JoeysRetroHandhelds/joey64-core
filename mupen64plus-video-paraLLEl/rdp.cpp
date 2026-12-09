@@ -3721,9 +3721,9 @@ static void on_frame(unsigned textured)
 		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: texture packs: working set (drawn within 2 s): now %u MB, peak %u MB; wanted but not in the image: now %u, peak %u.\n",
 		       wset_last_kb >> 10, wset_peak_kb >> 10, wset_last_out, wset_peak_out);
 	log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: texture packs: %u loaded (%u by strong CRC, %u MB of textures in the %u MB image, mips and rounding not counted), %u failed, %u "
-	       "evicted; last 600 frames: %u of %u textured draws replaced, %u waiting.\n", loaded_count.load(), strong_hits.load(),
-	       loaded_kb.load() >> 10, unsigned((capacity * 4) >> 20), failed_count.load(), evicted_count.load(), hits, textured_sum,
-	       pending_draws);
+	       "evicted; %u keys in the table; last 600 frames: %u of %u textured draws replaced, %u waiting.\n", loaded_count.load(),
+	       strong_hits.load(), loaded_kb.load() >> 10, unsigned((capacity * 4) >> 20), failed_count.load(), evicted_count.load(),
+	       unsigned(entries.size()), hits, textured_sum, pending_draws);
 	log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: texture packs: last 600 frames: %u frames drew an N64 texture while its replacement "
 	       "loaded; waits %u got it, %u ran out, %.1f ms waited in all; %u keys not in the pack never queued.\n", frames_pending,
 	       waits_ok, waits_out, waited_us / 1000.0, misses_skipped.load());
