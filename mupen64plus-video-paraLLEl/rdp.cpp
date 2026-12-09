@@ -3746,7 +3746,13 @@ struct LoadInfo
 };
 static Tile tiles[8];
 static LoadInfo loadInfo[512];
-static uint16_t palette[512]; // gDP.TexFilterPalette
+// gDP.TexFilterPalette, and the 2 bytes before it as GLideN64 has them: a palette CRC of one entry (a texture that uses
+// only index 0) reads 4 bytes from 2 before its palette (RiceCRC32 starts at bytesPerLine - 4). In GLideN64 those 2 are
+// the top half of gDP.changed, which GraphicsDrawer sets to 0xFFFFFFFF at start and nothing clears (its flags are all
+// under 0x10000), so packs key such textures with 0xFFFF there (Paper Mario HD-NWO has 15; ours read 0x0080 from
+// whatever the linker put before the array, code review 2026-12-08).
+alignas(4) static uint16_t palette_mem[2 + 512] = { 0xFFFF, 0xFFFF };
+static uint16_t *const palette = palette_mem + 2;
 static uint32_t timg_format, timg_size, timg_width, timg_address, timg_bpl;
 static uint32_t loadTileIdx;
 static uint32_t textureLUT, cycleType, scissorLry;
