@@ -3158,6 +3158,7 @@ static uint32_t sent[8][4];
 // textured: textured draws summed here over the 600 frames, from each frame's count (TexKeys' own count restarts every
 // 60 frames while N64_RDP_TEXKEYS writes its log, which made this line's "of M" wrong).
 static unsigned frames, hits, pending_draws, textured_sum;
+static unsigned lod_rep; // draws whose mip tiles took a replacement (key log W line)
 // Waiting for a replacement still loading (Paper Mario player report 2026-12-07, NPCs glitching: a draw whose replacement
 // isn't loaded yet draws the N64 texture, so a new NPC or animation frame shows low-res frames among HD ones; GLideN64
 // loads on first use and never does). N64_RDP_TEXPACK_WAIT_MS: the most a frame's draws wait in all (default 8; 0 = never,
@@ -3567,7 +3568,7 @@ static Entry *alt_pick(Entry *e, const Key &k, uint64_t alt, bool &switched)
 }
 
 // Before a textured draw: the draw's tiles get their replacement (when loaded), every other tile none.
-static void apply(const uint32_t *tiles, unsigned count, Entry *const *e, const uint16_t (*orig)[2])
+static void apply(const uint32_t *tiles, unsigned count, Entry *const *e, const uint16_t (*orig)[2], unsigned lod_top)
 {
 	// a grown image goes in before any draw can name its new rows (the loader publishes them only after the grow ran)
 	frontend->texpack_grow_poll();
@@ -3629,6 +3630,29 @@ static void apply(const uint32_t *tiles, unsigned count, Entry *const *e, const 
 		w[1] = e[t]->offset;
 		w[2] = e[t]->size;
 		w[3] = orig[t][0] | (uint32_t(orig[t][1]) << 16);
+	}
+	// N64 mip levels (texture LOD on): the RDP samples tile + level, up to tile + lod_top. GLideN64 keeps every level
+	// past the first in texture slot 1, which is tile + 1's replacement when the pack has one (or, with no second
+	// texel, draws slot 0 at every distance). Those tiles get that replacement, spread over their own N64 size, which
+	// halves per level, so a far surface shows the pack's art as in GLideN64 (second pack review).
+	if (lod_top)
+	{
+		const unsigned from = count == 2 ? 1u : 0u;
+		const uint32_t *src = want[tiles[from] & 7];
+		if (src[0] != 0)
+		{
+			for (unsigned k = from + 1; k <= lod_top && k < 8; k++)
+			{
+				uint32_t *w = want[(tiles[0] + k) & 7];
+				const unsigned sh = k - from;
+				const uint32_t ow = std::max(1u, (src[3] & 0xFFFFu) >> sh), oh = std::max(1u, (src[3] >> 16) >> sh);
+				w[0] = src[0];
+				w[1] = src[1];
+				w[2] = src[2];
+				w[3] = ow | (oh << 16);
+			}
+			lod_rep++;
+		}
 	}
 	for (unsigned i = 0; i < 8; i++)
 	{
@@ -3697,9 +3721,9 @@ static void on_frame(unsigned textured)
 		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: texture packs: working set (drawn within 2 s): now %u MB, peak %u MB; wanted but not in the image: now %u, peak %u.\n",
 		       wset_last_kb >> 10, wset_peak_kb >> 10, wset_last_out, wset_peak_out);
 	log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: texture packs: %u loaded (%u by strong CRC, %u MB of textures in the %u MB image, mips and rounding not counted), %u failed, %u "
-	       "evicted; last 600 frames: %u of %u textured draws replaced, %u waiting.\n", loaded_count.load(), strong_hits.load(),
-	       loaded_kb.load() >> 10, unsigned((capacity * 4) >> 20), failed_count.load(), evicted_count.load(), hits, textured_sum,
-	       pending_draws);
+	       "evicted; %u keys in the table; last 600 frames: %u of %u textured draws replaced, %u waiting.\n", loaded_count.load(),
+	       strong_hits.load(), loaded_kb.load() >> 10, unsigned((capacity * 4) >> 20), failed_count.load(), evicted_count.load(),
+	       unsigned(entries.size()), hits, textured_sum, pending_draws);
 	log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: texture packs: last 600 frames: %u frames drew an N64 texture while its replacement "
 	       "loaded; waits %u got it, %u ran out, %.1f ms waited in all; %u keys not in the pack never queued.\n", frames_pending,
 	       waits_ok, waits_out, waited_us / 1000.0, misses_skipped.load());
@@ -3756,6 +3780,8 @@ static uint16_t *const palette = palette_mem + 2;
 static uint32_t timg_format, timg_size, timg_width, timg_address, timg_bpl;
 static uint32_t loadTileIdx;
 static uint32_t textureLUT, cycleType, scissorLry;
+static uint32_t textureLOD, textureDetail; // other modes: texture LOD on; 1 sharpen, 2 detail
+static unsigned lod_draws;                 // textured draws with LOD on and mip levels (key log W line)
 static uint32_t gspTextureTile; // gSP.texture.tile: set by LLE triangles only
 static uint32_t combine_w0, combine_w1;
 static bool hackMK64;
@@ -3802,6 +3828,15 @@ static uint32_t cached_tile[2];
 static TexPack::Entry *cached_entry[2]; // texture packs: the pack entry for cached[t]
 static TexPack::KeyIn key_in[2];        // texture packs: what hiresKey computed cached[t] from
 static uint64_t alt_crc[2];             // texture packs: cached[t]'s Rice Video key when it differs (else 0)
+static uint32_t rect_key[2];            // the texrect size cached[t]'s key was taken from (rect_size; 0 none)
+static uint32_t rect_used;              // calcTileSizes: the texrect size it took a 1x1 tile's size from (0 none)
+
+// A texrect's size as calcTileSizes reads it (never 0).
+static uint32_t rect_size(const uint32_t *w)
+{
+	const uint32_t ulx = (w[1] >> 14) & 0x3FF, uly = (w[1] >> 2) & 0x3FF, lrx = (w[0] >> 14) & 0x3FF, lry = (w[0] >> 2) & 0x3FF;
+	return 0x80000000u | ((lrx - ulx + 1) & 0x7FFF) << 16 | ((lry - uly + 1) & 0xFFFF);
+}
 
 // ---- GLideNHQ TxUtil.cpp (C paths) ----
 static uint32_t RiceCRC32(const uint8_t *src, int width, int height, int size, int rowStride)
@@ -3950,8 +3985,10 @@ static void calcTileSizes(uint32_t ti, TileSizes &s, const uint32_t *rect_words)
 	}
 	lt.loadWidth = lt.loadHeight = 0;
 	s.bytes = info.bytes;
+	rect_used = 0;
 	if (tileWidth == 1 && tileHeight == 1 && cycleType == 2 && rect_words)
 	{
+		rect_used = rect_size(rect_words);
 		// RDP.w1 / RDP.w0 of the texrect: GLideN64's w0 is the command word, w1 the second word
 		const uint32_t w0 = rect_words[0], w1 = rect_words[1];
 		const uint32_t ulx = (w1 >> 14) & 0x3FF, uly = (w1 >> 2) & 0x3FF;
@@ -4010,6 +4047,7 @@ static bool hiresKey(uint32_t t, uint32_t ti, const uint32_t *rect_words, Rec &r
 	const Tile &tile = tiles[ti];
 	TileSizes sz;
 	calcTileSizes(ti, sz, rect_words);
+	rect_key[t & 1] = rect_used;
 	LoadInfo &info = loadInfo[tile.tmem & 511];
 	char why[200];
 	alt_crc[t & 1] = 0;
@@ -4146,17 +4184,21 @@ static TexPack::Entry *rice_pick(uint32_t t, TexPack::Entry *e, bool &switched)
 	return r;
 }
 
-static void draw(uint32_t tile, uint8_t kind, const uint32_t *rect_words)
+static void draw(uint32_t tile, uint8_t kind, const uint32_t *rect_words, uint32_t levels = 0)
 {
 	draws_tex++;
 	if (kind == 6 && color_size == 1)
 		copy8++;
+	if (textureLOD && levels)
+		lod_draws++;
 	const bool two = cycleType <= 1 && uses_texel1(cycleType == 0); // combiner reads TEXEL1: GLideN64 updates slot 1
 	const uint32_t ti[2] = { tile, (tile + 1) & 7 };
 	bool switched = false;
 	for (uint32_t t = 0; t < (two ? 2u : 1u); t++)
 	{
-		if (dirty || !have[t] || cached_tile[t] != ti[t])
+		// a 1x1 tile in copy mode takes its size from the texrect: one of another size is another texture to GLideN64,
+		// which looks textures up again at every texrect (second pack review)
+		if (dirty || !have[t] || cached_tile[t] != ti[t] || (rect_key[t] && rect_words && rect_size(rect_words) != rect_key[t]))
 		{
 			uint32_t use = ti[t];
 			// update(): gSP.texture.tile == 7 && LoadBlock && same tmem -> slot 0 uses slot 1's tile
@@ -4175,6 +4217,14 @@ static void draw(uint32_t tile, uint8_t kind, const uint32_t *rect_words)
 			Rec r = cached[t];
 			r.kind = uint8_t(kind | (t ? 8 : 0) | (color_size == 1 ? 16 : 0));
 			count(r);
+			if (textureLOD && levels) // drawn as a mipmapped texture: the key log's L line says so
+			{
+				Rec k = cached[t];
+				k.fb = 0;
+				auto d = detail.find(k);
+				if (d != detail.end() && d->second.find(" lod") == std::string::npos)
+					d->second += " lod";
+			}
 		}
 		else if (t == 0 && !have[t])
 			draws_nokey++;
@@ -4188,7 +4238,16 @@ static void draw(uint32_t tile, uint8_t kind, const uint32_t *rect_words)
 	{
 		TexPack::Entry *e[2] = { have[0] ? cached_entry[0] : nullptr, (two && have[1]) ? cached_entry[1] : nullptr };
 		const uint16_t orig[2][2] = { { cached[0].w, cached[0].h }, { cached[1].w, cached[1].h } };
-		TexPack::apply(ti, two ? 2u : 1u, e, orig);
+		// mip tiles past the draw's own (texture LOD): the top tile the RDP can sample. Detail mode puts level 0 in tile + 1,
+		// so with no second texel nothing past tile 0 is the same texture.
+		unsigned lod_top = 0;
+		if (textureLOD && levels)
+		{
+			const bool detail = (textureDetail & 2) != 0;
+			if (two || !detail)
+				lod_top = std::min(levels + (detail ? 2u : 0u), 7u);
+		}
+		TexPack::apply(ti, two ? 2u : 1u, e, orig, lod_top);
 	}
 }
 
@@ -4341,9 +4400,18 @@ static void track(RDP::Op op, const uint32_t *w)
 		break;
 	}
 	case RDP::Op::SetOtherModes:
-		cycleType = (w0 >> 20) & 3;
-		textureLUT = (w0 >> 14) & 3;
+	{
+		const uint32_t ct = (w0 >> 20) & 3, lut = (w0 >> 14) & 3;
+		// keys depend on the TLUT mode (palette CRC, TMEM mask, max texels) and on copy mode (clamp sizes, 1x1 texrects);
+		// GLideN64 looks its textures up again on a combiner change, which these are (second pack review)
+		if (lut != textureLUT || (ct == 2) != (cycleType == 2))
+			dirty = true;
+		cycleType = ct;
+		textureLUT = lut;
+		textureLOD = (w0 >> 16) & 1;
+		textureDetail = (w0 >> 17) & 3;
 		break;
+	}
 	case RDP::Op::SetCombine:
 		combine_w0 = w0 & 0x00FFFFFF;
 		combine_w1 = w1;
@@ -4369,7 +4437,7 @@ static void track(RDP::Op op, const uint32_t *w)
 	case RDP::Op::ShadeTextureZBufferTriangle:
 		add_drawn();
 		gspTextureTile = (w0 >> 16) & 7;
-		draw((w0 >> 16) & 7, 1, nullptr);
+		draw((w0 >> 16) & 7, 1, nullptr, (w0 >> 19) & 7);
 		break;
 	case RDP::Op::TextureRectangle:
 	case RDP::Op::TextureRectangleFlip:
@@ -4393,15 +4461,19 @@ static void on_frame()
 	if (!out)
 	{
 		if (frames >= 600)
-			frames = draws_tex = draws_tex_seen = draws_nokey = lookups = copy8 = 0;
+		{
+			frames = draws_tex = draws_tex_seen = draws_nokey = lookups = copy8 = lod_draws = 0;
+			TexPack::lod_rep = 0;
+		}
 		return;
 	}
 	if (frames < 60)
 		return;
 	// window line, then one line per key record: K crc fmt siz w h kind fb count
 	// kind bits: 1 triangle, 2 texrect, 4 copy mode, 8 second texture (TEXEL1), 16 drawn into an 8-bit colour image
-	fprintf(out, "W %llu frames %u textured %u nokey %u keys %u lookups %u copy8 %u\n", (unsigned long long)frame_total,
-	        frames, draws_tex, draws_nokey, unsigned(counts.size()), lookups, copy8);
+	fprintf(out, "W %llu frames %u textured %u nokey %u keys %u lookups %u copy8 %u lod %u lodrep %u\n",
+	        (unsigned long long)frame_total, frames, draws_tex, draws_nokey, unsigned(counts.size()), lookups, copy8,
+	        lod_draws, TexPack::lod_rep);
 	for (auto &kv : counts)
 		fprintf(out, "K %016llx %u %u %u %u %u %u %u\n", (unsigned long long)kv.first.crc, kv.first.fmt, kv.first.siz,
 		        kv.first.w, kv.first.h, kv.first.kind, kv.first.fb, kv.second);
@@ -4422,7 +4494,8 @@ static void on_frame()
 	fails.clear();
 	fflush(out);
 	counts.clear();
-	frames = draws_tex = draws_tex_seen = draws_nokey = lookups = copy8 = 0;
+	frames = draws_tex = draws_tex_seen = draws_nokey = lookups = copy8 = lod_draws = 0;
+	TexPack::lod_rep = 0;
 }
 
 static void init(const uint8_t *rdram, uint32_t size)
