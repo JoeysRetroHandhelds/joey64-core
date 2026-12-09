@@ -5113,12 +5113,16 @@ void Renderer::wait_pipelines_ahead()
 			joey_prep_done.store(pipelines_done.load(std::memory_order_acquire), std::memory_order_relaxed);
 			joey_prep_state.store(1, std::memory_order_release);
 			const auto t0 = std::chrono::steady_clock::now();
-			// Joey64 dev N64_RDP_PREPARE_THREADS=<n> (2026-12-08): n more threads take the list's builds beside the worker
-			// while the game waits for them (it does nothing else then). They stop when the wait ends or Skip is pressed
-			// (after the build in hand) and are joined at teardown with the pre-build threads.
+			// Joey64 (2026-12-08): more threads take the list's builds beside the worker while the game waits for them (it
+			// does nothing else then): every other core, up to 3 (RG353P, GoldenEye after an update: 106 s with the worker
+			// alone, 35 s with 3 more, 40 s with 2). N64_RDP_PREPARE_THREADS=<n> sets the number (0 = none). They run at
+			// nice 5 so the window keeps a core, stop when the wait ends or Skip is pressed (after the build in hand) and
+			// are joined at teardown with the pre-build threads.
 			static const unsigned prep_threads = [] {
-				const char *e = getenv("N64_RDP_PREPARE_THREADS");
-				return e ? std::min(unsigned(strtoul(e, nullptr, 0)), 7u) : 0u;
+				if (const char *e = getenv("N64_RDP_PREPARE_THREADS"))
+					return std::min(unsigned(strtoul(e, nullptr, 0)), 7u);
+				const unsigned cores = std::thread::hardware_concurrency();
+				return cores > 1 ? std::min(cores - 1, 3u) : 0u;
 			}();
 			if (prep_threads)
 			{
@@ -5127,6 +5131,9 @@ void Renderer::wait_pipelines_ahead()
 				for (unsigned i = 0; i < prep_threads; i++)
 				{
 					prebuild_threads.emplace_back([this]() {
+#if defined(__linux__) || defined(__ANDROID__)
+						setpriority(PRIO_PROCESS, 0, 5);
+#endif
 						const unsigned n = pipeline_worker->help([this]() {
 							return !joey_prep_helping.load(std::memory_order_acquire) ||
 							       joey_prep_skip.load(std::memory_order_acquire) ||
@@ -5135,7 +5142,7 @@ void Renderer::wait_pipelines_ahead()
 						joey_prep_helped.fetch_add(n, std::memory_order_relaxed);
 					});
 				}
-				LOGI("paraLLEl-RDP: preparing with %u more threads beside the worker.\n", prep_threads);
+				LOGI("paraLLEl-RDP: preparing with %u more threads beside the worker (nice 5).\n", prep_threads);
 			}
 			auto finished = [this, target]() {
 				return pipelines_done.load(std::memory_order_acquire) >= target || joey_prep_skip.load(std::memory_order_acquire);
@@ -5143,11 +5150,25 @@ void Renderer::wait_pipelines_ahead()
 			// Woken after each build, and every 100 ms for the progress and a Skip; the cache saved every 3 s and the
 			// progress logged every 5 s.
 			auto last_tick = t0, last_log = t0;
+			unsigned joey_seen_done = pipelines_done.load(std::memory_order_acquire);
+			auto joey_seen_at = t0;
 			while (!pipeline_worker->wait_for(std::chrono::milliseconds(100), finished))
 			{
 				const unsigned now_done = pipelines_done.load(std::memory_order_acquire);
 				joey_prep_done.store(now_done, std::memory_order_relaxed);
 				const auto now = std::chrono::steady_clock::now();
+				// Joey64 (2026-12-08): no build finished for 150 ms = a real compile is going on: the window shows now, not when
+				// that compile ends (the general rasterizer, built first, takes ~6 s on the RG353P: the screen stayed black).
+				if (now_done != joey_seen_done)
+				{
+					joey_seen_done = now_done;
+					joey_seen_at = now;
+				}
+				else if (now - joey_seen_at >= std::chrono::milliseconds(150))
+				{
+					int waiting = 1;
+					joey_prep_state.compare_exchange_strong(waiting, 2, std::memory_order_acq_rel);
+				}
 				if (joey_prepare_tick && now - last_tick >= std::chrono::seconds(3))
 				{
 					last_tick = now;
