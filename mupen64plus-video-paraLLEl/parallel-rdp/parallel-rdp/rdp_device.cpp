@@ -54,9 +54,9 @@ CommandProcessor::CommandProcessor(Vulkan::Device &device_, void *rdram_ptr,
                                    CommandProcessorFlags flags_)
 	: device(device_), rdram_offset(rdram_offset_), rdram_size(rdram_size_), flags(flags_), renderer(*this),
 #ifdef PARALLEL_RDP_SHADER_DIR
-	  timeline_worker(Granite::Global::create_thread_context(), FenceExecutor{&device, &thread_timeline_value})
+	  timeline_worker(Granite::Global::create_thread_context(), FenceExecutor{&device, &thread_timeline_value, &thread_landed_draws})
 #else
-	  timeline_worker(FenceExecutor{&device, &thread_timeline_value})
+	  timeline_worker(FenceExecutor{&device, &thread_timeline_value, &thread_landed_draws})
 #endif
 {
 	BufferCreateInfo info = {};
@@ -1487,6 +1487,12 @@ void CommandProcessor::enqueue_command(unsigned num_words, const uint32_t *words
 	}
 
 	enqueue_command_inner(num_words, words);
+	{
+		// Draw numbers (wait_for_draws): counted the same way here and in enqueue_command_direct.
+		const uint32_t op = (words[0] >> 24) & 63;
+		if ((op >= 0x08 && op <= 0x0f) || op == 0x24 || op == 0x25 || op == 0x36)
+			enqueued_draws++;
+	}
 
 	if (dump_writer)
 	{
@@ -1534,6 +1540,7 @@ void CommandProcessor::enqueue_command_direct(unsigned, const uint32_t *words)
 		uint64_t val = words[1] | (uint64_t(words[2]) << 32);
 		CoherencyOperation signal_op;
 		signal_op.timeline_value = val;
+		signal_op.draw_seq = renderer.draws_submitted(); // every draw so far went to the GPU above
 		timeline_worker.push(std::move(signal_op));
 		break;
 	}
@@ -1607,6 +1614,10 @@ void CommandProcessor::enqueue_command_direct(unsigned, const uint32_t *words)
 	default:
 		if (funcs[op])
 			(this->*funcs[op])(words);
+		// After the draw is in the renderer's queue (draws_processed; a flush inside the call leaves it out, which
+		// only makes its submission's number lower).
+		if ((op >= 0x08 && op <= 0x0f) || op == 0x24 || op == 0x25 || op == 0x36)
+			worker_draws.store(worker_draws.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
 		break;
 	}
 }
@@ -1804,6 +1815,27 @@ void CommandProcessor::wait_for_timeline(uint64_t index)
 	}
 }
 
+void CommandProcessor::wait_for_draws(uint64_t n, uint64_t index)
+{
+	if (!single_threaded_processing)
+	{
+		if (!draws_landed(n) && !timeline_reached(index))
+			ring.note_wait();
+		ring.kick();
+	}
+	const uint64_t joey_t0 = joey_now_ns();
+	timeline_worker.wait([this, n, index]() -> bool {
+		return thread_landed_draws >= n || thread_timeline_value >= index;
+	});
+	const uint64_t joey_dt = joey_now_ns() - joey_t0;
+	joey_wait_total_ns.fetch_add(joey_dt, std::memory_order_relaxed);
+	if (joey_waitstats_on())
+	{
+		joey_timeline_ns += joey_dt;
+		++joey_timeline_waits;
+	}
+}
+
 Vulkan::ImageHandle CommandProcessor::scanout(const ScanoutOptions &opts, VkImageLayout target_layout)
 {
 	Vulkan::QueryPoolHandle start_ts, end_ts;
@@ -1915,6 +1947,9 @@ void CommandProcessor::FenceExecutor::notify_work_locked(const CoherencyOperatio
 	// acquire load from the emulation thread without the worker's lock.
 	if (work.timeline_value)
 		__atomic_store_n(value, work.timeline_value, __ATOMIC_RELEASE);
+	// Operations run in order, so the newest one's draw number covers every draw before it.
+	if (work.draw_seq && work.draw_seq > *landed_draws)
+		__atomic_store_n(landed_draws, work.draw_seq, __ATOMIC_RELEASE);
 }
 
 bool CommandProcessor::FenceExecutor::is_sentinel(const CoherencyOperation &work) const

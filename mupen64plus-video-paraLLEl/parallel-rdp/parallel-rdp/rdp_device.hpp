@@ -75,6 +75,10 @@ struct CoherencyOperation
 	const Vulkan::Buffer *src = nullptr;
 	std::vector<CoherencyCopy> copies;
 	std::atomic_uint32_t *unlock_cookie = nullptr;
+	// Joey64 (N64_AGUARD_READ=3): the draws (CommandProcessor::draws_enqueued numbering) whose bytes have landed once
+	// this operation is done; 0 = none. Only on operations with a fence or a timeline value (else it reads as the stop
+	// marker).
+	uint64_t draw_seq = 0;
 };
 
 // These options control various behavior when upscaling to workaround glitches which arise naturally as part of upscaling.
@@ -136,6 +140,17 @@ public:
 	void wait_for_timeline(uint64_t index);
 	// Non-blocking: has the GPU work up to this timeline value finished (results written back to RDRAM)?
 	bool timeline_reached(uint64_t index) const { return __atomic_load_n(&thread_timeline_value, __ATOMIC_ACQUIRE) >= index; }
+	// Joey64 draw numbers (N64_AGUARD_READ=3, 2026-12-10), so a read can wait for the submission holding the last draw
+	// into its bytes instead of a whole SyncFull's timeline value. draws_enqueued (emulation thread): draw commands
+	// (triangles, rectangles) given to enqueue_command so far, the newest one's number. draws_landed(n): every draw up
+	// to number n has been drawn and copied back to RDRAM (published per submission after its copy-back, and with
+	// each timeline value). wait_for_draws(n, value): until draws_landed(n) or timeline_reached(value), whichever first;
+	// [value] must be signalled already and cover draw n, so the wait always ends.
+	uint64_t draws_enqueued() const { return enqueued_draws; }
+	bool draws_landed(uint64_t n) const { return __atomic_load_n(&thread_landed_draws, __ATOMIC_ACQUIRE) >= n; }
+	void wait_for_draws(uint64_t n, uint64_t value);
+	// Renderer (command thread): draws handed to the renderer so far.
+	uint64_t draws_processed() const { return worker_draws.load(std::memory_order_relaxed); }
 	// Joey64 forwarded writes (N64_AGUARD_FORWARD, 2026-12-09), emulation thread. A write into RDRAM the GPU still has
 	// copy-backs for goes ahead without a wait: enable_forwarding once, before any command; forward_register(addr, len,
 	// value) before the write: every copy-back queued up to timeline value [value] (already signalled) leaves those
@@ -344,16 +359,20 @@ private:
 
 	uint64_t timeline_value = 0;
 	uint64_t thread_timeline_value = 0;
+	uint64_t thread_landed_draws = 0;   // draw_seq of the newest operation done (FenceExecutor)
+	uint64_t enqueued_draws = 0;        // emulation thread
+	std::atomic<uint64_t> worker_draws{0}; // command thread (scanout's flush reads it on the emulation thread after a drain)
 
 	struct FenceExecutor
 	{
-		explicit inline FenceExecutor(Vulkan::Device *device_, uint64_t *ptr)
-			: device(device_), value(ptr)
+		explicit inline FenceExecutor(Vulkan::Device *device_, uint64_t *ptr, uint64_t *draws_ptr)
+			: device(device_), value(ptr), landed_draws(draws_ptr)
 		{
 		}
 
 		Vulkan::Device *device;
 		uint64_t *value;
+		uint64_t *landed_draws;
 		bool is_sentinel(const CoherencyOperation &work) const;
 		void perform_work(CoherencyOperation &work);
 		void notify_work_locked(const CoherencyOperation &work);

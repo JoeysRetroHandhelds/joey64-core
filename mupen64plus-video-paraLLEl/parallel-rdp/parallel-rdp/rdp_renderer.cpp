@@ -2847,10 +2847,11 @@ void Renderer::maintain_queues_idle()
 	}
 }
 
-void Renderer::enqueue_fence_wait(Vulkan::Fence fence)
+void Renderer::enqueue_fence_wait(Vulkan::Fence fence, uint64_t draw_seq)
 {
 	CoherencyOperation op;
 	op.fence = std::move(fence);
+	op.draw_seq = draw_seq;
 	op.unlock_cookie = &active_submissions;
 	active_submissions.fetch_add(1, std::memory_order_relaxed);
 	processor.enqueue_coherency_operation(std::move(op));
@@ -2866,6 +2867,10 @@ void Renderer::submit_to_queue()
 	pending_render_passes_upscaled = 0;
 	pending_primitives = 0;
 	pending_primitives_upscaled = 0;
+	// Draw numbers: the passes in stream.cmd hold every draw up to flushed_draws. Published with the operation that
+	// lands them: the copy-back, or the fence when the GPU writes RDRAM itself. At 1x only (upscaled passes can be held
+	// back and copy back later); the reader falls back to timeline values otherwise.
+	const uint64_t draw_seq = (pending_host_visible_render_passes && !pending_upscaled_passes) ? flushed_draws : 0;
 
 	if (!stream.cmd)
 	{
@@ -2895,7 +2900,11 @@ void Renderer::submit_to_queue()
 		device->submit(stream.cmd, &fence);
 		joey_submit_why[0].fetch_add(1, std::memory_order_relaxed);
 		if (pending_host_visible_render_passes)
-			enqueue_fence_wait(fence);
+		{
+			enqueue_fence_wait(fence, draw_seq);
+			if (draw_seq)
+				submitted_draws = draw_seq;
+		}
 	}
 	else
 	{
@@ -2908,10 +2917,14 @@ void Renderer::submit_to_queue()
 
 		if (pending_host_visible_render_passes)
 		{
-			enqueue_fence_wait(fence);
+			// The number goes on the copy-back when there is one (it runs after the fence's own operation).
+			enqueue_fence_wait(fence, op.copies.empty() ? draw_seq : 0);
 			op.fence = fence;
+			op.draw_seq = draw_seq;
 			if (!op.copies.empty())
 				processor.enqueue_coherency_operation(std::move(op));
+			if (draw_seq)
+				submitted_draws = draw_seq;
 		}
 	}
 
@@ -3554,6 +3567,8 @@ void Renderer::resolve_coherency_host_to_gpu(Vulkan::CommandBuffer &cmd)
 
 void Renderer::flush_queues()
 {
+	// Every draw handed over so far is in the stream now and is recorded below (or was already).
+	flushed_draws = processor.draws_processed();
 	// Native-first: the CPU waited on drawn pages, so it may write them next; the held-back upscaled passes go
 	// first, before a later pass's upscaled-domain update can see that write.
 	if (native_first_flush_request.exchange(false, std::memory_order_acq_rel))
