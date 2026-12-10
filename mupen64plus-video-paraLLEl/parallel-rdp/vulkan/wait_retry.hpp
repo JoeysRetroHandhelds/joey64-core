@@ -5,7 +5,8 @@
 // SIGPROF sample, makes the driver return VK_TIMEOUT at once. Device::PerFrame::begin didn't check, so it reset the
 // frame's fences and command pools while the GPU still ran them; Donkey Kong 64 at 2x on the RG353P lost the GPU
 // 14-32 s in (validation: "vkResetCommandPool(): VkCommandBuffer ... is in use" a few seconds before). These wait again
-// until the work is done, the device is lost, or about 10 s have gone by.
+// until the work is done or about 10 s have gone by. Only VK_TIMEOUT is waited again; any other result (device lost,
+// out of memory, a driver-specific code) goes back to the caller at once.
 #pragma once
 
 #include "vulkan_headers.hpp"
@@ -44,7 +45,7 @@ static inline VkResult joey_wait_fences(const VolkDeviceTable &table, VkDevice d
 		if (tries == 0)
 			first = r;
 		tries++;
-		if (r == VK_SUCCESS || r == VK_ERROR_DEVICE_LOST || joey_wait_retry_now_ns() - start > 10000000000ull)
+		if (r != VK_TIMEOUT || joey_wait_retry_now_ns() - start > 10000000000ull)
 		{
 			if (tries > 1)
 				joey_wait_retry_note("vkWaitForFences", first, r, tries);
@@ -65,7 +66,7 @@ static inline VkResult joey_wait_semaphores(const VolkDeviceTable &table, VkDevi
 		if (tries == 0)
 			first = r;
 		tries++;
-		if (r == VK_SUCCESS || r == VK_ERROR_DEVICE_LOST || joey_wait_retry_now_ns() - start > 10000000000ull)
+		if (r != VK_TIMEOUT || joey_wait_retry_now_ns() - start > 10000000000ull)
 		{
 			if (tries > 1)
 				joey_wait_retry_note("vkWaitSemaphores", first, r, tries);
