@@ -448,7 +448,10 @@ static void load_pipeline_cache()
 		if (ROM_HEADER.CRC1 || ROM_HEADER.CRC2)
 		{
 			char game[64]; // "/parallel-rdp-pipelines-" + 16 hex + ".bin" is 44 (40 cut the name short, 6de509e)
-			snprintf(game, sizeof(game), "/parallel-rdp-pipelines-%08x%08x.bin", unsigned(ROM_HEADER.CRC1), unsigned(ROM_HEADER.CRC2));
+			// ROM_HEADER keeps the header's big-endian words; swap them as rom.c's tohl() does so the name shows the CRCs
+			// the logs and ini use (little-endian hosts only, as every Joey64 target is).
+			snprintf(game, sizeof(game), "/parallel-rdp-pipelines-%08x%08x.bin", unsigned(__builtin_bswap32(ROM_HEADER.CRC1)),
+			         unsigned(__builtin_bswap32(ROM_HEADER.CRC2)));
 			pipeline_game_path = folder + game;
 		}
 		data = read_whole_file(pipeline_cache_path);
