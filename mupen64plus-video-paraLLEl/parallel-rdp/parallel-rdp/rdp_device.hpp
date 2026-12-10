@@ -136,6 +136,18 @@ public:
 	void wait_for_timeline(uint64_t index);
 	// Non-blocking: has the GPU work up to this timeline value finished (results written back to RDRAM)?
 	bool timeline_reached(uint64_t index) const { return __atomic_load_n(&thread_timeline_value, __ATOMIC_ACQUIRE) >= index; }
+	// Joey64 forwarded writes (N64_AGUARD_FORWARD, 2026-12-09), emulation thread. A write into RDRAM the GPU still has
+	// copy-backs for goes ahead without a wait: enable_forwarding once, before any command; forward_register(addr, len,
+	// value) before the write: every copy-back queued up to timeline value [value] (already signalled) leaves those
+	// bytes alone; forward_upload(addr, len) after the write, before the next command: in command order the bytes go
+	// into the GPU's RDRAM with their write mask cleared (Renderer::forward_host_write). Only without host-imported
+	// RDRAM (is_host_coherent false). forward_masked_bytes: drawn bytes the copy-backs left alone so far.
+	void enable_forwarding();
+	void disable_forwarding(); // before this CommandProcessor goes (a new one starts with forwarding off)
+	bool forwarding_possible() const { return !is_host_coherent; }
+	void forward_register(uint32_t addr, uint32_t len, uint64_t value);
+	void forward_upload(uint32_t addr, uint32_t len);
+	uint64_t forward_masked_bytes() const;
 	// Joey64 debug: Renderer::debug_write_mask.
 	const uint8_t *debug_write_mask() { return renderer.debug_write_mask(); }
 	void idle();

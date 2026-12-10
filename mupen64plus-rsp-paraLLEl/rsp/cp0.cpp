@@ -285,7 +285,9 @@ extern "C"
 		static const int rsp_guard = !(getenv("N64_RDP_ASYNC_GUARD_RSP") && getenv("N64_RDP_ASYNC_GUARD_RSP")[0] == '0');
 		if (rdram_dma_guard && rsp_guard)
 		{
-			rdram_dma_guard_src = 1;
+			// 1: one run of bytes, all written; 2: the range holds skip gaps the DMA doesn't write (N64_AGUARD_FORWARD
+			// forwards only whole runs: a gap may hold drawn bytes still to come back).
+			rdram_dma_guard_src = skip == 0 ? 1 : 2;
 			rdram_dma_guard(dest & 0x7FFFFC, (count + 1) * (length + skip));
 			rdram_dma_guard_src = 0;
 		}

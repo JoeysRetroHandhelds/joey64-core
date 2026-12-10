@@ -26,6 +26,8 @@
 #include <algorithm>
 #include <atomic>
 #include <stdlib.h>
+#include <mutex>
+#include <vector>
 
 #ifdef __SSE2__
 #include <emmintrin.h>
@@ -588,6 +590,66 @@ void CommandProcessor::set_tile_replace(uint32_t tile, bool present, uint32_t of
 		offset, size, orig,
 	};
 	enqueue_command_inner(4, words);
+}
+
+// Joey64 forwarded writes (N64_AGUARD_FORWARD, 2026-12-09; the idea is armN64's gpuWrite, src/rdp.c, written anew for
+// parallel-RDP's copy-backs). The async guard used to wait for the GPU (a whole drain) before an RSP DMA wrote into
+// bytes a queued pass draws, so the late masked copy-back couldn't land on the DMA's bytes (a write-after-write
+// hazard). Forwarding lets the DMA land and keeps those bytes out of every copy-back queued up to the timeline value
+// that covers the drawing before it; copy-backs after that value come after the upload (forward_upload), which put
+// the DMA's bytes in the GPU's RDRAM and cleared their write mask. The fence worker runs copy-backs and timeline
+// signals in queue order, so a copy-back it runs while the value it has reached is below [value] is one of the
+// earlier ones.
+namespace
+{
+struct ForwardRange
+{
+	uint32_t addr, len;
+	uint64_t value;
+};
+static bool forward_on;
+static std::mutex forward_lock; // held over the list and every copy-back while forwarding is on
+static std::vector<ForwardRange> forward_list;
+static std::vector<uint8_t> forward_mask_tmp;
+static std::atomic<uint64_t> forward_masked;
+}
+
+void CommandProcessor::enable_forwarding()
+{
+	std::lock_guard<std::mutex> hold(forward_lock);
+	forward_list.clear(); // values from an earlier CommandProcessor's timeline mean nothing here
+	forward_on = !is_host_coherent;
+}
+
+void CommandProcessor::disable_forwarding()
+{
+	std::lock_guard<std::mutex> hold(forward_lock);
+	forward_list.clear();
+	forward_on = false;
+}
+
+void CommandProcessor::forward_register(uint32_t addr, uint32_t len, uint64_t value)
+{
+	if (!forward_on || !len)
+		return;
+	// Waits for a copy-back the worker is doing right now, so none is half done when the write lands.
+	std::lock_guard<std::mutex> hold(forward_lock);
+	if (timeline_reached(value))
+		return; // every copy-back up to [value] has landed
+	forward_list.push_back({ addr, len, value });
+}
+
+void CommandProcessor::forward_upload(uint32_t addr, uint32_t len)
+{
+	if (!forward_on || !len)
+		return;
+	const uint32_t words[4] = { (uint32_t(Op::MetaTileReplace) << 24u) | 64u, addr, len, 0 };
+	enqueue_command_inner(4, words);
+}
+
+uint64_t CommandProcessor::forward_masked_bytes() const
+{
+	return forward_masked.load(std::memory_order_relaxed);
 }
 
 // Dumps keep one byte per hidden RDRAM entry in either layout.
@@ -1531,6 +1593,12 @@ void CommandProcessor::enqueue_command_direct(unsigned, const uint32_t *words)
 			texpack_grow_run();
 			break;
 		}
+		if (words[0] & 64u)
+		{
+			// Joey64 forwarded write (forward_upload): words[1] address, words[2] length.
+			renderer.forward_host_write(words[1], words[2]);
+			break;
+		}
 		renderer.set_tile_replace(words[0] & 7u, (words[0] & 8u) != 0, words[1], words[2], words[3], (words[0] & 16u) != 0);
 		break;
 	}
@@ -1913,10 +1981,46 @@ void CommandProcessor::FenceExecutor::perform_work(CoherencyOperation &work)
 
 	if (work.src)
 	{
+		// Forwarded writes: see forward_register. The lock is taken only while forwarding is on (set before any work).
+		std::unique_lock<std::mutex> forward_hold(forward_lock, std::defer_lock);
+		if (forward_on)
+		{
+			forward_hold.lock();
+			// This copy-back belongs to the work before the next timeline value this worker reaches.
+			const uint64_t reached = *value;
+			forward_list.erase(std::remove_if(forward_list.begin(), forward_list.end(),
+			                                  [reached](const ForwardRange &r) { return r.value <= reached; }),
+			                   forward_list.end());
+		}
 		for (auto &copy : work.copies)
 		{
 			auto *mapped_data = static_cast<uint8_t *>(device->map_host_buffer(*work.src, MEMORY_ACCESS_READ_BIT, copy.src_offset, copy.size));
 			auto *mapped_mask = static_cast<uint8_t *>(device->map_host_buffer(*work.src, MEMORY_ACCESS_READ_BIT, copy.mask_offset, copy.size));
+			if (forward_on && !forward_list.empty())
+			{
+				const size_t lo = copy.dst_offset, hi = copy.dst_offset + copy.size;
+				bool copied = false;
+				for (auto &r : forward_list)
+				{
+					size_t a = std::max<size_t>(lo, r.addr), b = std::min<size_t>(hi, size_t(r.addr) + r.len);
+					if (a >= b)
+						continue;
+					if (!copied)
+					{
+						forward_mask_tmp.assign(mapped_mask, mapped_mask + copy.size);
+						copied = true;
+					}
+					uint64_t n = 0;
+					for (size_t i = a - lo; i < b - lo; i++)
+					{
+						n += forward_mask_tmp[i] != 0;
+						forward_mask_tmp[i] = 0;
+					}
+					forward_masked.fetch_add(n, std::memory_order_relaxed);
+				}
+				if (copied)
+					mapped_mask = forward_mask_tmp.data();
+			}
 			masked_memcpy(work.dst + copy.dst_offset, mapped_data, mapped_mask, copy.size);
 			for (unsigned i = 0; i < copy.counters; i++)
 			{

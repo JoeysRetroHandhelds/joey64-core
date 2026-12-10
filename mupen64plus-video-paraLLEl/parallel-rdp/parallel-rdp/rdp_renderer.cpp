@@ -3186,6 +3186,33 @@ void Renderer::resolve_coherency_gpu_to_host(CoherencyOperation &op, Vulkan::Com
 	cmd.end_region();
 }
 
+void Renderer::forward_host_write(uint32_t addr, uint32_t len)
+{
+	if (is_host_coherent || !len || !rdram || !incoherent.host_rdram)
+		return;
+	addr &= uint32_t(rdram_size - 1);
+	if (addr + len > rdram_size)
+		len = uint32_t(rdram_size) - addr;
+	ensure_command_buffer();
+	auto &cmd = *stream.cmd;
+	// After every earlier pass's writes to RDRAM and its write mask (compute and copies)...
+	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT,
+	            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+	            VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+	// ...the bytes (byte-exact: buffer copies need no alignment) and a cleared write mask for exactly them.
+	auto *data = static_cast<uint8_t *>(cmd.update_buffer(*rdram, rdram_offset + addr, len));
+	if (data)
+		memcpy(data, incoherent.host_rdram + addr, len);
+	auto *mask = static_cast<uint8_t *>(cmd.update_buffer(*rdram, rdram_offset + rdram_size + addr, len));
+	if (mask)
+		memset(mask, 0, len);
+	// Before any later pass, copy-back or host read.
+	cmd.barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+	            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+	            VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT);
+}
+
 void Renderer::resolve_coherency_external(unsigned offset, unsigned length)
 {
 	mark_pages_for_gpu_read(offset, length);

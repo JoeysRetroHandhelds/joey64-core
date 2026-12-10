@@ -191,6 +191,11 @@ public:
 	int resolve_shader_define(const char *name, const char *define) const;
 
 	void resolve_coherency_external(unsigned offset, unsigned length);
+	// Joey64 (N64_AGUARD_FORWARD, 2026-12-09): in stream order, after the work recorded so far, the host's bytes
+	// [addr, addr + len) go into the GPU's RDRAM and their write-mask bytes are cleared, so a later pass reads them
+	// and no later copy-back writes the GPU's older bytes over them. The async guard forwards an RSP DMA this way
+	// instead of waiting for the GPU (CommandProcessor::forward_write).
+	void forward_host_write(uint32_t addr, uint32_t len);
 	void submit_update_upscaled_domain_external(Vulkan::CommandBuffer &cmd,
 	                                            unsigned addr, unsigned pixels, unsigned pixel_size_log2);
 	unsigned get_scaling_factor() const;

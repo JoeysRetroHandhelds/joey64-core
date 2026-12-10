@@ -1763,6 +1763,28 @@ static const size_t pages = 0x800000 >> 12;
 static bool narrow;
 static vector<uint64_t> mask_;   // narrow: 64-byte blocks of the page the marked draws cover
 static unsigned skipped_total;
+// N64_AGUARD_BOX=1 (dev, 2026-12-09, read-back review idea 1; narrow mode only): a draw's mask bits cover only the
+// rows its primitive spans (top yh, bottom as Renderer::update_deduced_height), as smart sync's per-primitive rows,
+// not rows 0 to the scissor's bottom. The pages of rows 0 to its bottom are still opened and stamped with no mask
+// bits: parallel-RDP copies back every page of rows 0..deduced height, masked by the GPU's write mask, and that mask
+// is sticky (cleared only when a pass reads the page while no copy-back of it is pending). A page whose earlier
+// copy-back is still pending at the next pass keeps the earlier draws' bytes in the mask, so the next pass's
+// copy-back writes them again; mask_ keeps those draws' rows too (it starts afresh only once they have landed) and
+// the stamp moves to the newer pass, so a DMA into them still waits for the right copy-back.
+static bool box;
+static uint32_t scissor_yh;
+// N64_AGUARD_FORWARD=1 (dev, 2026-12-09, read-back review idea 2): an RSP DMA write (one whole run of bytes) that
+// would wait goes ahead instead: copy-backs queued up to the timeline value covering the drawing before it leave its
+// bytes alone (CommandProcessor::forward_register), and before the next command its bytes go to the GPU's RDRAM in
+// command order with their write mask cleared (forward_upload). 1x without host-imported RDRAM only; otherwise the
+// guard waits as before. A wait it can't forward (PI, SI, a DMA with skip gaps) still waits.
+static bool forward;
+static vector<pair<uint32_t, uint32_t>> fwd_pending; // written by forwarded DMAs, still to go to the GPU
+// Counters (N64_AGUARD_STATS=1, or with BOX or FORWARD): a log line every 600 frames with drains, forwarded writes
+// and bytes the copy-backs left alone per frame.
+static bool stats;
+static unsigned st_frames, st_drains, st_fwd, st_fwd_bytes;
+static uint64_t st_masked_base;
 
 static void init()
 {
@@ -1776,6 +1798,49 @@ static void init()
 	waits = waits_total = checks = skipped_total = 0;
 	if (enabled && log_cb)
 		log_cb(RETRO_LOG_INFO, narrow ? "paraLLEl-RDP: async DMA guard on (narrow).\n" : "paraLLEl-RDP: async DMA guard on (whole pages, N64_RDP_ASYNC_GUARD=1).\n");
+	const char *bx = getenv("N64_AGUARD_BOX");
+	box = narrow && bx && bx[0] == '1';
+	const char *fw = getenv("N64_AGUARD_FORWARD");
+	forward = enabled && fw && fw[0] == '1' && frontend && frontend->forwarding_possible() && active_upscaling == 1;
+	if (frontend)
+	{
+		if (forward)
+			frontend->enable_forwarding();
+		else
+			frontend->disable_forwarding();
+	}
+	fwd_pending.clear();
+	const char *st = getenv("N64_AGUARD_STATS");
+	stats = enabled && ((st && st[0] == '1') || box || (fw && fw[0] == '1'));
+	st_frames = st_drains = st_fwd = st_fwd_bytes = 0;
+	st_masked_base = frontend ? frontend->forward_masked_bytes() : 0;
+	if (enabled && log_cb && (bx || fw))
+		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: async guard: box marks %s, forwarded RSP writes %s%s.\n", box ? "on" : "off",
+		       forward ? "on" : "off", fw && fw[0] == '1' && !forward ? " (needs 1x and no host-imported RDRAM)" : "");
+}
+
+// The frontend was made again (upscaling changed) after a full drain: every copy-back has landed, and the old
+// timeline's stamps mean nothing to the new one (a DMA into a page stamped by the old one would wait for a value the
+// new timeline only reaches later). Forwarding goes with the scale (1x only).
+static void reset_after_drain()
+{
+	if (!enabled)
+		return;
+	std::fill(stamp.begin(), stamp.end(), 0);
+	std::fill(open_.begin(), open_.end(), 0);
+	std::fill(mask_.begin(), mask_.end(), 0);
+	open_list.clear();
+	fwd_pending.clear();
+	if (frontend)
+	{
+		const char *fw = getenv("N64_AGUARD_FORWARD");
+		forward = fw && fw[0] == '1' && frontend->forwarding_possible() && active_upscaling == 1;
+		if (forward)
+			frontend->enable_forwarding();
+		else
+			frontend->disable_forwarding();
+		st_masked_base = frontend->forward_masked_bytes();
+	}
 }
 
 // Bits for the 64-byte blocks bytes [a, b) of a page touch (0 <= a < b <= 0x1000).
@@ -1786,7 +1851,9 @@ static inline uint64_t block_mask(uint32_t a, uint32_t b)
 	return hi & ~((1ull << f) - 1);
 }
 
-static void mark(uint32_t start, uint32_t end)
+// Opens the pages of [start, end) (the copy-back's range) and sets mask bits for the bytes of [mstart, mend) in them
+// (the bytes the draw may write; mstart == start, mend == end without BOX).
+static void mark(uint32_t start, uint32_t end, uint32_t mstart, uint32_t mend)
 {
 	if (start >= 0x800000 || end <= start)
 		return;
@@ -1803,12 +1870,18 @@ static void mark(uint32_t start, uint32_t end)
 				mask_[p] = 0;
 			}
 			uint32_t base = p << 12;
-			uint32_t a = start > base ? start - base : 0;
-			uint32_t b = end < base + 0x1000 ? end - base : 0x1000;
-			mask_[p] |= block_mask(a, b);
+			uint32_t a = std::max(mstart, base);
+			uint32_t b = std::min(mend, base + 0x1000);
+			if (a < b)
+				mask_[p] |= block_mask(a - base, b - base);
 		}
 		if (!open_[p]) { open_[p] = 1; open_list.push_back(p); }
 	}
+}
+
+static void mark(uint32_t start, uint32_t end)
+{
+	mark(start, end, start, end);
 }
 
 static void draw(bool zbuffered)
@@ -1824,6 +1897,24 @@ static void draw(bool zbuffered)
 		mark(depth_addr, depth_addr + rows * color_width * 2);
 }
 
+// N64_AGUARD_BOX: yh_sub / yl_sub are the primitive's top and bottom (subscanlines, s11.2 / u10.2).
+static void draw_box(bool zbuffered, int32_t yh_sub, int32_t yl_sub)
+{
+	uint32_t stride = color_size ? (color_width << (color_size - 1)) : (color_width >> 1);
+	// Renderer::update_deduced_height: the copy-back covers rows 0 .. last.
+	int32_t last = std::min<int32_t>(yl_sub - 1, int32_t(scissor_yl_sub) - 1) >> 2;
+	uint32_t rows = uint32_t(std::max<int32_t>(last + 1, 0));
+	int32_t top = std::max<int32_t>(yh_sub >> 2, int32_t(scissor_yh));
+	uint32_t y0 = top > 0 ? std::min(uint32_t(top), rows) : 0;
+	if (stride)
+		mark(color_addr, color_addr + rows * stride, color_addr + y0 * stride, color_addr + rows * stride);
+	if (zbuffered && depth_write)
+	{
+		uint32_t dstride = color_width * 2;
+		mark(depth_addr, depth_addr + rows * dstride, depth_addr + y0 * dstride, depth_addr + rows * dstride);
+	}
+}
+
 static void track(RDP::Op op, uint32_t w1, uint32_t w2)
 {
 	switch (op)
@@ -1833,15 +1924,24 @@ static void track(RDP::Op op, uint32_t w1, uint32_t w2)
 	case RDP::Op::SetMaskImage:
 		depth_addr = w2 & 0x00FFFFFF; break;
 	case RDP::Op::SetScissor:
-		scissor_yl = (w2 & 0xFFF) >> 2; scissor_yl_sub = w2 & 0xFFF; break;
+		scissor_yh = (w1 & 0xFFF) >> 2; scissor_yl = (w2 & 0xFFF) >> 2; scissor_yl_sub = w2 & 0xFFF; break;
 	case RDP::Op::SetOtherModes:
 		depth_write = ((w1 >> 20) & 2) == 0 && ((w2 >> 5) & 1); fill_copy = ((w1 >> 20) & 2) != 0; break;
 	case RDP::Op::FillTriangle: case RDP::Op::TextureTriangle: case RDP::Op::ShadeTriangle: case RDP::Op::ShadeTextureTriangle:
+		// Triangle: YL in the first word's low 14 bits, YH in the second's (both s11.2).
+		if (box) draw_box(false, int32_t(w2 << 18) >> 18, int32_t(w1 << 18) >> 18);
+		else draw(false);
+		break;
 	case RDP::Op::TextureRectangle: case RDP::Op::TextureRectangleFlip: case RDP::Op::FillRectangle:
-		draw(false); break;
+		// Rectangle: YL in w1 bits 0-11, YH in w2 bits 0-11 (u10.2); fill/copy mode takes the whole last row.
+		if (box) draw_box(false, int32_t(w2 & 0xFFF), int32_t((w1 & 0xFFF) | (fill_copy ? 3u : 0u)));
+		else draw(false);
+		break;
 	case RDP::Op::FillZBufferTriangle: case RDP::Op::TextureZBufferTriangle: case RDP::Op::ShadeZBufferTriangle:
 	case RDP::Op::ShadeTextureZBufferTriangle:
-		draw(true); break;
+		if (box) draw_box(true, int32_t(w2 << 18) >> 18, int32_t(w1 << 18) >> 18);
+		else draw(true);
+		break;
 	default: break;
 	}
 }
@@ -1902,8 +2002,19 @@ static void guard(uint32_t addr, uint32_t len)
 		open_list.clear();
 		need = v;
 	}
+	// N64_AGUARD_FORWARD: an RSP DMA writing one whole run of bytes goes ahead; the copy-backs up to [need] leave
+	// its bytes alone, and they go to the GPU before the next command (flush_forwards).
+	if (forward && rdram_dma_guard_src == 1 && addr + len <= 0x800000 && len <= 0x10000 && active_upscaling == 1)
+	{
+		frontend->forward_register(addr, len, need);
+		fwd_pending.push_back({ addr, len });
+		st_fwd++;
+		st_fwd_bytes += len;
+		return;
+	}
 	frontend->wait_for_timeline(need);
 	waits++; waits_total++;
+	st_drains++;
 	if (from_rsp)
 	{
 		rsp_waits++;
@@ -1921,6 +2032,29 @@ static void guard(uint32_t addr, uint32_t len)
 			log_cb(RETRO_LOG_WARN, "paraLLEl-RDP: async guard: DMA into %06x (+%x) waited for the GPU%s (%u waits so far)\n",
 			       addr, len, need_all ? " (drawn since the last SyncFull)" : "", waits_total);
 	}
+}
+
+// N64_AGUARD_FORWARD: the forwarded DMAs' bytes (written by now) go to the GPU, in command order before what comes next.
+static void flush_forwards()
+{
+	for (auto &f : fwd_pending)
+		frontend->forward_upload(f.first, f.second);
+	fwd_pending.clear();
+}
+
+static void on_frame()
+{
+	if (!stats || !frontend)
+		return;
+	if (++st_frames < 600)
+		return;
+	uint64_t masked = frontend->forward_masked_bytes();
+	if (log_cb)
+		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: async guard: per frame over 600 frames: %.2f drains, %.2f forwarded writes (%.1f bytes), %.1f drawn bytes masked out of copy-backs%s%s\n",
+		       st_drains / 600.0, st_fwd / 600.0, st_fwd_bytes / 600.0, double(masked - st_masked_base) / 600.0,
+		       box ? ", box marks" : "", forward ? ", forwarding" : "");
+	st_frames = st_drains = st_fwd = st_fwd_bytes = 0;
+	st_masked_base = masked;
 }
 }
 
@@ -4811,6 +4945,8 @@ void process_commands()
 		}
 		if (command >= 8 && frontend && !nz_drop && !(FSkip::enabled && FSkip::drop(command, cmd_data[2 * cmd_cur], cmd_data[2 * cmd_cur + 1])))
 		{
+			if (!AGuard::fwd_pending.empty())
+				AGuard::flush_forwards();
 			frontend->enqueue_command(cmd_length * 2, &cmd_data[2 * cmd_cur]);
 			words_since_frame_context += cmd_length * 2;
 			if (Smart::enabled && synchronous)
@@ -5053,16 +5189,20 @@ static void apply_upscaling_change()
 {
 	if (!frontend || upscaling == active_upscaling)
 		return;
+	if (!AGuard::fwd_pending.empty())
+		AGuard::flush_forwards();
 	frontend->wait_for_timeline(frontend->signal_timeline());
 	Smart::reset_after_drain();
 	unsigned from = active_upscaling;
 	TexPack::stop();
+	frontend->disable_forwarding();
 	frontend.reset();
 	if (!create_frontend())
 	{
 		log_cb(RETRO_LOG_ERROR, "paraLLEl-RDP: switching upscaling %ux -> %ux failed.\n", from, upscaling);
 		return;
 	}
+	AGuard::reset_after_drain();
 	timeline_value = 0;
 	pending_timeline_value = 0;
 	log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: upscaling %ux -> %ux while running.\n", from, upscaling);
@@ -5259,6 +5399,9 @@ void complete_frame()
 		return;
 	}
 
+	if (!AGuard::fwd_pending.empty())
+		AGuard::flush_forwards(); // before the scanout reads RDRAM on the GPU
+	AGuard::on_frame();
 	timeline_value = frontend->signal_timeline();
 	if (TexKeys::enabled)
 		TexKeys::on_frame();
