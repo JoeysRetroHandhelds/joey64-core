@@ -2451,7 +2451,15 @@ static bool same_as_last()
 			settling = false; // results in RDRAM now: this hash is the new baseline
 		hash_same = true;
 	}
-	bool same = have_last && !drew && hash_same && vi_same &&
+	// No active picture: the H_START range is empty, or starts past the right edge, after parallel-RDP's offset
+	// (video_interface.cpp decode_vi_registers / scanout). parallel-RDP holds the last picture for under 4 such
+	// scanouts and then shows black (persist_frame_on_invalid_input). Skipping them as repeats stopped that count,
+	// so the hold never ended: osViBlack (H_START 0) during Perfect Dark's mission loads kept the menu on screen.
+	const int h_off = int(vi[7] & 0x3FF) > int(RDP::VI_V_SYNC_NTSC + 25) ? int(RDP::VI_H_OFFSET_PAL) : int(RDP::VI_H_OFFSET_NTSC);
+	const int h_lo = std::max(int((vi[5] >> 16) & 0x3FF) - h_off, 0);
+	const int h_hi = std::min(int(vi[5] & 0x3FF) - h_off, int(RDP::VI_SCANOUT_WIDTH));
+	const bool no_picture = h_hi <= h_lo || h_lo >= int(RDP::VI_SCANOUT_WIDTH);
+	bool same = have_last && !drew && hash_same && vi_same && !no_picture &&
 	            !(vi[0] & 0x40); // serrate: interlaced fields alternate
 	why_vi += !vi_same; why_drew += drew; why_hash += !hash_same;
 	memcpy(last_vi, vi, sizeof(vi));
