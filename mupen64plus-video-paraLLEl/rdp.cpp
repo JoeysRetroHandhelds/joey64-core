@@ -602,6 +602,8 @@ static const int kJoeyViSteadyTol = 300; // ten thousandths of the picture: 3%, 
 // touch drawn pages every frame (Flip: SM64 587, OoT 599 waits per 600 SyncFulls), so it is no faster than sync
 // for them and much slower than async: it replaces sync only.
 extern "C" void ra_cow_drawn(uint32_t start, uint32_t end);
+// N64_AGUARD_READ=1: the async guard's CPU read traps share smart sync's SIGSEGV handler (defined with AGuard below).
+namespace AGuard { static bool cpu_fault(uint8_t *addr, void *uc); }
 namespace Smart
 {
 static bool enabled;
@@ -1478,6 +1480,9 @@ static void handler(int sig, siginfo_t *info, void *uc)
 		::RDP::native_first_flush_request.store(true, std::memory_order_relaxed);
 		return; // the access is retried, now with the RDP's results in RDRAM
 	}
+	// N64_AGUARD_READ=1 (async): a page the async guard shut for its drawn bytes.
+	if (AGuard::cpu_fault(addr, uc))
+		return;
 	// Not ours: hand it on.
 	if (old_action.sa_flags & SA_SIGINFO)
 	{
@@ -1785,6 +1790,249 @@ static vector<pair<uint32_t, uint32_t>> fwd_pending; // written by forwarded DMA
 static bool stats;
 static unsigned st_frames, st_drains, st_fwd, st_fwd_bytes;
 static uint64_t st_masked_base;
+// N64_AGUARD_READ=1 (dev, 2026-12-10; needs N64_AGUARD_BOX=1): a read guard on BOX's marks
+// (reviews/aguard-diff-diagnosis-2026-12-10.md, fix 2). Async parallel-RDP has no read coherence: a read of drawn bytes
+// sees whatever copy-backs have landed, where full sync lands everything at each SyncFull. The default guard's drains
+// gave the reads after them that coherence by accident; BOX drops the drains, so reads saw older bytes.
+// - RSP DMA reads (RDRAM -> DMEM/IMEM; parallel-RSP's cp0.cpp and the core's SP DMA) and SI reads: a read of a marked
+//   block waits for that page's stamp, the SyncFull that covers it, if not reached. Never for draws since the last
+//   SyncFull: full sync hasn't landed those either.
+// - CPU reads (N64_AGUARD_READ=1 only; =2 is RSP/DMA reads alone): at SyncFull the host pages holding marked blocks are
+//   shut (PROT_NONE). A fault on a marked block waits for its page's stamp; then the host page opens if nothing on it
+//   is still to land, else the access is done through g_rdram_alias (one dynarec load or store) and the page stays
+//   shut, else (C code, a copy) it waits for the whole host page. A fault off the marked blocks needs no wait. DMAs
+//   open the host pages of their range around the copy (after the guard's own check) and shut them again after
+//   (rdram_dma_guard_end). Needs smart sync's handler and the RDRAM alias (Smart::enabled, the default on Android:
+//   parallel-RDP's copy-backs then go through the alias, never the shut pages).
+static int read_mode;            // 0 off, 1 RSP/DMA reads + CPU traps, 2 RSP/DMA reads only
+static bool read_cpu;
+static vector<uint8_t> shut;     // per host page: shut by the read guard
+static bool any_shut;
+static uint32_t host_shift;
+static vector<uint32_t> dma_opened; // host pages a DMA opened, shut again by dma_end
+static std::atomic_flag shut_lock = ATOMIC_FLAG_INIT;
+struct ShutHold
+{
+	ShutHold() { while (shut_lock.test_and_set(std::memory_order_acquire)) {} }
+	~ShutHold() { shut_lock.clear(std::memory_order_release); }
+};
+// Read counters (stats line, by reader): checked = DMA reads the guard looked at; waits = those that hit a marked
+// block still to land and waited for its stamp. CPU: faults on shut pages, waits for a hit, accesses done through the
+// alias, whole-page waits (copies), host-page shuts and DMA opens.
+static unsigned rd_rsp_checks, rd_rsp_waits, rd_dma_checks, rd_dma_waits;
+static std::atomic<unsigned> rd_cpu_faults{0}, rd_cpu_waits{0}, rd_cpu_emulated{0}, rd_cpu_page_waits{0};
+static unsigned rd_shuts, rd_dma_opens;
+// The first 8 read waits (reader 'R' RSP, 'D' other DMA, 'C' CPU; RDRAM address; CPU PC), logged with the stats line.
+struct ReadNote { char who; uint32_t addr; uintptr_t pc; };
+static ReadNote rd_notes[8];
+static std::atomic<unsigned> rd_note_count{0};
+static unsigned rd_notes_logged;
+static void read_note(char who, uint32_t addr, uintptr_t pc)
+{
+	unsigned i = rd_note_count.fetch_add(1, std::memory_order_relaxed);
+	if (i < 8)
+		rd_notes[i] = { who, addr, pc };
+}
+
+// Bits for the 64-byte blocks bytes [a, b) of a page touch (0 <= a < b <= 0x1000).
+static inline uint64_t block_mask(uint32_t a, uint32_t b)
+{
+	uint32_t f = a >> 6, l = (b - 1) >> 6;
+	uint64_t hi = l >= 63 ? ~0ull : ((2ull << l) - 1);
+	return hi & ~((1ull << f) - 1);
+}
+
+static inline void set_prot(uint32_t hp, int prot)
+{
+	mprotect(Smart::rdram + (size_t(hp) << host_shift), size_t(1) << host_shift, prot);
+}
+
+// Page p's stamp when its marked blocks are still to land, else 0.
+static inline uint64_t page_need(uint32_t p)
+{
+	uint64_t s = stamp[p];
+	return s && mask_[p] && frontend && !frontend->timeline_reached(s) ? s : 0;
+}
+
+// Host page hp: the newest stamp of its marked blocks still to land (0: nothing left to wait for).
+static uint64_t host_need(uint32_t hp)
+{
+	uint32_t p0 = uint32_t((size_t(hp) << host_shift) >> 12), p1 = uint32_t((size_t(hp + 1) << host_shift) >> 12);
+	uint64_t need = 0;
+	for (uint32_t p = p0; p < p1 && p < pages; p++)
+		need = std::max(need, page_need(p));
+	return need;
+}
+
+// Shuts the host pages of [list]'s pages that hold marked blocks (emulation thread, as they get a stamp).
+static void shut_pages(const vector<uint32_t> &list)
+{
+	if (!read_cpu)
+		return;
+	ShutHold hold;
+	for (uint32_t p : list)
+	{
+		if (!mask_[p])
+			continue;
+		uint32_t hp = (p << 12) >> host_shift;
+		if (shut[hp])
+			continue;
+		set_prot(hp, PROT_NONE);
+		shut[hp] = 1;
+		any_shut = true;
+		rd_shuts++;
+	}
+}
+
+static void release_all()
+{
+	ShutHold hold;
+	if (any_shut && Smart::rdram)
+		for (size_t hp = 0; hp < shut.size(); hp++)
+			if (shut[hp])
+			{
+				set_prot(uint32_t(hp), PROT_READ | PROT_WRITE);
+				shut[hp] = 0;
+			}
+	any_shut = false;
+	dma_opened.clear();
+}
+
+// A DMA's copy is about to run over [addr, end) (after the guard's own check): open the shut host pages there.
+static void dma_open(uint32_t addr, uint32_t end)
+{
+	if (!any_shut || end <= addr)
+		return;
+	ShutHold hold;
+	for (uint32_t hp = addr >> host_shift; hp <= ((end - 1) >> host_shift) && hp < shut.size(); hp++)
+		if (shut[hp])
+		{
+			set_prot(hp, PROT_READ | PROT_WRITE);
+			shut[hp] = 0;
+			dma_opened.push_back(hp);
+			rd_dma_opens++;
+		}
+}
+
+// The DMA is done: shut again the pages it opened that still hold marked blocks to land.
+static void dma_end()
+{
+	if (dma_opened.empty())
+		return;
+	ShutHold hold;
+	for (uint32_t hp : dma_opened)
+		if (!shut[hp] && host_need(hp))
+		{
+			set_prot(hp, PROT_NONE);
+			shut[hp] = 1;
+			any_shut = true;
+		}
+	dma_opened.clear();
+}
+
+// An RSP DMA read (rdram_dma_guard_src set) or another DMA's read of RDRAM: a marked block whose stamp hasn't been
+// reached waits for that stamp only.
+static void read_guard(uint32_t addr, uint32_t len)
+{
+	if (!read_mode || !frontend || !len)
+		return;
+	addr &= 0x7fffff;
+	uint32_t end = addr + len > 0x800000 ? 0x800000 : addr + len;
+	const bool rsp = rdram_dma_guard_src != 0;
+	(rsp ? rd_rsp_checks : rd_dma_checks)++;
+	uint64_t need = 0;
+	uint32_t hit_addr = addr;
+	for (uint32_t p = addr >> 12; p <= ((end - 1) >> 12); p++)
+	{
+		if (!mask_[p])
+			continue;
+		uint32_t base = p << 12;
+		uint32_t a = addr > base ? addr - base : 0;
+		uint32_t b = end < base + 0x1000 ? end - base : 0x1000;
+		if (!(mask_[p] & block_mask(a, b)))
+			continue;
+		uint64_t s = page_need(p);
+		if (s > need)
+		{
+			need = s;
+			hit_addr = base + a;
+		}
+	}
+	if (need)
+	{
+		frontend->wait_for_timeline(need);
+		(rsp ? rd_rsp_waits : rd_dma_waits)++;
+		read_note(rsp ? 'R' : 'D', hit_addr, 0);
+	}
+	dma_open(addr, end);
+}
+
+// SIGSEGV on the main RDRAM mapping (smart sync's handler hands it here). Any thread: the emulation thread's dynarec
+// or C code, or another thread reading RDRAM (a hash, a save). True: handled, the access runs again (or was done).
+static volatile uint32_t fault_retry = ~0u;
+static bool cpu_fault(uint8_t *addr, void *uc)
+{
+	if (!read_cpu || !Smart::rdram || addr < Smart::rdram || addr >= Smart::rdram + 0x800000)
+		return false;
+	const uint32_t offset = uint32_t(addr - Smart::rdram);
+	const uint32_t hp = offset >> host_shift;
+	if (hp >= shut.size())
+		return false;
+	if (!shut[hp])
+	{
+		// Opened by another thread between the fault and here: run the access again, once.
+		if (fault_retry != hp)
+		{
+			fault_retry = hp;
+			return true;
+		}
+		return false;
+	}
+	fault_retry = ~0u;
+	uintptr_t pc = 0;
+#if defined(__aarch64__)
+	pc = static_cast<ucontext_t *>(uc)->uc_mcontext.pc;
+#endif
+	rd_cpu_faults.fetch_add(1, std::memory_order_relaxed);
+	const uint32_t p = offset >> 12;
+	const uint32_t a = offset & 0xfff, b = std::min<uint32_t>(a + 8, 0x1000);
+	uint64_t need = (mask_[p] & block_mask(a, b)) ? page_need(p) : 0;
+	if (need)
+	{
+		frontend->wait_for_timeline(need);
+		rd_cpu_waits.fetch_add(1, std::memory_order_relaxed);
+		read_note('C', offset, pc);
+	}
+	uint64_t rest;
+	{
+		ShutHold hold;
+		if (!shut[hp])
+			return true;
+		rest = host_need(hp);
+		if (!rest)
+		{
+			set_prot(hp, PROT_READ | PROT_WRITE);
+			shut[hp] = 0;
+			return true;
+		}
+	}
+	// Other marked blocks on this host page are still to land: one dynarec access through the alias, page kept shut.
+	if (Smart::from_dynarec(uc) && Smart::emulate_access(uc, offset))
+	{
+		rd_cpu_emulated.fetch_add(1, std::memory_order_relaxed);
+		return true;
+	}
+	// C code or a copy may run on over the page: wait for all of it, then open it.
+	frontend->wait_for_timeline(rest);
+	rd_cpu_page_waits.fetch_add(1, std::memory_order_relaxed);
+	ShutHold hold;
+	if (shut[hp])
+	{
+		set_prot(hp, PROT_READ | PROT_WRITE);
+		shut[hp] = 0;
+	}
+	return true;
+}
 
 static void init()
 {
@@ -1801,7 +2049,26 @@ static void init()
 	const char *bx = getenv("N64_AGUARD_BOX");
 	box = narrow && bx && bx[0] == '1';
 	const char *fw = getenv("N64_AGUARD_FORWARD");
-	forward = enabled && fw && fw[0] == '1' && frontend && frontend->forwarding_possible() && active_upscaling == 1;
+	// FORWARD only behind BOX (2026-12-10): BOX lets through every DMA that touches no drawn byte, so only true
+	// overlaps forward (PD: 0 a frame, against 262 without BOX).
+	forward = box && fw && fw[0] == '1' && frontend && frontend->forwarding_possible() && active_upscaling == 1;
+	{
+		const char *rd = getenv("N64_AGUARD_READ");
+		read_mode = box && rd && (rd[0] == '1' || rd[0] == '2') ? rd[0] - '0' : 0;
+		// CPU traps: smart sync's handler is installed and parallel-RDP writes RDRAM through the alias (or the GPU
+		// writes the imported pages itself), so shut pages of the main mapping only stop the emulation's own accesses.
+		read_cpu = read_mode == 1 && Smart::enabled && Smart::handler_installed && Smart::rdram && Smart::page_shift >= 12;
+		host_shift = Smart::enabled ? uint32_t(Smart::page_shift) : 12;
+		release_all();
+		shut.assign(read_cpu ? (0x800000u >> host_shift) : 0, 0);
+		rd_rsp_checks = rd_rsp_waits = rd_dma_checks = rd_dma_waits = rd_shuts = rd_dma_opens = 0;
+		rd_cpu_faults = 0; rd_cpu_waits = 0; rd_cpu_emulated = 0; rd_cpu_page_waits = 0;
+		rd_note_count = 0; rd_notes_logged = 0;
+		if (rd && log_cb)
+			log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: async guard: read guard %s%s.\n",
+			       !read_mode ? "off (needs N64_AGUARD_BOX=1)" : read_cpu ? "on (RSP/DMA reads, CPU traps)" : "on (RSP/DMA reads)",
+			       read_mode == 1 && !read_cpu ? "; CPU traps need smart sync's handler and the RDRAM alias" : "");
+	}
 	if (frontend)
 	{
 		if (forward)
@@ -1816,7 +2083,7 @@ static void init()
 	st_masked_base = frontend ? frontend->forward_masked_bytes() : 0;
 	if (enabled && log_cb && (bx || fw))
 		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: async guard: box marks %s, forwarded RSP writes %s%s.\n", box ? "on" : "off",
-		       forward ? "on" : "off", fw && fw[0] == '1' && !forward ? " (needs 1x and no host-imported RDRAM)" : "");
+		       forward ? "on" : "off", fw && fw[0] == '1' && !forward ? " (needs N64_AGUARD_BOX=1, 1x and no host-imported RDRAM)" : "");
 }
 
 // The frontend was made again (upscaling changed) after a full drain: every copy-back has landed, and the old
@@ -1831,24 +2098,17 @@ static void reset_after_drain()
 	std::fill(mask_.begin(), mask_.end(), 0);
 	open_list.clear();
 	fwd_pending.clear();
+	release_all(); // everything has landed
 	if (frontend)
 	{
 		const char *fw = getenv("N64_AGUARD_FORWARD");
-		forward = fw && fw[0] == '1' && frontend->forwarding_possible() && active_upscaling == 1;
+		forward = box && fw && fw[0] == '1' && frontend->forwarding_possible() && active_upscaling == 1;
 		if (forward)
 			frontend->enable_forwarding();
 		else
 			frontend->disable_forwarding();
 		st_masked_base = frontend->forward_masked_bytes();
 	}
-}
-
-// Bits for the 64-byte blocks bytes [a, b) of a page touch (0 <= a < b <= 0x1000).
-static inline uint64_t block_mask(uint32_t a, uint32_t b)
-{
-	uint32_t f = a >> 6, l = (b - 1) >> 6;
-	uint64_t hi = l >= 63 ? ~0ull : ((2ull << l) - 1);
-	return hi & ~((1ull << f) - 1);
 }
 
 // Opens the pages of [start, end) (the copy-back's range) and sets mask bits for the bytes of [mstart, mend) in them
@@ -1952,10 +2212,11 @@ static void on_sync_full()
 		return;
 	uint64_t v = frontend->signal_timeline();
 	for (uint32_t p : open_list) { stamp[p] = v; open_[p] = 0; }
+	shut_pages(open_list); // N64_AGUARD_READ=1: CPU reads of the marked blocks fault until they land
 	open_list.clear();
 }
 
-static void guard(uint32_t addr, uint32_t len)
+static void guard_write(uint32_t addr, uint32_t len)
 {
 	if (!enabled || !frontend || !len)
 		return;
@@ -1995,19 +2256,23 @@ static void guard(uint32_t addr, uint32_t len)
 		}
 		return;
 	}
+	const bool forwarding = forward && rdram_dma_guard_src == 1 && addr + len <= 0x800000 && len <= 0x10000 && active_upscaling == 1;
 	if (need_all)
 	{
 		uint64_t v = frontend->signal_timeline();
 		for (uint32_t p : open_list) { stamp[p] = v; open_[p] = 0; }
+		if (forwarding)
+			shut_pages(open_list); // not waited for here
 		open_list.clear();
 		need = v;
 	}
 	// N64_AGUARD_FORWARD: an RSP DMA writing one whole run of bytes goes ahead; the copy-backs up to [need] leave
-	// its bytes alone, and they go to the GPU before the next command (flush_forwards).
-	if (forward && rdram_dma_guard_src == 1 && addr + len <= 0x800000 && len <= 0x10000 && active_upscaling == 1)
+	// its bytes alone, and they go to the GPU before the next command (flush_forwards). Not uploaded when every
+	// copy-back up to [need] had landed by then: the next pass reading the page takes the bytes from RDRAM anyway.
+	if (forwarding)
 	{
-		frontend->forward_register(addr, len, need);
-		fwd_pending.push_back({ addr, len });
+		if (frontend->forward_register(addr, len, need))
+			fwd_pending.push_back({ addr, len });
 		st_fwd++;
 		st_fwd_bytes += len;
 		return;
@@ -2034,9 +2299,36 @@ static void guard(uint32_t addr, uint32_t len)
 	}
 }
 
+// A DMA write: the guard, then (N64_AGUARD_READ=1) its range's shut host pages open for the copy.
+static void guard(uint32_t addr, uint32_t len)
+{
+	guard_write(addr, len);
+	if (any_shut && len)
+	{
+		addr &= 0x7fffff;
+		dma_open(addr, addr + len > 0x800000 ? 0x800000 : addr + len);
+	}
+}
+
 // N64_AGUARD_FORWARD: the forwarded DMAs' bytes (written by now) go to the GPU, in command order before what comes next.
+// Overlapping and touching ranges go as one upload (2026-12-10): each upload is two barriers and two buffer updates.
 static void flush_forwards()
 {
+	if (fwd_pending.size() > 1)
+	{
+		std::sort(fwd_pending.begin(), fwd_pending.end());
+		size_t n = 0;
+		for (size_t i = 1; i < fwd_pending.size(); i++)
+		{
+			auto &cur = fwd_pending[n];
+			const auto &next = fwd_pending[i];
+			if (next.first <= cur.first + cur.second)
+				cur.second = std::max(cur.first + cur.second, next.first + next.second) - cur.first;
+			else
+				fwd_pending[++n] = next;
+		}
+		fwd_pending.resize(n + 1);
+	}
 	for (auto &f : fwd_pending)
 		frontend->forward_upload(f.first, f.second);
 	fwd_pending.clear();
@@ -2044,15 +2336,39 @@ static void flush_forwards()
 
 static void on_frame()
 {
+	if (any_shut && synchronous)
+		release_all(); // switched to sync: smart sync owns the page protections now
 	if (!stats || !frontend)
 		return;
 	if (++st_frames < 600)
 		return;
 	uint64_t masked = frontend->forward_masked_bytes();
 	if (log_cb)
-		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: async guard: per frame over 600 frames: %.2f drains, %.2f forwarded writes (%.1f bytes), %.1f drawn bytes masked out of copy-backs%s%s\n",
+		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: async guard: per frame over 600 frames: %.2f drains, %.2f forwarded writes (%.1f bytes), %.1f drawn bytes masked out of copy-backs%s%s%s\n",
 		       st_drains / 600.0, st_fwd / 600.0, st_fwd_bytes / 600.0, double(masked - st_masked_base) / 600.0,
-		       box ? ", box marks" : "", forward ? ", forwarding" : "");
+		       box ? ", box marks" : "", forward ? ", forwarding" : "", read_mode ? ", read guard" : "");
+	if (read_mode && log_cb)
+	{
+		// Read log: reads checked and waits by reader (RSP DMA, other DMA, CPU), per frame.
+		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: async guard: reads per frame over 600 frames: RSP %.2f checked %.2f waits; other DMA %.2f checked %.2f waits; "
+		       "CPU %.2f faults %.2f waits, %.2f through the alias, %.2f whole-page waits; %.2f page shuts, %.2f DMA opens%s\n",
+		       rd_rsp_checks / 600.0, rd_rsp_waits / 600.0, rd_dma_checks / 600.0, rd_dma_waits / 600.0,
+		       rd_cpu_faults.load() / 600.0, rd_cpu_waits.load() / 600.0, rd_cpu_emulated.load() / 600.0, rd_cpu_page_waits.load() / 600.0,
+		       rd_shuts / 600.0, rd_dma_opens / 600.0, read_cpu ? "" : " (CPU traps off)");
+		unsigned n = std::min(rd_note_count.load(), 8u);
+		for (; rd_notes_logged < n; rd_notes_logged++)
+		{
+			const ReadNote &r = rd_notes[rd_notes_logged];
+			char pcs[32] = "";
+			if (r.pc)
+				snprintf(pcs, sizeof(pcs), ", host pc %llx", (unsigned long long)r.pc);
+			log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: async guard: read wait %u: %s at %06x%s; colour image now %06x w %u, depth %06x\n",
+			       rd_notes_logged + 1, r.who == 'R' ? "RSP DMA" : r.who == 'D' ? "other DMA" : "CPU", r.addr, pcs,
+			       color_addr, color_width, depth_addr);
+		}
+		rd_rsp_checks = rd_rsp_waits = rd_dma_checks = rd_dma_waits = rd_shuts = rd_dma_opens = 0;
+		rd_cpu_faults = 0; rd_cpu_waits = 0; rd_cpu_emulated = 0; rd_cpu_page_waits = 0;
+	}
 	st_frames = st_drains = st_fwd = st_fwd_bytes = 0;
 	st_masked_base = masked;
 }
@@ -2062,6 +2378,17 @@ void dma_guard(uint32_t addr, uint32_t len)
 {
 	if (!synchronous)
 		AGuard::guard(addr, len);
+}
+
+void read_guard(uint32_t addr, uint32_t len)
+{
+	if (!synchronous)
+		AGuard::read_guard(addr, len);
+}
+
+void dma_guard_end()
+{
+	AGuard::dma_end();
 }
 
 bool dma_guard_on()
@@ -5210,6 +5537,7 @@ static void apply_upscaling_change()
 
 void deinit()
 {
+	AGuard::release_all(); // N64_AGUARD_READ=1's shut pages
 	Smart::deinit();
 	save_pipeline_cache(); // waits for a periodic save still running, then the last one here, before the device goes
 	begin_ts.reset();

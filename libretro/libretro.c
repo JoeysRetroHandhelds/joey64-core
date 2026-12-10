@@ -628,6 +628,8 @@ static void reinit_gfx_plugin(void)
         }
         parallel_set_vulkan_interface(vulkan);
         rdram_dma_guard = parallel_dma_guard;
+        rdram_read_guard = parallel_read_guard;
+        rdram_dma_guard_end = parallel_dma_guard_end;
 
         // On first context init, the ROM is not loaded yet, so defer initialization of the plugin.
         // On context destroy/resets however, just initialize right away.

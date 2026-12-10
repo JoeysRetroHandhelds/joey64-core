@@ -65,6 +65,7 @@ static void copy_pif_rdram(struct si_controller* si)
         dram = (uint32_t*)((uint8_t*)alias + ((dram_addr & 0xffffff) & ~UINT32_C(3)));
 
     if (si->dma_dir == SI_DMA_WRITE) {
+        if (rdram_read_guard) rdram_read_guard(dram_addr, PIF_RAM_SIZE); /* dev, N64_AGUARD_READ */
         for(i = 0; i < (PIF_RAM_SIZE / 4); ++i) {
             pif_ram[i] = fromhl(dram[i]);
         }
@@ -75,6 +76,7 @@ static void copy_pif_rdram(struct si_controller* si)
             dram[i] = tohl(pif_ram[i]);
         }
     }
+    if (rdram_dma_guard_end) rdram_dma_guard_end();
 }
 
 static void dma_si_write(struct si_controller* si)

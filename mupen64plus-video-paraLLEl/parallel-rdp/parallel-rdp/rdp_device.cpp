@@ -628,15 +628,16 @@ void CommandProcessor::disable_forwarding()
 	forward_on = false;
 }
 
-void CommandProcessor::forward_register(uint32_t addr, uint32_t len, uint64_t value)
+bool CommandProcessor::forward_register(uint32_t addr, uint32_t len, uint64_t value)
 {
 	if (!forward_on || !len)
-		return;
+		return false;
 	// Waits for a copy-back the worker is doing right now, so none is half done when the write lands.
 	std::lock_guard<std::mutex> hold(forward_lock);
 	if (timeline_reached(value))
-		return; // every copy-back up to [value] has landed
+		return false; // every copy-back up to [value] has landed: nothing to keep out, no upload needed
 	forward_list.push_back({ addr, len, value });
+	return true;
 }
 
 void CommandProcessor::forward_upload(uint32_t addr, uint32_t len)

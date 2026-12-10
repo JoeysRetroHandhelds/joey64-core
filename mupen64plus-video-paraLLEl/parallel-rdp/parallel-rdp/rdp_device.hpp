@@ -145,7 +145,7 @@ public:
 	void enable_forwarding();
 	void disable_forwarding(); // before this CommandProcessor goes (a new one starts with forwarding off)
 	bool forwarding_possible() const { return !is_host_coherent; }
-	void forward_register(uint32_t addr, uint32_t len, uint64_t value);
+	bool forward_register(uint32_t addr, uint32_t len, uint64_t value); // false: already landed (or off), skip the upload
 	void forward_upload(uint32_t addr, uint32_t len);
 	uint64_t forward_masked_bytes() const;
 	// Joey64 debug: Renderer::debug_write_mask.
