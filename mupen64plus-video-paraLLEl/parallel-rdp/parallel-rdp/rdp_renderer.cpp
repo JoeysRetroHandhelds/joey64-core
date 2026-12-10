@@ -4692,7 +4692,7 @@ static void compile_thread_idle(const char *who)
 // Joey64 (2026-12-07, low-end plan 1): how long the worker's and pre-build threads' builds take, so a warm start
 // shows whether the driver's pipeline cache spares the compiler (a cache hit should be well under 1 ms). Logged every
 // 128 builds: count, total ms, and how many fell under 1 / 1-10 / 10-100 / over 100 ms.
-// Joey64 (2026-12-07, approved prepgfx mockup, "Approved, build it"): the Preparing graphics wait. With N64_RDP_PREPARE=1
+// Joey64 (2026-12-07, prepgfx mockup): the Preparing graphics wait. With N64_RDP_PREPARE=1
 // (the app sets it) the first frame waits for the whole pre-build list, the background part too, so the first start
 // after a shader-changing update plays at full speed; the app shows a window with this progress and a Skip button
 // while a real compile (over 150 ms, not a driver-cache hit) is going on. joey64_rdp_prepare(): done (bits 0-15), total
