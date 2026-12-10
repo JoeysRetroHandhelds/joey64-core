@@ -59,6 +59,10 @@ static void copy_pif_rdram(struct si_controller* si)
 
     uint32_t* pif_ram = (uint32_t*)si->pif->ram;
     uint32_t* dram = (uint32_t*)(&si->ri->rdram->dram[rdram_dram_address(dram_addr)]);
+    /* Smart sync: the 64 bytes miss what the RDP drew (OoT's sit in the depth buffer's first page): no wait. */
+    void* alias = rdp_smart_alias_base((dram_addr & 0xffffff) & ~UINT32_C(3), PIF_RAM_SIZE, si->dma_dir == SI_DMA_READ);
+    if (alias)
+        dram = (uint32_t*)((uint8_t*)alias + ((dram_addr & 0xffffff) & ~UINT32_C(3)));
 
     if (si->dma_dir == SI_DMA_WRITE) {
         for(i = 0; i < (PIF_RAM_SIZE / 4); ++i) {

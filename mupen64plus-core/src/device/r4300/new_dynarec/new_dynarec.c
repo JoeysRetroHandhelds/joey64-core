@@ -2578,6 +2578,14 @@ u_int verify_dirty(struct ll_entry * head)
   else if((source=cart_rom_source(head->start,NULL))==NULL)
     return head->vaddr; /* not a place code can be: treat as changed (was assert(0), a NULL memcmp in release builds) */
 
+  /* Smart sync: code on a page the RDP drew into (Cruis'n USA: page 0, beside its depth buffer at 0x480) is compared
+   * through the second mapping when it misses the drawn bytes, without waiting. */
+  if((uintptr_t)source>=(uintptr_t)g_dev.rdram.dram &&
+     (uintptr_t)source+head->length<=(uintptr_t)g_dev.rdram.dram+g_dev.rdram.dram_size) {
+    uint32_t off=(uint32_t)((uintptr_t)source-(uintptr_t)g_dev.rdram.dram);
+    void *alias=rdp_smart_alias_base(off,head->length,0);
+    if(alias) source=(void *)((uintptr_t)alias+off);
+  }
   if(memcmp(source,head->copy,head->length))
     return head->vaddr;
   else

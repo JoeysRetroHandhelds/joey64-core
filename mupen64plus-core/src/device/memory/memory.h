@@ -98,6 +98,11 @@ void apply_mem_mapping(struct memory* mem, const struct mem_mapping* mapping);
 void* init_mem_base(void);
 /* Second, always-writable mapping of RDRAM (Android), or NULL. */
 extern void* g_rdram_alias;
+/* The RDRAM base to use for an access to [offset, offset + len) that knows its whole range: g_rdram_alias when
+ * parallel-RDP's smart sync has the range's pages locked but the range misses every byte the RDP drew (so the access
+ * needn't wait), else NULL (use the normal mapping; a locked page then faults and waits). Weak default in memory.c,
+ * the real one in mupen64plus-video-paraLLEl/rdp.cpp. */
+void* rdp_smart_alias_base(uint32_t offset, uint32_t len, int write);
 void release_mem_base(void* mem_base);
 void* init_mem_rom(uint32_t size);
 void release_mem_rom(void);

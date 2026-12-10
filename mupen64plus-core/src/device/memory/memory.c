@@ -247,6 +247,13 @@ static uint32_t mem_rom_size = 0;
 
 void* g_rdram_alias = NULL;
 
+/* Without parallel-RDP's smart sync nothing is locked: always the normal mapping. */
+__attribute__((weak)) void* rdp_smart_alias_base(uint32_t offset, uint32_t len, int write)
+{
+    (void)offset; (void)len; (void)write;
+    return NULL;
+}
+
 #ifdef __ANDROID__
 /* Full mem base from mmap, with RDRAM backed by a shared memory file so it can also be mapped a second time
  * (g_rdram_alias). paraLLEl-RDP's smart sync protects pages of the first view while its own copy-back

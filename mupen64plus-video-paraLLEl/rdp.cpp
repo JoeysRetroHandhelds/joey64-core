@@ -605,6 +605,8 @@ static uint8_t *rdram;
 static size_t rdram_size, page_shift;
 static vector<uint8_t> dirty, locked;
 static bool any_locked;
+static bool copy_alias; // N64_RDP_SMART_COPY_ALIAS=1 (Joey64 sets it on the Adreno 610-640): rdp_smart_alias_base
+static unsigned copies_aliased;
 static volatile uint64_t sync_signal;
 static struct sigaction old_action;
 static bool handler_installed;
@@ -1178,6 +1180,11 @@ static void on_sync_full()
 			faults_early = 0;
 		}
 		faults = 0;
+		if (copy_alias)
+		{
+			log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: smart copy alias: %u copies with a known range went through the alias\n", copies_aliased);
+			copies_aliased = 0;
+		}
 		if (prdp_ranges)
 		{
 			log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: smart ranges: %u pages beside the drawn rows (rows above the scissor, depth of non-z draws)\n", prdp_pages);
@@ -1507,6 +1514,33 @@ static bool requested()
 
 // host_imported: the GPU writes these pages itself. Otherwise paraLLEl-RDP copies results back on a worker
 // thread, which must use g_rdram_alias so it never touches a protected page.
+// Copies that know their range (memory.h rdp_smart_alias_base; ported from wip/w2-1129 02bab06 for Run 3 row 31; on with
+// N64_RDP_SMART_COPY_ALIAS=1, which Joey64 sets on the Adreno 610-640 since 2026-12-08; RG 55G1
+// uncapped OoT +9%, Cruis'n USA +19%, Duo Lite capped OoT +20%, Cruis'n USA +18%, Pokemon Snap level on both, no gain on
+// Mali): SI DMA, SP DMA and the dynarec's code check go through g_rdram_alias when the
+// range's pages are locked but it misses every byte the RDP drew, so the copy needn't wait. Writes as precise mode's
+// dynarec stores do, never on a split-read-only page (bit 8). Runs on the emulation thread, which locks and unlocks.
+extern "C" void *rdp_smart_alias_base(uint32_t offset, uint32_t len, int write)
+{
+	if (!copy_alias || !any_locked || !precise || early || open_window || !g_rdram_alias || !rdram || !len)
+		return nullptr;
+	if (size_t(offset) + len > rdram_size)
+		return nullptr;
+	size_t p0 = offset >> page_shift, p1 = (size_t(offset) + len - 1) >> page_shift;
+	bool hit = false;
+	for (size_t p = p0; p <= p1; p++)
+		if (locked[p])
+		{
+			hit = true;
+			if (write && (locked[p] & 8))
+				return nullptr;
+		}
+	if (!hit || touches_locked_range(offset, offset + len))
+		return nullptr;
+	copies_aliased++;
+	return g_rdram_alias;
+}
+
 static void init(void *rdram_ptr, size_t size, bool host_imported)
 {
 	enabled = false;
@@ -1559,6 +1593,13 @@ static void init(void *rdram_ptr, size_t size, bool host_imported)
 	stamp_split.assign(size >> page_shift, 0);
 	page_full.assign(size >> page_shift, 0);
 	split_readonly_waits = 0;
+	{
+		const char *ca = getenv("N64_RDP_SMART_COPY_ALIAS");
+		copy_alias = ca && ca[0] == '1';
+		copies_aliased = 0;
+		if (copy_alias)
+			log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: smart copy alias on\n");
+	}
 	{
 		const char *ppr = getenv("N64_RDP_SMART_PRDP_RANGES");
 		prdp_ranges = !(ppr && ppr[0] == '0');

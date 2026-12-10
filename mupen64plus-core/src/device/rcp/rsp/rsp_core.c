@@ -58,8 +58,15 @@ static void do_sp_dma(struct rsp_core* sp, const struct sp_dma* dma)
     {
         if (rdram_dma_guard) rdram_dma_guard(dramaddr, count * (length + skip));
         for(j=0; j<count; j++) {
+            /* Smart sync: a row that misses what the RDP drew goes through the second mapping, no wait. */
+            unsigned char *row = dram;
+            if (((dramaddr & 0x7fffff) + length) <= 0x800000) {
+                void *alias = rdp_smart_alias_base(dramaddr & 0x7fffff, length, 1);
+                if (alias)
+                    row = (unsigned char*)alias;
+            }
             for(i=0; i<length; i++) {
-                dram[(dramaddr^S8) & 0x7fffff] = spmem[(memaddr^S8) & 0xfff];
+                row[(dramaddr^S8) & 0x7fffff] = spmem[(memaddr^S8) & 0xfff];
                 memaddr++;
                 dramaddr++;
             }
@@ -78,8 +85,14 @@ static void do_sp_dma(struct rsp_core* sp, const struct sp_dma* dma)
             if (dramaddr < 0x800000)
                 pre_framebuffer_read(&sp->dp->fb, dramaddr);
 
+            unsigned char *row = dram;
+            if (((dramaddr & 0x7fffff) + length) <= 0x800000) {
+                void *alias = rdp_smart_alias_base(dramaddr & 0x7fffff, length, 0);
+                if (alias)
+                    row = (unsigned char*)alias;
+            }
             for(i=0; i<length; i++) {
-                spmem[(memaddr^S8) & 0xfff] = dram[(dramaddr^S8) & 0x7fffff];
+                spmem[(memaddr^S8) & 0xfff] = row[(dramaddr^S8) & 0x7fffff];
                 memaddr++;
                 dramaddr++;
             }
