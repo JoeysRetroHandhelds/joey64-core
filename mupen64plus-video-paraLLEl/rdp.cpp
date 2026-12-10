@@ -1522,7 +1522,8 @@ static bool requested()
 // uncapped OoT +9%, Cruis'n USA +19%, Duo Lite capped OoT +20%, Cruis'n USA +18%, Pokemon Snap level on both, no gain on
 // Mali): SI DMA, SP DMA and the dynarec's code check go through g_rdram_alias when the
 // range's pages are locked but it misses every byte the RDP drew, so the copy needn't wait. Writes as precise mode's
-// dynarec stores do, never on a split-read-only page (bit 8). Runs on the emulation thread, which locks and unlocks.
+// dynarec stores do, only when every page of the range is locked (an unlocked one must take the normal write so
+// run-ahead's copy-on-write sees it) and never on a split-read-only page (bit 8). Runs on the emulation thread, which locks and unlocks.
 extern "C" void *rdp_smart_alias_base(uint32_t offset, uint32_t len, int write)
 {
 	if (!copy_alias || !any_locked || !precise || early || open_window || !g_rdram_alias || !rdram || !len)
@@ -1538,6 +1539,8 @@ extern "C" void *rdp_smart_alias_base(uint32_t offset, uint32_t len, int write)
 			if (write && (locked[p] & 8))
 				return nullptr;
 		}
+		else if (write)
+			return nullptr; // an unlocked page still faults for run-ahead/rollback's copy-on-write, which the alias skips
 	if (!hit || touches_locked_range(offset, offset + len))
 		return nullptr;
 	copies_aliased++;
