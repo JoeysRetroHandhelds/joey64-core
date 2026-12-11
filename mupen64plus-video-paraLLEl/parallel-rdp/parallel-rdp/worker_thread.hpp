@@ -28,6 +28,7 @@
 #include <condition_variable>
 #include <utility>
 #include "thread_id.hpp"
+#include "../../joey/thread_name.h"
 
 #ifdef PARALLEL_RDP_SHADER_DIR
 #include "global_managers.hpp"
@@ -136,6 +137,7 @@ private:
 
 	void main_loop()
 	{
+		joey_name_thread(Executor::joey_thread_name);
 #ifdef PARALLEL_RDP_SHADER_DIR
 		Granite::Global::set_thread_context(*handles);
 		handles.reset();

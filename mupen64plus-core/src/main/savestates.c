@@ -347,6 +347,7 @@ static int ss_cow_done(size_t p)
 
 static void* ss_cow_worker(void* arg)
 {
+    { const char *joey_tn = getenv("N64_THREAD_NAMES"); if (joey_tn && *joey_tn == '1') pthread_setname_np(pthread_self(), "j64-sscow"); }
     (void)arg;
     for (;;)
     {

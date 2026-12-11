@@ -1,4 +1,5 @@
 #include "rdp.hpp"
+#include "joey/thread_name.h"
 #include <chrono>
 #include <atomic>
 #include <thread>
@@ -552,6 +553,7 @@ static bool save_pipeline_cache(bool background = false)
 	string path = pipeline_cache_path;
 	size_t built = device->get_pipeline_records().size();
 	pipeline_cache_saver = std::thread([dev, path, built]() {
+		joey_name_thread("j64-pcache");
 		write_pipeline_cache(dev, path, built);
 		pipeline_cache_saving = false;
 	});
@@ -1117,6 +1119,7 @@ static void unlock_upto(uint64_t stamp)
 
 static void *relock_main(void *)
 {
+	joey_name_thread("j64-relock");
 	for (;;)
 	{
 		while (sem_wait(&relock_sem) != 0) {}
@@ -3322,6 +3325,7 @@ static uint64_t waited_us;
 
 static void run()
 {
+	joey_name_thread("j64-texpack");
 	if (!texpack_ghq_init(dir.c_str(), rom.c_str()))
 		log_cb(RETRO_LOG_WARN, "paraLLEl-RDP: texture packs: no pack for '%s' in %s.\n", rom.c_str(), dir.c_str());
 	else

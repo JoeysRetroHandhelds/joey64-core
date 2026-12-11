@@ -335,6 +335,7 @@ private:
 
 	struct FenceExecutor
 	{
+		static constexpr const char *joey_thread_name = "j64-rdp-fence";
 		explicit inline FenceExecutor(Vulkan::Device *device_, uint64_t *ptr)
 			: device(device_), value(ptr)
 		{

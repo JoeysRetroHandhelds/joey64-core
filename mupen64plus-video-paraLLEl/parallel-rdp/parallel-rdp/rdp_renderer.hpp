@@ -549,6 +549,7 @@ private:
 
 	struct PipelineExecutor
 	{
+		static constexpr const char *joey_thread_name = "j64-rdp-pipe";
 		Vulkan::Device *device;
 		std::atomic_uint *done; // work items finished, counted after each one
 		const std::atomic_bool *stop; // set at teardown: queued work is dropped
