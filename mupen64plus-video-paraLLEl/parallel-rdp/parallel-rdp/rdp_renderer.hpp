@@ -540,6 +540,7 @@ private:
 		bool no_storage_16bit = false;
 		bool subgroup_tile_binning = false;
 		bool subgroup_depth_blend = false;
+		bool joey_uniform_db = false; // Joey64 DEV N64_DB_UNIFORM=1: SUBGROUP depth_blend variant + uniform primitive index
 		bool super_sample_readback = false;
 		bool super_sample_readback_dither = false;
 		unsigned upscaling = 1;

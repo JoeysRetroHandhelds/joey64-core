@@ -39,7 +39,9 @@ layout(local_size_x_id = 3, local_size_y_id = 4) in;
 // never-true runtime test or kept writes keep the remaining work alive so the compiler cannot drop it.
 layout(constant_id = 6) const int MAX_WIDTH_AND_STRIP = 1024;
 const int MAX_WIDTH = MAX_WIDTH_AND_STRIP & 0xffff;
-const int JOEY_STRIP = MAX_WIDTH_AND_STRIP >> 16;
+const int JOEY_STRIP = (MAX_WIDTH_AND_STRIP >> 16) & 0xff;
+// Joey64 DEV N64_DB_UNIFORM (bit 24, SUBGROUP variant only): see the binned loop in main().
+const bool JOEY_UNIFORM = ((MAX_WIDTH_AND_STRIP >> 24) & 1) != 0;
 #define JOEY_DB_STRIP_ON 1
 
 #include "noise.h"
@@ -141,6 +143,16 @@ void main()
             int i = findLSB(binned);
             binned &= ~uint(1 << i);
             uint primitive_index = uint(i + 32 * mask_index);
+            // Joey64 N64_DB_UNIFORM: primitive_index is the same in every lane here. A workgroup is one tile (tile_u
+            // from gl_WorkGroupID only), coarse_binned and binned come from that tile's binning words, the only early
+            // return (coarse_binned == 0) is per tile, and nothing above leaves the loops per lane, so all lanes of the
+            // subgroup run the same iterations with the same i and mask_index. Broadcasting it changes no value; it lets
+            // the compiler treat the derived setup / depth-blend state loads below as uniform. SUBGROUP variant only, so
+            // the other variants declare no subgroup capability.
+#if SUBGROUP
+            if (JOEY_UNIFORM)
+                primitive_index = subgroupBroadcastFirst(primitive_index);
+#endif
 
             uint index = tile_instance * (gl_WorkGroupSize.x * gl_WorkGroupSize.y) + gl_LocalInvocationIndex;
 #if NO_STORAGE_8BIT
