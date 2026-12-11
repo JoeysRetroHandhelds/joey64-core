@@ -1797,7 +1797,12 @@ void Renderer::draw_shaded_primitive(TriangleSetup &setup, const AttributeSetup 
 	deduce_noise_state();
 
 	InstanceIndices indices = {};
-	indices.static_index = stream.static_raster_state_cache.add(normalize_static_state(stream.static_raster_state));
+	auto raster_state = normalize_static_state(stream.static_raster_state);
+	// Joey64: z is only read by depth_blend for Z compare and Z update; without both the rasterizer leaves it out.
+	if ((raster_state.flags & (RASTERIZATION_COPY_BIT | RASTERIZATION_FILL_BIT)) == 0 &&
+	    (stream.depth_blend_state.flags & (DEPTH_BLEND_DEPTH_TEST_BIT | DEPTH_BLEND_DEPTH_UPDATE_BIT)) == 0)
+		raster_state.dither |= RASTERIZATION_DITHER_Z_UNUSED_BIT;
+	indices.static_index = stream.static_raster_state_cache.add(raster_state);
 	indices.depth_blend_index = stream.depth_blend_state_cache.add(stream.depth_blend_state);
 	indices.tile_instance_index = uint8_t(stream.tmem_upload_infos.size());
 	for (unsigned i = 0; i < 8; i++)

@@ -378,7 +378,7 @@ bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded)
 #endif
 
 	int rgb_dith, alpha_dith;
-	dither_coefficients(x, y >> int(interlace_en), static_state_dither >> 2, static_state_dither & 3, rgb_dith, alpha_dith);
+	dither_coefficients(x, y >> int(interlace_en), (static_state_dither >> 2) & 3, static_state_dither & 3, rgb_dith, alpha_dith);
 
 	// Run combiner.
 	u8x4 combined;
@@ -455,6 +455,10 @@ bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded)
 	}
 
 	shaded.combined = combined;
+	// With neither Z compare nor Z update depth_blend never reads z (only the dither bits), so leave it out: in
+	// specialised pipelines the interpolation is then dead code and its values are not live across the texel fetches.
+	if ((static_state_dither & RASTERIZATION_DITHER_Z_UNUSED_BIT) != 0)
+		z = 0;
 	shaded.z_dith = (z << 9) | rgb_dith;
 	shaded.coverage_count = u8(coverage_count);
 	// Shade alpha needs to be passed separately since it might affect the blending stage.

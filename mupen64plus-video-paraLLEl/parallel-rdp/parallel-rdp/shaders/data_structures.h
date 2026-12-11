@@ -68,6 +68,10 @@ const int RASTERIZATION_USE_STATIC_TEXTURE_SIZE_FORMAT_BIT = 1 << 29;
 const int RASTERIZATION_USE_SPECIALIZATION_CONSTANT_BIT = 1 << 30;
 const uint RASTERIZATION_KEY_ENABLE_BIT = 1u << 31;
 
+// Joey64: in StaticRasterizationState.dither above the 4 dither-mode bits (so also in specialization constant 7).
+// Set when the primitive's depth state has neither Z compare nor Z update: depth_blend never reads its z.
+const int RASTERIZATION_DITHER_Z_UNUSED_BIT = 1 << 4;
+
 const int DEPTH_BLEND_DEPTH_TEST_BIT = 1 << 0;
 const int DEPTH_BLEND_DEPTH_UPDATE_BIT = 1 << 1;
 const int DEPTH_BLEND_FORCE_BLEND_BIT = 1 << 3;
