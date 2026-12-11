@@ -42,6 +42,8 @@ const int MAX_WIDTH = MAX_WIDTH_AND_STRIP & 0xffff;
 const int JOEY_STRIP = (MAX_WIDTH_AND_STRIP >> 16) & 0xff;
 // Joey64 DEV N64_DB_UNIFORM (bit 24, SUBGROUP variant only): see the binned loop in main().
 const bool JOEY_UNIFORM = ((MAX_WIDTH_AND_STRIP >> 24) & 1) != 0;
+// Joey64 DEV N64_DB_FASTDIV (bit 25): blender.h's divider skips the LUT when blend_sum == 8.
+const bool JOEY_FASTDIV = ((MAX_WIDTH_AND_STRIP >> 25) & 1) != 0;
 #define JOEY_DB_STRIP_ON 1
 
 #include "noise.h"
