@@ -99,8 +99,10 @@ static int flush_pending(struct f3d_task *f)
         return HLE_OK;
     if (f->exact)
         hle_dma_write(t, f->L->outbuf, f->W, f->pend - 1);
-    else
+    else {
         hle_rdram_write(t, f->W, t->dmem + (f->L->outbuf >> 2), f->pend);
+        *t->cr[3] = 0xff8;                              /* the length register the microcode's DMA write leaves (hle_dma_write); SP_MEM/DRAM_ADDR are set again by overlay 3's load at the end */
+    }
     f->W += f->pend;
     f->pend = 0;
     hle_st32(t, f->L->rdp_wp, f->W);
