@@ -17,6 +17,7 @@
 #include <zlib.h>
 #include "zstd/zstd.h"
 #include "lz4/lz4hc.h"
+#include "fd_link.h"
 #include <algorithm>
 
 namespace
@@ -210,7 +211,7 @@ struct HtcIn
 
 	bool open(const char *path)
 	{
-		FILE *t = fopen(path, "rb");
+		FILE *t = joey_fopen_read(path);
 		if (!t)
 			return false;
 		uint8_t m[4] = {};
@@ -224,8 +225,14 @@ struct HtcIn
 			in = {buf.data(), 0, 0};
 			return ds != nullptr;
 		}
+		const int d = dup(fileno(t));
 		fclose(t);
-		gz = gzopen(path, "rb");
+		if (d < 0)
+			return false;
+		lseek(d, 0, SEEK_SET);
+		gz = gzdopen(d, "rb");
+		if (!gz)
+			close(d);
 		if (gz)
 			gzbuffer(gz, 1 << 20);
 		return gz != nullptr;

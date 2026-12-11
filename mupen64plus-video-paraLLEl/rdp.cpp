@@ -5,6 +5,7 @@
 #include <mutex>
 #include <condition_variable>
 #include "joey/texpack_ghq.h"
+#include "joey/fd_link.h"
 #include "timeline_trace_file.hpp"
 #include "Gfx #1.3.h"
 #include "parallel.h"
@@ -3538,7 +3539,7 @@ static bool pack_exists(const char *d, const char *romname)
 		if (base[i] == ':' || base[i] == '/')
 			base[i] = '-';
 	struct stat st;
-	if (stat((base + "_HIRESTEXTURES.hts").c_str(), &st) == 0 && S_ISREG(st.st_mode))
+	if (joey_stat((base + "_HIRESTEXTURES.hts").c_str(), &st) == 0 && S_ISREG(st.st_mode))
 		return true;
 	return stat(base.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
 }
