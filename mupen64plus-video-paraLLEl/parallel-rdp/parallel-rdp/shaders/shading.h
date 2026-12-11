@@ -35,17 +35,6 @@ const int SCALING_FACTOR = 1 << SCALING_LOG2;
 #include "dither.h"
 #include "combiner.h"
 
-#if QUAD_SHADE
-// What a 2x2 block's first shaded pixel leaves for the other three (rasterizer.comp's QUAD_SHADE).
-struct QuadShared
-{
-	bool valid;
-	u8x4 shade;
-	i16x4 texel0;
-	i16x4 texel1;
-	i16 lod_frac;
-};
-
 // interpolate_stz's depth alone.
 int interpolate_z_only(ivec4 stzw, ivec4 dstzw_dx, ivec4 dstzw_dy, int dx, int coverage)
 {
@@ -59,6 +48,17 @@ int interpolate_z_only(ivec4 stzw, ivec4 dstzw_dx, ivec4 dstzw_dy, int dx, int c
 	snapped_z >>= 5 + SCALING_LOG2;
 	return clamp_z(snapped_z);
 }
+
+#if QUAD_SHADE
+// What a 2x2 block's first shaded pixel leaves for the other three (rasterizer.comp's QUAD_SHADE).
+struct QuadShared
+{
+	bool valid;
+	u8x4 shade;
+	i16x4 texel0;
+	i16x4 texel1;
+	i16 lod_frac;
+};
 
 bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded, inout QuadShared qs)
 #else
@@ -378,7 +378,7 @@ bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded)
 #endif
 
 	int rgb_dith, alpha_dith;
-	dither_coefficients(x, y >> int(interlace_en), static_state_dither >> 2, static_state_dither & 3, rgb_dith, alpha_dith);
+	dither_coefficients(x, y >> int(interlace_en), (static_state_dither >> 2) & 3, static_state_dither & 3, rgb_dith, alpha_dith);
 
 	// Run combiner.
 	u8x4 combined;
@@ -455,6 +455,18 @@ bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded)
 	}
 
 	shaded.combined = combined;
+	// With neither Z compare nor Z update depth_blend never reads z (only the dither bits), so leave it out: in
+	// specialised pipelines the interpolation is then dead code and its values are not live across the texel fetches.
+	if ((static_state_dither & RASTERIZATION_DITHER_Z_UNUSED_BIT) != 0)
+		z = 0;
+	else if ((static_state_dither & RASTERIZATION_DITHER_Z_LATE_BIT) != 0)
+	{
+		// The same interpolation from the same setup words, read again here, so that neither z nor its inputs are live
+		// across the texel fetches (Mali register pressure). The early z is then dead code in specialised pipelines.
+		uint z_span_index = SCALING_FACTOR * span_offsets.offset + (y - SCALING_FACTOR * span_offsets.ylo);
+		z = interpolate_z_only(span_setups.elems[z_span_index].stzw, attribute_setup.elems[primitive_index].dstzw_dx,
+		                       attribute_setup.elems[primitive_index].dstzw_dy, dx, coverage);
+	}
 	shaded.z_dith = (z << 9) | rgb_dith;
 	shaded.coverage_count = u8(coverage_count);
 	// Shade alpha needs to be passed separately since it might affect the blending stage.

@@ -78,6 +78,14 @@ enum StaticRasterizationFlagBits
 	RASTERIZATION_USE_SPECIALIZATION_CONSTANT_BIT = 1 << 30,
 	RASTERIZATION_KEY_ENABLE_BIT = 1u << 31
 };
+
+// Joey64: in StaticRasterizationState::dither above the 4 dither-mode bits (so also in specialization constant 7).
+// Set when the primitive's depth state has neither Z compare nor Z update: depth_blend never reads its z, so the
+// rasterizer leaves it out (register pressure on Mali).
+static constexpr uint32_t RASTERIZATION_DITHER_Z_UNUSED_BIT = 1u << 4;
+// Set (with Z used) to interpolate z after shading from the setup words reloaded there: nothing of z is live across the
+// texel fetches, for three more loads.
+static constexpr uint32_t RASTERIZATION_DITHER_Z_LATE_BIT = 1u << 5;
 using StaticRasterizationFlags = uint32_t;
 
 enum DepthBlendFlagBits
