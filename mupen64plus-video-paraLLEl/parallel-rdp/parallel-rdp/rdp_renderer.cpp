@@ -45,6 +45,35 @@ namespace RDP
 {
 bool joey_gpu_time_on(); // Joey64 N64_GPU_TIME (rdp_device.cpp)
 extern std::atomic<uint32_t> joey_flush_why[5], joey_submit_why[5]; // ten ideas #1/#3 counters, defined at maintain_queues
+// Joey64 DEV N64_FLUSH_STATS=1 (2026-12-11, Tennis plan step 5 M1): which call ends each drawn render pass, with the pass's
+// primitives, logged every 2000 drawn passes. Tags: 1 flush_and_signal, 2 flush_and_signal_all, 3 skip-upscaled change,
+// 4 run-ahead save/restore, 5 colour framebuffer change (address/width/format), 6 depth framebuffer address change,
+// 7-10 need_flush (triangles full, a state cache full, span setups full, shaded tiles full), 11 idle flush,
+// 12 TMEM range load from memory the pass writes, 13 TMEM load from memory the pass writes, 14 TMEM instance cap, 0 other.
+// Set and read on the renderer thread only.
+static int joey_flush_tag, joey_need_flush_why;
+static bool joey_flush_stats_on()
+{
+	static const bool on = getenv("N64_FLUSH_STATS") && getenv("N64_FLUSH_STATS")[0] == '1';
+	return on;
+}
+static uint64_t joey_fs_count[15], joey_fs_prims[15], joey_fs_total;
+static void joey_flush_stats_pass(unsigned prims)
+{
+	int t = (joey_flush_tag >= 0 && joey_flush_tag < 15) ? joey_flush_tag : 0;
+	joey_fs_count[t]++;
+	joey_fs_prims[t] += prims;
+	if (++joey_fs_total % 2000 == 0)
+	{
+		char buf[480];
+		int n = snprintf(buf, sizeof(buf), "flush stats: %llu drawn passes; tag:passes/avg prims", (unsigned long long)joey_fs_total);
+		for (int k = 0; k < 15 && n > 0 && n < (int)sizeof(buf); k++)
+			if (joey_fs_count[k])
+				n += snprintf(buf + n, sizeof(buf) - n, " %d:%llu/%.0f", k, (unsigned long long)joey_fs_count[k],
+				              double(joey_fs_prims[k]) / double(joey_fs_count[k]));
+		LOGI("%s\n", buf);
+	}
+}
 // ... and only where the device takes timestamps, else each pass would log "not supported". Without hostQueryReset the
 // query pool resets each query in the command buffer (ten ideas #8, 2026-12-05: Vulkan 1.1 Malis, PowerVR GE8300).
 static bool joey_gpu_time_on(Vulkan::Device *dev)
@@ -801,14 +830,14 @@ void Renderer::set_tmem(Vulkan::Buffer *buffer)
 
 void Renderer::flush_and_signal()
 {
-	flush_queues();
+	{ joey_flush_tag = 1; flush_queues(); }
 	submit_to_queue();
 	assert(!stream.cmd);
 }
 
 void Renderer::flush_and_signal_all()
 {
-	flush_queues();
+	{ joey_flush_tag = 2; flush_queues(); }
 	flush_deferred_upscaled();
 	static unsigned pictures;
 	if (defer_upscaled && ++pictures % 600 == 0)
@@ -826,7 +855,7 @@ void Renderer::set_skip_upscaled(bool skip)
 	// A pass already queued keeps the setting it was recorded under.
 	if (skip != skip_upscaled)
 	{
-		flush_queues();
+		{ joey_flush_tag = 3; flush_queues(); }
 		flush_deferred_upscaled();
 	}
 	skip_upscaled = skip;
@@ -852,7 +881,7 @@ void Renderer::ra_state(bool restore)
 	if (restore && !ra_saved.valid)
 		return;
 	// Everything queued so far goes to the GPU first, so the copies see (or replace) all of it.
-	flush_queues();
+	{ joey_flush_tag = 4; flush_queues(); }
 	flush_deferred_upscaled();
 	submit_to_queue();
 
@@ -918,7 +947,7 @@ void Renderer::ra_state(bool restore)
 void Renderer::set_color_framebuffer(uint32_t addr, uint32_t width, FBFormat fmt)
 {
 	if (fb.addr != addr || fb.width != width || fb.fmt != fmt)
-		flush_queues();
+		{ joey_flush_tag = 5; flush_queues(); }
 
 	fb.addr = addr;
 	fb.width = width;
@@ -928,7 +957,7 @@ void Renderer::set_color_framebuffer(uint32_t addr, uint32_t width, FBFormat fmt
 void Renderer::set_depth_framebuffer(uint32_t addr)
 {
 	if (fb.depth_addr != addr)
-		flush_queues();
+		{ joey_flush_tag = 6; flush_queues(); }
 
 	fb.depth_addr = addr;
 }
@@ -1903,7 +1932,7 @@ void Renderer::draw_shaded_primitive(TriangleSetup &setup, const AttributeSetup 
 	pending_primitives++;
 
 	if (need_flush())
-		flush_queues();
+		{ joey_flush_tag = 6 + joey_need_flush_why; flush_queues(); }
 }
 
 SpanInfoOffsets Renderer::allocate_span_jobs(const TriangleSetup &setup)
@@ -1984,6 +2013,7 @@ bool Renderer::need_flush() const
 		LOGI("Shaded tiles is full.\n");
 #endif
 
+	joey_need_flush_why = triangle_full ? 1 : cache_full ? 2 : span_info_full ? 3 : 4;
 	if (triangle_full)
 		joey_flush_why[1].fetch_add(1, std::memory_order_relaxed);
 	else if (cache_full)
@@ -2960,7 +2990,7 @@ void Renderer::maintain_queues_idle()
 	if (pending_primitives >= ImplementationConstants::MinimumPrimitivesForIdleFlush ||
 	    pending_render_passes >= ImplementationConstants::MinimumRenderPassesForIdleFlush)
 	{
-		flush_queues();
+		{ joey_flush_tag = 11; flush_queues(); }
 		submit_to_queue();
 	}
 }
@@ -3646,6 +3676,7 @@ void Renderer::resolve_coherency_host_to_gpu(Vulkan::CommandBuffer &cmd)
 
 void Renderer::flush_queues()
 {
+	struct JoeyTagReset { ~JoeyTagReset() { joey_flush_tag = 0; } } joey_tag_reset;
 	// Native-first: the CPU waited on drawn pages, so it may write them next; the held-back upscaled passes go
 	// first, before a later pass's upscaled-domain update can see that write.
 	if (native_first_flush_request.exchange(false, std::memory_order_acq_rel))
@@ -3666,6 +3697,8 @@ void Renderer::flush_queues()
 		return;
 	}
 	joey_flush_why[0].fetch_add(1, std::memory_order_relaxed);
+	if (joey_flush_stats_on())
+		joey_flush_stats_pass(unsigned(stream.triangle_setup.size()));
 
 	if (!is_host_coherent)
 	{
@@ -4255,7 +4288,7 @@ void Renderer::prepare_tmem_upload(const UploadInfo &upload)
 	uint32_t length = ((end + 63u) & ~63u) - src;
 
 	if (tmem_upload_range_needs_flush(src, length))
-		flush_queues();
+		{ joey_flush_tag = 12; flush_queues(); }
 	if (!is_host_coherent)
 		mark_pages_for_gpu_read(src, length);
 }
@@ -4274,7 +4307,7 @@ void Renderer::load_tile(uint32_t tile, const LoadTileInfo &info)
 	static const bool range_on = !(getenv("PARALLEL_RDP_TMEM_RANGE") && getenv("PARALLEL_RDP_TMEM_RANGE")[0] == '0');
 	tmem_range_check = range_on;
 	if (!tmem_range_check && tmem_upload_needs_flush(info.tex_addr))
-		flush_queues();
+		{ joey_flush_tag = 13; flush_queues(); }
 
 	// Detect noop cases.
 	if (info.mode != UploadMode::Block)
@@ -4650,7 +4683,7 @@ void Renderer::load_tile_iteration(uint32_t tile, const LoadTileInfo &info, uint
 		prepare_tmem_upload(upload);
 	stream.tmem_upload_infos.push_back(upload);
 	if (stream.tmem_upload_infos.size() + 1 >= Limits::MaxTMEMInstances)
-		flush_queues();
+		{ joey_flush_tag = 14; flush_queues(); }
 }
 
 void Renderer::set_blend_color(uint32_t color)
