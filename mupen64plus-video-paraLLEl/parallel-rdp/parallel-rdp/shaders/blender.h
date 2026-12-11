@@ -134,9 +134,22 @@ u8x3 blender(BlendInputs inputs, u8x4 blend_modes,
 		blended >>= I16_C(2);
 		blended &= I16_C(0x7ff);
 
+#ifdef JOEY_DB_STRIP_ON
+		// Joey64 DEV N64_DB_FASTDIV: the LUT row for blend_sum 8 is exactly x >> 3 for all 2048 x (checked against
+		// luts.hpp), and the usual alpha blend (pixel alpha, inverse pixel alpha) always gives blend_sum 8.
+		if (JOEY_FASTDIV && blend_sum == 8)
+			rgb0 = u8x3(blended >> I16_C(3));
+		else
+		{
+			rgb0.r = u8(texelFetch(uBlenderDividerLUT, (blend_sum << 11) | blended.x).x);
+			rgb0.g = u8(texelFetch(uBlenderDividerLUT, (blend_sum << 11) | blended.y).x);
+			rgb0.b = u8(texelFetch(uBlenderDividerLUT, (blend_sum << 11) | blended.z).x);
+		}
+#else
 		rgb0.r = u8(texelFetch(uBlenderDividerLUT, (blend_sum << 11) | blended.x).x);
 		rgb0.g = u8(texelFetch(uBlenderDividerLUT, (blend_sum << 11) | blended.y).x);
 		rgb0.b = u8(texelFetch(uBlenderDividerLUT, (blend_sum << 11) | blended.z).x);
+#endif
 	}
 
 	return rgb0 & U8_C(0xff);

@@ -45,6 +45,35 @@ namespace RDP
 {
 bool joey_gpu_time_on(); // Joey64 N64_GPU_TIME (rdp_device.cpp)
 extern std::atomic<uint32_t> joey_flush_why[5], joey_submit_why[5]; // ten ideas #1/#3 counters, defined at maintain_queues
+// Joey64 DEV N64_FLUSH_STATS=1 (2026-12-11, Tennis plan step 5 M1): which call ends each drawn render pass, with the pass's
+// primitives, logged every 2000 drawn passes. Tags: 1 flush_and_signal, 2 flush_and_signal_all, 3 skip-upscaled change,
+// 4 run-ahead save/restore, 5 colour framebuffer change (address/width/format), 6 depth framebuffer address change,
+// 7-10 need_flush (triangles full, a state cache full, span setups full, shaded tiles full), 11 idle flush,
+// 12 TMEM range load from memory the pass writes, 13 TMEM load from memory the pass writes, 14 TMEM instance cap, 0 other.
+// Set and read on the renderer thread only.
+static int joey_flush_tag, joey_need_flush_why;
+static bool joey_flush_stats_on()
+{
+	static const bool on = getenv("N64_FLUSH_STATS") && getenv("N64_FLUSH_STATS")[0] == '1';
+	return on;
+}
+static uint64_t joey_fs_count[15], joey_fs_prims[15], joey_fs_total;
+static void joey_flush_stats_pass(unsigned prims)
+{
+	int t = (joey_flush_tag >= 0 && joey_flush_tag < 15) ? joey_flush_tag : 0;
+	joey_fs_count[t]++;
+	joey_fs_prims[t] += prims;
+	if (++joey_fs_total % 2000 == 0)
+	{
+		char buf[480];
+		int n = snprintf(buf, sizeof(buf), "flush stats: %llu drawn passes; tag:passes/avg prims", (unsigned long long)joey_fs_total);
+		for (int k = 0; k < 15 && n > 0 && n < (int)sizeof(buf); k++)
+			if (joey_fs_count[k])
+				n += snprintf(buf + n, sizeof(buf) - n, " %d:%llu/%.0f", k, (unsigned long long)joey_fs_count[k],
+				              double(joey_fs_prims[k]) / double(joey_fs_count[k]));
+		LOGI("%s\n", buf);
+	}
+}
 // ... and only where the device takes timestamps, else each pass would log "not supported". Without hostQueryReset the
 // query pool resets each query in the command buffer (ten ideas #8, 2026-12-05: Vulkan 1.1 Malis, PowerVR GE8300).
 static bool joey_gpu_time_on(Vulkan::Device *dev)
@@ -329,6 +358,19 @@ bool Renderer::init_caps()
 			(features.vk11_props.subgroupSupportedOperations & required) == required &&
 			(features.vk11_props.subgroupSupportedOperations & VK_SHADER_STAGE_COMPUTE_BIT) != 0;
 
+	// Joey64 DEV N64_DB_UNIFORM=1 (Tennis plan step 5): use depth_blend's SUBGROUP variant at every scale (upstream picks
+	// it only with super-sampled read-back, where it also merges the upscaled write masks; equivalent results) and have
+	// it take the binned primitive index through subgroupBroadcastFirst. Needs the variant's ops in compute shaders.
+	{
+		const char *u = getenv("N64_DB_UNIFORM");
+		caps.joey_uniform_db =
+				u && u[0] == '1' && allow_subgroup &&
+				(features.vk11_props.subgroupSupportedOperations & required) == required &&
+				(features.vk11_props.subgroupSupportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0;
+		if (u)
+			LOGI("N64_DB_UNIFORM: %s\n", caps.joey_uniform_db ? "on (SUBGROUP depth_blend)" : "off (no subgroup support)");
+	}
+
 	return true;
 }
 
@@ -348,7 +390,9 @@ int Renderer::resolve_shader_define(const char *name, const char *define) const
 	{
 		if (strcmp(name, "tile_binning_combined") == 0)
 			return int(caps.subgroup_tile_binning);
-		else if (strcmp(name, "depth_blend") == 0 || strcmp(name, "ubershader") == 0)
+		else if (strcmp(name, "depth_blend") == 0)
+			return int(caps.subgroup_depth_blend || caps.joey_uniform_db);
+		else if (strcmp(name, "ubershader") == 0)
 			return int(caps.subgroup_depth_blend);
 		else
 			return 0;
@@ -801,14 +845,14 @@ void Renderer::set_tmem(Vulkan::Buffer *buffer)
 
 void Renderer::flush_and_signal()
 {
-	flush_queues();
+	{ joey_flush_tag = 1; flush_queues(); }
 	submit_to_queue();
 	assert(!stream.cmd);
 }
 
 void Renderer::flush_and_signal_all()
 {
-	flush_queues();
+	{ joey_flush_tag = 2; flush_queues(); }
 	flush_deferred_upscaled();
 	static unsigned pictures;
 	if (defer_upscaled && ++pictures % 600 == 0)
@@ -826,7 +870,7 @@ void Renderer::set_skip_upscaled(bool skip)
 	// A pass already queued keeps the setting it was recorded under.
 	if (skip != skip_upscaled)
 	{
-		flush_queues();
+		{ joey_flush_tag = 3; flush_queues(); }
 		flush_deferred_upscaled();
 	}
 	skip_upscaled = skip;
@@ -852,7 +896,7 @@ void Renderer::ra_state(bool restore)
 	if (restore && !ra_saved.valid)
 		return;
 	// Everything queued so far goes to the GPU first, so the copies see (or replace) all of it.
-	flush_queues();
+	{ joey_flush_tag = 4; flush_queues(); }
 	flush_deferred_upscaled();
 	submit_to_queue();
 
@@ -918,7 +962,7 @@ void Renderer::ra_state(bool restore)
 void Renderer::set_color_framebuffer(uint32_t addr, uint32_t width, FBFormat fmt)
 {
 	if (fb.addr != addr || fb.width != width || fb.fmt != fmt)
-		flush_queues();
+		{ joey_flush_tag = 5; flush_queues(); }
 
 	fb.addr = addr;
 	fb.width = width;
@@ -928,7 +972,7 @@ void Renderer::set_color_framebuffer(uint32_t addr, uint32_t width, FBFormat fmt
 void Renderer::set_depth_framebuffer(uint32_t addr)
 {
 	if (fb.depth_addr != addr)
-		flush_queues();
+		{ joey_flush_tag = 6; flush_queues(); }
 
 	fb.depth_addr = addr;
 }
@@ -1302,6 +1346,84 @@ unsigned Renderer::compute_conservative_max_num_tiles(const TriangleSetup &setup
 
 	return (end_x - start_x + 1) * (end_y - start_y + 1);
 }
+
+// Joey64 DEV N64_DBOX_STATS=1 (2026-12-11, joey64-notes reviews/tennis-dispatch-plan-2026-12-11.md step 2): the
+// depth-blend dispatch covers every 8x8 tile of the framebuffer each render pass, and a tile no primitive was binned to
+// returns after one load. These counters say how many of those workgroups lie outside the union of the pass's primitive
+// rectangles (the same conservative X/Y range compute_conservative_max_num_tiles bins with, here at 1x in pixels, padded
+// by a pixel), i.e. what a dispatch limited to that union would skip. CPU only; logged every 1000 depth-blend dispatches.
+static bool joey_dbox_stats_on()
+{
+	static const bool on = getenv("N64_DBOX_STATS") && getenv("N64_DBOX_STATS")[0] == '1';
+	return on;
+}
+// Joey64 DEV N64_DBOX=1 (step 3 of the same plan): the depth-blend dispatch covers only the workgroups inside that union
+// (the shader takes the first tile from the high 16 bits of fb_width / fb_height); a pass with no primitive skips it.
+// Exact by construction: a tile outside the union has no binned primitive and returned at once before.
+static bool joey_dbox_on()
+{
+	static const bool on = getenv("N64_DBOX") && getenv("N64_DBOX")[0] == '1';
+	return on;
+}
+static int joey_box_x0, joey_box_y0, joey_box_x1, joey_box_y1;
+static bool joey_box_any;
+static void joey_box_reset() { joey_box_any = false; }
+static void joey_box_add(const TriangleSetup &setup, const ScissorState &scissor)
+{
+	if (setup.yl <= setup.yh)
+		return;
+	int start_y = std::max(int(scissor.ylo), int(setup.yh & ~(SUBPIXELS_Y - 1)));
+	int end_y = std::min(int(scissor.yhi) - 1, int((setup.yl - 1) | (SUBPIXELS_Y - 1)));
+	if (end_y < start_y)
+		return;
+	bool flip = (setup.flags & TRIANGLE_SETUP_FLIP_BIT) != 0;
+	auto upper = interpolate_x(setup, start_y, flip, 1);
+	auto lower = interpolate_x(setup, end_y, flip, 1);
+	auto mid = upper, mid1 = upper;
+	if (setup.ym > start_y && setup.ym < end_y)
+	{
+		mid = interpolate_x(setup, setup.ym, flip, 1);
+		mid1 = interpolate_x(setup, setup.ym - 1, flip, 1);
+	}
+	int start_x = std::min(std::min(upper.first, lower.first), std::min(mid.first, mid1.first));
+	int end_x = std::max(std::max(upper.second, lower.second), std::max(mid.second, mid1.second));
+	if (std::max(std::abs(start_x), std::abs(end_x)) > 2047)
+	{
+		start_x = 0;
+		end_x = 0x7fffffff;
+	}
+	start_x = std::max(start_x, int(scissor.xlo) >> 2);
+	end_x = std::min(end_x, ((int(scissor.xhi) + 3) >> 2) - 1);
+	if (end_x < start_x)
+		return;
+	int x0 = start_x - 1, x1 = end_x + 1, y0 = start_y / int(SUBPIXELS_Y) - 1, y1 = end_y / int(SUBPIXELS_Y) + 1;
+	if (!joey_box_any)
+	{
+		joey_box_x0 = x0; joey_box_y0 = y0; joey_box_x1 = x1; joey_box_y1 = y1;
+		joey_box_any = true;
+	}
+	else
+	{
+		joey_box_x0 = std::min(joey_box_x0, x0); joey_box_y0 = std::min(joey_box_y0, y0);
+		joey_box_x1 = std::max(joey_box_x1, x1); joey_box_y1 = std::max(joey_box_y1, y1);
+	}
+}
+// The box in workgroups of a depth-blend dispatch at the given scale, clipped to its grid; false when empty.
+static bool joey_box_tiles(unsigned scale, unsigned grid_w, unsigned grid_h, unsigned &tx0, unsigned &ty0, unsigned &tx1, unsigned &ty1)
+{
+	if (!joey_box_any)
+		return false;
+	int s = int(scale);
+	int ax0 = std::max(0, joey_box_x0) * s / 8, ay0 = std::max(0, joey_box_y0) * s / 8;
+	int ax1 = ((joey_box_x1 + 1) * s - 1) / 8, ay1 = ((joey_box_y1 + 1) * s - 1) / 8;
+	ax1 = std::min(ax1, int(grid_w) - 1);
+	ay1 = std::min(ay1, int(grid_h) - 1);
+	if (ax1 < ax0 || ay1 < ay0)
+		return false;
+	tx0 = unsigned(ax0); ty0 = unsigned(ay0); tx1 = unsigned(ax1); ty1 = unsigned(ay1);
+	return true;
+}
+static uint64_t joey_dbox_disp, joey_dbox_disp_up, joey_dbox_full, joey_dbox_box, joey_dbox_states, joey_dbox_prims;
 
 static bool combiner_accesses_texel0(const CombinerInputs &inputs)
 {
@@ -1762,6 +1884,8 @@ void Renderer::draw_shaded_primitive(TriangleSetup &setup, const AttributeSetup 
 	fixup_triangle_setup(setup);
 
 	unsigned num_tiles = compute_conservative_max_num_tiles(setup);
+	if (joey_dbox_stats_on() || joey_dbox_on())
+		joey_box_add(setup, stream.scissor_state);
 
 #if 0
 	// Don't exit early, throws off seeding of noise channels.
@@ -1823,7 +1947,7 @@ void Renderer::draw_shaded_primitive(TriangleSetup &setup, const AttributeSetup 
 	pending_primitives++;
 
 	if (need_flush())
-		flush_queues();
+		{ joey_flush_tag = 6 + joey_need_flush_why; flush_queues(); }
 }
 
 SpanInfoOffsets Renderer::allocate_span_jobs(const TriangleSetup &setup)
@@ -1904,6 +2028,7 @@ bool Renderer::need_flush() const
 		LOGI("Shaded tiles is full.\n");
 #endif
 
+	joey_need_flush_why = triangle_full ? 1 : cache_full ? 2 : span_info_full ? 3 : 4;
 	if (triangle_full)
 		joey_flush_why[1].fetch_add(1, std::memory_order_relaxed);
 	else if (cache_full)
@@ -2612,7 +2737,7 @@ void Renderer::submit_depth_blend(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &tm
 		cmd.set_program("rdp://depth_blend.comp", {
 				{ "DEBUG_ENABLE", debug_channel ? 1 : 0 },
 				{ "SMALL_TYPES", caps.supports_small_integer_arithmetic ? 1 : 0 },
-				{ "SUBGROUP", caps.subgroup_depth_blend ? 1 : 0 },
+				{ "SUBGROUP", (caps.subgroup_depth_blend || caps.joey_uniform_db) ? 1 : 0 },
 		});
 #else
 		cmd.set_program(shader_bank->depth_blend);
@@ -2623,7 +2748,45 @@ void Renderer::submit_depth_blend(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &tm
 	if (caps.timestamp >= 2)
 		start_ts = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
-	cmd.dispatch((push.fb_width + 7) / 8, (push.fb_height + 7) / 8, 1);
+	if (joey_dbox_stats_on())
+	{
+		unsigned gw = (push.fb_width + 7) / 8, gh = (push.fb_height + 7) / 8, tx0, ty0, tx1, ty1;
+		joey_dbox_disp++;
+		if (upscaled)
+			joey_dbox_disp_up++;
+		joey_dbox_full += uint64_t(gw) * gh;
+		if (joey_box_tiles(upscaled ? caps.upscaling : 1u, gw, gh, tx0, ty0, tx1, ty1))
+			joey_dbox_box += uint64_t(tx1 - tx0 + 1) * (ty1 - ty0 + 1);
+		joey_dbox_states += caps.ubershader ? 0u : unsigned(num_raster_states());
+		joey_dbox_prims += num_triangles();
+		if (joey_dbox_disp % 1000 == 0)
+		{
+			LOGI("dbox stats: %llu depth-blend dispatches (%llu upscaled), workgroups %llu, inside the primitives' box %llu "
+			     "(%.1f%%), per dispatch %.0f workgroups, %.1f raster states, %.1f primitives\n",
+			     (unsigned long long)joey_dbox_disp, (unsigned long long)joey_dbox_disp_up,
+			     (unsigned long long)joey_dbox_full, (unsigned long long)joey_dbox_box,
+			     joey_dbox_full ? 100.0 * double(joey_dbox_box) / double(joey_dbox_full) : 0.0,
+			     double(joey_dbox_full) / double(joey_dbox_disp), double(joey_dbox_states) / double(joey_dbox_disp),
+			     double(joey_dbox_prims) / double(joey_dbox_disp));
+			joey_dbox_disp = joey_dbox_disp_up = joey_dbox_full = joey_dbox_box = joey_dbox_states = joey_dbox_prims = 0;
+		}
+	}
+	bool joey_dispatched = false;
+	if (joey_dbox_on() && !caps.ubershader)
+	{
+		unsigned gw = (push.fb_width + 7) / 8, gh = (push.fb_height + 7) / 8, tx0, ty0, tx1, ty1;
+		if (joey_box_tiles(upscaled ? caps.upscaling : 1u, gw, gh, tx0, ty0, tx1, ty1))
+		{
+			GlobalState boxed = push;
+			boxed.fb_width |= tx0 << 16;
+			boxed.fb_height |= ty0 << 16;
+			cmd.push_constants(&boxed, 0, sizeof(boxed));
+			cmd.dispatch(tx1 - tx0 + 1, ty1 - ty0 + 1, 1);
+		}
+		joey_dispatched = true;
+	}
+	if (!joey_dispatched)
+		cmd.dispatch((push.fb_width + 7) / 8, (push.fb_height + 7) / 8, 1);
 
 	if (caps.timestamp >= 2)
 	{
@@ -2842,7 +3005,7 @@ void Renderer::maintain_queues_idle()
 	if (pending_primitives >= ImplementationConstants::MinimumPrimitivesForIdleFlush ||
 	    pending_render_passes >= ImplementationConstants::MinimumRenderPassesForIdleFlush)
 	{
-		flush_queues();
+		{ joey_flush_tag = 11; flush_queues(); }
 		submit_to_queue();
 	}
 }
@@ -2930,6 +3093,7 @@ void Renderer::reset_context()
 	stream.depth_blend_state_cache.reset();
 	stream.tile_info_state_cache.reset();
 	stream.triangle_setup.reset();
+	joey_box_reset();
 	stream.attribute_setup.reset();
 	stream.derived_setup.reset();
 	stream.state_indices.reset();
@@ -3527,6 +3691,7 @@ void Renderer::resolve_coherency_host_to_gpu(Vulkan::CommandBuffer &cmd)
 
 void Renderer::flush_queues()
 {
+	struct JoeyTagReset { ~JoeyTagReset() { joey_flush_tag = 0; } } joey_tag_reset;
 	// Native-first: the CPU waited on drawn pages, so it may write them next; the held-back upscaled passes go
 	// first, before a later pass's upscaled-domain update can see that write.
 	if (native_first_flush_request.exchange(false, std::memory_order_acq_rel))
@@ -3547,6 +3712,8 @@ void Renderer::flush_queues()
 		return;
 	}
 	joey_flush_why[0].fetch_add(1, std::memory_order_relaxed);
+	if (joey_flush_stats_on())
+		joey_flush_stats_pass(unsigned(stream.triangle_setup.size()));
 
 	if (!is_host_coherent)
 	{
@@ -3908,6 +4075,8 @@ void Renderer::defer_upscaled_pass(bool need_tmem_upload)
 	d.color_end = fb.addr + get_byte_size_for_bound_color_framebuffer();
 	d.depth_begin = fb.depth_addr;
 	d.depth_end = fb.depth_addr + get_byte_size_for_bound_depth_framebuffer();
+	d.box_x0 = joey_box_x0; d.box_y0 = joey_box_y0; d.box_x1 = joey_box_x1; d.box_y1 = joey_box_y1;
+	d.box_any = joey_box_any;
 
 	if (!deferred_tmem_pool.empty())
 	{
@@ -3949,12 +4118,16 @@ void Renderer::flush_deferred_upscaled()
 	const auto saved_fb = fb;
 	const unsigned saved_instance = buffer_instance;
 	const uint32_t saved_base = base_primitive_index;
+	const int sbx0 = joey_box_x0, sby0 = joey_box_y0, sbx1 = joey_box_x1, sby1 = joey_box_y1;
+	const bool sbany = joey_box_any;
 	for (auto &d : deferred_upscaled)
 	{
 		fb = d.fb_state;
 		buffer_instance = d.instance;
 		base_primitive_index = d.base_primitive_index;
 		recording_deferred = &d;
+		joey_box_x0 = d.box_x0; joey_box_y0 = d.box_y0; joey_box_x1 = d.box_x1; joey_box_y1 = d.box_y1;
+		joey_box_any = d.box_any;
 		cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
 		            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 		            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
@@ -3971,6 +4144,8 @@ void Renderer::flush_deferred_upscaled()
 	fb = saved_fb;
 	buffer_instance = saved_instance;
 	base_primitive_index = saved_base;
+	joey_box_x0 = sbx0; joey_box_y0 = sby0; joey_box_x1 = sbx1; joey_box_y1 = sby1;
+	joey_box_any = sbany;
 	deferred_upscaled.clear();
 	deferred_dirty = false;
 }
@@ -4128,7 +4303,7 @@ void Renderer::prepare_tmem_upload(const UploadInfo &upload)
 	uint32_t length = ((end + 63u) & ~63u) - src;
 
 	if (tmem_upload_range_needs_flush(src, length))
-		flush_queues();
+		{ joey_flush_tag = 12; flush_queues(); }
 	if (!is_host_coherent)
 		mark_pages_for_gpu_read(src, length);
 }
@@ -4147,7 +4322,7 @@ void Renderer::load_tile(uint32_t tile, const LoadTileInfo &info)
 	static const bool range_on = !(getenv("PARALLEL_RDP_TMEM_RANGE") && getenv("PARALLEL_RDP_TMEM_RANGE")[0] == '0');
 	tmem_range_check = range_on;
 	if (!tmem_range_check && tmem_upload_needs_flush(info.tex_addr))
-		flush_queues();
+		{ joey_flush_tag = 13; flush_queues(); }
 
 	// Detect noop cases.
 	if (info.mode != UploadMode::Block)
@@ -4523,7 +4698,7 @@ void Renderer::load_tile_iteration(uint32_t tile, const LoadTileInfo &info, uint
 		prepare_tmem_upload(upload);
 	stream.tmem_upload_infos.push_back(upload);
 	if (stream.tmem_upload_infos.size() + 1 >= Limits::MaxTMEMInstances)
-		flush_queues();
+		{ joey_flush_tag = 14; flush_queues(); }
 }
 
 void Renderer::set_blend_color(uint32_t color)
@@ -4799,6 +4974,25 @@ void Renderer::set_depth_blend_constants(Vulkan::CommandBuffer &cmd, uint32_t fm
 	cmd.set_specialization_constant(6, upscaled ? caps.max_width : Limits::MaxWidth);
 	cmd.set_specialization_constant(7, uint32_t(force_write_mask || (!is_host_coherent && !upscaled)) |
 	                                   ((upscaled ? Util::trailing_zeroes(caps.upscaling) : 0u) << 1u));
+	// Joey64 DEV N64_DB_STRIP=1..7 (Tennis plan step 5 M2/M2b, timing only, pictures wrong): depth_blend.comp's JOEY_STRIP,
+	// in bits 16+ of constant 6 (MAX_WIDTH stays in the low 16). Not for the ubershader, which reads constant 6 whole.
+	// Unset: constant 6 as before, so stock pipelines keep their keys.
+	// Joey64 DEV N64_DB_UNIFORM=1 (Tennis plan step 5): bit 24 of the same constant has depth_blend.comp's SUBGROUP variant
+	// take the binned primitive index through subgroupBroadcastFirst, so the compiler knows the per-primitive state loads
+	// are uniform (caps.joey_uniform_db selects that variant).
+	static const int joey_strip = getenv("N64_DB_STRIP") ? atoi(getenv("N64_DB_STRIP")) : 0;
+	// N64_DB_FASTDIV=1 (bit 25): the blender's divider takes blend_sum 8 (the usual alpha blend) as a shift, not the LUT.
+	static const bool joey_fastdiv = getenv("N64_DB_FASTDIV") && getenv("N64_DB_FASTDIV")[0] == '1';
+	uint32_t joey_bits = (joey_strip > 0 && joey_strip <= 7 ? uint32_t(joey_strip) << 16 : 0u) |
+	                     (caps.joey_uniform_db ? 1u << 24 : 0u) | (joey_fastdiv ? 1u << 25 : 0u);
+	static bool joey_fastdiv_said = false;
+	if (joey_fastdiv && !joey_fastdiv_said && !caps.ubershader)
+	{
+		joey_fastdiv_said = true;
+		LOGI("N64_DB_FASTDIV: on\n");
+	}
+	if (joey_bits && !caps.ubershader)
+		cmd.set_specialization_constant(6, (upscaled ? caps.max_width : Limits::MaxWidth) | joey_bits);
 }
 
 // The tmem update, indirect clear, span setup, tile binning, the generic rasterizer (no ubershader) and depth blend

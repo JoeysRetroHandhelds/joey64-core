@@ -102,6 +102,43 @@ def compile_one(src, path, stage, d, opt, out):
     assert len(data) % 4 == 0
     return data
 
+# Granite passes a program only the specialization constants its reflection record's spec_constant_mask lists, so a
+# constant added to a shader source without its bit in the record is silently left at its default (2026-12-11: the
+# N64_DB_STRIP constant 8 in depth_blend, fixed by hand in 5f983847). Each binary's SpecId decorations are checked
+# against the record the call unserializes; a missing bit stops the tool. Granite's user constants are 0-7
+# (VULKAN_NUM_USER_SPEC_CONSTANTS; set_specialization_constant asserts below 8 in debug builds), so 8 and up warn.
+refl_m = re.search(r'static const uint8_t reflection_bank\[\] =\s*\{(.*?)\};', text, re.S)
+refl = bytes(int(x, 0) for x in re.findall(r'0x[0-9a-fA-F]+|\d+', refl_m.group(1))) if refl_m else b''
+REFL_MASK_OFFSET = 340  # 8-byte 'GRA' magic + 320 bytes of descriptor sets + input, output, push constant size
+
+def spec_ids(data):
+    words = struct.unpack('<%dI' % (len(data) // 4), data)
+    ids, i = set(), 5
+    while i < len(words):
+        count, op = words[i] >> 16, words[i] & 0xffff
+        if op == 71 and count >= 4 and words[i + 2] == 1:  # OpDecorate <id> SpecId <n>
+            ids.add(words[i + 3])
+        i += max(count, 1)
+    return ids
+
+def check_spec_mask(label, code, call_pos, data):
+    m = None
+    for m in re.finditer(r'reflection_bank \+ (\d+), (\d+)\)', code[max(0, call_pos - 400):call_pos]):
+        pass
+    if m is None or not refl:
+        sys.exit('%s: no reflection record found before its request; cannot check its spec constants' % label)
+    off, size = int(m.group(1)), int(m.group(2))
+    mask = struct.unpack_from('<I', refl, off + REFL_MASK_OFFSET)[0]
+    ids = spec_ids(data)
+    missing = sorted(n for n in ids if not (mask >> n) & 1)
+    if missing:
+        sys.exit('%s: SPIR-V declares spec constant(s) %s that reflection record %d (mask 0x%x) does not list; Granite '
+                 'would drop them. Set those bits in the record.' % (label, missing, off, mask))
+    high = sorted(n for n in ids if n >= 8)
+    if high:
+        print('%s: warning: spec constant(s) %s are past Granite\'s 8 user constants (works in release builds only)'
+              % (label, high))
+
 new_bins = []
 same = differ = 0
 for i, (_, _, name, index, woff, blen, defines) in enumerate(calls):
@@ -137,6 +174,7 @@ for i, (_, _, name, index, woff, blen, defines) in enumerate(calls):
     if args.compare:
         print('%-32s %-60s %s (%d -> %d bytes)' % (label,
               ' '.join('%s=%d' % kv for kv in sorted(d.items())), 'same' if data == old else 'DIFFERS', blen, len(data)))
+    check_spec_mask(label, code, calls[i][0], data)
     new_bins.append(data)
 print('%d binaries: %d the same as the header, %d differ' % (len(calls), same, differ))
 if args.compare:

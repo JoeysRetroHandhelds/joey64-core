@@ -377,6 +377,12 @@ private:
 #ifndef JOEY_RDP_MAX_PRIMS
 #define JOEY_RDP_MAX_PRIMS 512
 #endif
+// Joey64 DEV (2026-12-11, Tennis plan): span setups a pass can hold. At 512 primitives a pass, Mali and Adreno 6xx passes
+// end on this buffer at ~497 primitives (span_info_full); a build with -DJOEY_RDP_MAX_SPAN_SETUPS=65536 and
+// -DJOEY_RDP_MAX_PRIMS=992 lets N64_RDP_MAX_PRIMS=992 measure bigger passes. Upstream's 32 * 1024 unless set.
+#ifndef JOEY_RDP_MAX_SPAN_SETUPS
+#define JOEY_RDP_MAX_SPAN_SETUPS (32 * 1024)
+#endif
 namespace Limits
 {
 constexpr unsigned MaxPrimitives = JOEY_RDP_MAX_PRIMS;
@@ -386,7 +392,7 @@ constexpr unsigned MaxTileInfoStates = 256;
 constexpr unsigned NumSyncStates = 32;
 constexpr unsigned MaxNumTiles = 8;
 constexpr unsigned MaxTMEMInstances = 256;
-constexpr unsigned MaxSpanSetups = 32 * 1024;
+constexpr unsigned MaxSpanSetups = JOEY_RDP_MAX_SPAN_SETUPS;
 constexpr unsigned MaxWidth = 1024;
 constexpr unsigned MaxHeight = 1024;
 constexpr unsigned MaxTileInstances = 0x8000;

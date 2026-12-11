@@ -402,6 +402,9 @@ private:
 		std::vector<StaticRasterizationState> raster_states;
 		Vulkan::BufferHandle tmem_copy;
 		uint32_t color_begin = 0, color_end = 0, depth_begin = 0, depth_end = 0;
+		// Joey64 N64_DBOX_STATS: the pass's primitive box (1x pixels), replayed with the pass.
+		int box_x0 = 0, box_y0 = 0, box_x1 = 0, box_y1 = 0;
+		bool box_any = false;
 	};
 	std::vector<DeferredUpscaled> deferred_upscaled;
 	std::vector<Vulkan::BufferHandle> deferred_tmem_pool;
@@ -537,6 +540,7 @@ private:
 		bool no_storage_16bit = false;
 		bool subgroup_tile_binning = false;
 		bool subgroup_depth_blend = false;
+		bool joey_uniform_db = false; // Joey64 DEV N64_DB_UNIFORM=1: SUBGROUP depth_blend variant + uniform primitive index
 		bool super_sample_readback = false;
 		bool super_sample_readback_dither = false;
 		unsigned upscaling = 1;

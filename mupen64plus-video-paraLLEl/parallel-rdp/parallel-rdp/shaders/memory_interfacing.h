@@ -520,9 +520,16 @@ void depth_blend(int x, int y, uint primitive_index, ShadedData shaded)
 	u8x4 combined = shaded.combined;
 	u8 shade_alpha = shaded.shade_alpha;
 
+#ifdef JOEY_DB_STRIP_ON
+	uint state_primitive = JOEY_STRIP == 4 ? 0u : primitive_index;
+	uint blend_state_index = uint(instance_static_depth_tmem(state_primitive).y);
+	DerivedSetup derived = load_derived_setup(state_primitive);
+	DepthBlendState depth_blend = load_depth_blend_state(blend_state_index);
+#else
 	uint blend_state_index = uint(instance_static_depth_tmem(primitive_index).y);
 	DerivedSetup derived = load_derived_setup(primitive_index);
 	DepthBlendState depth_blend = load_depth_blend_state(blend_state_index);
+#endif
 
 	bool force_blend = (depth_blend.flags & DEPTH_BLEND_FORCE_BLEND_BIT) != 0;
 	bool z_compare = (depth_blend.flags & DEPTH_BLEND_DEPTH_TEST_BIT) != 0;
@@ -537,15 +544,37 @@ void depth_blend(int x, int y, uint primitive_index, ShadedData shaded)
 	bool coverage_wrap;
 	u8x2 blend_shift;
 
+#ifdef JOEY_DB_STRIP_ON
+	u8x4 memory_color = JOEY_STRIP == 7 ? u8x4(ivec4(int(current_depth) & 0xff, 64, 32, 224)) : decode_memory_color(image_read_enable);
+#else
 	u8x4 memory_color = decode_memory_color(image_read_enable);
+#endif
 	u8 memory_coverage = memory_color.a >> U8_C(5);
 
+#ifdef JOEY_DB_STRIP_ON
+	bool z_pass;
+	if (JOEY_STRIP == 5)
+	{
+		z_pass = z != 0x7fffffff;
+		blend_en = force_blend;
+		coverage_wrap = false;
+		blend_shift = u8x2(ivec2(0));
+	}
+	else
+		z_pass = depth_test(z, derived.dz, derived.dz_compressed,
+		                    current_depth, current_dz,
+		                    coverage_count, memory_coverage,
+		                    z_compare, depth_blend.z_mode,
+		                    force_blend, aa_enable,
+		                    blend_en, coverage_wrap, blend_shift);
+#else
 	bool z_pass = depth_test(z, derived.dz, derived.dz_compressed,
 	                         current_depth, current_dz,
 	                         coverage_count, memory_coverage,
 	                         z_compare, depth_blend.z_mode,
 	                         force_blend, aa_enable,
 	                         blend_en, coverage_wrap, blend_shift);
+#endif
 
 	GENERIC_MESSAGE3(combined.x, combined.y, combined.z);
 
@@ -557,6 +586,26 @@ void depth_blend(int x, int y, uint primitive_index, ShadedData shaded)
 				BlendInputs(combined, memory_color,
 							derived.fog_color, derived.blend_color, shade_alpha);
 
+#ifdef JOEY_DB_STRIP_ON
+		u8x4 blend_modes = depth_blend.blend_modes0;
+		u8x3 rgb;
+		if (JOEY_STRIP == 6)
+			rgb = u8x3((ivec3(combined.rgb) + ivec3(memory_color.rgb) + ivec3(derived.fog_color.rgb)) & 0xff);
+		else
+		{
+			if (blend_multicycle)
+			{
+				blender_inputs.pixel_color.rgb =
+						blender(blender_inputs,
+								blend_modes,
+								force_blend, blend_en, color_on_coverage, coverage_wrap, blend_shift, false);
+				blend_modes = depth_blend.blend_modes1;
+			}
+			rgb = blender(blender_inputs,
+			              blend_modes,
+			              force_blend, blend_en, color_on_coverage, coverage_wrap, blend_shift, true);
+		}
+#else
 		u8x4 blend_modes = depth_blend.blend_modes0;
 		if (blend_multicycle)
 		{
@@ -569,6 +618,7 @@ void depth_blend(int x, int y, uint primitive_index, ShadedData shaded)
 		u8x3 rgb = blender(blender_inputs,
 						   blend_modes,
 						   force_blend, blend_en, color_on_coverage, coverage_wrap, blend_shift, true);
+#endif
 
 		// Dither
 		if (dither_en)
