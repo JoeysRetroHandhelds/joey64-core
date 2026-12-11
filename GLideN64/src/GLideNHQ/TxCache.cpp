@@ -30,6 +30,7 @@
 #include <zlib.h>
 #include "../../../mupen64plus-video-paraLLEl/joey/zstd/zstd.h"
 #include "../../../mupen64plus-video-paraLLEl/joey/lz4/lz4.h"
+#include "../../../mupen64plus-video-paraLLEl/joey/fd_link.h"
 #include <memory.h>
 #include <stdlib.h>
 #include <assert.h>
@@ -539,6 +540,33 @@ void TxMemoryCache::clear()
 
 /************************** TxFileCache *************************************/
 
+// The pack's reader as the std::ifstream it replaced (the calls TxFileStorage makes), on a FILE* from joey_fopen_read so
+// a pack linked to the app's descriptor is read through it.
+class TxInFile
+{
+public:
+	~TxInFile() { close(); }
+	void open(const std::string &path, std::ios_base::openmode) { close(); _f = joey_fopen_read(path.c_str()); _ok = _f != nullptr; }
+	bool is_open() const { return _f != nullptr; }
+	bool good() const { return _f != nullptr && _ok; }
+	void close() { if (_f) fclose(_f); _f = nullptr; _ok = false; }
+	TxInFile &read(char *dst, std::streamsize n)
+	{
+		if (good() && fread(dst, 1, size_t(n), _f) != size_t(n))
+			_ok = false;
+		return *this;
+	}
+	TxInFile &seekg(int64 off, std::ios_base::seekdir dir)
+	{
+		if (good() && fseeko(_f, off_t(off), dir == std::ios_base::beg ? SEEK_SET : dir == std::ios_base::cur ? SEEK_CUR : SEEK_END) != 0)
+			_ok = false;
+		return *this;
+	}
+private:
+	FILE *_f = nullptr;
+	bool _ok = false;
+};
+
 class TxFileStorage : public TxCacheImpl
 {
 public:
@@ -592,7 +620,7 @@ private:
 	uint8 *_gzdest1 = nullptr;
 	uint32 _gzdestLen = 0;
 
-	std::ifstream _infile;
+	TxInFile _infile;
 	std::ofstream _outfile;
 	int64 _storagePos = 0;
 	bool _dirty = false;
