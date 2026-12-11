@@ -31,6 +31,17 @@
 
 layout(local_size_x_id = 3, local_size_y_id = 4) in;
 
+// Joey64 DEV N64_DB_STRIP (2026-12-11, Tennis plan step 5 M2/M2b): timing-only variants, pictures wrong, carried in bits
+// 16+ of constant 6 (Granite has 8 user constants and depth blend uses all of them). 0 = stock; 1 = no framebuffer
+// load/store per tile; 2 = no depth_blend() (instance data still read); 3 = no instance data reads; inside depth_blend()
+// (memory_interfacing.h, only with JOEY_DB_STRIP_ON): 4 = every primitive's derived setup and depth/blend state read from
+// primitive 0 (one address per workgroup), 5 = no depth_test(), 6 = no blender(), 7 = no memory colour decode. A
+// never-true runtime test or kept writes keep the remaining work alive so the compiler cannot drop it.
+layout(constant_id = 6) const int MAX_WIDTH_AND_STRIP = 1024;
+const int MAX_WIDTH = MAX_WIDTH_AND_STRIP & 0xffff;
+const int JOEY_STRIP = MAX_WIDTH_AND_STRIP >> 16;
+#define JOEY_DB_STRIP_ON 1
+
 #include "noise.h"
 #include "debug.h"
 #include "data_structures_buffers.h"
@@ -86,13 +97,7 @@ layout(push_constant, std430) uniform Registers
 } registers;
 
 layout(constant_id = 5) const int MAX_PRIMITIVES = 256;
-// Joey64 DEV N64_DB_STRIP (2026-12-11, Tennis plan step 5 M2): timing-only variants, pictures wrong, carried in bits
-// 16+ of constant 6 (Granite has 8 user constants and depth blend uses all of them). 0 = stock; 1 = no framebuffer
-// load/store per tile; 2 = no depth_blend() (instance data still read); 3 = no instance data reads. A never-true runtime
-// test keeps the skipped work's inputs alive so the compiler cannot drop the rest.
-layout(constant_id = 6) const int MAX_WIDTH_AND_STRIP = 1024;
-const int MAX_WIDTH = MAX_WIDTH_AND_STRIP & 0xffff;
-const int JOEY_STRIP = MAX_WIDTH_AND_STRIP >> 16;
+// MAX_WIDTH and JOEY_STRIP: declared above memory_interfacing.h (Joey64 N64_DB_STRIP).
 
 const int TILE_BINNING_STRIDE = MAX_PRIMITIVES / 32;
 const int MAX_TILES_X = MAX_WIDTH / int(gl_WorkGroupSize.x);
