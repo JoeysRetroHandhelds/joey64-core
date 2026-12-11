@@ -5011,16 +5011,8 @@ void Renderer::set_depth_blend_constants(Vulkan::CommandBuffer &cmd, uint32_t fm
 	// take the binned primitive index through subgroupBroadcastFirst, so the compiler knows the per-primitive state loads
 	// are uniform (caps.joey_uniform_db selects that variant).
 	static const int joey_strip = getenv("N64_DB_STRIP") ? atoi(getenv("N64_DB_STRIP")) : 0;
-	// N64_DB_FASTDIV=1 (bit 25): the blender's divider takes blend_sum 8 (the usual alpha blend) as a shift, not the LUT.
-	static const bool joey_fastdiv = getenv("N64_DB_FASTDIV") && getenv("N64_DB_FASTDIV")[0] == '1';
 	uint32_t joey_bits = (joey_strip > 0 && joey_strip <= 7 ? uint32_t(joey_strip) << 16 : 0u) |
-	                     (caps.joey_uniform_db ? 1u << 24 : 0u) | (joey_fastdiv ? 1u << 25 : 0u);
-	static bool joey_fastdiv_said = false;
-	if (joey_fastdiv && !joey_fastdiv_said && !caps.ubershader)
-	{
-		joey_fastdiv_said = true;
-		LOGI("N64_DB_FASTDIV: on\n");
-	}
+	                     (caps.joey_uniform_db ? 1u << 24 : 0u);
 	if (joey_bits && !caps.ubershader)
 		cmd.set_specialization_constant(6, (upscaled ? caps.max_width : Limits::MaxWidth) | joey_bits);
 }
