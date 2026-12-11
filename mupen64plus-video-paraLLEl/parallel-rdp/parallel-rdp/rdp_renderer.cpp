@@ -4959,14 +4959,12 @@ void Renderer::set_depth_blend_constants(Vulkan::CommandBuffer &cmd, uint32_t fm
 	cmd.set_specialization_constant(6, upscaled ? caps.max_width : Limits::MaxWidth);
 	cmd.set_specialization_constant(7, uint32_t(force_write_mask || (!is_host_coherent && !upscaled)) |
 	                                   ((upscaled ? Util::trailing_zeroes(caps.upscaling) : 0u) << 1u));
-	// Joey64 DEV N64_DB_STRIP=1|2|3 (Tennis plan step 5 M2, timing only, pictures wrong): depth_blend.comp's JOEY_STRIP.
-	// Unset leaves constant 8 out of the mask, so stock pipelines keep their keys.
+	// Joey64 DEV N64_DB_STRIP=1|2|3 (Tennis plan step 5 M2, timing only, pictures wrong): depth_blend.comp's JOEY_STRIP,
+	// in bits 16+ of constant 6 (MAX_WIDTH stays in the low 16). Not for the ubershader, which reads constant 6 whole.
+	// Unset: constant 6 as before, so stock pipelines keep their keys.
 	static const int joey_strip = getenv("N64_DB_STRIP") ? atoi(getenv("N64_DB_STRIP")) : 0;
-	if (joey_strip > 0 && joey_strip <= 3)
-	{
-		cmd.set_specialization_constant_mask(0x1ff);
-		cmd.set_specialization_constant(8, uint32_t(joey_strip));
-	}
+	if (joey_strip > 0 && joey_strip <= 3 && !caps.ubershader)
+		cmd.set_specialization_constant(6, (upscaled ? caps.max_width : Limits::MaxWidth) | (uint32_t(joey_strip) << 16));
 }
 
 // The tmem update, indirect clear, span setup, tile binning, the generic rasterizer (no ubershader) and depth blend

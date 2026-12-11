@@ -86,11 +86,13 @@ layout(push_constant, std430) uniform Registers
 } registers;
 
 layout(constant_id = 5) const int MAX_PRIMITIVES = 256;
-layout(constant_id = 6) const int MAX_WIDTH = 1024;
-// Joey64 DEV N64_DB_STRIP (2026-12-11, Tennis plan step 5 M2): timing-only variants, pictures wrong. 0 = stock;
-// 1 = no framebuffer load/store per tile; 2 = no depth_blend() (instance data still read); 3 = no instance data reads.
-// A never-true runtime test keeps the skipped work's inputs alive so the compiler cannot drop the rest.
-layout(constant_id = 8) const int JOEY_STRIP = 0;
+// Joey64 DEV N64_DB_STRIP (2026-12-11, Tennis plan step 5 M2): timing-only variants, pictures wrong, carried in bits
+// 16+ of constant 6 (Granite has 8 user constants and depth blend uses all of them). 0 = stock; 1 = no framebuffer
+// load/store per tile; 2 = no depth_blend() (instance data still read); 3 = no instance data reads. A never-true runtime
+// test keeps the skipped work's inputs alive so the compiler cannot drop the rest.
+layout(constant_id = 6) const int MAX_WIDTH_AND_STRIP = 1024;
+const int MAX_WIDTH = MAX_WIDTH_AND_STRIP & 0xffff;
+const int JOEY_STRIP = MAX_WIDTH_AND_STRIP >> 16;
 
 const int TILE_BINNING_STRIDE = MAX_PRIMITIVES / 32;
 const int MAX_TILES_X = MAX_WIDTH / int(gl_WorkGroupSize.x);
