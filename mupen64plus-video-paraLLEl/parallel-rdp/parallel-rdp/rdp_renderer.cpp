@@ -1313,6 +1313,14 @@ static bool joey_dbox_stats_on()
 	static const bool on = getenv("N64_DBOX_STATS") && getenv("N64_DBOX_STATS")[0] == '1';
 	return on;
 }
+// Joey64 DEV N64_DBOX=1 (step 3 of the same plan): the depth-blend dispatch covers only the workgroups inside that union
+// (the shader takes the first tile from the high 16 bits of fb_width / fb_height); a pass with no primitive skips it.
+// Exact by construction: a tile outside the union has no binned primitive and returned at once before.
+static bool joey_dbox_on()
+{
+	static const bool on = getenv("N64_DBOX") && getenv("N64_DBOX")[0] == '1';
+	return on;
+}
 static int joey_box_x0, joey_box_y0, joey_box_x1, joey_box_y1;
 static bool joey_box_any;
 static void joey_box_reset() { joey_box_any = false; }
@@ -1832,7 +1840,7 @@ void Renderer::draw_shaded_primitive(TriangleSetup &setup, const AttributeSetup 
 	fixup_triangle_setup(setup);
 
 	unsigned num_tiles = compute_conservative_max_num_tiles(setup);
-	if (joey_dbox_stats_on())
+	if (joey_dbox_stats_on() || joey_dbox_on())
 		joey_box_add(setup, stream.scissor_state);
 
 #if 0
@@ -2718,7 +2726,22 @@ void Renderer::submit_depth_blend(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &tm
 			joey_dbox_disp = joey_dbox_disp_up = joey_dbox_full = joey_dbox_box = joey_dbox_states = joey_dbox_prims = 0;
 		}
 	}
-	cmd.dispatch((push.fb_width + 7) / 8, (push.fb_height + 7) / 8, 1);
+	bool joey_dispatched = false;
+	if (joey_dbox_on() && !caps.ubershader)
+	{
+		unsigned gw = (push.fb_width + 7) / 8, gh = (push.fb_height + 7) / 8, tx0, ty0, tx1, ty1;
+		if (joey_box_tiles(upscaled ? caps.upscaling : 1u, gw, gh, tx0, ty0, tx1, ty1))
+		{
+			GlobalState boxed = push;
+			boxed.fb_width |= tx0 << 16;
+			boxed.fb_height |= ty0 << 16;
+			cmd.push_constants(&boxed, 0, sizeof(boxed));
+			cmd.dispatch(tx1 - tx0 + 1, ty1 - ty0 + 1, 1);
+		}
+		joey_dispatched = true;
+	}
+	if (!joey_dispatched)
+		cmd.dispatch((push.fb_width + 7) / 8, (push.fb_height + 7) / 8, 1);
 
 	if (caps.timestamp >= 2)
 	{

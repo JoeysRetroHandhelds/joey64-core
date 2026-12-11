@@ -95,9 +95,15 @@ const int MAX_TILES_X = MAX_WIDTH / int(gl_WorkGroupSize.x);
 
 void main()
 {
-    int x = int(gl_GlobalInvocationID.x);
-    int y = int(gl_GlobalInvocationID.y);
-    ivec2 tile = ivec2(gl_WorkGroupID.xy);
+    // Joey64 (N64_DBOX, 2026-12-11): the dispatch may cover only the tiles the pass's primitives touch; its first tile
+    // rides in the high 16 bits of fb_width / fb_height (0 for the whole framebuffer, as before).
+    uint fb_width = registers.fb_width & 0xffffu;
+    uint fb_height = registers.fb_height & 0xffffu;
+    uvec2 tile_u = gl_WorkGroupID.xy + uvec2(registers.fb_width >> 16u, registers.fb_height >> 16u);
+    uvec2 coord = tile_u * gl_WorkGroupSize.xy + gl_LocalInvocationID.xy;
+    int x = int(coord.x);
+    int y = int(coord.y);
+    ivec2 tile = ivec2(tile_u);
 
     int linear_tile = tile.x + tile.y * MAX_TILES_X;
     int linear_tile_base = linear_tile * TILE_BINNING_STRIDE;
@@ -106,8 +112,8 @@ void main()
     if (coarse_binned == 0u)
         return;
 
-    init_tile(gl_GlobalInvocationID.xy,
-              registers.fb_width, registers.fb_height,
+    init_tile(coord,
+              fb_width, fb_height,
               registers.fb_addr_index, registers.fb_depth_addr_index);
 
     while (coarse_binned != 0u)
@@ -164,7 +170,7 @@ void main()
         }
     }
 
-    finish_tile(gl_GlobalInvocationID.xy,
-                registers.fb_width, registers.fb_height,
+    finish_tile(coord,
+                fb_width, fb_height,
                 registers.fb_addr_index, registers.fb_depth_addr_index);
 }
