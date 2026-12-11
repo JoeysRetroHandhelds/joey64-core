@@ -402,6 +402,9 @@ private:
 		std::vector<StaticRasterizationState> raster_states;
 		Vulkan::BufferHandle tmem_copy;
 		uint32_t color_begin = 0, color_end = 0, depth_begin = 0, depth_end = 0;
+		// Joey64 N64_DBOX_STATS: the pass's primitive box (1x pixels), replayed with the pass.
+		int box_x0 = 0, box_y0 = 0, box_x1 = 0, box_y1 = 0;
+		bool box_any = false;
 	};
 	std::vector<DeferredUpscaled> deferred_upscaled;
 	std::vector<Vulkan::BufferHandle> deferred_tmem_pool;

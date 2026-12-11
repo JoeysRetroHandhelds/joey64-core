@@ -1303,6 +1303,76 @@ unsigned Renderer::compute_conservative_max_num_tiles(const TriangleSetup &setup
 	return (end_x - start_x + 1) * (end_y - start_y + 1);
 }
 
+// Joey64 DEV N64_DBOX_STATS=1 (2026-12-11, joey64-notes reviews/tennis-dispatch-plan-2026-12-11.md step 2): the
+// depth-blend dispatch covers every 8x8 tile of the framebuffer each render pass, and a tile no primitive was binned to
+// returns after one load. These counters say how many of those workgroups lie outside the union of the pass's primitive
+// rectangles (the same conservative X/Y range compute_conservative_max_num_tiles bins with, here at 1x in pixels, padded
+// by a pixel), i.e. what a dispatch limited to that union would skip. CPU only; logged every 1000 depth-blend dispatches.
+static bool joey_dbox_stats_on()
+{
+	static const bool on = getenv("N64_DBOX_STATS") && getenv("N64_DBOX_STATS")[0] == '1';
+	return on;
+}
+static int joey_box_x0, joey_box_y0, joey_box_x1, joey_box_y1;
+static bool joey_box_any;
+static void joey_box_reset() { joey_box_any = false; }
+static void joey_box_add(const TriangleSetup &setup, const ScissorState &scissor)
+{
+	if (setup.yl <= setup.yh)
+		return;
+	int start_y = std::max(int(scissor.ylo), int(setup.yh & ~(SUBPIXELS_Y - 1)));
+	int end_y = std::min(int(scissor.yhi) - 1, int((setup.yl - 1) | (SUBPIXELS_Y - 1)));
+	if (end_y < start_y)
+		return;
+	bool flip = (setup.flags & TRIANGLE_SETUP_FLIP_BIT) != 0;
+	auto upper = interpolate_x(setup, start_y, flip, 1);
+	auto lower = interpolate_x(setup, end_y, flip, 1);
+	auto mid = upper, mid1 = upper;
+	if (setup.ym > start_y && setup.ym < end_y)
+	{
+		mid = interpolate_x(setup, setup.ym, flip, 1);
+		mid1 = interpolate_x(setup, setup.ym - 1, flip, 1);
+	}
+	int start_x = std::min(std::min(upper.first, lower.first), std::min(mid.first, mid1.first));
+	int end_x = std::max(std::max(upper.second, lower.second), std::max(mid.second, mid1.second));
+	if (std::max(std::abs(start_x), std::abs(end_x)) > 2047)
+	{
+		start_x = 0;
+		end_x = 0x7fffffff;
+	}
+	start_x = std::max(start_x, int(scissor.xlo) >> 2);
+	end_x = std::min(end_x, ((int(scissor.xhi) + 3) >> 2) - 1);
+	if (end_x < start_x)
+		return;
+	int x0 = start_x - 1, x1 = end_x + 1, y0 = start_y / int(SUBPIXELS_Y) - 1, y1 = end_y / int(SUBPIXELS_Y) + 1;
+	if (!joey_box_any)
+	{
+		joey_box_x0 = x0; joey_box_y0 = y0; joey_box_x1 = x1; joey_box_y1 = y1;
+		joey_box_any = true;
+	}
+	else
+	{
+		joey_box_x0 = std::min(joey_box_x0, x0); joey_box_y0 = std::min(joey_box_y0, y0);
+		joey_box_x1 = std::max(joey_box_x1, x1); joey_box_y1 = std::max(joey_box_y1, y1);
+	}
+}
+// The box in workgroups of a depth-blend dispatch at the given scale, clipped to its grid; false when empty.
+static bool joey_box_tiles(unsigned scale, unsigned grid_w, unsigned grid_h, unsigned &tx0, unsigned &ty0, unsigned &tx1, unsigned &ty1)
+{
+	if (!joey_box_any)
+		return false;
+	int s = int(scale);
+	int ax0 = std::max(0, joey_box_x0) * s / 8, ay0 = std::max(0, joey_box_y0) * s / 8;
+	int ax1 = ((joey_box_x1 + 1) * s - 1) / 8, ay1 = ((joey_box_y1 + 1) * s - 1) / 8;
+	ax1 = std::min(ax1, int(grid_w) - 1);
+	ay1 = std::min(ay1, int(grid_h) - 1);
+	if (ax1 < ax0 || ay1 < ay0)
+		return false;
+	tx0 = unsigned(ax0); ty0 = unsigned(ay0); tx1 = unsigned(ax1); ty1 = unsigned(ay1);
+	return true;
+}
+static uint64_t joey_dbox_disp, joey_dbox_disp_up, joey_dbox_full, joey_dbox_box, joey_dbox_states, joey_dbox_prims;
+
 static bool combiner_accesses_texel0(const CombinerInputs &inputs)
 {
 	return inputs.rgb.muladd == RGBMulAdd::Texel0 ||
@@ -1762,6 +1832,8 @@ void Renderer::draw_shaded_primitive(TriangleSetup &setup, const AttributeSetup 
 	fixup_triangle_setup(setup);
 
 	unsigned num_tiles = compute_conservative_max_num_tiles(setup);
+	if (joey_dbox_stats_on())
+		joey_box_add(setup, stream.scissor_state);
 
 #if 0
 	// Don't exit early, throws off seeding of noise channels.
@@ -2623,6 +2695,29 @@ void Renderer::submit_depth_blend(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &tm
 	if (caps.timestamp >= 2)
 		start_ts = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
+	if (joey_dbox_stats_on())
+	{
+		unsigned gw = (push.fb_width + 7) / 8, gh = (push.fb_height + 7) / 8, tx0, ty0, tx1, ty1;
+		joey_dbox_disp++;
+		if (upscaled)
+			joey_dbox_disp_up++;
+		joey_dbox_full += uint64_t(gw) * gh;
+		if (joey_box_tiles(upscaled ? caps.upscaling : 1u, gw, gh, tx0, ty0, tx1, ty1))
+			joey_dbox_box += uint64_t(tx1 - tx0 + 1) * (ty1 - ty0 + 1);
+		joey_dbox_states += caps.ubershader ? 0u : unsigned(num_raster_states());
+		joey_dbox_prims += num_triangles();
+		if (joey_dbox_disp % 1000 == 0)
+		{
+			LOGI("dbox stats: %llu depth-blend dispatches (%llu upscaled), workgroups %llu, inside the primitives' box %llu "
+			     "(%.1f%%), per dispatch %.0f workgroups, %.1f raster states, %.1f primitives\n",
+			     (unsigned long long)joey_dbox_disp, (unsigned long long)joey_dbox_disp_up,
+			     (unsigned long long)joey_dbox_full, (unsigned long long)joey_dbox_box,
+			     joey_dbox_full ? 100.0 * double(joey_dbox_box) / double(joey_dbox_full) : 0.0,
+			     double(joey_dbox_full) / double(joey_dbox_disp), double(joey_dbox_states) / double(joey_dbox_disp),
+			     double(joey_dbox_prims) / double(joey_dbox_disp));
+			joey_dbox_disp = joey_dbox_disp_up = joey_dbox_full = joey_dbox_box = joey_dbox_states = joey_dbox_prims = 0;
+		}
+	}
 	cmd.dispatch((push.fb_width + 7) / 8, (push.fb_height + 7) / 8, 1);
 
 	if (caps.timestamp >= 2)
@@ -2930,6 +3025,7 @@ void Renderer::reset_context()
 	stream.depth_blend_state_cache.reset();
 	stream.tile_info_state_cache.reset();
 	stream.triangle_setup.reset();
+	joey_box_reset();
 	stream.attribute_setup.reset();
 	stream.derived_setup.reset();
 	stream.state_indices.reset();
@@ -3908,6 +4004,8 @@ void Renderer::defer_upscaled_pass(bool need_tmem_upload)
 	d.color_end = fb.addr + get_byte_size_for_bound_color_framebuffer();
 	d.depth_begin = fb.depth_addr;
 	d.depth_end = fb.depth_addr + get_byte_size_for_bound_depth_framebuffer();
+	d.box_x0 = joey_box_x0; d.box_y0 = joey_box_y0; d.box_x1 = joey_box_x1; d.box_y1 = joey_box_y1;
+	d.box_any = joey_box_any;
 
 	if (!deferred_tmem_pool.empty())
 	{
@@ -3949,12 +4047,16 @@ void Renderer::flush_deferred_upscaled()
 	const auto saved_fb = fb;
 	const unsigned saved_instance = buffer_instance;
 	const uint32_t saved_base = base_primitive_index;
+	const int sbx0 = joey_box_x0, sby0 = joey_box_y0, sbx1 = joey_box_x1, sby1 = joey_box_y1;
+	const bool sbany = joey_box_any;
 	for (auto &d : deferred_upscaled)
 	{
 		fb = d.fb_state;
 		buffer_instance = d.instance;
 		base_primitive_index = d.base_primitive_index;
 		recording_deferred = &d;
+		joey_box_x0 = d.box_x0; joey_box_y0 = d.box_y0; joey_box_x1 = d.box_x1; joey_box_y1 = d.box_y1;
+		joey_box_any = d.box_any;
 		cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
 		            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 		            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
@@ -3971,6 +4073,8 @@ void Renderer::flush_deferred_upscaled()
 	fb = saved_fb;
 	buffer_instance = saved_instance;
 	base_primitive_index = saved_base;
+	joey_box_x0 = sbx0; joey_box_y0 = sby0; joey_box_x1 = sbx1; joey_box_y1 = sby1;
+	joey_box_any = sbany;
 	deferred_upscaled.clear();
 	deferred_dirty = false;
 }
