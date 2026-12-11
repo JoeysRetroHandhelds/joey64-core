@@ -205,8 +205,9 @@ static struct {
     /* streaming (stream_on): the lists the native run handed to the video plugin as it went, for a decline after them */
     int stream, stream_off, fed_dp;
     unsigned stream_test, stream_test_n;
-    struct fed { uint32_t cur, end, start_after, cur_after, end_after; } *fed;
+    struct fed { uint32_t cur, end; } *fed;          /* DPC_CURRENT, DPC_END of a fed list (8-byte aligned, end > cur) */
     size_t n_fed, cap_fed, n_skip, skip_i;
+    uint32_t skip_pos;                              /* the byte the JIT's next list must start at */
     uint64_t s_declined_fed, s_skipped, s_skip_bad;
     struct {
         const char *why;
@@ -400,49 +401,72 @@ void hle_dma_write(struct hle_task *t, unsigned mem_addr, unsigned dram_addr, ui
  * RDP's command processing (on this thread) and the GPU's start waited for the front-end, where the JIT's lists go out as it runs (OoT on the RG477M: 586 lists, 224 KB a task;
  * the RDP's CPU work went from 1.6 to 2.1 ms a task in the burst and the GPU started a ms later, -10% fps although the front-end takes 1.3 ms against the JIT's 2.2).
  * Streaming: the native run writes RDRAM as it goes (with the undo log) and each DPC_END write calls the video plugin right there, as the JIT's run does (same RDRAM, same registers,
- * same order); the commit then only drops the undo logs. A decline after lists went out restores the state as before, and the JIT's run of the task meets those lists again: the
- * plugin's wrapper (armlet_hle_stream_skip) takes each one that matches the next fed list (DPC_CURRENT and DPC_END) without the plugin and leaves the registers as the plugin left them
- * then, and a DP interrupt the fed lists raised is raised again after the restore. Verify mode and the offline harness keep the record and replay. ARMLET_HLE_STREAM=0: off. */
+ * same order); the commit then only drops the undo logs. A decline after lists went out restores the state as before, and the JIT's run of the task meets those bytes again: the
+ * plugin's wrapper (armlet_hle_stream_skip) takes the JIT's lists over the fed bytes without the plugin, and a DP interrupt the fed lists raised is raised again after the restore. Verify mode and the offline harness keep the record and replay. ARMLET_HLE_STREAM=0: off. */
 void (*armlet_host_process_rdp_list)(void);
 
 static void stream_feed(uint32_t cur, uint32_t value)
 {
-    struct fed *f;
-    uint32_t irq0 = *K.v.irq;
-    K.fed = grow(K.fed, &K.cap_fed, K.n_fed + 1, sizeof(*K.fed));
-    f = &K.fed[K.n_fed++];
-    f->cur = cur;
-    f->end = *K.v.cr[9];
+    uint32_t irq0 = *K.v.irq, c8 = cur & 0xfffff8, e8 = *K.v.cr[9] & 0xfffff8;
     armlet_host_process_rdp_list();
-    f->start_after = *K.v.cr[8];
-    f->cur_after = *K.v.cr[10];
-    f->end_after = *K.v.cr[9];
+    if (e8 > c8) {                                  /* (a list with END <= CURRENT is one the plugin ignores: nothing fed) */
+        struct fed *f;
+        K.fed = grow(K.fed, &K.cap_fed, K.n_fed + 1, sizeof(*K.fed));
+        f = &K.fed[K.n_fed++];
+        f->cur = c8;
+        f->end = e8;
+    }
     if (!(irq0 & 0x20) && (*K.v.irq & 0x20))
         K.fed_dp = 1;
     (void)value;
 }
 
-/* the video plugin's callback while the JIT runs a task a native run declined after it fed lists: 1 when the call was one of those (taken here) */
+/* The video plugin's callback while the JIT runs a task a native run declined after it fed lists: 1 when the call is all bytes the plugin already took (it is taken here and
+ * the registers are left as the plugin leaves them, START = CURRENT = END). The JIT need not cut the stream where the front-end did (Banjo-Kazooie's XBUS lists: the JIT
+ * hands over 8 bytes where the front-end handed over 4 KB), so the fed lists are a run of bytes the JIT's lists walk through: a list must start where the walk is; one that
+ * goes past the last fed byte is given to the plugin from there on (DPC_CURRENT moved up to it). */
 int armlet_hle_stream_skip(void)
 {
-    const struct fed *f;
+    uint32_t c, e;
     if (K.skip_i >= K.n_skip)
         return 0;
-    f = &K.fed[K.skip_i];
-    if (f->cur != *K.v.cr[10] || f->end != *K.v.cr[9]) {
-        K.s_skip_bad++;
-        armlet_log(M64MSG_ERROR, "hle: stream: the JIT's list %u of a declined task (%06x-%06x) is not the fed one (%06x-%06x): the rest go to the video plugin",
-                   (unsigned)K.skip_i, *K.v.cr[10], *K.v.cr[9], f->cur, f->end);
-        K.n_skip = K.skip_i = 0;
-        return 0;
+    c = *K.v.cr[10] & 0xfffff8;
+    e = *K.v.cr[9] & 0xfffff8;
+    if (e <= c)
+        return 0;                                   /* (the plugin ignores it) */
+    if (c != K.skip_pos)
+        goto bad;
+    for (;;) {
+        const struct fed *f = &K.fed[K.skip_i];
+        if (e <= f->end) {
+            if (e == f->end) {
+                K.skip_i++;
+                K.skip_pos = K.skip_i < K.n_skip ? K.fed[K.skip_i].cur : 0;
+            } else {
+                K.skip_pos = e;
+            }
+            *K.v.cr[8] = *K.v.cr[10] = *K.v.cr[9];
+            K.s_skipped++;
+            if (K.skip_i >= K.n_skip)
+                K.n_skip = K.skip_i = 0;
+            return 1;
+        }
+        K.skip_i++;
+        if (K.skip_i >= K.n_skip) {                 /* the bytes after the last fed one are new to the plugin */
+            *K.v.cr[10] = f->end;
+            K.n_skip = K.skip_i = 0;
+            K.s_skipped++;
+            return 0;
+        }
+        if (K.fed[K.skip_i].cur != f->end)          /* (a list is one run of bytes; the fed ones jumped here) */
+            goto bad;
     }
-    *K.v.cr[8] = f->start_after;
-    *K.v.cr[10] = f->cur_after;
-    *K.v.cr[9] = f->end_after;
-    K.s_skipped++;
-    if (++K.skip_i == K.n_skip)
-        K.n_skip = K.skip_i = 0;
-    return 1;
+bad:
+    K.s_skip_bad++;
+    armlet_log(M64MSG_ERROR, "hle: stream: the JIT's list %06x-%06x of a declined task is not where the fed lists go on (%06x, list %u of %u): the rest go to the video plugin",
+               c, e, K.skip_pos, (unsigned)K.skip_i, (unsigned)K.n_skip);
+    K.n_skip = K.skip_i = 0;
+    return 0;
 }
 
 /* the state went back to the start of the task (native_run's decline): the lists already fed are skipped when the JIT makes them */
@@ -453,6 +477,7 @@ static void stream_declined(void)
     K.s_declined_fed++;
     K.n_skip = K.n_fed;
     K.skip_i = 0;
+    K.skip_pos = K.fed[0].cur;
     if (K.fed_dp)
         *K.v.irq |= 0x20;
 }
