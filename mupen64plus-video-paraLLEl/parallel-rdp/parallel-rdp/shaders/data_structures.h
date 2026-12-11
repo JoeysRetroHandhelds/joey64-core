@@ -71,6 +71,8 @@ const uint RASTERIZATION_KEY_ENABLE_BIT = 1u << 31;
 // Joey64: in StaticRasterizationState.dither above the 4 dither-mode bits (so also in specialization constant 7).
 // Set when the primitive's depth state has neither Z compare nor Z update: depth_blend never reads its z.
 const int RASTERIZATION_DITHER_Z_UNUSED_BIT = 1 << 4;
+// Set (with Z used) to interpolate z after shading from the setup words reloaded there, not before the texel fetches.
+const int RASTERIZATION_DITHER_Z_LATE_BIT = 1 << 5;
 
 const int DEPTH_BLEND_DEPTH_TEST_BIT = 1 << 0;
 const int DEPTH_BLEND_DEPTH_UPDATE_BIT = 1 << 1;
