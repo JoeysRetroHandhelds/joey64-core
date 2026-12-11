@@ -87,6 +87,10 @@ layout(push_constant, std430) uniform Registers
 
 layout(constant_id = 5) const int MAX_PRIMITIVES = 256;
 layout(constant_id = 6) const int MAX_WIDTH = 1024;
+// Joey64 DEV N64_DB_STRIP (2026-12-11, Tennis plan step 5 M2): timing-only variants, pictures wrong. 0 = stock;
+// 1 = no framebuffer load/store per tile; 2 = no depth_blend() (instance data still read); 3 = no instance data reads.
+// A never-true runtime test keeps the skipped work's inputs alive so the compiler cannot drop the rest.
+layout(constant_id = 8) const int JOEY_STRIP = 0;
 
 const int TILE_BINNING_STRIDE = MAX_PRIMITIVES / 32;
 const int MAX_TILES_X = MAX_WIDTH / int(gl_WorkGroupSize.x);
@@ -112,9 +116,10 @@ void main()
     if (coarse_binned == 0u)
         return;
 
-    init_tile(coord,
-              fb_width, fb_height,
-              registers.fb_addr_index, registers.fb_depth_addr_index);
+    if (JOEY_STRIP != 1 || registers.fb_addr_index == 0xfffffffeu)
+        init_tile(coord,
+                  fb_width, fb_height,
+                  registers.fb_addr_index, registers.fb_depth_addr_index);
 
     while (coarse_binned != 0u)
     {
@@ -132,10 +137,10 @@ void main()
 
             uint index = tile_instance * (gl_WorkGroupSize.x * gl_WorkGroupSize.y) + gl_LocalInvocationIndex;
 #if NO_STORAGE_8BIT
-            uint coverage_word = uint(coverage_shade_alpha.elems[index]);
+            uint coverage_word = JOEY_STRIP == 3 ? (index & 0x7f07u) : uint(coverage_shade_alpha.elems[index]);
             int coverage = bitfieldExtract(int(coverage_word), 0, 8);
 #else
-            int coverage = int(coverage.elems[index]);
+            int coverage = JOEY_STRIP == 3 ? int(index & 7u) : int(coverage.elems[index]);
 #endif
 
             if (coverage >= 0)
@@ -153,16 +158,22 @@ void main()
                 {
                     ShadedData shaded;
 #if NO_STORAGE_8BIT
-                    shaded.combined = unpack_mem_u8x4(raw_color.elems[index]);
-                    shaded.z_dith = depth.elems[index];
+                    shaded.combined = JOEY_STRIP == 3 ? unpack_mem_u8x4(index * 0x01010101u) : unpack_mem_u8x4(raw_color.elems[index]);
+                    shaded.z_dith = JOEY_STRIP == 3 ? int(index << 3) : depth.elems[index];
                     shaded.shade_alpha = u8(coverage_word >> 8u);
 #else
-                    shaded.combined = u8x4(color.elems[index]);
-                    shaded.z_dith = depth.elems[index];
-                    shaded.shade_alpha = u8(shade_alpha.elems[index]);
+                    shaded.combined = JOEY_STRIP == 3 ? u8x4(uvec4(index) & 0xffu) : u8x4(color.elems[index]);
+                    shaded.z_dith = JOEY_STRIP == 3 ? int(index << 3) : depth.elems[index];
+                    shaded.shade_alpha = JOEY_STRIP == 3 ? u8(index & 0xffu) : u8(shade_alpha.elems[index]);
 #endif
                     shaded.coverage_count = u8(coverage);
-                    depth_blend(x, y, primitive_index, shaded);
+                    if (JOEY_STRIP == 2)
+                    {
+                        if (shaded.z_dith == 0x7fffffff && int(shaded.combined.x) == 77 && int(shaded.shade_alpha) == 3)
+                            current_color_dirty = true;
+                    }
+                    else
+                        depth_blend(x, y, primitive_index, shaded);
                 }
             }
 
@@ -170,7 +181,8 @@ void main()
         }
     }
 
-    finish_tile(coord,
-                fb_width, fb_height,
-                registers.fb_addr_index, registers.fb_depth_addr_index);
+    if (JOEY_STRIP != 1 || registers.fb_addr_index == 0xfffffffeu)
+        finish_tile(coord,
+                    fb_width, fb_height,
+                    registers.fb_addr_index, registers.fb_depth_addr_index);
 }
