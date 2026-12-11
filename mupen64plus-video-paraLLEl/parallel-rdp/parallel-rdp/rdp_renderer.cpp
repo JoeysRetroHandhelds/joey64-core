@@ -358,19 +358,6 @@ bool Renderer::init_caps()
 			(features.vk11_props.subgroupSupportedOperations & required) == required &&
 			(features.vk11_props.subgroupSupportedOperations & VK_SHADER_STAGE_COMPUTE_BIT) != 0;
 
-	// Joey64 DEV N64_DB_UNIFORM=1 (Tennis plan step 5): use depth_blend's SUBGROUP variant at every scale (upstream picks
-	// it only with super-sampled read-back, where it also merges the upscaled write masks; equivalent results) and have
-	// it take the binned primitive index through subgroupBroadcastFirst. Needs the variant's ops in compute shaders.
-	{
-		const char *u = getenv("N64_DB_UNIFORM");
-		caps.joey_uniform_db =
-				u && u[0] == '1' && allow_subgroup &&
-				(features.vk11_props.subgroupSupportedOperations & required) == required &&
-				(features.vk11_props.subgroupSupportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0;
-		if (u)
-			LOGI("N64_DB_UNIFORM: %s\n", caps.joey_uniform_db ? "on (SUBGROUP depth_blend)" : "off (no subgroup support)");
-	}
-
 	return true;
 }
 
@@ -390,9 +377,7 @@ int Renderer::resolve_shader_define(const char *name, const char *define) const
 	{
 		if (strcmp(name, "tile_binning_combined") == 0)
 			return int(caps.subgroup_tile_binning);
-		else if (strcmp(name, "depth_blend") == 0)
-			return int(caps.subgroup_depth_blend || caps.joey_uniform_db);
-		else if (strcmp(name, "ubershader") == 0)
+		else if (strcmp(name, "depth_blend") == 0 || strcmp(name, "ubershader") == 0)
 			return int(caps.subgroup_depth_blend);
 		else
 			return 0;
@@ -2767,7 +2752,7 @@ void Renderer::submit_depth_blend(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &tm
 		cmd.set_program("rdp://depth_blend.comp", {
 				{ "DEBUG_ENABLE", debug_channel ? 1 : 0 },
 				{ "SMALL_TYPES", caps.supports_small_integer_arithmetic ? 1 : 0 },
-				{ "SUBGROUP", (caps.subgroup_depth_blend || caps.joey_uniform_db) ? 1 : 0 },
+				{ "SUBGROUP", caps.subgroup_depth_blend ? 1 : 0 },
 		});
 #else
 		cmd.set_program(shader_bank->depth_blend);
@@ -5007,14 +4992,9 @@ void Renderer::set_depth_blend_constants(Vulkan::CommandBuffer &cmd, uint32_t fm
 	// Joey64 DEV N64_DB_STRIP=1..7 (Tennis plan step 5 M2/M2b, timing only, pictures wrong): depth_blend.comp's JOEY_STRIP,
 	// in bits 16+ of constant 6 (MAX_WIDTH stays in the low 16). Not for the ubershader, which reads constant 6 whole.
 	// Unset: constant 6 as before, so stock pipelines keep their keys.
-	// Joey64 DEV N64_DB_UNIFORM=1 (Tennis plan step 5): bit 24 of the same constant has depth_blend.comp's SUBGROUP variant
-	// take the binned primitive index through subgroupBroadcastFirst, so the compiler knows the per-primitive state loads
-	// are uniform (caps.joey_uniform_db selects that variant).
 	static const int joey_strip = getenv("N64_DB_STRIP") ? atoi(getenv("N64_DB_STRIP")) : 0;
-	uint32_t joey_bits = (joey_strip > 0 && joey_strip <= 7 ? uint32_t(joey_strip) << 16 : 0u) |
-	                     (caps.joey_uniform_db ? 1u << 24 : 0u);
-	if (joey_bits && !caps.ubershader)
-		cmd.set_specialization_constant(6, (upscaled ? caps.max_width : Limits::MaxWidth) | joey_bits);
+	if (joey_strip > 0 && joey_strip <= 7 && !caps.ubershader)
+		cmd.set_specialization_constant(6, (upscaled ? caps.max_width : Limits::MaxWidth) | (uint32_t(joey_strip) << 16));
 }
 
 // The tmem update, indirect clear, span setup, tile binning, the generic rasterizer (no ubershader) and depth blend
