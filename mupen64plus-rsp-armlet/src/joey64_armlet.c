@@ -59,6 +59,44 @@ static void host_dma_guard(uint32_t dram, uint32_t len)
 
 int joey64_armlet_active;
 static struct armlet_ctx l_ctx;
+
+/* DEV (2026-12-10, the OoT slowdown): ARMLET_PROF=1 times every task that reaches arMLEt and the video plugin's ProcessRdpList calls inside it,
+ * logged every 256 tasks (hle_core.c adds the native split). */
+struct armlet_prof armlet_prof;
+uint64_t joey64_rdp_wait_ns(void);
+#pragma weak joey64_rdp_wait_ns
+static void (*l_prof_real)(void);
+static uint32_t *l_prof_cur, *l_prof_end;
+static void prof_rdp(void)
+{
+    uint64_t t0 = armlet_prof_now();
+    uint32_t c0 = *l_prof_cur & 0xfffff8, e0 = *l_prof_end & 0xfffff8;
+    armlet_prof.rdp_calls++;
+    if (e0 > c0)
+        armlet_prof.rdp_bytes += e0 - c0;
+    l_prof_real();
+    armlet_prof.rdp_ns += armlet_prof_now() - t0;
+}
+static void stream_rdp(void)
+{
+    if (!armlet_hle_stream_skip())
+        armlet_host_process_rdp_list();
+}
+
+static void prof_log(void)
+{
+    struct armlet_prof *q = &armlet_prof;
+    double n = q->tasks ? (double)q->tasks : 1.0, nn = q->n_native ? (double)q->n_native : 1.0;
+    armlet_log(M64MSG_INFO, "prof: %u tasks (%u native): %.1f us each, RDP %.1f us in %.1f calls (%.0f bytes), GPU waits %.1f us; JIT tasks %.1f us",
+               (unsigned)q->tasks, (unsigned)q->n_native, q->task_ns / n / 1e3, q->rdp_ns / n / 1e3, q->rdp_calls / n, q->rdp_bytes / n,
+               q->wait_ns / n / 1e3, q->tasks > q->n_native ? q->jit_ns / (double)(q->tasks - q->n_native) / 1e3 : 0.0);
+    if (q->n_native)
+        armlet_log(M64MSG_INFO, "prof: native: run %.1f us, undo %.1f us, replay %.1f us (RDP %.1f us of it), %.0f bytes logged, %.0f undone, %.0f DMA records, %.0f DPC records",
+                   q->run_ns / nn / 1e3, q->undo_ns / nn / 1e3, q->replay_ns / nn / 1e3, q->replay_rdp_ns / nn / 1e3, q->arena / nn, q->undo_bytes / nn,
+                   q->dma_recs / nn, q->dpc_recs / nn);
+    memset(q, 0, sizeof(*q));
+    q->on = 1;
+}
 static int l_open;                      /* between InitiateRSP and RomClosed / unload: something to stop */
 
 static int env_on(const char *name)
@@ -96,6 +134,22 @@ int joey64_armlet_pre_init(RSP_INFO *info)
         return 0;
     }
     info->ProcessRdpList = c->prsp.ProcessRdpList;
+    if (env_on("ARMLET_PROF") && info->ProcessRdpList) {
+        armlet_prof.on = 1;
+        l_prof_real = info->ProcessRdpList;
+        l_prof_cur = info->DPC_CURRENT_REG;
+        l_prof_end = info->DPC_END_REG;
+        info->ProcessRdpList = prof_rdp;
+        c->prsp.ProcessRdpList = prof_rdp;
+    }
+    if (c->cfg.rdp_direct && !(getenv("ARMLET_HLE_STREAM") && getenv("ARMLET_HLE_STREAM")[0] == '0')) {
+        /* streaming (hle_core.c): native runs call the plugin themselves; the fork's calls go through stream_rdp, which skips the lists a declined native run already fed */
+        armlet_host_process_rdp_list = info->ProcessRdpList;
+        info->ProcessRdpList = stream_rdp;
+        c->prsp.ProcessRdpList = stream_rdp;
+    } else {
+        armlet_host_process_rdp_list = NULL;
+    }
     if (!c->cfg.rdp_coalesce && !c->cfg.rdp_direct)
         armlet_log(M64MSG_WARNING, "the video plugin is not parallel-RDP: every graphics task stays on the JIT");
     armlet_log(M64MSG_INFO, "N64_RSP_NATIVE=1: graphics tasks of the ucodes with a task-level native front-end run natively, the rest on parallel-RSP's JIT (RDP %s)",
@@ -118,8 +172,30 @@ void joey64_armlet_post_init(void)
     l_open = 1;
 }
 
+static unsigned int joey64_armlet_do_rsp_cycles_(unsigned int cycles);
 /* what hle_glue.c's HleForwardTask does, for every call parallel.cpp's audio hook did not take (HALT is clear, a stale BROKE cleared) */
 unsigned int joey64_armlet_do_rsp_cycles(unsigned int cycles)
+{
+    struct armlet_ctx *c = &l_ctx;
+    unsigned int r;
+
+    if (armlet_prof.on) {
+        uint64_t t0 = armlet_prof_now(), w0 = joey64_rdp_wait_ns ? joey64_rdp_wait_ns() : 0, n0 = armlet_prof.n_native;
+        r = joey64_armlet_do_rsp_cycles_(cycles);
+        t0 = armlet_prof_now() - t0;
+        armlet_prof.task_ns += t0;
+        if (armlet_prof.n_native == n0)
+            armlet_prof.jit_ns += t0;
+        if (joey64_rdp_wait_ns)
+            armlet_prof.wait_ns += joey64_rdp_wait_ns() - w0;
+        if (++armlet_prof.tasks == 256)
+            prof_log();
+        return r;
+    }
+    return joey64_armlet_do_rsp_cycles_(cycles);
+}
+
+static unsigned int joey64_armlet_do_rsp_cycles_(unsigned int cycles)
 {
     struct armlet_ctx *c = &l_ctx;
     unsigned int r;

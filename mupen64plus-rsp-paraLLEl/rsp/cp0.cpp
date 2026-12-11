@@ -570,5 +570,12 @@ extern "C"
 		}
 		nat_sandbox = on != 0;
 	}
+
+	// Joey64 (arMLEt streaming, 2026-12-10): the sandbox off with its writes kept (the native run's commit when it already wrote RDRAM for good)
+	void prsp_native_sandbox_commit(void)
+	{
+		nat_undo.clear();
+		nat_sandbox = false;
+	}
 }
 #endif

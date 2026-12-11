@@ -154,6 +154,7 @@ int prsp_native_oracle(unsigned entry_pc, unsigned stop_pc);
 // RDRAM bytes back. The registers themselves are written as usual (the host saves and restores them with prsp_native_save/load).
 void prsp_native_record(int on);
 void prsp_native_sandbox(int on);
+void prsp_native_sandbox_commit(void);   // Joey64: off, the writes kept
 
 // An MTC0 from the host: as the instruction does it (returns the ReturnMode of RSP_MTC0).
 int prsp_native_mtc0(unsigned rd, uint32_t value);

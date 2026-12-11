@@ -202,6 +202,12 @@ static struct {
     size_t ram_xlen;
     /* statistics */
     uint64_t tasks, native, declined, verified, mismatches, ticks;
+    /* streaming (stream_on): the lists the native run handed to the video plugin as it went, for a decline after them */
+    int stream, stream_off, fed_dp;
+    unsigned stream_test, stream_test_n;
+    struct fed { uint32_t cur, end, start_after, cur_after, end_after; } *fed;
+    size_t n_fed, cap_fed, n_skip, skip_i;
+    uint64_t s_declined_fed, s_skipped, s_skip_bad;
     struct {
         const char *why;
         uint64_t n;
@@ -293,6 +299,8 @@ void hle_rdram_write(struct hle_task *t, uint32_t dram, const uint32_t *words, u
         return;
     }
     dram &= 0x7ffff8;
+    if (K.stream && armlet_host_dma_guard && t->rdram == armlet_host_rdram)
+        armlet_host_dma_guard(dram, nbytes);        /* (what the fork's DMA write does first; nothing to do under synchronous parallel-RDP) */
     g_undo = grow(g_undo, &g_cap_undo, g_n_undo + 1, sizeof(*g_undo));
     g_uarena = grow(g_uarena, &g_cap_uarena, g_n_uarena + nbytes, 1);
     u = &g_undo[g_n_undo++];
@@ -303,6 +311,8 @@ void hle_rdram_write(struct hle_task *t, uint32_t dram, const uint32_t *words, u
     memcpy(g_uarena + g_n_uarena, ram + dram, nbytes);
     g_n_uarena += nbytes;
     memcpy(ram + dram, words, nbytes);
+    if (K.stream)
+        return;                                     /* (streamed: nothing is replayed) */
     r = rec_new();
     r->kind = R_DMA_WR;
     r->a = dram;
@@ -385,6 +395,68 @@ void hle_dma_write(struct hle_task *t, unsigned mem_addr, unsigned dram_addr, ui
     hle_mtc0(t, 3, len);
 }
 
+/* ---- streaming ------------------------------------------------------------------------------------------------------------------------------------------------------------
+ * Joey64 (2026-12-10, the OoT slowdown): with parallel-RDP called directly the replay handed a task's lists to the video plugin only after the whole native run, in one burst: the
+ * RDP's command processing (on this thread) and the GPU's start waited for the front-end, where the JIT's lists go out as it runs (OoT on the RG477M: 586 lists, 224 KB a task;
+ * the RDP's CPU work went from 1.6 to 2.1 ms a task in the burst and the GPU started a ms later, -10% fps although the front-end takes 1.3 ms against the JIT's 2.2).
+ * Streaming: the native run writes RDRAM as it goes (with the undo log) and each DPC_END write calls the video plugin right there, as the JIT's run does (same RDRAM, same registers,
+ * same order); the commit then only drops the undo logs. A decline after lists went out restores the state as before, and the JIT's run of the task meets those lists again: the
+ * plugin's wrapper (armlet_hle_stream_skip) takes each one that matches the next fed list (DPC_CURRENT and DPC_END) without the plugin and leaves the registers as the plugin left them
+ * then, and a DP interrupt the fed lists raised is raised again after the restore. Verify mode and the offline harness keep the record and replay. ARMLET_HLE_STREAM=0: off. */
+void (*armlet_host_process_rdp_list)(void);
+
+static void stream_feed(uint32_t cur, uint32_t value)
+{
+    struct fed *f;
+    uint32_t irq0 = *K.v.irq;
+    K.fed = grow(K.fed, &K.cap_fed, K.n_fed + 1, sizeof(*K.fed));
+    f = &K.fed[K.n_fed++];
+    f->cur = cur;
+    f->end = *K.v.cr[9];
+    armlet_host_process_rdp_list();
+    f->start_after = *K.v.cr[8];
+    f->cur_after = *K.v.cr[10];
+    f->end_after = *K.v.cr[9];
+    if (!(irq0 & 0x20) && (*K.v.irq & 0x20))
+        K.fed_dp = 1;
+    (void)value;
+}
+
+/* the video plugin's callback while the JIT runs a task a native run declined after it fed lists: 1 when the call was one of those (taken here) */
+int armlet_hle_stream_skip(void)
+{
+    const struct fed *f;
+    if (K.skip_i >= K.n_skip)
+        return 0;
+    f = &K.fed[K.skip_i];
+    if (f->cur != *K.v.cr[10] || f->end != *K.v.cr[9]) {
+        K.s_skip_bad++;
+        armlet_log(M64MSG_ERROR, "hle: stream: the JIT's list %u of a declined task (%06x-%06x) is not the fed one (%06x-%06x): the rest go to the video plugin",
+                   (unsigned)K.skip_i, *K.v.cr[10], *K.v.cr[9], f->cur, f->end);
+        K.n_skip = K.skip_i = 0;
+        return 0;
+    }
+    *K.v.cr[8] = f->start_after;
+    *K.v.cr[10] = f->cur_after;
+    *K.v.cr[9] = f->end_after;
+    K.s_skipped++;
+    if (++K.skip_i == K.n_skip)
+        K.n_skip = K.skip_i = 0;
+    return 1;
+}
+
+/* the state went back to the start of the task (native_run's decline): the lists already fed are skipped when the JIT makes them */
+static void stream_declined(void)
+{
+    if (!K.n_fed)
+        return;
+    K.s_declined_fed++;
+    K.n_skip = K.n_fed;
+    K.skip_i = 0;
+    if (K.fed_dp)
+        *K.v.irq |= 0x20;
+}
+
 /* the rows a DMA write put into RDRAM go to the log, with what the defer hook needs to know */
 static void log_dma_write(struct hle_task *t, uint32_t len, uint32_t cache, uint32_t dram)
 {
@@ -426,6 +498,11 @@ int hle_mtc0(struct hle_task *t, unsigned rd, uint32_t value)
         return dx_mtc0(t, rd, value);
     rd &= 15;
     mode = prsp_native_mtc0(rd, value);
+    if (K.stream && t->log) {
+        if (rd == 9)
+            stream_feed(cur, value);
+        return rd == 4 && mode != PRSP_NATIVE_MODE_CONTINUE;
+    }
     if (rd == 3 && t->log) {
         log_dma_write(t, value, cache, dram);
     } else if ((rd == 8 || rd == 9 || rd == 11) && t->log) {
@@ -1017,6 +1094,9 @@ static void report(int final)
     }
     if (K.verify)
         armlet_log(M64MSG_INFO, "hle: verify: %" PRIu64 " tasks compared, %" PRIu64 " with differences", K.verified, K.mismatches);
+    if (K.s_declined_fed || K.s_skip_bad)
+        armlet_log(M64MSG_INFO, "hle: stream: %" PRIu64 " tasks declined after they fed lists, %" PRIu64 " lists the JIT made again skipped, %" PRIu64 " mismatches",
+                   K.s_declined_fed, K.s_skipped, K.s_skip_bad);
     for (i = 0; i < MAX_REASONS && K.reasons[i].why; i++)
         armlet_log(M64MSG_INFO, "hle:   declined %" PRIu64 "x: %s", K.reasons[i].n, K.reasons[i].why);
 }
@@ -1043,6 +1123,8 @@ static void init_once(void)
     K.abort_on_mismatch = (e = getenv("ARMLET_HLE_ABORT")) && *e && *e != '0';
     K.quiet = (e = getenv("ARMLET_HLE_QUIET")) && *e && *e != '0';
     K.exact = (e = getenv("ARMLET_HLE_EXACT")) && *e && *e != '0';
+    K.stream_off = (e = getenv("ARMLET_HLE_STREAM")) && *e == '0';
+    K.stream_test = (e = getenv("ARMLET_HLE_STREAM_TEST")) ? (unsigned)strtoul(e, NULL, 10) : 0;
     armlet_log(M64MSG_INFO, "hle: task-level native graphics path%s%s%s", K.verify == 1 ? ", verified against the JIT" : K.verify == 2 ? ", verified against the interpreter" : "",
                K.interp ? ", on the interpreter" : "", K.poison ? ", poisoning the vector state" : "");
 }
@@ -1097,11 +1179,21 @@ static int native_run(struct armlet_ctx *c, const struct hle_ucode *uc, int reco
     K.broke = 0;
     K.cut = 0;
     K.cut_hi[0] = K.cut_hi[1] = 0;
+    if (K.n_skip) {
+        armlet_log(M64MSG_ERROR, "hle: stream: %u fed lists of a declined task were never made by the JIT", (unsigned)(K.n_skip - K.skip_i));
+        K.s_skip_bad++;
+        K.n_skip = K.skip_i = 0;
+    }
+    K.n_fed = 0;
+    K.fed_dp = 0;
+    K.stream = !record && !interp && !K.interp && !K.stream_off && c && c->cfg.rdp_direct && !c->cfg.rdp_coalesce && armlet_host_process_rdp_list
+               && K.v.rdram == armlet_host_rdram;
     prsp_poll_save(&K.poll0);
     prsp_poll_task_begin(t.start_pc);
     prsp_native_save(K.s0);
     if (MUT(316, K.s0->sp_status_timeout != PRSP_TIMEOUT_INIT, 0)) {
         K.why = "the JIT's status poll timeout has dropped (an earlier task waited for the CPU)";
+        K.stream = 0;
         return HLE_DECLINE;
     }
     memset(K.v.mfc0_count, 0, 32 * sizeof(short));        /* the JIT does this at the start of every task */
@@ -1121,6 +1213,10 @@ static int native_run(struct armlet_ctx *c, const struct hle_ucode *uc, int reco
         rc = HLE_DECLINE;
     }
     K.switched = t.switched;
+    if (rc == HLE_OK && K.stream && K.stream_test && ++K.stream_test_n % K.stream_test == 0) {
+        K.why = "ARMLET_HLE_STREAM_TEST (a decline after the lists went out)";     /* (development: the JIT's run of the task meets every fed list) */
+        rc = HLE_DECLINE;
+    }
     if (rc == HLE_OK && !K.broke && !K.cut) {
         K.why = "the family returned without ending the task";
         rc = HLE_DECLINE;
@@ -1134,6 +1230,9 @@ static int native_run(struct armlet_ctx *c, const struct hle_ucode *uc, int reco
         prsp_native_load(K.s0);
         prsp_poll_load(&K.poll0);
         prsp_native_resync();                       /* (the JIT may have compiled code for IMEM contents the task went through) */
+        if (K.stream)
+            stream_declined();
+        K.stream = 0;
         return rc;
     }
     if (K.poison && (!K.cut || getenv("HLE_POISON_SEL")))   /* (a cut task goes on in a later call: its registers are live; only the selection of HLE_POISON_SEL, the ones that are not, is filled) */
@@ -1344,10 +1443,43 @@ static int hle_run_locked(struct armlet_ctx *c, const struct hle_ucode *uc)
     }
 
     /* commit: the RDRAM goes back to the start of the task and the log is replayed in order through the calls the JIT's run makes */
+    if (K.stream) {
+        /* streamed: RDRAM and the video plugin are where the JIT's run leaves them */
+        prsp_native_sandbox_commit();
+        g_n_undo = g_n_uarena = 0;
+        K.stream = 0;
+        if (armlet_prof.on) {
+            armlet_prof.n_native++;
+            armlet_prof.run_ns += now_ns() - t0;
+        }
+    } else if (armlet_prof.on) {
+        uint64_t t1 = now_ns(), t2, t3, r0 = armlet_prof.rdp_ns;
+        size_t q;
+        armlet_prof.n_native++;
+        armlet_prof.run_ns += t1 - t0;
+        armlet_prof.arena += K.n_arena;
+        armlet_prof.undo_bytes += g_n_uarena;
+        for (q = 0; q < K.n_recs; q++) {
+            if (K.recs[q].kind == R_DMA_WR)
+                armlet_prof.dma_recs++;
+            else
+                armlet_prof.dpc_recs++;
+        }
+        sandbox_off();
+        t2 = now_ns();
+        armlet_rdp_defer_task_begin(c);
+        replay(c);
+        armlet_rdp_defer_task_end();
+        t3 = now_ns();
+        armlet_prof.undo_ns += t2 - t1;
+        armlet_prof.replay_ns += t3 - t2;
+        armlet_prof.replay_rdp_ns += armlet_prof.rdp_ns - r0;
+    } else {
     sandbox_off();
     armlet_rdp_defer_task_begin(c);
     replay(c);
     armlet_rdp_defer_task_end();
+    }
     *c->rsp.SP_PC_REG = 0x04001000 | ((K.cut ? MUT(487, K.end_pc, K.end_pc + 4) : K.end_pc) & 0xffc);
     if (resume) {
         K.r_native++;

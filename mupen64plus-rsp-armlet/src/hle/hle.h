@@ -167,6 +167,23 @@ void hle_rdram_write(struct hle_task *t, uint32_t dram, const uint32_t *words, u
  *   parallel-RDP: waits for copy-backs still to come to those bytes). One call per run of adjacent writes between RDP register writes.
  * - armlet_host_rdram_alias(off, len, write): the RDRAM base for a copy of [off, off + len) that knows its range (a second mapping of the same memory that needn't
  *   wait on pages the video plugin has locked), or NULL for the normal one. Used by hle_rdram_write, its undo, the replay and hle_dma_read's direct copy. */
+/* DEV (2026-12-10): ARMLET_PROF=1 (joey64_armlet.c) */
+struct armlet_prof {
+    int on;
+    uint64_t tasks, n_native, task_ns, jit_ns, rdp_ns, rdp_calls, rdp_bytes, wait_ns;
+    uint64_t run_ns, undo_ns, replay_ns, replay_rdp_ns, arena, undo_bytes, dma_recs, dpc_recs;
+};
+extern struct armlet_prof armlet_prof;
+#include <time.h>
+static inline uint64_t armlet_prof_now(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+/* Joey64 streaming (hle_core.c): the video plugin's ProcessRdpList as the fork calls it (NULL: no streaming), and the check its wrapper makes first */
+extern void (*armlet_host_process_rdp_list)(void);
+int armlet_hle_stream_skip(void);
 extern const void *armlet_host_rdram;
 extern void (*armlet_host_dma_guard)(uint32_t dram, uint32_t len);
 extern void *(*armlet_host_rdram_alias)(uint32_t off, uint32_t len, int write);
