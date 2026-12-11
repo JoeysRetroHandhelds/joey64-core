@@ -1718,6 +1718,17 @@ void CommandProcessor::wait_for_timeline(uint64_t index)
 		ring.kick();
 	}
 	const uint64_t joey_t0 = joey_now_ns();
+	// Joey64 DEV (2026-12-11): N64_RDP_WAIT_SPIN_US=<n>: poll the timeline for up to n microseconds before the sleeping
+	// wait. A thread that sleeps in GPU waits shows the CPU governor less load and runs at a lower clock (Odin 2 Portal,
+	// Conker: 2.48 against 3.19 GHz on the prime core when arMLEt's faster task left more of the frame to wait).
+	static const uint64_t joey_spin_ns = [] {
+		const char *e = getenv("N64_RDP_WAIT_SPIN_US");
+		return e && *e ? uint64_t(strtoul(e, nullptr, 0)) * 1000 : uint64_t(0);
+	}();
+	if (joey_spin_ns && !timeline_reached(index))
+		while (!timeline_reached(index) && joey_now_ns() - joey_t0 < joey_spin_ns)
+		{
+		}
 	timeline_worker.wait([this, index]() -> bool {
 		return thread_timeline_value >= index;
 	});
