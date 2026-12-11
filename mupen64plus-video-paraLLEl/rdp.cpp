@@ -759,7 +759,7 @@ static void add_locked_range(uint32_t start, uint32_t end, uint64_t stamp)
 // Does the faulting AArch64 load or store at the PC for [offset, offset + size) through the alias and steps past it.
 // Only LDR/STR (and LDRS*) with an unsigned immediate, a register offset or an unscaled immediate, general registers,
 // no writeback, and an access aligned to its size (so it can't run into the next page). Anything else: false.
-static bool emulate_access(void *uc, uint32_t offset)
+static bool emulate_access(void *uc, uint32_t offset, const uint8_t *blk = nullptr)
 {
 #if defined(__aarch64__)
 	auto &mc = static_cast<ucontext_t *>(uc)->uc_mcontext;
@@ -789,7 +789,10 @@ static bool emulate_access(void *uc, uint32_t offset)
 		return false;
 	if (touches_locked_range(offset, offset + bytes))
 		return false;
-	uint8_t *mem = static_cast<uint8_t *>(g_rdram_alias) + offset;
+	// blk (N64_PD_ZOLD): a load takes its bytes from this copy of the aligned 8 bytes holding offset; no stores.
+	if (blk && opc == 0)
+		return false;
+	uint8_t *mem = blk ? const_cast<uint8_t *>(blk) + (offset & 7) : static_cast<uint8_t *>(g_rdram_alias) + offset;
 	if (opc == 0)
 	{
 		uint64_t v = rt == 31 ? 0 : mc.regs[rt];
@@ -1817,6 +1820,35 @@ static bool read_cpu;
 // stamp can write the page's drawn bytes again (the GPU write mask is sticky), and shut pages stay shut until their
 // stamp (the loads in between go through the alias). 1x only (upscaled passes can copy back later); else as 1.
 static bool seq_mode;
+// N64_PD_ZOLD=1 (dev, 2026-12-11; Perfect Dark only, by ROM id NPD*, every region and revision; Joey picked "Try
+// one-frame-old depth"): PD's CPU reads its Z buffer for the glare check about 0.5 times a frame, after the frame's
+// SyncFull and before the GPU has drawn it (its last depth draw sits at ~90% of the frame), so READ=1/3's exact wait
+// costs ~19 ms each (queue line "Perfect Dark Z read"). With this switch such a read takes the previous SyncFull's
+// depth instead. At each SyncFull the depth rows this frame's draws marked are copied by the fence worker when it
+// reaches that SyncFull's timeline value (CommandProcessor::signal_timeline_snapshot): in order, after every earlier
+// copy-back, before the value is published, so the copy is the frame's depth as full sync lands it. A dynarec load
+// that faults on a marked block of a shut page inside the copied range then reads the newest copy from before the
+// page's stamp (waiting for that copy if it hasn't landed: at most the previous frame), and the page stays shut. The
+// bytes are one frame old, never a mix of frames. Stores, C code and DMA reads keep the exact wait. Turns on BOX and
+// READ=3 for PD itself; async 1x only (as READ=3's draw numbers), with the RDRAM alias.
+static bool zold;
+static uint32_t zold_lo = ~0u, zold_hi;   // depth rows marked since the last SyncFull
+static uint64_t zold_vals[4];             // timeline values of the last snapshots asked for
+static unsigned zold_n;
+static std::atomic<unsigned> rd_zold_served{0}, rd_zold_waits{0}, rd_zold_missed{0};
+static std::atomic<uint64_t> rd_ns_zold{0};
+static bool rom_is_pd()
+{
+	const uint8_t *h = reinterpret_cast<const uint8_t *>(&ROM_HEADER);
+	return h[0x3C] == 'P' && h[0x3D] == 'D'; // header bytes kept in ROM order (see the pipeline file name above)
+}
+static inline void zold_note(uint32_t start, uint32_t end)
+{
+	if (!zold || end <= start)
+		return;
+	zold_lo = std::min(zold_lo, start);
+	zold_hi = std::max(zold_hi, end);
+}
 static vector<uint64_t> last_draw, stamp_draw;
 static uint64_t cur_draw;
 // Draw numbers at the last 16 stamps, for the stats: where in its SyncFull's draws a read's last writer sits.
@@ -2090,8 +2122,34 @@ static bool cpu_fault(uint8_t *addr, void *uc)
 	const uint32_t a = offset & 0xfff, b = std::min<uint32_t>(a + 8, 0x1000);
 	// READ=3: a dynarec load waits by draw number; a store or C code (which may store) waits for the stamp.
 	Need need;
+	const bool dyn_load = Smart::dynarec_load(uc);
 	if (mask_[p] & block_mask(a, b))
-		need = page_read_need(p, seq_mode && Smart::dynarec_load(uc));
+		need = page_read_need(p, seq_mode && dyn_load);
+	// N64_PD_ZOLD: a dynarec load of depth still to land reads the newest snapshot from before the page's stamp.
+	if (need && zold && dyn_load)
+	{
+		uint64_t want = 0;
+		for (uint64_t v : zold_vals)
+			if (v && v < need.stamp && v > want)
+				want = v;
+		if (want)
+		{
+			if (!frontend->timeline_reached(want))
+			{
+				Need prev;
+				prev.stamp = want;
+				rd_ns_zold.fetch_add(read_wait(prev), std::memory_order_relaxed);
+				rd_zold_waits.fetch_add(1, std::memory_order_relaxed);
+			}
+			uint8_t blk[8];
+			if (frontend->snapshot_read(offset, want, blk) && Smart::emulate_access(uc, offset, blk))
+			{
+				rd_zold_served.fetch_add(1, std::memory_order_relaxed);
+				return true; // the page stays shut
+			}
+		}
+		rd_zold_missed.fetch_add(1, std::memory_order_relaxed);
+	}
 	if (need)
 	{
 		rd_ns_cpu.fetch_add(read_wait(need), std::memory_order_relaxed);
@@ -2146,7 +2204,9 @@ static void init()
 	if (enabled && log_cb)
 		log_cb(RETRO_LOG_INFO, narrow ? "paraLLEl-RDP: async DMA guard on (narrow).\n" : "paraLLEl-RDP: async DMA guard on (whole pages, N64_RDP_ASYNC_GUARD=1).\n");
 	const char *bx = getenv("N64_AGUARD_BOX");
-	box = narrow && bx && bx[0] == '1';
+	const char *pz = getenv("N64_PD_ZOLD");
+	const bool pdz = narrow && pz && pz[0] == '1' && rom_is_pd();
+	box = narrow && ((bx && bx[0] == '1') || pdz);
 	const char *fw = getenv("N64_AGUARD_FORWARD");
 	// FORWARD only behind BOX (2026-12-10): BOX lets through every DMA that touches no drawn byte, so only true
 	// overlaps forward (PD: 0 a frame, against 262 without BOX).
@@ -2154,6 +2214,8 @@ static void init()
 	{
 		const char *rd = getenv("N64_AGUARD_READ");
 		read_mode = box && rd && (rd[0] == '1' || rd[0] == '2' || rd[0] == '3') ? rd[0] - '0' : 0;
+		if (pdz && read_mode != 1 && read_mode != 3)
+			read_mode = 3; // N64_PD_ZOLD needs the CPU traps
 		// CPU traps: smart sync's handler is installed and parallel-RDP writes RDRAM through the alias (or the GPU
 		// writes the imported pages itself), so shut pages of the main mapping only stop the emulation's own accesses.
 		read_cpu = (read_mode == 1 || read_mode == 3) && Smart::enabled && Smart::handler_installed && Smart::rdram && Smart::page_shift >= 12;
@@ -2169,6 +2231,17 @@ static void init()
 		rd_ns_rsp = 0; rd_ns_dma = 0; rd_ns_cpu = 0; rd_ns_page = 0; rd_ns_max = 0;
 		rd_seq_skips = 0; rd_pos_n = 0; rd_pos_sum = 0;
 		rd_note_count = 0; rd_notes_logged = 0;
+		zold = pdz && read_cpu && seq_mode && g_rdram_alias && frontend;
+		zold_lo = ~0u; zold_hi = 0; zold_n = 0;
+		for (uint64_t &v : zold_vals) v = 0;
+		rd_zold_served = 0; rd_zold_waits = 0; rd_zold_missed = 0; rd_ns_zold = 0;
+		if (frontend)
+			frontend->snapshot_reset();
+		if (pz && pz[0] == '1' && log_cb)
+			log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: async guard: PD old depth %s.\n",
+			       zold ? "on (CPU loads of depth still to land read the previous SyncFull's depth)"
+			       : !rom_is_pd() ? "off (not Perfect Dark)" : !narrow ? "off (needs the narrow async guard)"
+			       : "off (needs CPU traps, 1x and the RDRAM alias)");
 		if (rd && log_cb)
 			log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: async guard: read guard %s%s%s.\n",
 			       !read_mode ? "off (needs N64_AGUARD_BOX=1)" : read_cpu ? "on (RSP/DMA reads, CPU traps)" : "on (RSP/DMA reads)",
@@ -2210,6 +2283,13 @@ static void reset_after_drain()
 	std::fill(stamp_draw.begin(), stamp_draw.end(), 0);
 	stamp_ring_n = 0;
 	seq_mode = read_mode == 3 && active_upscaling == 1;
+	// N64_PD_ZOLD: snapshots belong to the old timeline; 1x only.
+	if (zold && !seq_mode)
+		zold = false;
+	zold_lo = ~0u; zold_hi = 0; zold_n = 0;
+	for (uint64_t &v : zold_vals) v = 0;
+	if (frontend)
+		frontend->snapshot_reset();
 	if (frontend)
 	{
 		const char *fw = getenv("N64_AGUARD_FORWARD");
@@ -2269,7 +2349,10 @@ static void draw(bool zbuffered)
 	if (stride)
 		mark(color_addr, color_addr + rows * stride);
 	if (zbuffered && depth_write)
+	{
 		mark(depth_addr, depth_addr + rows * color_width * 2);
+		zold_note(depth_addr, depth_addr + rows * color_width * 2);
+	}
 }
 
 // N64_AGUARD_BOX: yh_sub / yl_sub are the primitive's top and bottom (subscanlines, s11.2 / u10.2).
@@ -2287,6 +2370,7 @@ static void draw_box(bool zbuffered, int32_t yh_sub, int32_t yl_sub)
 	{
 		uint32_t dstride = color_width * 2;
 		mark(depth_addr, depth_addr + rows * dstride, depth_addr + y0 * dstride, depth_addr + rows * dstride);
+		zold_note(depth_addr, depth_addr + rows * dstride);
 	}
 }
 
@@ -2339,7 +2423,16 @@ static void on_sync_full()
 {
 	if (open_list.empty() || !frontend)
 		return;
-	uint64_t v = frontend->signal_timeline();
+	uint64_t v;
+	if (zold && zold_hi > zold_lo && zold_hi <= 0x800000 && zold_hi - zold_lo <= 0x100000)
+	{
+		v = frontend->signal_timeline_snapshot(static_cast<const uint8_t *>(g_rdram_alias) + zold_lo, zold_lo, zold_hi - zold_lo);
+		zold_vals[zold_n++ & 3] = v;
+	}
+	else
+		v = frontend->signal_timeline();
+	zold_lo = ~0u;
+	zold_hi = 0;
 	stamp_pages(v);
 	shut_pages(open_list); // N64_AGUARD_READ=1: CPU reads of the marked blocks fault until they land
 	open_list.clear();
@@ -2496,6 +2589,14 @@ static void on_frame()
 			       avg_us(rd_ns_cpu.load(), cw), avg_us(rd_ns_page.load(), pw), rd_ns_max.load() / 1000.0,
 			       seq_mode ? "by draw number:" : read_mode == 3 ? "by timeline value (not 1x):" : "by timeline value:",
 			       rd_seq_skips.load() / 600.0, pn ? rd_pos_sum.load() / 10.0 / pn : 0.0, pn);
+		}
+		if (zold)
+		{
+			const unsigned zw = rd_zold_waits.load();
+			log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: async guard: PD old depth per frame over 600 frames: %.2f loads served from the previous frame, "
+			       "%.2f waited for that frame first (%.0f us each), %.2f not served (exact wait)\n",
+			       rd_zold_served.load() / 600.0, zw / 600.0, zw ? double(rd_ns_zold.load()) / zw / 1000.0 : 0.0, rd_zold_missed.load() / 600.0);
+			rd_zold_served = 0; rd_zold_waits = 0; rd_zold_missed = 0; rd_ns_zold = 0;
 		}
 		unsigned n = std::min(rd_note_count.load(), 8u);
 		for (; rd_notes_logged < n; rd_notes_logged++)

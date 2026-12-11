@@ -163,6 +163,16 @@ public:
 	bool forward_register(uint32_t addr, uint32_t len, uint64_t value); // false: already landed (or off), skip the upload
 	void forward_upload(uint32_t addr, uint32_t len);
 	uint64_t forward_masked_bytes() const;
+	// Joey64 depth snapshots (N64_PD_ZOLD, 2026-12-11), so a CPU load of depth the GPU is still drawing can read the
+	// previous frame's depth instead of waiting. signal_timeline_snapshot (emulation thread): signal_timeline, and when
+	// the fence worker reaches that value (every copy-back queued before it has landed, so RDRAM holds the frame as
+	// full sync would), it copies [src, src + len) (RDRAM offset addr; src must be a mapping the emulation never
+	// shuts, g_rdram_alias) into one of 4 slots tagged with the value, before the value is published.
+	// snapshot_read (any thread, signal handler safe: no locks): the aligned 8 bytes holding addr from the slot tagged
+	// [value], if it is still there and covers them; false otherwise (overwritten, not taken, or not landed yet).
+	uint64_t signal_timeline_snapshot(const uint8_t *src, uint32_t addr, uint32_t len);
+	bool snapshot_read(uint32_t addr, uint64_t value, uint8_t out[8]) const;
+	void snapshot_reset(); // before a new game or timeline: forget requests and slots
 	// Joey64 debug: Renderer::debug_write_mask.
 	const uint8_t *debug_write_mask() { return renderer.debug_write_mask(); }
 	void idle();

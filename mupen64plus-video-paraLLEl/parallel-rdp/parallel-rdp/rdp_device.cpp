@@ -640,6 +640,94 @@ bool CommandProcessor::forward_register(uint32_t addr, uint32_t len, uint64_t va
 	return true;
 }
 
+// Joey64 depth snapshots (N64_PD_ZOLD, 2026-12-11): see rdp_device.hpp. The fence worker takes a requested
+// snapshot when it runs the timeline signal it belongs to: it runs copy-backs and signals in queue order, so at that
+// point every copy-back before the signal has landed and none after it has. Slots are a seqlock: tag 0 while one is
+// written; a reader copies, then checks the tag again.
+namespace
+{
+struct SnapRequest
+{
+	uint64_t value;
+	const uint8_t *src;
+	uint32_t addr, len;
+};
+struct SnapSlot
+{
+	std::atomic<uint64_t> tag{0};
+	uint32_t addr = 0, len = 0;
+	std::vector<uint8_t> data;
+};
+static std::atomic<bool> snap_on{false};
+static std::mutex snap_lock; // over snap_requests and the worker's writing of a slot
+static std::vector<SnapRequest> snap_requests;
+static SnapSlot snap_slots[4];
+static unsigned snap_next;
+
+static void snapshot_take(uint64_t value)
+{
+	std::lock_guard<std::mutex> hold(snap_lock);
+	for (size_t i = 0; i < snap_requests.size(); i++)
+	{
+		const SnapRequest r = snap_requests[i];
+		if (r.value != value)
+			continue;
+		SnapSlot &slot = snap_slots[snap_next++ & 3];
+		slot.tag.store(0, std::memory_order_relaxed);
+		std::atomic_thread_fence(std::memory_order_release);
+		if (slot.data.size() < r.len)
+			slot.data.resize(r.len);
+		memcpy(slot.data.data(), r.src, r.len);
+		slot.addr = r.addr;
+		slot.len = r.len;
+		slot.tag.store(value, std::memory_order_release);
+		break;
+	}
+	snap_requests.erase(std::remove_if(snap_requests.begin(), snap_requests.end(),
+	                                   [value](const SnapRequest &r) { return r.value <= value; }),
+	                    snap_requests.end());
+}
+}
+
+uint64_t CommandProcessor::signal_timeline_snapshot(const uint8_t *src, uint32_t addr, uint32_t len)
+{
+	if (src && len)
+	{
+		// Registered before the signal is queued, so the worker can't run the signal first.
+		std::lock_guard<std::mutex> hold(snap_lock);
+		snap_requests.push_back({ timeline_value + 1, src, addr, len });
+		snap_on.store(true, std::memory_order_release);
+	}
+	return signal_timeline();
+}
+
+bool CommandProcessor::snapshot_read(uint32_t addr, uint64_t value, uint8_t out[8]) const
+{
+	if (!value || !snap_on.load(std::memory_order_acquire))
+		return false;
+	const uint32_t a = addr & ~7u;
+	for (const SnapSlot &slot : snap_slots)
+	{
+		if (slot.tag.load(std::memory_order_acquire) != value)
+			continue;
+		if (a < slot.addr || a + 8 > slot.addr + slot.len)
+			return false;
+		memcpy(out, slot.data.data() + (a - slot.addr), 8);
+		std::atomic_thread_fence(std::memory_order_acquire);
+		return slot.tag.load(std::memory_order_relaxed) == value;
+	}
+	return false;
+}
+
+void CommandProcessor::snapshot_reset()
+{
+	std::lock_guard<std::mutex> hold(snap_lock);
+	snap_requests.clear();
+	for (SnapSlot &slot : snap_slots)
+		slot.tag.store(0, std::memory_order_release);
+	snap_on.store(false, std::memory_order_release);
+}
+
 void CommandProcessor::forward_upload(uint32_t addr, uint32_t len)
 {
 	if (!forward_on || !len)
@@ -2014,6 +2102,10 @@ void CommandProcessor::FenceExecutor::perform_work(CoherencyOperation &work)
 
 	if (work.unlock_cookie)
 		work.unlock_cookie->fetch_sub(1, std::memory_order_relaxed);
+
+	// Joey64 (N64_PD_ZOLD): a depth snapshot asked for at this signal.
+	if (work.timeline_value && snap_on.load(std::memory_order_acquire))
+		snapshot_take(work.timeline_value);
 
 	if (work.src)
 	{
