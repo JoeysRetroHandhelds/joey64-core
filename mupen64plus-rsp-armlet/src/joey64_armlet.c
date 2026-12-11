@@ -36,6 +36,27 @@
 void parallelProcessRDPList(void);
 #pragma weak parallelProcessRDPList
 
+/* The core's hooks for RDRAM parallel-RDP may still be using (mupen64plus-core rdram.c / memory.h), which parallel-RSP's own DMA goes through: the async DMA guard
+ * (NULL unless parallel-RDP set it; rdram_dma_guard_src tags the call as the RSP's) and smart sync's copy alias (a weak default in memory.c returns NULL). */
+extern void (*rdram_dma_guard)(uint32_t dram_addr, uint32_t length);
+extern int rdram_dma_guard_src;
+void *rdp_smart_alias_base(uint32_t offset, uint32_t len, int write);
+
+/* the commit's replay of a native task's RDRAM writes: the guard as the fork's rsp_dma_write calls it (and N64_RDP_ASYNC_GUARD_RSP=0 leaves it out there too) */
+static void host_dma_guard(uint32_t dram, uint32_t len)
+{
+    static int rsp_guard = -1;
+    if (rsp_guard < 0) {
+        const char *e = getenv("N64_RDP_ASYNC_GUARD_RSP");
+        rsp_guard = !(e && e[0] == '0');
+    }
+    if (!rdram_dma_guard || !rsp_guard)
+        return;
+    rdram_dma_guard_src = 1;
+    rdram_dma_guard(dram & 0x7ffffc, len);
+    rdram_dma_guard_src = 0;
+}
+
 int joey64_armlet_active;
 static struct armlet_ctx l_ctx;
 static int l_open;                      /* between InitiateRSP and RomClosed / unload: something to stop */
@@ -90,6 +111,9 @@ void joey64_armlet_post_init(void)
     if (!joey64_armlet_active)
         return;
     ARMLET_NATIVE_INIT(c);              /* after parallel-rsp: the hook needs its CPU state */
+    armlet_host_rdram = c->rsp.RDRAM;   /* (the fork's RDRAM view is RSP_INFO.RDRAM: parallel.cpp set_rdram) */
+    armlet_host_dma_guard = host_dma_guard;
+    armlet_host_rdram_alias = rdp_smart_alias_base;
     armlet_hle_init(c);
     l_open = 1;
 }

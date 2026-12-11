@@ -244,6 +244,22 @@ void hle_dev_rewind(const size_t m[2]) { K.n_recs = m[0]; K.n_arena = m[1]; }
 static int dx_mtc0(struct hle_task *t, unsigned rd, uint32_t value);
 static void dx_rdram_write(struct hle_dx *x, uint32_t dram, const uint32_t *words, uint32_t nbytes);
 
+/* the host's hooks for RDRAM the video plugin may still be using (hle.h) */
+const void *armlet_host_rdram;
+void (*armlet_host_dma_guard)(uint32_t dram, uint32_t len);
+void *(*armlet_host_rdram_alias)(uint32_t off, uint32_t len, int write);
+
+/* the base to copy [off, off + len) of `ram` through: the host's alias when `ram` is the live RDRAM and the host offers one for the range, else `ram` */
+static inline uint8_t *ram_for(void *ram, uint32_t off, uint32_t len, int write)
+{
+    if (armlet_host_rdram_alias && ram == armlet_host_rdram) {
+        void *a = armlet_host_rdram_alias(off, len, write);
+        if (a)
+            return (uint8_t *)a;
+    }
+    return (uint8_t *)ram;
+}
+
 /* hle_rdram_write: the RDRAM writes of a front-end that does not go through the fork's DMA (its sandbox cannot see them) keep their own undo log */
 static struct undo {
     uint32_t addr, n;
@@ -256,7 +272,7 @@ static void undo_apply(void)
 {
     size_t i;
     for (i = g_n_undo; i-- > 0;)
-        memcpy((uint8_t *)K.v.rdram + g_undo[i].addr, g_uarena + g_undo[i].off, g_undo[i].n);
+        memcpy(ram_for(K.v.rdram, g_undo[i].addr, g_undo[i].n, 1) + g_undo[i].addr, g_uarena + g_undo[i].off, g_undo[i].n);
     g_n_undo = g_n_uarena = 0;
 }
 /* the sandbox off: the fork's undo log, then ours */
@@ -271,6 +287,7 @@ void hle_rdram_write(struct hle_task *t, uint32_t dram, const uint32_t *words, u
     struct undo *u;
     struct rec *r;
     size_t off;
+    uint8_t *ram;
     if (t->dx) {
         dx_rdram_write(t->dx, dram & 0x7ffff8, words, nbytes);
         return;
@@ -282,9 +299,10 @@ void hle_rdram_write(struct hle_task *t, uint32_t dram, const uint32_t *words, u
     u->addr = dram;
     u->n = nbytes;
     u->off = g_n_uarena;
-    memcpy(g_uarena + g_n_uarena, t->rdram + dram, nbytes);
+    ram = ram_for(t->rdram, dram, nbytes, 1);
+    memcpy(g_uarena + g_n_uarena, ram + dram, nbytes);
     g_n_uarena += nbytes;
-    memcpy(t->rdram + dram, words, nbytes);
+    memcpy(ram + dram, words, nbytes);
     r = rec_new();
     r->kind = R_DMA_WR;
     r->a = dram;
@@ -329,7 +347,7 @@ void hle_dma_read(struct hle_task *t, unsigned mem_addr, unsigned dram_addr, uin
         if ((cache & 0xfff) + length > 0x1000)
             length = 0x1000 - (cache & 0xfff);
         if (length && (dram & 0x7ffffc) + length <= 0x800000) {
-            memcpy(t->dmem + (cache >> 2), t->rdram + (dram & 0x7ffffc), length);
+            memcpy(t->dmem + (cache >> 2), ram_for(t->rdram, dram & 0x7ffffc, length, 0) + (dram & 0x7ffffc), length);
             *t->cr[0] = cache + length;
             *t->cr[1] = dram + length + skip;
             *t->cr[2] = 0xff8;
@@ -873,9 +891,36 @@ static void poison_regs(uint32_t live)
     }
 }
 
+/* The host's DMA guard over the DMA writes from record i up to the next RDP register write (nothing new reaches the RDP in between, so one check before the
+ * first of them covers them all, as the fork's guard before each of its DMAs would): ranges that touch or overlap are merged, one call each. Returns the
+ * index of the first record after the run. */
+static size_t guard_dma_run(size_t i)
+{
+    uint32_t lo = 0, hi = 0;
+    int have = 0;
+    for (; i < K.n_recs && K.recs[i].kind == R_DMA_WR; i++) {
+        const struct rec *r = &K.recs[i];
+        uint32_t a = r->a & 0x7ffffc, n = (r->d + 1) * (r->b + r->c);   /* the fork's span: (count + 1) * (length + skip) */
+        if (have && a >= lo && a <= hi) {
+            if (a + n > hi)
+                hi = a + n;
+            continue;
+        }
+        if (have)
+            armlet_host_dma_guard(lo, hi - lo);
+        lo = a;
+        hi = a + n;
+        have = 1;
+    }
+    if (have)
+        armlet_host_dma_guard(lo, hi - lo);
+    return i;
+}
+
 static void replay(struct armlet_ctx *c)
 {
-    size_t i;
+    size_t i, guarded = 0;
+    const int guard = armlet_host_dma_guard && K.v.rdram == armlet_host_rdram;
     (void)c;
     for (i = 0; i < K.n_recs; i++) {
         const struct rec *r = &K.recs[i];
@@ -883,12 +928,14 @@ static void replay(struct armlet_ctx *c)
             uint32_t d = r->a, j;
             unsigned row;
             size_t off = r->off;
+            if (guard && i >= guarded)
+                guarded = guard_dma_run(i);
 #ifdef ARMLET_RDP_DEFER
             prsp_rdp_defer_dma_write(r->a, r->b, r->c, r->d);
 #endif
             for (row = 0; row <= r->d; row++, d += r->b + r->c) {
                 if ((d & 0x7ffffc) + r->b <= 0x800000) {
-                    memcpy((uint8_t *)K.v.rdram + (d & 0x7ffffc), K.arena + off, r->b);
+                    memcpy(ram_for(K.v.rdram, d & 0x7ffffc, r->b, 1) + (d & 0x7ffffc), K.arena + off, r->b);
                     off += r->b;
                 } else
                     for (j = 0; j < r->b; j += 4, off += 4)

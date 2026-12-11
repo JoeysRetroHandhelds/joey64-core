@@ -161,6 +161,15 @@ void hle_dma_write(struct hle_task *t, unsigned mem_addr, unsigned dram_addr, ui
 /* A write of RDRAM that stands for an SP DMA write (nbytes a multiple of 8, dram 8-aligned) without going through the fork's DMA: the same effect for the commit (the log), the sandbox and
  * the verify, at a fraction of the cost. words = the bytes as the host words of DMEM / RDRAM hold them. */
 void hle_rdram_write(struct hle_task *t, uint32_t dram, const uint32_t *words, uint32_t nbytes);
+/* Host hooks for RDRAM the video plugin may still be using, set by the host glue (NULL: none; the offline harness sets none). They act only on armlet_host_rdram
+ * (the live RDRAM, not a probe's or the validator's copy):
+ * - armlet_host_dma_guard(dram, len): called before the commit's replay writes [dram, dram + len), as the fork's own DMA write calls the host's DMA guard (async
+ *   parallel-RDP: waits for copy-backs still to come to those bytes). One call per run of adjacent writes between RDP register writes.
+ * - armlet_host_rdram_alias(off, len, write): the RDRAM base for a copy of [off, off + len) that knows its range (a second mapping of the same memory that needn't
+ *   wait on pages the video plugin has locked), or NULL for the normal one. Used by hle_rdram_write, its undo, the replay and hle_dma_read's direct copy. */
+extern const void *armlet_host_rdram;
+extern void (*armlet_host_dma_guard)(uint32_t dram, uint32_t len);
+extern void *(*armlet_host_rdram_alias)(uint32_t off, uint32_t len, int write);
 /* MTC0 to an SP / DPC register as the microcode does it. A write to DPC_END hands the list [DPC_CURRENT, end) to the RDP: buffered until the task commits, then
  * replayed in order with the DMA writes through the coalescing path (so the video plugin sees exactly what it sees after a JIT run). DPC_START and DPC_STATUS
  * writes are replayed too. Returns nonzero when the write ended the run (the SP halted). */
