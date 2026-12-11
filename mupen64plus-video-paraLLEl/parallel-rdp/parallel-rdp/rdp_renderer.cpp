@@ -1923,16 +1923,18 @@ void Renderer::draw_shaded_primitive(TriangleSetup &setup, const AttributeSetup 
 	InstanceIndices indices = {};
 	auto raster_state = normalize_static_state(stream.static_raster_state);
 	// Joey64: z is only read by depth_blend for Z compare and Z update; without both the rasterizer leaves it out.
-	// PARALLEL_RDP_ZSKIP=0 / PARALLEL_RDP_ZLATE=0 (dev): each off (default on); both off builds the stock pipelines.
+	// PARALLEL_RDP_ZSKIP=1 turns the z skip on (off by default; the host sets it per GPU: on Adreno and Bifrost Malis, off on
+	// Valhall, where Yoshi's Story lost 5.6% on the G57). PARALLEL_RDP_ZLATE=1 (dev, off by default: no gain on any GPU
+	// measured). Both off builds the stock pipelines.
 	static const bool zskip = [] {
 		const char *e = getenv("PARALLEL_RDP_ZSKIP");
-		bool on = !(e && e[0] == '0');
+		bool on = e && e[0] == '1';
 		LOGI("z left out without Z compare/update: %s\n", on ? "on" : "off");
 		return on;
 	}();
 	static const bool zlate = [] {
 		const char *e = getenv("PARALLEL_RDP_ZLATE");
-		bool on = !(e && e[0] == '0');
+		bool on = e && e[0] == '1';
 		LOGI("z interpolated after shading: %s\n", on ? "on" : "off");
 		return on;
 	}();
