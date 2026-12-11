@@ -171,6 +171,16 @@ static uint32_t l_last_heard;
 #define UDP_JOEY_KEY_BATCH 8
 static struct { uint32_t count, keys; uint8_t plugin; } l_sent[4][NP_RESEND];
 static uint8_t l_sent_n[4], l_sent_pos[4];
+//Joey64 (2026-12-11): [11, player, count32], from a Joey64 room: our input sent at that count never reached it while
+//later ones did (two packets in a row lost). With rollback nothing else sends it again (the batch resend only runs
+//while we wait, and only the last NP_RESEND), so the other games wait for it for good. We keep every input we send
+//by count (the last NP_OWN_KEPT) and send the asked one again. Older rooms never ask; older cores log the packet as
+//unknown and go on.
+#define UDP_JOEY_RESEND_ASK 11
+#define NP_OWN_KEPT 256
+static struct { uint32_t count, keys; uint8_t plugin, have; } l_own_kept[4][NP_OWN_KEPT];
+static uint32_t l_resend_asks, l_resend_sent;
+static void np_send_key(uint8_t control_id, uint32_t count, uint32_t keys, uint8_t plugin);
 //Joey64 (2026-11-13): [9, player, R32, offset at R, H32, n, n x (count32, change int8)], from a Joey64 room to the
 //game playing that player after each of its inputs: where they go. An input sent at count c goes to slot c + its
 //offset, the offset at R plus every change at a count after R up to c; a change of +a at X also fills the a slots
@@ -425,6 +435,8 @@ m64p_error netplay_start(const char* host, int port)
         if (l_rb_window && l_rb_window < 2) l_rb_window = 2;
         if (l_rb_window > 60) l_rb_window = 60;
         memset(l_hist, 0, sizeof l_hist);
+        memset(l_own_kept, 0, sizeof l_own_kept);
+        l_resend_asks = l_resend_sent = 0;
         memset(l_rb_done, 0, sizeof l_rb_done);
         memset(l_rb_have_last, 0, sizeof l_rb_have_last);
         memset(&l_rbs, 0, sizeof l_rbs);
@@ -724,6 +736,25 @@ static void netplay_process()
                 l_rb_their_lead[d[1]] = (int16_t)(d[4 + me * 2] << 8 | d[5 + me * 2]);
                 l_rb_their_have[d[1]] = l_rb_their_lead[d[1]] != INT16_MIN;
                 l_rb_their_frame[d[1]] = l_rb_lead_frames;
+                break;
+            }
+            case UDP_JOEY_RESEND_ASK:
+            {
+                const uint8_t *d = l_process_packet->data;
+                if (!netplay_packet_has_data(l_process_packet, 0, 6) || d[1] >= 4 || l_netplay_control[d[1]] == -1)
+                    break;
+                const uint8_t q = d[1];
+                const uint32_t c = SDLNet_Read32(&d[2]);
+                const int kept = l_own_kept[q][c % NP_OWN_KEPT].have && l_own_kept[q][c % NP_OWN_KEPT].count == c;
+                ++l_resend_asks;
+                if (kept)
+                {
+                    np_send_key(q, c, l_own_kept[q][c % NP_OWN_KEPT].keys, l_own_kept[q][c % NP_OWN_KEPT].plugin);
+                    ++l_resend_sent;
+                }
+                if (l_resend_asks <= 20 || l_resend_asks % 100 == 0)
+                    log_cb(RETRO_LOG_INFO, "Netplay: the room asked again for player %u's input at count %u: %s (%u asks, %u sent)\n",
+                           q + 1u, c, kept ? "sent" : "not kept", l_resend_asks, l_resend_sent);
                 break;
             }
             case UDP_JOEY_OWN_PLAN:
@@ -1195,6 +1226,13 @@ static void netplay_send_input(uint8_t control_id, uint32_t keys)
     l_sent[control_id][pos].plugin = l_plugin[control_id];
     l_sent_pos[control_id] = (uint8_t)((pos + 1) % NP_RESEND);
     if (l_sent_n[control_id] < NP_RESEND) ++l_sent_n[control_id];
+    {
+        const uint32_t oc = l_cin_compats[control_id].netplay_count;
+        l_own_kept[control_id][oc % NP_OWN_KEPT].count = oc;
+        l_own_kept[control_id][oc % NP_OWN_KEPT].keys = keys;
+        l_own_kept[control_id][oc % NP_OWN_KEPT].plugin = l_plugin[control_id];
+        l_own_kept[control_id][oc % NP_OWN_KEPT].have = 1;
+    }
     np_send_key(control_id, l_cin_compats[control_id].netplay_count, keys, l_plugin[control_id]);
     np_place_own(control_id, l_cin_compats[control_id].netplay_count, keys, l_plugin[control_id]);
     if (l_sent_n[control_id] > 1)
