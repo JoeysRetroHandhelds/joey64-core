@@ -404,6 +404,14 @@ static unsigned joey_max_prims()
 	return n;
 }
 
+// Joey64 (2026-12-11): span setups a pass takes before a forced flush. Upstream's 32K for passes of up to 512 primitives
+// (unchanged behaviour at 256 and 512); the whole buffer (Limits::MaxSpanSetups, 64K) above that, so a 992-primitive pass
+// ends on the triangle count rather than the span buffer.
+static unsigned joey_max_span_setups()
+{
+	return joey_max_prims() > 512 ? Limits::MaxSpanSetups : std::min(Limits::MaxSpanSetups, 32u * 1024u);
+}
+
 void Renderer::init_buffers(const RendererOptions &options)
 {
 	Vulkan::BufferCreateInfo info = {};
@@ -2028,7 +2036,7 @@ bool Renderer::need_flush() const
 	bool triangle_full =
 			stream.triangle_setup.size() >= joey_max_prims();
 	bool span_info_full =
-			(stream.span_info_jobs.size() * ImplementationConstants::DefaultWorkgroupSize + Limits::MaxHeight > Limits::MaxSpanSetups);
+			(stream.span_info_jobs.size() * ImplementationConstants::DefaultWorkgroupSize + Limits::MaxHeight > joey_max_span_setups());
 	bool max_shaded_tiles =
 			(stream.max_shaded_tiles + caps.max_tiles_x * caps.max_tiles_y > caps.max_num_tile_instances);
 

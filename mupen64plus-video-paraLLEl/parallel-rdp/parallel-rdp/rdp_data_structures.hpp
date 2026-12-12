@@ -382,8 +382,15 @@ private:
 // buffers are this big). How many a pass takes before a forced flush is chosen at run time, N64_RDP_MAX_PRIMS (256, as
 // upstream, unless set; a dev switch: 512 measured no faster anywhere), and sizes the tile-binning buffers and the shaders'
 // MAX_PRIMITIVES. Must be a multiple of 32 and under 1024 (the push constant group_mask is 1u << groups).
+// 992 since 2026-12-11 (triangle cap 992 on Mali): the build holds the largest pass N64_RDP_MAX_PRIMS can ask for; the
+// pass size itself is still chosen at run time, so 256 and 512 passes are what they were.
 #ifndef JOEY_RDP_MAX_PRIMS
-#define JOEY_RDP_MAX_PRIMS 512
+#define JOEY_RDP_MAX_PRIMS 992
+#endif
+// Span setups a pass can hold (upstream 32 * 1024). 64K since 2026-12-11 so a 992-primitive pass does not end on the
+// span buffer at ~497 primitives; passes of 512 or fewer primitives still end at 32K (joey_max_span_setups()), as before.
+#ifndef JOEY_RDP_MAX_SPAN_SETUPS
+#define JOEY_RDP_MAX_SPAN_SETUPS (64 * 1024)
 #endif
 // Joey64 DEV (2026-12-11, Tennis plan): span setups a pass can hold. At 512 primitives a pass, Mali and Adreno 6xx passes
 // end on this buffer at ~497 primitives (span_info_full); a build with -DJOEY_RDP_MAX_SPAN_SETUPS=65536 and
