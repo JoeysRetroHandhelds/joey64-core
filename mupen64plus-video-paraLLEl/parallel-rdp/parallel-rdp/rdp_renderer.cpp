@@ -5292,6 +5292,7 @@ void Renderer::build_pipelines_ahead(const Vulkan::PipelineRecord *records, size
 		for (unsigned t = 0; t < threads; t++)
 		{
 			prebuild_threads.emplace_back([job, exec]() {
+				joey_name_thread("j64-rdp-prebld");
 				for (;;)
 				{
 					unsigned i = job->next.fetch_add(1, std::memory_order_relaxed);
@@ -5377,6 +5378,7 @@ void Renderer::wait_pipelines_ahead()
 				for (unsigned i = 0; i < prep_threads; i++)
 				{
 					prebuild_threads.emplace_back([this]() {
+						joey_name_thread("j64-rdp-prep");
 #if defined(__linux__) || defined(__ANDROID__)
 						setpriority(PRIO_PROCESS, 0, 5);
 #endif

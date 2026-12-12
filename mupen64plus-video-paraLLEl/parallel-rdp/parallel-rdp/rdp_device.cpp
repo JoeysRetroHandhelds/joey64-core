@@ -1854,6 +1854,12 @@ std::atomic<uint32_t> joey_timeline_waits{0};
 // Every wait for the GPU since start, always counted (the app's stats line splits a frame's emulation time into the
 // part spent waiting for the GPU; joey64_rdp_wait_ns, report idea 2, 2026-11-16).
 std::atomic<uint64_t> joey_wait_total_ns{0};
+// Joey64 (thread items, 2026-12-11): the GPU-wait spin set by the app; UINT64_MAX = not set (N64_RDP_WAIT_SPIN_US holds).
+std::atomic<uint64_t> joey_spin_set_ns{UINT64_MAX};
+extern "C" __attribute__((visibility("default"))) void joey64_rdp_set_wait_spin_us(unsigned us)
+{
+	joey_spin_set_ns.store(uint64_t(us) * 1000, std::memory_order_relaxed);
+}
 // Joey64 DEV N64_GPU_TIME=1 (azahar-rf deep dive idea 2, 2026-12-05): the GPU's own time on the RDP's render passes,
 // from two timestamps around each (what PARALLEL_RDP_BENCH=1 writes, without its CPU fence timings), summed as the
 // frame contexts are recycled (2-3 frames late); joey64_rdp_gpu_ns, for the app's performance hint.
@@ -1889,10 +1895,14 @@ void CommandProcessor::wait_for_timeline(uint64_t index)
 	// Joey64 DEV (2026-12-11): N64_RDP_WAIT_SPIN_US=<n>: poll the timeline for up to n microseconds before the sleeping
 	// wait. A thread that sleeps in GPU waits shows the CPU governor less load and runs at a lower clock (Odin 2 Portal,
 	// Conker: 2.48 against 3.19 GHz on the prime core when arMLEt's faster task left more of the frame to wait).
-	static const uint64_t joey_spin_ns = [] {
+	// The app may set it while running (joey64_rdp_set_wait_spin_us, N64_SPIN_SHORT: spin only while frames run short
+	// of time); until it does, the environment's value holds.
+	static const uint64_t joey_spin_env_ns = [] {
 		const char *e = getenv("N64_RDP_WAIT_SPIN_US");
 		return e && *e ? uint64_t(strtoul(e, nullptr, 0)) * 1000 : uint64_t(0);
 	}();
+	const uint64_t joey_spin_live = joey_spin_set_ns.load(std::memory_order_relaxed);
+	const uint64_t joey_spin_ns = joey_spin_live == UINT64_MAX ? joey_spin_env_ns : joey_spin_live;
 	if (joey_spin_ns && !timeline_reached(index))
 		while (!timeline_reached(index) && joey_now_ns() - joey_t0 < joey_spin_ns)
 		{

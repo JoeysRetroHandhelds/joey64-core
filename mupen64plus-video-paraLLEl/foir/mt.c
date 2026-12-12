@@ -176,6 +176,7 @@ static inline uint64_t mono_ns(void)
 
 static void *worker_main(void *arg)
 {
+    { const char *joey_tn = getenv("N64_THREAD_NAMES"); if (joey_tn && *joey_tn == '1') pthread_setname_np(pthread_self(), "j64-foir"); }
     struct mt_worker *wk = (struct mt_worker *)arg;
     struct rdp_mt *mt = wk->mt;
     for (;;) {

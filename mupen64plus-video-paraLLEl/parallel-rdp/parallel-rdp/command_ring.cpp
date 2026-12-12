@@ -131,8 +131,11 @@ void CommandRing::note_wait()
 		eager_until = write_count.load(std::memory_order_relaxed) + eager_words;
 }
 
+#include "../../joey/thread_name.h"
+
 void CommandRing::thread_loop()
 {
+	joey_name_thread("j64-rdp-ring");
 	Util::register_thread_index(0);
 
 #ifdef PARALLEL_RDP_SHADER_DIR

@@ -2992,6 +2992,7 @@ static double drc_ms(void)
 static void *drc_worker(void *arg)
 {
   (void)arg;
+  { const char *joey_tn = getenv("N64_THREAD_NAMES"); if (joey_tn && *joey_tn == '1') pthread_setname_np(pthread_self(), "j64-drc"); }
   drc_on_worker = 1;
   pthread_mutex_lock(&drc_mx);
   for (;;) {
@@ -3242,6 +3243,7 @@ static int blk_write_file(const char *text, size_t len)
 
 static void *blk_writer(void *arg)
 {
+  { const char *joey_tn = getenv("N64_THREAD_NAMES"); if (joey_tn && *joey_tn == '1') pthread_setname_np(pthread_self(), "j64-drc-wr"); }
   char *text = (char *)arg;
   blk_wr_ok = blk_write_file(text, strlen(text));
   free(text);
