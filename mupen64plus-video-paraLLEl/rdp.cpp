@@ -1842,6 +1842,32 @@ static bool rom_is_pd()
 	const uint8_t *h = reinterpret_cast<const uint8_t *>(&ROM_HEADER);
 	return h[0x3C] == 'P' && h[0x3D] == 'D'; // header bytes kept in ROM order (see the pipeline file name above)
 }
+// Perfect Dark default (2026-12-11): BOX + READ=3 (the exact read guard), except on CPUs with only little cores. Uncapped
+// 1x default -> read guard: RG 476H (G57) 121 -> 177.5 fps, Flip (G52) 49-57 -> 76-78, Pocket Block (G52) 45.5 -> 59.6
+// (capped 37.6 -> 51.4); pictures the same. On an RK3566 (four A55s, the RG353P) the GPU is the wall, the exact waits
+// gain nothing (uncapped 33 -> 30.5, capped 27.4 -> 27.1), so it keeps the default. N64_PD_ZOLD stays a dev switch: on the
+// RG353P it was +19% capped but moves the lens flares in moving scenes (glare tested against last frame's depth).
+// N64_AGUARD_BOX / N64_AGUARD_READ set in the environment win (=0 turns each off).
+static bool little_cores_only()
+{
+	FILE *f = fopen("/proc/cpuinfo", "r");
+	if (!f)
+		return false;
+	char line[256];
+	unsigned n = 0;
+	bool all = true;
+	while (fgets(line, sizeof(line), f))
+	{
+		const char *c = strchr(line, ':');
+		unsigned part;
+		if (strncmp(line, "CPU part", 8) != 0 || !c || sscanf(c + 1, " %x", &part) != 1)
+			continue;
+		n++;
+		all = all && (part == 0xd01 || part == 0xd03 || part == 0xd04 || part == 0xd05); // A32, A53, A35, A55
+	}
+	fclose(f);
+	return n && all;
+}
 static inline void zold_note(uint32_t start, uint32_t end)
 {
 	if (!zold || end <= start)
@@ -2205,14 +2231,17 @@ static void init()
 		log_cb(RETRO_LOG_INFO, narrow ? "paraLLEl-RDP: async DMA guard on (narrow).\n" : "paraLLEl-RDP: async DMA guard on (whole pages, N64_RDP_ASYNC_GUARD=1).\n");
 	const char *bx = getenv("N64_AGUARD_BOX");
 	const char *pz = getenv("N64_PD_ZOLD");
+	const bool pd_guard = rom_is_pd() && !little_cores_only(); // PD default: the exact read guard
 	const bool pdz = narrow && pz && pz[0] == '1' && rom_is_pd();
-	box = narrow && ((bx && bx[0] == '1') || pdz);
+	box = narrow && ((bx ? bx[0] == '1' : pd_guard) || pdz);
 	const char *fw = getenv("N64_AGUARD_FORWARD");
 	// FORWARD only behind BOX (2026-12-10): BOX lets through every DMA that touches no drawn byte, so only true
 	// overlaps forward (PD: 0 a frame, against 262 without BOX).
 	forward = box && fw && fw[0] == '1' && frontend && frontend->forwarding_possible() && active_upscaling == 1;
 	{
 		const char *rd = getenv("N64_AGUARD_READ");
+		if (!rd && pd_guard)
+			rd = "3";
 		read_mode = box && rd && (rd[0] == '1' || rd[0] == '2' || rd[0] == '3') ? rd[0] - '0' : 0;
 		if (pdz && read_mode != 1 && read_mode != 3)
 			read_mode = 3; // N64_PD_ZOLD needs the CPU traps
