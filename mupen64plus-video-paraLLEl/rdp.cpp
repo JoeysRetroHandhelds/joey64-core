@@ -1848,6 +1848,16 @@ static bool rom_is_pd()
 // gain nothing (uncapped 33 -> 30.5, capped 27.4 -> 27.1), so it keeps the default. N64_PD_ZOLD stays a dev switch: on the
 // RG353P it was +19% capped but moves the lens flares in moving scenes (glare tested against last frame's depth).
 // N64_AGUARD_BOX / N64_AGUARD_READ set in the environment win (=0 turns each off).
+// Not with arMLEt's native RSP graphics (2026-12-11): native RSP takes away most of the DMA waits the guard exists for, and
+// then the guard's CPU read traps cost more than they save. Flip (G52) uncapped 1x: native on, guard 90 vs off 103 fps
+// (-12%); native off, guard 69.8/77.8 vs off 58.2/67.8 (+16%); RG 476H (G57) native on +2%. The same test as
+// joey64_armlet.c: N64_RSP_NATIVE=1 runs only with N64_RSP_BJIT=1.
+static bool rsp_native_on()
+{
+	const char *n = getenv("N64_RSP_NATIVE");
+	const char *j = getenv("N64_RSP_BJIT");
+	return n && n[0] == '1' && j && j[0] == '1';
+}
 static bool little_cores_only()
 {
 	FILE *f = fopen("/proc/cpuinfo", "r");
@@ -2231,7 +2241,7 @@ static void init()
 		log_cb(RETRO_LOG_INFO, narrow ? "paraLLEl-RDP: async DMA guard on (narrow).\n" : "paraLLEl-RDP: async DMA guard on (whole pages, N64_RDP_ASYNC_GUARD=1).\n");
 	const char *bx = getenv("N64_AGUARD_BOX");
 	const char *pz = getenv("N64_PD_ZOLD");
-	const bool pd_guard = rom_is_pd() && !little_cores_only(); // PD default: the exact read guard
+	const bool pd_guard = rom_is_pd() && !little_cores_only() && !rsp_native_on(); // PD default: the exact read guard, without native RSP
 	const bool pdz = narrow && pz && pz[0] == '1' && rom_is_pd();
 	box = narrow && ((bx ? bx[0] == '1' : pd_guard) || pdz);
 	const char *fw = getenv("N64_AGUARD_FORWARD");
