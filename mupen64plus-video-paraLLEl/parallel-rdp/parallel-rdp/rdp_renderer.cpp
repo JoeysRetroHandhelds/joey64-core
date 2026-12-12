@@ -4308,7 +4308,9 @@ void Renderer::ensure_command_buffer()
 	if (!caps.ubershader && !indirect_dispatch_buffer)
 	{
 		Vulkan::BufferCreateInfo indirect_info = {};
-		indirect_info.size = 4 * sizeof(uint32_t) * Limits::MaxStaticRasterizationStates;
+		// Joey64: a second run of 64 entries after the dispatch ones holds each state's start in the tile work list
+		// (.x; joey_write_work_bases). Not in the dispatch entries' .w: entry 0's .w is the binning's instance counter.
+		indirect_info.size = 2 * 4 * sizeof(uint32_t) * Limits::MaxStaticRasterizationStates;
 		indirect_info.domain = Vulkan::BufferDomain::Device;
 		indirect_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 
@@ -5113,14 +5115,21 @@ void Renderer::joey_write_work_bases(Vulkan::CommandBuffer &cmd)
 	cmd.barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
 	            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
 	            VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-	auto *p = static_cast<uint32_t *>(cmd.update_buffer(*indirect_dispatch_buffer, 0, 4 * sizeof(uint32_t) * n));
+	// Inline (vkCmdUpdateBuffer, the data in the command buffer): 1 KB, under its 64 KB limit, no staging block.
+	// Dispatch entries as clear_indirect_buffer leaves them (0, 1, 1, 0), then the bases at .x of the second run.
+	uint32_t p[2 * 4 * Limits::MaxStaticRasterizationStates];
 	for (uint32_t i = 0; i < n; i++)
 	{
 		p[4 * i + 0] = 0;
 		p[4 * i + 1] = 1;
 		p[4 * i + 2] = 1;
-		p[4 * i + 3] = joey_work_base[i];
+		p[4 * i + 3] = 0;
+		p[4 * (n + i) + 0] = joey_work_base[i];
+		p[4 * (n + i) + 1] = 0;
+		p[4 * (n + i) + 2] = 0;
+		p[4 * (n + i) + 3] = 0;
 	}
+	device->get_device_table().vkCmdUpdateBuffer(cmd.get_command_buffer(), indirect_dispatch_buffer->get_buffer(), 0, sizeof(p), p);
 	cmd.barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
 	            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
 	            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT);
