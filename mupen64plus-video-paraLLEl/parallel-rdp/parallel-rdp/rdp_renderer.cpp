@@ -45,6 +45,24 @@ namespace RDP
 {
 bool joey_gpu_time_on(); // Joey64 N64_GPU_TIME (rdp_device.cpp)
 extern std::atomic<uint32_t> joey_flush_why[5], joey_submit_why[5]; // ten ideas #1/#3 counters, defined at maintain_queues
+// Joey64 DEV N64_TILEMEM_LOG=1 (2026-12-12): the CPU-side upper bounds the tile buffers must hold per pass
+// (stream.max_shaded_tiles in total, and the same bound split per static raster state, the tile_work_list slice each
+// state gets), so the buffers can be sized to what passes need instead of 32768 x scale^2 per state.
+static unsigned joey_tm_last_tiles;
+static unsigned joey_tm_state_bound[Limits::MaxStaticRasterizationStates];
+static unsigned joey_tm_peak_total, joey_tm_peak_state, joey_tm_peak_states, joey_tm_passes, joey_tm_tilefull;
+static uint64_t joey_tm_sum_total;
+static std::chrono::steady_clock::time_point joey_tm_last_log;
+static int joey_tm_on = -1;
+static bool joey_tilemem_log_on()
+{
+	if (joey_tm_on < 0)
+	{
+		const char *e = getenv("N64_TILEMEM_LOG");
+		joey_tm_on = (e && *e == '1') ? 1 : 0;
+	}
+	return joey_tm_on == 1;
+}
 // Joey64 DEV N64_FLUSH_STATS=1 (2026-12-11, Tennis plan step 5 M1): which call ends each drawn render pass, with the pass's
 // primitives, logged every 2000 drawn passes. Tags: 1 flush_and_signal, 2 flush_and_signal_all, 3 skip-upscaled change,
 // 4 run-ahead save/restore, 5 colour framebuffer change (address/width/format), 6 depth framebuffer address change,
@@ -1888,6 +1906,7 @@ void Renderer::draw_shaded_primitive(TriangleSetup &setup, const AttributeSetup 
 
 	if (!caps.ubershader)
 		stream.max_shaded_tiles += num_tiles;
+	joey_tm_last_tiles = num_tiles;
 
 	update_deduced_height(setup);
 	stream.span_info_offsets.add(allocate_span_jobs(setup));
@@ -1945,6 +1964,8 @@ void Renderer::draw_shaded_primitive(TriangleSetup &setup, const AttributeSetup 
 		}
 	}
 	indices.static_index = stream.static_raster_state_cache.add(raster_state);
+	if (joey_tilemem_log_on() && indices.static_index < Limits::MaxStaticRasterizationStates)
+		joey_tm_state_bound[indices.static_index] += joey_tm_last_tiles;
 	indices.depth_blend_index = stream.depth_blend_state_cache.add(stream.depth_blend_state);
 	indices.tile_instance_index = uint8_t(stream.tmem_upload_infos.size());
 	for (unsigned i = 0; i < 8; i++)
@@ -3135,6 +3156,33 @@ void Renderer::reset_context()
 	stream.state_indices.reset();
 	stream.span_info_offsets.reset();
 	stream.span_info_jobs.reset();
+	if (joey_tilemem_log_on() && stream.max_shaded_tiles)
+	{
+		unsigned st = 0, used = 0;
+		for (unsigned i = 0; i < Limits::MaxStaticRasterizationStates; i++)
+		{
+			if (joey_tm_state_bound[i])
+				used++;
+			st = std::max(st, joey_tm_state_bound[i]);
+			joey_tm_state_bound[i] = 0;
+		}
+		joey_tm_peak_total = std::max(joey_tm_peak_total, stream.max_shaded_tiles);
+		joey_tm_peak_state = std::max(joey_tm_peak_state, st);
+		joey_tm_peak_states = std::max(joey_tm_peak_states, used);
+		joey_tm_sum_total += stream.max_shaded_tiles;
+		joey_tm_passes++;
+		if (stream.max_shaded_tiles + caps.max_tiles_x * caps.max_tiles_y > caps.max_num_tile_instances)
+			joey_tm_tilefull++;
+		auto now = std::chrono::steady_clock::now();
+		if (now - joey_tm_last_log > std::chrono::seconds(5))
+		{
+			joey_tm_last_log = now;
+			LOGI("tilemem: scale %u, cap %u tile instances a pass (x%u states), peak bound %u total, %u in one state, %u states; mean %.0f; %u passes, %u hit the cap; tiles %ux%u\n",
+			     caps.upscaling, caps.max_num_tile_instances, Limits::MaxStaticRasterizationStates, joey_tm_peak_total, joey_tm_peak_state,
+			     joey_tm_peak_states, joey_tm_passes ? double(joey_tm_sum_total) / joey_tm_passes : 0.0, joey_tm_passes, joey_tm_tilefull,
+			     caps.max_tiles_x, caps.max_tiles_y);
+		}
+	}
 	stream.max_shaded_tiles = 0;
 
 	fb.deduced_height = 0;
