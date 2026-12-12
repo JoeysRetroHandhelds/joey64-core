@@ -472,7 +472,11 @@ void Renderer::init_buffers(const RendererOptions &options)
 			joey_work_align = uint32_t(std::max<VkDeviceSize>(1, (a + sizeof(TileRasterWork) - 1) / sizeof(TileRasterWork)));
 		}
 		if (joey_work_packed)
-			info.size = sizeof(TileRasterWork) * (caps.max_num_tile_instances + Limits::MaxStaticRasterizationStates * joey_work_align);
+		{
+			const char *e = getenv("N64_TILE_PACK_SLACK");
+			const VkDeviceSize k = e && atoi(e) > 0 ? VkDeviceSize(atoi(e)) : 1;
+			info.size = sizeof(TileRasterWork) * (k * caps.max_num_tile_instances + Limits::MaxStaticRasterizationStates * (joey_work_align + (k > 1 ? 64 : 0)));
+		}
 		else
 			info.size = sizeof(TileRasterWork) * Limits::MaxStaticRasterizationStates * caps.max_num_tile_instances;
 		LOGI("tile work list: %s, %.1f MB (scale %u)\n", joey_work_packed ? "packed" : "64 full slices", double(info.size) / (1024.0 * 1024.0), caps.upscaling);
@@ -1368,6 +1372,51 @@ unsigned Renderer::compute_conservative_max_num_tiles(const TriangleSetup &setup
 	return (end_x - start_x + 1) * (end_y - start_y + 1);
 }
 
+// Joey64 (packed tile work list): the tiles the binning shader can give this primitive, by its own rules (binning.h
+// bin_primitive), which differ from compute_conservative_max_num_tiles at the edges: fill/copy rectangles reach one
+// pixel further right (x_bias 4), Y is clipped at the scissor's last pixel rather than its last sub-line, and an X range
+// outside the scissor is clamped onto its edge (one tile) instead of dropped. The 64 full slices never noticed; packed,
+// a state's slice is its bound, so an undercount spills into the next state (F-Zero X's HUD at 1x).
+unsigned Renderer::joey_binned_tiles(const TriangleSetup &setup) const
+{
+	const int scaling = int(caps.upscaling);
+	const int lo_y = scaling * (int(stream.scissor_state.ylo) >> 2);
+	const int hi_y = scaling * ((int(stream.scissor_state.yhi) + 3) >> 2) - 1;
+	int start_y = std::max(lo_y * int(SUBPIXELS_Y), scaling * int(setup.yh));
+	int end_y = std::min(hi_y * int(SUBPIXELS_Y) + int(SUBPIXELS_Y - 1), scaling * int(setup.yl) - 1);
+	if (end_y < start_y)
+		return 0;
+
+	const bool flip = (setup.flags & TRIANGLE_SETUP_FLIP_BIT) != 0;
+	const int ym0 = std::min(std::max(scaling * int(setup.ym) - 1, start_y), end_y);
+	const int ym1 = std::min(std::max(scaling * int(setup.ym), start_y), end_y);
+	auto a = interpolate_x(setup, start_y, flip, scaling);
+	auto b = interpolate_x(setup, end_y, flip, scaling);
+	auto c = interpolate_x(setup, ym0, flip, scaling);
+	auto d = interpolate_x(setup, ym1, flip, scaling);
+	int64_t x0 = std::min(std::min(a.first, b.first), std::min(c.first, d.first));
+	int64_t x1 = std::max(std::max(a.second, b.second), std::max(c.second, d.second));
+
+	const int x_bias = (setup.flags & TRIANGLE_SETUP_FILL_COPY_RASTER_BIT) != 0 ? 4 : 3;
+	const int64_t sx0 = scaling * (int(stream.scissor_state.xlo) >> 2);
+	const int64_t sx1 = scaling * ((int(stream.scissor_state.xhi) + x_bias) >> 2) - 1;
+	if (std::max(std::abs(x0), std::abs(x1)) > 2047 * scaling)
+	{
+		x0 = sx0;
+		x1 = sx1;
+	}
+	x0 = std::min(std::max(x0, sx0), sx1);
+	x1 = std::min(std::max(x1, sx0), sx1);
+	if (x1 < x0)
+		return 0;
+
+	const int64_t tx0 = std::max<int64_t>(x0, 0) / ImplementationConstants::TileWidth;
+	const int64_t tx1 = std::max<int64_t>(x1, 0) / ImplementationConstants::TileWidth;
+	const int ty0 = std::max(start_y, 0) / int(SUBPIXELS_Y * ImplementationConstants::TileHeight);
+	const int ty1 = std::max(end_y, 0) / int(SUBPIXELS_Y * ImplementationConstants::TileHeight);
+	return unsigned((tx1 - tx0 + 1) * (ty1 - ty0 + 1));
+}
+
 // Joey64 DEV N64_DBOX_STATS=1 (2026-12-11, joey64-notes reviews/tennis-dispatch-plan-2026-12-11.md step 2): the
 // depth-blend dispatch covers every 8x8 tile of the framebuffer each render pass, and a tile no primitive was binned to
 // returns after one load. These counters say how many of those workgroups lie outside the union of the pass's primitive
@@ -1905,6 +1954,10 @@ void Renderer::draw_shaded_primitive(TriangleSetup &setup, const AttributeSetup 
 	fixup_triangle_setup(setup);
 
 	unsigned num_tiles = compute_conservative_max_num_tiles(setup);
+	// Packed: the shader's own count where it's higher (joey_binned_tiles), in the pass total too, so the flush on
+	// max_shaded_tiles still keeps the whole pass inside the list.
+	if (joey_work_packed && !caps.ubershader)
+		num_tiles = std::max(num_tiles, joey_binned_tiles(setup));
 	if (joey_dbox_stats_on() || joey_dbox_on())
 		joey_box_add(setup, stream.scissor_state);
 
@@ -5088,7 +5141,8 @@ void Renderer::joey_write_work_bases(Vulkan::CommandBuffer &cmd)
 	if (caps.ubershader || !indirect_dispatch_buffer)
 		return;
 	const uint32_t n = Limits::MaxStaticRasterizationStates, a = joey_work_align;
-	const uint32_t cap = caps.max_num_tile_instances + n * a;
+	// With N64_TILE_PACK_SLACK the buffer may be too small: the capacity check below clamps (and says so once).
+	const uint32_t cap = uint32_t(tile_work_list->get_create_info().size / sizeof(TileRasterWork));
 	uint32_t base = 0;
 	static bool warned;
 	for (uint32_t i = 0; i < n; i++)
@@ -5099,7 +5153,11 @@ void Renderer::joey_write_work_bases(Vulkan::CommandBuffer &cmd)
 			continue;
 		}
 		joey_work_base[i] = base;
+		// Dev N64_TILE_PACK_SLACK=<n>: n times each state's bound plus 64 (finding an undercount; 0/unset = the bound).
+		static const uint32_t slack = [] { const char *e = getenv("N64_TILE_PACK_SLACK"); return e ? uint32_t(atoi(e)) : 0u; }();
 		uint32_t len = std::max(stream.state_tiles[i], 1u);
+		if (slack)
+			len = len * slack + 64;
 		len = (len + a - 1) / a * a;
 		if (base + len > cap)
 		{

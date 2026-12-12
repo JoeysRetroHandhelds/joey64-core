@@ -543,6 +543,7 @@ private:
 	std::unordered_set<Util::Hash> pending_async_pipelines;
 
 	unsigned compute_conservative_max_num_tiles(const TriangleSetup &setup) const;
+	unsigned joey_binned_tiles(const TriangleSetup &setup) const;
 
 	void deduce_static_texture_state(unsigned tile, unsigned max_lod_level);
 	void deduce_noise_state();
