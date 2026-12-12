@@ -465,7 +465,17 @@ void Renderer::init_buffers(const RendererOptions &options)
 		per_tile_offsets = device->create_buffer(info);
 		device->set_name(*per_tile_offsets, "per-tile-offsets");
 
-		info.size = sizeof(TileRasterWork) * Limits::MaxStaticRasterizationStates * caps.max_num_tile_instances;
+		{
+			const char *e = getenv("N64_TILE_PACK");
+			joey_work_packed = !(e && *e == '0');
+			const VkDeviceSize a = device->get_gpu_properties().limits.minStorageBufferOffsetAlignment;
+			joey_work_align = uint32_t(std::max<VkDeviceSize>(1, (a + sizeof(TileRasterWork) - 1) / sizeof(TileRasterWork)));
+		}
+		if (joey_work_packed)
+			info.size = sizeof(TileRasterWork) * (caps.max_num_tile_instances + Limits::MaxStaticRasterizationStates * joey_work_align);
+		else
+			info.size = sizeof(TileRasterWork) * Limits::MaxStaticRasterizationStates * caps.max_num_tile_instances;
+		LOGI("tile work list: %s, %.1f MB (scale %u)\n", joey_work_packed ? "packed" : "64 full slices", double(info.size) / (1024.0 * 1024.0), caps.upscaling);
 		tile_work_list = device->create_buffer(info);
 		device->set_name(*tile_work_list, "tile-work-list");
 
@@ -1964,6 +1974,8 @@ void Renderer::draw_shaded_primitive(TriangleSetup &setup, const AttributeSetup 
 		}
 	}
 	indices.static_index = stream.static_raster_state_cache.add(raster_state);
+	if (!caps.ubershader && indices.static_index < Limits::MaxStaticRasterizationStates)
+		stream.state_tiles[indices.static_index] += joey_tm_last_tiles;
 	if (joey_tilemem_log_on() && indices.static_index < Limits::MaxStaticRasterizationStates)
 		joey_tm_state_bound[indices.static_index] += joey_tm_last_tiles;
 	indices.depth_blend_index = stream.depth_blend_state_cache.add(stream.depth_blend_state);
@@ -2369,8 +2381,8 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 	for (size_t i = 0; i < num_raster_states(); i++)
 	{
 		cmd.set_storage_buffer(1, 0, *tile_work_list,
-		                       i * sizeof(TileRasterWork) * caps.max_num_tile_instances,
-		                       sizeof(TileRasterWork) * caps.max_num_tile_instances);
+		                       VkDeviceSize(joey_work_base[i]) * sizeof(TileRasterWork),
+		                       VkDeviceSize(joey_work_base[i + 1] - joey_work_base[i]) * sizeof(TileRasterWork));
 		if (quad)
 			cmd.set_storage_buffer(1, 1, *indirect_dispatch_buffer, 4 * sizeof(uint32_t) * i, 4 * sizeof(uint32_t));
 
@@ -2439,6 +2451,7 @@ void Renderer::submit_tile_binning_combined(Vulkan::CommandBuffer &cmd, bool ups
 		cmd.set_storage_buffer(0, 7, *tile_work_list);
 	}
 
+	joey_write_work_bases(cmd);
 	set_tile_binning_constants(cmd, upscale);
 
 	struct PushData
@@ -3184,6 +3197,7 @@ void Renderer::reset_context()
 		}
 	}
 	stream.max_shaded_tiles = 0;
+	memset(stream.state_tiles, 0, sizeof(stream.state_tiles));
 
 	fb.deduced_height = 0;
 	fb.depth_write_height = 0;
@@ -4296,7 +4310,7 @@ void Renderer::ensure_command_buffer()
 		Vulkan::BufferCreateInfo indirect_info = {};
 		indirect_info.size = 4 * sizeof(uint32_t) * Limits::MaxStaticRasterizationStates;
 		indirect_info.domain = Vulkan::BufferDomain::Device;
-		indirect_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+		indirect_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 
 		indirect_dispatch_buffer = device->create_buffer(indirect_info);
 		device->set_name(*indirect_dispatch_buffer, "indirect-dispatch-buffer");
@@ -5061,6 +5075,55 @@ void Renderer::set_span_setup_constants(Vulkan::CommandBuffer &cmd, bool upscale
 	cmd.set_specialization_constant_mask(3);
 	cmd.set_specialization_constant(0, (upscale ? caps.upscaling : 1) * ImplementationConstants::DefaultWorkgroupSize);
 	cmd.set_specialization_constant(1, upscale ? Util::trailing_zeroes(caps.upscaling) : 0u);
+}
+
+// Joey64 (2026-12-12): writes each raster state's work-list base into its indirect entry's w (the binning shader adds it
+// to the slot it allocates; the rasterizer binds [base, next base)). Every entry is rewritten (0, 1, 1, base), so the
+// clear shader's reset isn't needed before binning; the bound per state is the CPU's conservative tile count, which
+// already caps the GPU's writes (the flush on max_shaded_tiles relies on it).
+void Renderer::joey_write_work_bases(Vulkan::CommandBuffer &cmd)
+{
+	if (caps.ubershader || !indirect_dispatch_buffer)
+		return;
+	const uint32_t n = Limits::MaxStaticRasterizationStates, a = joey_work_align;
+	const uint32_t cap = caps.max_num_tile_instances + n * a;
+	uint32_t base = 0;
+	static bool warned;
+	for (uint32_t i = 0; i < n; i++)
+	{
+		if (!joey_work_packed)
+		{
+			joey_work_base[i] = i * caps.max_num_tile_instances;
+			continue;
+		}
+		joey_work_base[i] = base;
+		uint32_t len = std::max(stream.state_tiles[i], 1u);
+		len = (len + a - 1) / a * a;
+		if (base + len > cap)
+		{
+			if (!warned)
+				LOGE("tile work list: state %u needs %u past %u entries\n", i, base + len, cap);
+			warned = true;
+			len = cap > base ? cap - base : 0;
+		}
+		base += len;
+	}
+	joey_work_base[n] = joey_work_packed ? base : n * caps.max_num_tile_instances;
+
+	cmd.barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+	            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
+	            VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+	auto *p = static_cast<uint32_t *>(cmd.update_buffer(*indirect_dispatch_buffer, 0, 4 * sizeof(uint32_t) * n));
+	for (uint32_t i = 0; i < n; i++)
+	{
+		p[4 * i + 0] = 0;
+		p[4 * i + 1] = 1;
+		p[4 * i + 2] = 1;
+		p[4 * i + 3] = joey_work_base[i];
+	}
+	cmd.barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+	            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+	            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT);
 }
 
 void Renderer::set_tile_binning_constants(Vulkan::CommandBuffer &cmd, bool upscale)

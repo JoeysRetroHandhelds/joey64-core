@@ -293,6 +293,8 @@ private:
 
 		std::vector<UploadInfo> tmem_upload_infos;
 		unsigned max_shaded_tiles = 0;
+		// Joey64: the same bound split per static raster state (packed tile work list, 2026-12-12).
+		uint32_t state_tiles[Limits::MaxStaticRasterizationStates] = {};
 		Vulkan::CommandBufferHandle cmd;
 	} stream;
 
@@ -309,6 +311,12 @@ private:
 
 	Vulkan::BufferHandle indirect_dispatch_buffer;
 	Vulkan::BufferHandle tile_work_list;
+	// Joey64 packed tile work list (2026-12-12): each raster state's slice starts at joey_work_base[i] entries
+	// (prefix sums of stream.state_tiles, aligned), so the list holds max_num_tile_instances entries in all, not 64 times that.
+	uint32_t joey_work_base[Limits::MaxStaticRasterizationStates + 1] = {};
+	uint32_t joey_work_align = 1;
+	bool joey_work_packed = true;
+	void joey_write_work_bases(Vulkan::CommandBuffer &cmd);
 	Vulkan::BufferHandle per_tile_offsets;
 	Vulkan::BufferHandle per_tile_shaded_color;
 	Vulkan::BufferHandle per_tile_shaded_depth;
