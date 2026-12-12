@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <atomic>
 #include <stdlib.h>
+#include <sched.h>
 
 #ifdef __SSE2__
 #include <emmintrin.h>
@@ -1735,13 +1736,40 @@ void CommandProcessor::wait_for_timeline(uint64_t index)
 	}();
 	const uint64_t joey_spin_live = joey_spin_set_ns.load(std::memory_order_relaxed);
 	const uint64_t joey_spin_ns = joey_spin_live == UINT64_MAX ? joey_spin_env_ns : joey_spin_live;
+	// N64_RDP_SPIN_MODE (2026-12-12, the Odin 2 Portal Yoshi loss): 0 = the first spin (bare poll, then the locked wait
+	// even when the poll saw the value: the fence worker still holds to_main_mutex while it stores, so the emulation
+	// thread blocked on that mutex and slept anyway); 1 (default) = a yield hint in the poll and no locked wait once the
+	// value is reached; 2 = as 1 with sched_yield() in the poll.
+	static const int joey_spin_mode = [] {
+		const char *e = getenv("N64_RDP_SPIN_MODE");
+		return e && *e ? int(strtol(e, nullptr, 0)) : 1;
+	}();
+	bool joey_spun = false;
 	if (joey_spin_ns && !timeline_reached(index))
+	{
+		static bool joey_spin_logged = false;
+		if (!joey_spin_logged)
+		{
+			joey_spin_logged = true;
+			LOGI("GPU wait spin mode %d, %u us.\n", joey_spin_mode, unsigned(joey_spin_ns / 1000));
+		}
 		while (!timeline_reached(index) && joey_now_ns() - joey_t0 < joey_spin_ns)
 		{
+			if (joey_spin_mode == 2)
+				sched_yield();
+			else if (joey_spin_mode == 1)
+			{
+#if defined(__aarch64__) || defined(__arm__)
+				__asm__ __volatile__("yield");
+#endif
+			}
 		}
-	timeline_worker.wait([this, index]() -> bool {
-		return thread_timeline_value >= index;
-	});
+		joey_spun = joey_spin_mode != 0 && timeline_reached(index);
+	}
+	if (!joey_spun)
+		timeline_worker.wait([this, index]() -> bool {
+			return thread_timeline_value >= index;
+		});
 	const uint64_t joey_dt = joey_now_ns() - joey_t0;
 	joey_wait_total_ns.fetch_add(joey_dt, std::memory_order_relaxed);
 	if (joey_waitstats_on())
