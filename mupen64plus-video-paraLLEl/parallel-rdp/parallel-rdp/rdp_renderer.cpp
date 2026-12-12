@@ -3025,10 +3025,11 @@ void Renderer::maintain_queues_idle()
 	}
 }
 
-void Renderer::enqueue_fence_wait(Vulkan::Fence fence)
+void Renderer::enqueue_fence_wait(Vulkan::Fence fence, uint64_t draw_seq)
 {
 	CoherencyOperation op;
 	op.fence = std::move(fence);
+	op.draw_seq = draw_seq;
 	op.unlock_cookie = &active_submissions;
 	active_submissions.fetch_add(1, std::memory_order_relaxed);
 	processor.enqueue_coherency_operation(std::move(op));
@@ -3044,6 +3045,10 @@ void Renderer::submit_to_queue()
 	pending_render_passes_upscaled = 0;
 	pending_primitives = 0;
 	pending_primitives_upscaled = 0;
+	// Draw numbers: the passes in stream.cmd hold every draw up to flushed_draws. Published with the operation that
+	// lands them: the copy-back, or the fence when the GPU writes RDRAM itself. At 1x only (upscaled passes can be held
+	// back and copy back later); the reader falls back to timeline values otherwise.
+	const uint64_t draw_seq = (pending_host_visible_render_passes && !pending_upscaled_passes) ? flushed_draws : 0;
 
 	if (!stream.cmd)
 	{
@@ -3073,7 +3078,11 @@ void Renderer::submit_to_queue()
 		device->submit(stream.cmd, &fence);
 		joey_submit_why[0].fetch_add(1, std::memory_order_relaxed);
 		if (pending_host_visible_render_passes)
-			enqueue_fence_wait(fence);
+		{
+			enqueue_fence_wait(fence, draw_seq);
+			if (draw_seq)
+				submitted_draws = draw_seq;
+		}
 	}
 	else
 	{
@@ -3086,10 +3095,14 @@ void Renderer::submit_to_queue()
 
 		if (pending_host_visible_render_passes)
 		{
-			enqueue_fence_wait(fence);
+			// The number goes on the copy-back when there is one (it runs after the fence's own operation).
+			enqueue_fence_wait(fence, op.copies.empty() ? draw_seq : 0);
 			op.fence = fence;
+			op.draw_seq = draw_seq;
 			if (!op.copies.empty())
 				processor.enqueue_coherency_operation(std::move(op));
+			if (draw_seq)
+				submitted_draws = draw_seq;
 		}
 	}
 
@@ -3363,6 +3376,33 @@ void Renderer::resolve_coherency_gpu_to_host(CoherencyOperation &op, Vulkan::Com
 		}
 	}
 	cmd.end_region();
+}
+
+void Renderer::forward_host_write(uint32_t addr, uint32_t len)
+{
+	if (is_host_coherent || !len || !rdram || !incoherent.host_rdram)
+		return;
+	addr &= uint32_t(rdram_size - 1);
+	if (addr + len > rdram_size)
+		len = uint32_t(rdram_size) - addr;
+	ensure_command_buffer();
+	auto &cmd = *stream.cmd;
+	// After every earlier pass's writes to RDRAM and its write mask (compute and copies)...
+	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT,
+	            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+	            VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+	// ...the bytes (byte-exact: buffer copies need no alignment) and a cleared write mask for exactly them.
+	auto *data = static_cast<uint8_t *>(cmd.update_buffer(*rdram, rdram_offset + addr, len));
+	if (data)
+		memcpy(data, incoherent.host_rdram + addr, len);
+	auto *mask = static_cast<uint8_t *>(cmd.update_buffer(*rdram, rdram_offset + rdram_size + addr, len));
+	if (mask)
+		memset(mask, 0, len);
+	// Before any later pass, copy-back or host read.
+	cmd.barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+	            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+	            VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT);
 }
 
 void Renderer::resolve_coherency_external(unsigned offset, unsigned length)
@@ -3707,6 +3747,8 @@ void Renderer::resolve_coherency_host_to_gpu(Vulkan::CommandBuffer &cmd)
 void Renderer::flush_queues()
 {
 	struct JoeyTagReset { ~JoeyTagReset() { joey_flush_tag = 0; } } joey_tag_reset;
+	// Every draw handed over so far is in the stream now and is recorded below (or was already).
+	flushed_draws = processor.draws_processed();
 	// Native-first: the CPU waited on drawn pages, so it may write them next; the held-back upscaled passes go
 	// first, before a later pass's upscaled-domain update can see that write.
 	if (native_first_flush_request.exchange(false, std::memory_order_acq_rel))

@@ -602,6 +602,8 @@ static const int kJoeyViSteadyTol = 300; // ten thousandths of the picture: 3%, 
 // touch drawn pages every frame (Flip: SM64 587, OoT 599 waits per 600 SyncFulls), so it is no faster than sync
 // for them and much slower than async: it replaces sync only.
 extern "C" void ra_cow_drawn(uint32_t start, uint32_t end);
+// N64_AGUARD_READ=1: the async guard's CPU read traps share smart sync's SIGSEGV handler (defined with AGuard below).
+namespace AGuard { static bool cpu_fault(uint8_t *addr, void *uc); }
 namespace Smart
 {
 static bool enabled;
@@ -757,7 +759,7 @@ static void add_locked_range(uint32_t start, uint32_t end, uint64_t stamp)
 // Does the faulting AArch64 load or store at the PC for [offset, offset + size) through the alias and steps past it.
 // Only LDR/STR (and LDRS*) with an unsigned immediate, a register offset or an unscaled immediate, general registers,
 // no writeback, and an access aligned to its size (so it can't run into the next page). Anything else: false.
-static bool emulate_access(void *uc, uint32_t offset)
+static bool emulate_access(void *uc, uint32_t offset, const uint8_t *blk = nullptr)
 {
 #if defined(__aarch64__)
 	auto &mc = static_cast<ucontext_t *>(uc)->uc_mcontext;
@@ -787,7 +789,10 @@ static bool emulate_access(void *uc, uint32_t offset)
 		return false;
 	if (touches_locked_range(offset, offset + bytes))
 		return false;
-	uint8_t *mem = static_cast<uint8_t *>(g_rdram_alias) + offset;
+	// blk (N64_PD_ZOLD): a load takes its bytes from this copy of the aligned 8 bytes holding offset; no stores.
+	if (blk && opc == 0)
+		return false;
+	uint8_t *mem = blk ? const_cast<uint8_t *>(blk) + (offset & 7) : static_cast<uint8_t *>(g_rdram_alias) + offset;
 	if (opc == 0)
 	{
 		uint64_t v = rt == 31 ? 0 : mc.regs[rt];
@@ -1478,6 +1483,9 @@ static void handler(int sig, siginfo_t *info, void *uc)
 		::RDP::native_first_flush_request.store(true, std::memory_order_relaxed);
 		return; // the access is retried, now with the RDP's results in RDRAM
 	}
+	// N64_AGUARD_READ=1 (async): a page the async guard shut for its drawn bytes.
+	if (AGuard::cpu_fault(addr, uc))
+		return;
 	// Not ours: hand it on.
 	if (old_action.sa_flags & SA_SIGINFO)
 	{
@@ -1763,6 +1771,451 @@ static const size_t pages = 0x800000 >> 12;
 static bool narrow;
 static vector<uint64_t> mask_;   // narrow: 64-byte blocks of the page the marked draws cover
 static unsigned skipped_total;
+// N64_AGUARD_BOX=1 (dev, 2026-12-09, read-back review idea 1; narrow mode only): a draw's mask bits cover only the
+// rows its primitive spans (top yh, bottom as Renderer::update_deduced_height), as smart sync's per-primitive rows,
+// not rows 0 to the scissor's bottom. The pages of rows 0 to its bottom are still opened and stamped with no mask
+// bits: parallel-RDP copies back every page of rows 0..deduced height, masked by the GPU's write mask, and that mask
+// is sticky (cleared only when a pass reads the page while no copy-back of it is pending). A page whose earlier
+// copy-back is still pending at the next pass keeps the earlier draws' bytes in the mask, so the next pass's
+// copy-back writes them again; mask_ keeps those draws' rows too (it starts afresh only once they have landed) and
+// the stamp moves to the newer pass, so a DMA into them still waits for the right copy-back.
+static bool box;
+static uint32_t scissor_yh;
+// N64_AGUARD_FORWARD=1 (dev, 2026-12-09, read-back review idea 2): an RSP DMA write (one whole run of bytes) that
+// would wait goes ahead instead: copy-backs queued up to the timeline value covering the drawing before it leave its
+// bytes alone (CommandProcessor::forward_register), and before the next command its bytes go to the GPU's RDRAM in
+// command order with their write mask cleared (forward_upload). 1x without host-imported RDRAM only; otherwise the
+// guard waits as before. A wait it can't forward (PI, SI, a DMA with skip gaps) still waits.
+static bool forward;
+static vector<pair<uint32_t, uint32_t>> fwd_pending; // written by forwarded DMAs, still to go to the GPU
+// Counters (N64_AGUARD_STATS=1, or with BOX or FORWARD): a log line every 600 frames with drains, forwarded writes
+// and bytes the copy-backs left alone per frame.
+static bool stats;
+static unsigned st_frames, st_drains, st_fwd, st_fwd_bytes;
+static uint64_t st_masked_base;
+// N64_AGUARD_READ=1 (dev, 2026-12-10; needs N64_AGUARD_BOX=1): a read guard on BOX's marks
+// (reviews/aguard-diff-diagnosis-2026-12-10.md, fix 2). Async parallel-RDP has no read coherence: a read of drawn bytes
+// sees whatever copy-backs have landed, where full sync lands everything at each SyncFull. The default guard's drains
+// gave the reads after them that coherence by accident; BOX drops the drains, so reads saw older bytes.
+// - RSP DMA reads (RDRAM -> DMEM/IMEM; parallel-RSP's cp0.cpp and the core's SP DMA) and SI reads: a read of a marked
+//   block waits for that page's stamp, the SyncFull that covers it, if not reached. Never for draws since the last
+//   SyncFull: full sync hasn't landed those either.
+// - CPU reads (N64_AGUARD_READ=1 only; =2 is RSP/DMA reads alone): at SyncFull the host pages holding marked blocks are
+//   shut (PROT_NONE). A fault on a marked block waits for its page's stamp; then the host page opens if nothing on it
+//   is still to land, else the access is done through g_rdram_alias (one dynarec load or store) and the page stays
+//   shut, else (C code, a copy) it waits for the whole host page. A fault off the marked blocks needs no wait. DMAs
+//   open the host pages of their range around the copy (after the guard's own check) and shut them again after
+//   (rdram_dma_guard_end). Needs smart sync's handler and the RDRAM alias (Smart::enabled, the default on Android:
+//   parallel-RDP's copy-backs then go through the alias, never the shut pages).
+static int read_mode;            // 0 off, 1 RSP/DMA reads + CPU traps, 2 RSP/DMA reads only, 3 as 1 waiting by draw number
+static bool read_cpu;
+// N64_AGUARD_READ=3 (dev, 2026-12-10, round 3): as 1, but a read waits only for the GPU submission holding the last
+// draw into its page, not for the whole SyncFull's timeline value (on the RG353P READ=1's 0.49 waits a frame cost as
+// much as the default's drains: a stamp covers the whole frame's passes). Each draw command has a number
+// (CommandProcessor::draws_enqueued); per page, last_draw is the newest draw that set mask bits there and stamp_draw
+// the newest one before its stamp. parallel-RDP publishes the number of the last draw each submission's copy-back
+// lands (draws_landed), so a read of a marked block whose stamp isn't reached waits for draws_landed(stamp_draw) or the
+// stamp, whichever comes first, and none at all when its draws have landed. Only dynarec loads and RSP/DMA reads take
+// the shorter wait: a store or C code (which may store) still waits for the stamp, because a later copy-back before the
+// stamp can write the page's drawn bytes again (the GPU write mask is sticky), and shut pages stay shut until their
+// stamp (the loads in between go through the alias). 1x only (upscaled passes can copy back later); else as 1.
+static bool seq_mode;
+// N64_PD_ZOLD=1 (dev, 2026-12-11; Perfect Dark only, by ROM id NPD*, every region and revision; Joey picked "Try
+// one-frame-old depth"): PD's CPU reads its Z buffer for the glare check about 0.5 times a frame, after the frame's
+// SyncFull and before the GPU has drawn it (its last depth draw sits at ~90% of the frame), so READ=1/3's exact wait
+// costs ~19 ms each (queue line "Perfect Dark Z read"). With this switch such a read takes the previous SyncFull's
+// depth instead. At each SyncFull the depth rows this frame's draws marked are copied by the fence worker when it
+// reaches that SyncFull's timeline value (CommandProcessor::signal_timeline_snapshot): in order, after every earlier
+// copy-back, before the value is published, so the copy is the frame's depth as full sync lands it. A dynarec load
+// that faults on a marked block of a shut page inside the copied range then reads the newest copy from before the
+// page's stamp (waiting for that copy if it hasn't landed: at most the previous frame), and the page stays shut. The
+// bytes are one frame old, never a mix of frames. Stores, C code and DMA reads keep the exact wait. Turns on BOX and
+// READ=3 for PD itself; async 1x only (as READ=3's draw numbers), with the RDRAM alias.
+static bool zold;
+static uint32_t zold_lo = ~0u, zold_hi;   // depth rows marked since the last SyncFull
+static uint64_t zold_vals[4];             // timeline values of the last snapshots asked for
+static unsigned zold_n;
+static std::atomic<unsigned> rd_zold_served{0}, rd_zold_waits{0}, rd_zold_missed{0};
+static std::atomic<uint64_t> rd_ns_zold{0};
+static bool rom_is_pd()
+{
+	const uint8_t *h = reinterpret_cast<const uint8_t *>(&ROM_HEADER);
+	return h[0x3C] == 'P' && h[0x3D] == 'D'; // header bytes kept in ROM order (see the pipeline file name above)
+}
+// Perfect Dark default (2026-12-11): BOX + READ=3 (the exact read guard), except on CPUs with only little cores. Uncapped
+// 1x default -> read guard: RG 476H (G57) 121 -> 177.5 fps, Flip (G52) 49-57 -> 76-78, Pocket Block (G52) 45.5 -> 59.6
+// (capped 37.6 -> 51.4); pictures the same. On an RK3566 (four A55s, the RG353P) the GPU is the wall, the exact waits
+// gain nothing (uncapped 33 -> 30.5, capped 27.4 -> 27.1), so it keeps the default. N64_PD_ZOLD stays a dev switch: on the
+// RG353P it was +19% capped but moves the lens flares in moving scenes (glare tested against last frame's depth).
+// N64_AGUARD_BOX / N64_AGUARD_READ set in the environment win (=0 turns each off).
+static bool little_cores_only()
+{
+	FILE *f = fopen("/proc/cpuinfo", "r");
+	if (!f)
+		return false;
+	char line[256];
+	unsigned n = 0;
+	bool all = true;
+	while (fgets(line, sizeof(line), f))
+	{
+		const char *c = strchr(line, ':');
+		unsigned part;
+		if (strncmp(line, "CPU part", 8) != 0 || !c || sscanf(c + 1, " %x", &part) != 1)
+			continue;
+		n++;
+		all = all && (part == 0xd01 || part == 0xd03 || part == 0xd04 || part == 0xd05); // A32, A53, A35, A55
+	}
+	fclose(f);
+	return n && all;
+}
+static inline void zold_note(uint32_t start, uint32_t end)
+{
+	if (!zold || end <= start)
+		return;
+	zold_lo = std::min(zold_lo, start);
+	zold_hi = std::max(zold_hi, end);
+}
+static vector<uint64_t> last_draw, stamp_draw;
+static uint64_t cur_draw;
+// Draw numbers at the last 16 stamps, for the stats: where in its SyncFull's draws a read's last writer sits.
+struct StampDraws { uint64_t v, draws; };
+static StampDraws stamp_ring[16];
+static unsigned stamp_ring_n;
+static vector<uint8_t> shut;     // per host page: shut by the read guard
+static bool any_shut;
+static uint32_t host_shift;
+static vector<uint32_t> dma_opened; // host pages a DMA opened, shut again by dma_end
+static std::atomic_flag shut_lock = ATOMIC_FLAG_INIT;
+struct ShutHold
+{
+	ShutHold() { while (shut_lock.test_and_set(std::memory_order_acquire)) {} }
+	~ShutHold() { shut_lock.clear(std::memory_order_release); }
+};
+// Read counters (stats line, by reader): checked = DMA reads the guard looked at; waits = those that hit a marked
+// block still to land and waited for its stamp. CPU: faults on shut pages, waits for a hit, accesses done through the
+// alias, whole-page waits (copies), host-page shuts and DMA opens.
+static unsigned rd_rsp_checks, rd_rsp_waits, rd_dma_checks, rd_dma_waits;
+static std::atomic<unsigned> rd_cpu_faults{0}, rd_cpu_waits{0}, rd_cpu_emulated{0}, rd_cpu_page_waits{0};
+static unsigned rd_shuts, rd_dma_opens;
+// Wait time (2026-12-10, round 3): ns spent in read waits by reader (RSP DMA, other DMA, CPU hit, CPU whole-page), the
+// longest one, and for READ=3 the reads whose stamp wasn't reached but whose draws had landed (no wait) and the
+// sum of the last writer's place in its SyncFull's draws (per mille, over the waits that had one).
+static std::atomic<uint64_t> rd_ns_rsp{0}, rd_ns_dma{0}, rd_ns_cpu{0}, rd_ns_page{0}, rd_ns_max{0};
+static std::atomic<unsigned> rd_seq_skips{0}, rd_pos_n{0};
+static std::atomic<uint64_t> rd_pos_sum{0};
+static inline uint64_t rd_now_ns()
+{
+	return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+// The first 8 read waits (reader 'R' RSP, 'D' other DMA, 'C' CPU; RDRAM address; CPU PC), logged with the stats line.
+struct ReadNote { char who; uint32_t addr; uintptr_t pc; };
+static ReadNote rd_notes[8];
+static std::atomic<unsigned> rd_note_count{0};
+static unsigned rd_notes_logged;
+static void read_note(char who, uint32_t addr, uintptr_t pc)
+{
+	unsigned i = rd_note_count.fetch_add(1, std::memory_order_relaxed);
+	if (i < 8)
+		rd_notes[i] = { who, addr, pc };
+}
+
+// Bits for the 64-byte blocks bytes [a, b) of a page touch (0 <= a < b <= 0x1000).
+static inline uint64_t block_mask(uint32_t a, uint32_t b)
+{
+	uint32_t f = a >> 6, l = (b - 1) >> 6;
+	uint64_t hi = l >= 63 ? ~0ull : ((2ull << l) - 1);
+	return hi & ~((1ull << f) - 1);
+}
+
+static inline void set_prot(uint32_t hp, int prot)
+{
+	mprotect(Smart::rdram + (size_t(hp) << host_shift), size_t(1) << host_shift, prot);
+}
+
+// Page p's stamp when its marked blocks are still to land, else 0.
+static inline uint64_t page_need(uint32_t p)
+{
+	uint64_t s = stamp[p];
+	return s && mask_[p] && frontend && !frontend->timeline_reached(s) ? s : 0;
+}
+
+// What a read of page p's marked blocks waits for: the stamp, and with READ=3 the draw number (0: none). Nothing when
+// the stamp is reached, or (READ=3, [by_draw]) when the page's draws up to the stamp have landed.
+struct Need
+{
+	uint64_t stamp = 0, draw = 0;
+	bool by_stamp = false; // a page in it waits for its stamp only (no draw number): so does the whole read
+	explicit operator bool() const { return stamp != 0; }
+	void add(const Need &o)
+	{
+		if (o.stamp > stamp) stamp = o.stamp;
+		if (o.draw > draw) draw = o.draw;
+		if (o.stamp && !o.draw) by_stamp = true;
+	}
+};
+static inline Need page_read_need(uint32_t p, bool by_draw)
+{
+	Need n;
+	n.stamp = page_need(p);
+	if (!n.stamp || !seq_mode || !by_draw)
+		return n;
+	const uint64_t d = stamp_draw[p];
+	if (d && frontend->draws_landed(d))
+	{
+		rd_seq_skips.fetch_add(1, std::memory_order_relaxed);
+		return {};
+	}
+	n.draw = d;
+	return n;
+}
+
+// Stats: where draw [d] sits among the draws of the SyncFull stamped [v] (per mille; 1000 = its last draw).
+static void note_position(uint64_t v, uint64_t d)
+{
+	const unsigned n = std::min(stamp_ring_n, 16u);
+	for (unsigned i = 0; i < n; i++)
+	{
+		const unsigned k = (stamp_ring_n - 1 - i) & 15;
+		if (stamp_ring[k].v != v)
+			continue;
+		const uint64_t hi = stamp_ring[k].draws;
+		const uint64_t lo = i + 1 < n ? stamp_ring[(k + 15) & 15].draws : 0;
+		if (hi > lo && d > lo && d <= hi)
+		{
+			rd_pos_sum.fetch_add((d - lo) * 1000 / (hi - lo), std::memory_order_relaxed);
+			rd_pos_n.fetch_add(1, std::memory_order_relaxed);
+		}
+		return;
+	}
+}
+
+// Waits for [n] (by draw number when it has one, else its stamp); returns the ns waited.
+static uint64_t read_wait(const Need &n)
+{
+	const uint64_t t0 = rd_now_ns();
+	if (seq_mode && n.draw && !n.by_stamp)
+	{
+		note_position(n.stamp, n.draw);
+		frontend->wait_for_draws(n.draw, n.stamp);
+	}
+	else
+		frontend->wait_for_timeline(n.stamp);
+	const uint64_t dt = rd_now_ns() - t0;
+	uint64_t m = rd_ns_max.load(std::memory_order_relaxed);
+	while (dt > m && !rd_ns_max.compare_exchange_weak(m, dt, std::memory_order_relaxed)) {}
+	return dt;
+}
+
+// Host page hp: the newest stamp of its marked blocks still to land (0: nothing left to wait for).
+static uint64_t host_need(uint32_t hp)
+{
+	uint32_t p0 = uint32_t((size_t(hp) << host_shift) >> 12), p1 = uint32_t((size_t(hp + 1) << host_shift) >> 12);
+	uint64_t need = 0;
+	for (uint32_t p = p0; p < p1 && p < pages; p++)
+		need = std::max(need, page_need(p));
+	return need;
+}
+
+// Shuts the host pages of [list]'s pages that hold marked blocks (emulation thread, as they get a stamp).
+static void shut_pages(const vector<uint32_t> &list)
+{
+	if (!read_cpu)
+		return;
+	ShutHold hold;
+	for (uint32_t p : list)
+	{
+		if (!mask_[p])
+			continue;
+		uint32_t hp = (p << 12) >> host_shift;
+		if (shut[hp])
+			continue;
+		set_prot(hp, PROT_NONE);
+		shut[hp] = 1;
+		any_shut = true;
+		rd_shuts++;
+	}
+}
+
+static void release_all()
+{
+	ShutHold hold;
+	if (any_shut && Smart::rdram)
+		for (size_t hp = 0; hp < shut.size(); hp++)
+			if (shut[hp])
+			{
+				set_prot(uint32_t(hp), PROT_READ | PROT_WRITE);
+				shut[hp] = 0;
+			}
+	any_shut = false;
+	dma_opened.clear();
+}
+
+// A DMA's copy is about to run over [addr, end) (after the guard's own check): open the shut host pages there.
+static void dma_open(uint32_t addr, uint32_t end)
+{
+	if (!any_shut || end <= addr)
+		return;
+	ShutHold hold;
+	for (uint32_t hp = addr >> host_shift; hp <= ((end - 1) >> host_shift) && hp < shut.size(); hp++)
+		if (shut[hp])
+		{
+			set_prot(hp, PROT_READ | PROT_WRITE);
+			shut[hp] = 0;
+			dma_opened.push_back(hp);
+			rd_dma_opens++;
+		}
+}
+
+// The DMA is done: shut again the pages it opened that still hold marked blocks to land.
+static void dma_end()
+{
+	if (dma_opened.empty())
+		return;
+	ShutHold hold;
+	for (uint32_t hp : dma_opened)
+		if (!shut[hp] && host_need(hp))
+		{
+			set_prot(hp, PROT_NONE);
+			shut[hp] = 1;
+			any_shut = true;
+		}
+	dma_opened.clear();
+}
+
+// An RSP DMA read (rdram_dma_guard_src set) or another DMA's read of RDRAM: a marked block whose stamp hasn't been
+// reached waits for that stamp only.
+static void read_guard(uint32_t addr, uint32_t len)
+{
+	if (!read_mode || !frontend || !len)
+		return;
+	addr &= 0x7fffff;
+	uint32_t end = addr + len > 0x800000 ? 0x800000 : addr + len;
+	const bool rsp = rdram_dma_guard_src != 0;
+	(rsp ? rd_rsp_checks : rd_dma_checks)++;
+	Need need;
+	uint32_t hit_addr = addr;
+	for (uint32_t p = addr >> 12; p <= ((end - 1) >> 12); p++)
+	{
+		if (!mask_[p])
+			continue;
+		uint32_t base = p << 12;
+		uint32_t a = addr > base ? addr - base : 0;
+		uint32_t b = end < base + 0x1000 ? end - base : 0x1000;
+		if (!(mask_[p] & block_mask(a, b)))
+			continue;
+		Need n = page_read_need(p, true); // a DMA read only reads
+		if (n.stamp > need.stamp)
+			hit_addr = base + a;
+		need.add(n);
+	}
+	if (need)
+	{
+		(rsp ? rd_ns_rsp : rd_ns_dma).fetch_add(read_wait(need), std::memory_order_relaxed);
+		(rsp ? rd_rsp_waits : rd_dma_waits)++;
+		read_note(rsp ? 'R' : 'D', hit_addr, 0);
+	}
+	dma_open(addr, end);
+}
+
+// SIGSEGV on the main RDRAM mapping (smart sync's handler hands it here). Any thread: the emulation thread's dynarec
+// or C code, or another thread reading RDRAM (a hash, a save). True: handled, the access runs again (or was done).
+static volatile uint32_t fault_retry = ~0u;
+static bool cpu_fault(uint8_t *addr, void *uc)
+{
+	if (!read_cpu || !Smart::rdram || addr < Smart::rdram || addr >= Smart::rdram + 0x800000)
+		return false;
+	const uint32_t offset = uint32_t(addr - Smart::rdram);
+	const uint32_t hp = offset >> host_shift;
+	if (hp >= shut.size())
+		return false;
+	if (!shut[hp])
+	{
+		// Opened by another thread between the fault and here: run the access again, once.
+		if (fault_retry != hp)
+		{
+			fault_retry = hp;
+			return true;
+		}
+		return false;
+	}
+	fault_retry = ~0u;
+	uintptr_t pc = 0;
+#if defined(__aarch64__)
+	pc = static_cast<ucontext_t *>(uc)->uc_mcontext.pc;
+#endif
+	rd_cpu_faults.fetch_add(1, std::memory_order_relaxed);
+	const uint32_t p = offset >> 12;
+	const uint32_t a = offset & 0xfff, b = std::min<uint32_t>(a + 8, 0x1000);
+	// READ=3: a dynarec load waits by draw number; a store or C code (which may store) waits for the stamp.
+	Need need;
+	const bool dyn_load = Smart::dynarec_load(uc);
+	if (mask_[p] & block_mask(a, b))
+		need = page_read_need(p, seq_mode && dyn_load);
+	// N64_PD_ZOLD: a dynarec load of depth still to land reads the newest snapshot from before the page's stamp.
+	if (need && zold && dyn_load)
+	{
+		uint64_t want = 0;
+		for (uint64_t v : zold_vals)
+			if (v && v < need.stamp && v > want)
+				want = v;
+		if (want)
+		{
+			if (!frontend->timeline_reached(want))
+			{
+				Need prev;
+				prev.stamp = want;
+				rd_ns_zold.fetch_add(read_wait(prev), std::memory_order_relaxed);
+				rd_zold_waits.fetch_add(1, std::memory_order_relaxed);
+			}
+			uint8_t blk[8];
+			if (frontend->snapshot_read(offset, want, blk) && Smart::emulate_access(uc, offset, blk))
+			{
+				rd_zold_served.fetch_add(1, std::memory_order_relaxed);
+				return true; // the page stays shut
+			}
+		}
+		rd_zold_missed.fetch_add(1, std::memory_order_relaxed);
+	}
+	if (need)
+	{
+		rd_ns_cpu.fetch_add(read_wait(need), std::memory_order_relaxed);
+		rd_cpu_waits.fetch_add(1, std::memory_order_relaxed);
+		read_note('C', offset, pc);
+	}
+	uint64_t rest;
+	{
+		ShutHold hold;
+		if (!shut[hp])
+			return true;
+		rest = host_need(hp);
+		if (!rest)
+		{
+			set_prot(hp, PROT_READ | PROT_WRITE);
+			shut[hp] = 0;
+			return true;
+		}
+	}
+	// Other marked blocks on this host page are still to land: one dynarec access through the alias, page kept shut.
+	if (Smart::from_dynarec(uc) && Smart::emulate_access(uc, offset))
+	{
+		rd_cpu_emulated.fetch_add(1, std::memory_order_relaxed);
+		return true;
+	}
+	// C code or a copy may run on over the page: wait for all of it, then open it.
+	{
+		Need all;
+		all.stamp = rest;
+		rd_ns_page.fetch_add(read_wait(all), std::memory_order_relaxed);
+	}
+	rd_cpu_page_waits.fetch_add(1, std::memory_order_relaxed);
+	ShutHold hold;
+	if (shut[hp])
+	{
+		set_prot(hp, PROT_READ | PROT_WRITE);
+		shut[hp] = 0;
+	}
+	return true;
+}
 
 static void init()
 {
@@ -1776,17 +2229,111 @@ static void init()
 	waits = waits_total = checks = skipped_total = 0;
 	if (enabled && log_cb)
 		log_cb(RETRO_LOG_INFO, narrow ? "paraLLEl-RDP: async DMA guard on (narrow).\n" : "paraLLEl-RDP: async DMA guard on (whole pages, N64_RDP_ASYNC_GUARD=1).\n");
+	const char *bx = getenv("N64_AGUARD_BOX");
+	const char *pz = getenv("N64_PD_ZOLD");
+	const bool pd_guard = rom_is_pd() && !little_cores_only(); // PD default: the exact read guard
+	const bool pdz = narrow && pz && pz[0] == '1' && rom_is_pd();
+	box = narrow && ((bx ? bx[0] == '1' : pd_guard) || pdz);
+	const char *fw = getenv("N64_AGUARD_FORWARD");
+	// FORWARD only behind BOX (2026-12-10): BOX lets through every DMA that touches no drawn byte, so only true
+	// overlaps forward (PD: 0 a frame, against 262 without BOX).
+	forward = box && fw && fw[0] == '1' && frontend && frontend->forwarding_possible() && active_upscaling == 1;
+	{
+		const char *rd = getenv("N64_AGUARD_READ");
+		if (!rd && pd_guard)
+			rd = "3";
+		read_mode = box && rd && (rd[0] == '1' || rd[0] == '2' || rd[0] == '3') ? rd[0] - '0' : 0;
+		if (pdz && read_mode != 1 && read_mode != 3)
+			read_mode = 3; // N64_PD_ZOLD needs the CPU traps
+		// CPU traps: smart sync's handler is installed and parallel-RDP writes RDRAM through the alias (or the GPU
+		// writes the imported pages itself), so shut pages of the main mapping only stop the emulation's own accesses.
+		read_cpu = (read_mode == 1 || read_mode == 3) && Smart::enabled && Smart::handler_installed && Smart::rdram && Smart::page_shift >= 12;
+		host_shift = Smart::enabled ? uint32_t(Smart::page_shift) : 12;
+		release_all();
+		shut.assign(read_cpu ? (0x800000u >> host_shift) : 0, 0);
+		seq_mode = read_mode == 3 && active_upscaling == 1;
+		last_draw.assign(read_mode == 3 ? pages : 0, 0);
+		stamp_draw.assign(read_mode == 3 ? pages : 0, 0);
+		stamp_ring_n = 0;
+		rd_rsp_checks = rd_rsp_waits = rd_dma_checks = rd_dma_waits = rd_shuts = rd_dma_opens = 0;
+		rd_cpu_faults = 0; rd_cpu_waits = 0; rd_cpu_emulated = 0; rd_cpu_page_waits = 0;
+		rd_ns_rsp = 0; rd_ns_dma = 0; rd_ns_cpu = 0; rd_ns_page = 0; rd_ns_max = 0;
+		rd_seq_skips = 0; rd_pos_n = 0; rd_pos_sum = 0;
+		rd_note_count = 0; rd_notes_logged = 0;
+		zold = pdz && read_cpu && seq_mode && g_rdram_alias && frontend;
+		zold_lo = ~0u; zold_hi = 0; zold_n = 0;
+		for (uint64_t &v : zold_vals) v = 0;
+		rd_zold_served = 0; rd_zold_waits = 0; rd_zold_missed = 0; rd_ns_zold = 0;
+		if (frontend)
+			frontend->snapshot_reset();
+		if (pz && pz[0] == '1' && log_cb)
+			log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: async guard: PD old depth %s.\n",
+			       zold ? "on (CPU loads of depth still to land read the previous SyncFull's depth)"
+			       : !rom_is_pd() ? "off (not Perfect Dark)" : !narrow ? "off (needs the narrow async guard)"
+			       : "off (needs CPU traps, 1x and the RDRAM alias)");
+		if (rd && log_cb)
+			log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: async guard: read guard %s%s%s.\n",
+			       !read_mode ? "off (needs N64_AGUARD_BOX=1)" : read_cpu ? "on (RSP/DMA reads, CPU traps)" : "on (RSP/DMA reads)",
+			       read_mode == 3 ? (seq_mode ? ", waits by draw number" : ", waits by timeline value (draw numbers are 1x only)") : "",
+			       (read_mode == 1 || read_mode == 3) && !read_cpu ? "; CPU traps need smart sync's handler and the RDRAM alias" : "");
+	}
+	if (frontend)
+	{
+		if (forward)
+			frontend->enable_forwarding();
+		else
+			frontend->disable_forwarding();
+	}
+	fwd_pending.clear();
+	const char *st = getenv("N64_AGUARD_STATS");
+	stats = enabled && ((st && st[0] == '1') || box || (fw && fw[0] == '1'));
+	st_frames = st_drains = st_fwd = st_fwd_bytes = 0;
+	st_masked_base = frontend ? frontend->forward_masked_bytes() : 0;
+	if (enabled && log_cb && (bx || fw))
+		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: async guard: box marks %s, forwarded RSP writes %s%s.\n", box ? "on" : "off",
+		       forward ? "on" : "off", fw && fw[0] == '1' && !forward ? " (needs N64_AGUARD_BOX=1, 1x and no host-imported RDRAM)" : "");
 }
 
-// Bits for the 64-byte blocks bytes [a, b) of a page touch (0 <= a < b <= 0x1000).
-static inline uint64_t block_mask(uint32_t a, uint32_t b)
+// The frontend was made again (upscaling changed) after a full drain: every copy-back has landed, and the old
+// timeline's stamps mean nothing to the new one (a DMA into a page stamped by the old one would wait for a value the
+// new timeline only reaches later). Forwarding goes with the scale (1x only).
+static void reset_after_drain()
 {
-	uint32_t f = a >> 6, l = (b - 1) >> 6;
-	uint64_t hi = l >= 63 ? ~0ull : ((2ull << l) - 1);
-	return hi & ~((1ull << f) - 1);
+	if (!enabled)
+		return;
+	std::fill(stamp.begin(), stamp.end(), 0);
+	std::fill(open_.begin(), open_.end(), 0);
+	std::fill(mask_.begin(), mask_.end(), 0);
+	open_list.clear();
+	fwd_pending.clear();
+	release_all(); // everything has landed
+	// The new frontend numbers its draws from 0 again.
+	std::fill(last_draw.begin(), last_draw.end(), 0);
+	std::fill(stamp_draw.begin(), stamp_draw.end(), 0);
+	stamp_ring_n = 0;
+	seq_mode = read_mode == 3 && active_upscaling == 1;
+	// N64_PD_ZOLD: snapshots belong to the old timeline; 1x only.
+	if (zold && !seq_mode)
+		zold = false;
+	zold_lo = ~0u; zold_hi = 0; zold_n = 0;
+	for (uint64_t &v : zold_vals) v = 0;
+	if (frontend)
+		frontend->snapshot_reset();
+	if (frontend)
+	{
+		const char *fw = getenv("N64_AGUARD_FORWARD");
+		forward = box && fw && fw[0] == '1' && frontend->forwarding_possible() && active_upscaling == 1;
+		if (forward)
+			frontend->enable_forwarding();
+		else
+			frontend->disable_forwarding();
+		st_masked_base = frontend->forward_masked_bytes();
+	}
 }
 
-static void mark(uint32_t start, uint32_t end)
+// Opens the pages of [start, end) (the copy-back's range) and sets mask bits for the bytes of [mstart, mend) in them
+// (the bytes the draw may write; mstart == start, mend == end without BOX).
+static void mark(uint32_t start, uint32_t end, uint32_t mstart, uint32_t mend)
 {
 	if (start >= 0x800000 || end <= start)
 		return;
@@ -1803,12 +2350,22 @@ static void mark(uint32_t start, uint32_t end)
 				mask_[p] = 0;
 			}
 			uint32_t base = p << 12;
-			uint32_t a = start > base ? start - base : 0;
-			uint32_t b = end < base + 0x1000 ? end - base : 0x1000;
-			mask_[p] |= block_mask(a, b);
+			uint32_t a = std::max(mstart, base);
+			uint32_t b = std::min(mend, base + 0x1000);
+			if (a < b)
+			{
+				mask_[p] |= block_mask(a - base, b - base);
+				if (!last_draw.empty())
+					last_draw[p] = cur_draw;
+			}
 		}
 		if (!open_[p]) { open_[p] = 1; open_list.push_back(p); }
 	}
+}
+
+static void mark(uint32_t start, uint32_t end)
+{
+	mark(start, end, start, end);
 }
 
 static void draw(bool zbuffered)
@@ -1821,11 +2378,35 @@ static void draw(bool zbuffered)
 	if (stride)
 		mark(color_addr, color_addr + rows * stride);
 	if (zbuffered && depth_write)
+	{
 		mark(depth_addr, depth_addr + rows * color_width * 2);
+		zold_note(depth_addr, depth_addr + rows * color_width * 2);
+	}
+}
+
+// N64_AGUARD_BOX: yh_sub / yl_sub are the primitive's top and bottom (subscanlines, s11.2 / u10.2).
+static void draw_box(bool zbuffered, int32_t yh_sub, int32_t yl_sub)
+{
+	uint32_t stride = color_size ? (color_width << (color_size - 1)) : (color_width >> 1);
+	// Renderer::update_deduced_height: the copy-back covers rows 0 .. last.
+	int32_t last = std::min<int32_t>(yl_sub - 1, int32_t(scissor_yl_sub) - 1) >> 2;
+	uint32_t rows = uint32_t(std::max<int32_t>(last + 1, 0));
+	int32_t top = std::max<int32_t>(yh_sub >> 2, int32_t(scissor_yh));
+	uint32_t y0 = top > 0 ? std::min(uint32_t(top), rows) : 0;
+	if (stride)
+		mark(color_addr, color_addr + rows * stride, color_addr + y0 * stride, color_addr + rows * stride);
+	if (zbuffered && depth_write)
+	{
+		uint32_t dstride = color_width * 2;
+		mark(depth_addr, depth_addr + rows * dstride, depth_addr + y0 * dstride, depth_addr + rows * dstride);
+		zold_note(depth_addr, depth_addr + rows * dstride);
+	}
 }
 
 static void track(RDP::Op op, uint32_t w1, uint32_t w2)
 {
+	if (!last_draw.empty() && frontend)
+		cur_draw = frontend->draws_enqueued(); // track runs after the command was queued: this draw's number
 	switch (op)
 	{
 	case RDP::Op::SetColorImage:
@@ -1833,16 +2414,37 @@ static void track(RDP::Op op, uint32_t w1, uint32_t w2)
 	case RDP::Op::SetMaskImage:
 		depth_addr = w2 & 0x00FFFFFF; break;
 	case RDP::Op::SetScissor:
-		scissor_yl = (w2 & 0xFFF) >> 2; scissor_yl_sub = w2 & 0xFFF; break;
+		scissor_yh = (w1 & 0xFFF) >> 2; scissor_yl = (w2 & 0xFFF) >> 2; scissor_yl_sub = w2 & 0xFFF; break;
 	case RDP::Op::SetOtherModes:
 		depth_write = ((w1 >> 20) & 2) == 0 && ((w2 >> 5) & 1); fill_copy = ((w1 >> 20) & 2) != 0; break;
 	case RDP::Op::FillTriangle: case RDP::Op::TextureTriangle: case RDP::Op::ShadeTriangle: case RDP::Op::ShadeTextureTriangle:
+		// Triangle: YL in the first word's low 14 bits, YH in the second's (both s11.2).
+		if (box) draw_box(false, int32_t(w2 << 18) >> 18, int32_t(w1 << 18) >> 18);
+		else draw(false);
+		break;
 	case RDP::Op::TextureRectangle: case RDP::Op::TextureRectangleFlip: case RDP::Op::FillRectangle:
-		draw(false); break;
+		// Rectangle: YL in w1 bits 0-11, YH in w2 bits 0-11 (u10.2); fill/copy mode takes the whole last row.
+		if (box) draw_box(false, int32_t(w2 & 0xFFF), int32_t((w1 & 0xFFF) | (fill_copy ? 3u : 0u)));
+		else draw(false);
+		break;
 	case RDP::Op::FillZBufferTriangle: case RDP::Op::TextureZBufferTriangle: case RDP::Op::ShadeZBufferTriangle:
 	case RDP::Op::ShadeTextureZBufferTriangle:
-		draw(true); break;
+		if (box) draw_box(true, int32_t(w2 << 18) >> 18, int32_t(w1 << 18) >> 18);
+		else draw(true);
+		break;
 	default: break;
+	}
+}
+
+// Stamps the open pages with timeline value v (and, READ=3, their newest draw numbers).
+static void stamp_pages(uint64_t v)
+{
+	for (uint32_t p : open_list) { stamp[p] = v; open_[p] = 0; }
+	if (!last_draw.empty())
+	{
+		for (uint32_t p : open_list)
+			stamp_draw[p] = last_draw[p];
+		stamp_ring[stamp_ring_n++ & 15] = { v, frontend->draws_enqueued() };
 	}
 }
 
@@ -1850,12 +2452,22 @@ static void on_sync_full()
 {
 	if (open_list.empty() || !frontend)
 		return;
-	uint64_t v = frontend->signal_timeline();
-	for (uint32_t p : open_list) { stamp[p] = v; open_[p] = 0; }
+	uint64_t v;
+	if (zold && zold_hi > zold_lo && zold_hi <= 0x800000 && zold_hi - zold_lo <= 0x100000)
+	{
+		v = frontend->signal_timeline_snapshot(static_cast<const uint8_t *>(g_rdram_alias) + zold_lo, zold_lo, zold_hi - zold_lo);
+		zold_vals[zold_n++ & 3] = v;
+	}
+	else
+		v = frontend->signal_timeline();
+	zold_lo = ~0u;
+	zold_hi = 0;
+	stamp_pages(v);
+	shut_pages(open_list); // N64_AGUARD_READ=1: CPU reads of the marked blocks fault until they land
 	open_list.clear();
 }
 
-static void guard(uint32_t addr, uint32_t len)
+static void guard_write(uint32_t addr, uint32_t len)
 {
 	if (!enabled || !frontend || !len)
 		return;
@@ -1895,15 +2507,30 @@ static void guard(uint32_t addr, uint32_t len)
 		}
 		return;
 	}
+	const bool forwarding = forward && rdram_dma_guard_src == 1 && addr + len <= 0x800000 && len <= 0x10000 && active_upscaling == 1;
 	if (need_all)
 	{
 		uint64_t v = frontend->signal_timeline();
-		for (uint32_t p : open_list) { stamp[p] = v; open_[p] = 0; }
+		stamp_pages(v);
+		if (forwarding)
+			shut_pages(open_list); // not waited for here
 		open_list.clear();
 		need = v;
 	}
+	// N64_AGUARD_FORWARD: an RSP DMA writing one whole run of bytes goes ahead; the copy-backs up to [need] leave
+	// its bytes alone, and they go to the GPU before the next command (flush_forwards). Not uploaded when every
+	// copy-back up to [need] had landed by then: the next pass reading the page takes the bytes from RDRAM anyway.
+	if (forwarding)
+	{
+		if (frontend->forward_register(addr, len, need))
+			fwd_pending.push_back({ addr, len });
+		st_fwd++;
+		st_fwd_bytes += len;
+		return;
+	}
 	frontend->wait_for_timeline(need);
 	waits++; waits_total++;
+	st_drains++;
 	if (from_rsp)
 	{
 		rsp_waits++;
@@ -1922,12 +2549,120 @@ static void guard(uint32_t addr, uint32_t len)
 			       addr, len, need_all ? " (drawn since the last SyncFull)" : "", waits_total);
 	}
 }
+
+// A DMA write: the guard, then (N64_AGUARD_READ=1) its range's shut host pages open for the copy.
+static void guard(uint32_t addr, uint32_t len)
+{
+	guard_write(addr, len);
+	if (any_shut && len)
+	{
+		addr &= 0x7fffff;
+		dma_open(addr, addr + len > 0x800000 ? 0x800000 : addr + len);
+	}
+}
+
+// N64_AGUARD_FORWARD: the forwarded DMAs' bytes (written by now) go to the GPU, in command order before what comes next.
+// Overlapping and touching ranges go as one upload (2026-12-10): each upload is two barriers and two buffer updates.
+static void flush_forwards()
+{
+	if (fwd_pending.size() > 1)
+	{
+		std::sort(fwd_pending.begin(), fwd_pending.end());
+		size_t n = 0;
+		for (size_t i = 1; i < fwd_pending.size(); i++)
+		{
+			auto &cur = fwd_pending[n];
+			const auto &next = fwd_pending[i];
+			if (next.first <= cur.first + cur.second)
+				cur.second = std::max(cur.first + cur.second, next.first + next.second) - cur.first;
+			else
+				fwd_pending[++n] = next;
+		}
+		fwd_pending.resize(n + 1);
+	}
+	for (auto &f : fwd_pending)
+		frontend->forward_upload(f.first, f.second);
+	fwd_pending.clear();
+}
+
+static void on_frame()
+{
+	if (any_shut && synchronous)
+		release_all(); // switched to sync: smart sync owns the page protections now
+	if (!stats || !frontend)
+		return;
+	if (++st_frames < 600)
+		return;
+	uint64_t masked = frontend->forward_masked_bytes();
+	if (log_cb)
+		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: async guard: per frame over 600 frames: %.2f drains, %.2f forwarded writes (%.1f bytes), %.1f drawn bytes masked out of copy-backs%s%s%s\n",
+		       st_drains / 600.0, st_fwd / 600.0, st_fwd_bytes / 600.0, double(masked - st_masked_base) / 600.0,
+		       box ? ", box marks" : "", forward ? ", forwarding" : "", read_mode ? ", read guard" : "");
+	if (read_mode && log_cb)
+	{
+		// Read log: reads checked and waits by reader (RSP DMA, other DMA, CPU), per frame.
+		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: async guard: reads per frame over 600 frames: RSP %.2f checked %.2f waits; other DMA %.2f checked %.2f waits; "
+		       "CPU %.2f faults %.2f waits, %.2f through the alias, %.2f whole-page waits; %.2f page shuts, %.2f DMA opens%s\n",
+		       rd_rsp_checks / 600.0, rd_rsp_waits / 600.0, rd_dma_checks / 600.0, rd_dma_waits / 600.0,
+		       rd_cpu_faults.load() / 600.0, rd_cpu_waits.load() / 600.0, rd_cpu_emulated.load() / 600.0, rd_cpu_page_waits.load() / 600.0,
+		       rd_shuts / 600.0, rd_dma_opens / 600.0, read_cpu ? "" : " (CPU traps off)");
+		// Wait time per read wait (round 3), by reader, and READ=3's draw-number figures.
+		{
+			auto avg_us = [](uint64_t ns, unsigned n) { return n ? double(ns) / n / 1000.0 : 0.0; };
+			const unsigned cw = rd_cpu_waits.load(), pw = rd_cpu_page_waits.load(), pn = rd_pos_n.load();
+			const uint64_t all_ns = rd_ns_rsp.load() + rd_ns_dma.load() + rd_ns_cpu.load() + rd_ns_page.load();
+			log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: async guard: read wait time: %.2f ms a frame; per wait RSP %.0f us, other DMA %.0f us, CPU %.0f us, "
+			       "whole-page %.0f us, longest %.0f us; %s %.2f reads a frame found their draws landed before the stamp (no wait), "
+			       "last writer at %.0f%% of its SyncFull's draws (%u waits)\n",
+			       all_ns / 600.0 / 1e6, avg_us(rd_ns_rsp.load(), rd_rsp_waits), avg_us(rd_ns_dma.load(), rd_dma_waits),
+			       avg_us(rd_ns_cpu.load(), cw), avg_us(rd_ns_page.load(), pw), rd_ns_max.load() / 1000.0,
+			       seq_mode ? "by draw number:" : read_mode == 3 ? "by timeline value (not 1x):" : "by timeline value:",
+			       rd_seq_skips.load() / 600.0, pn ? rd_pos_sum.load() / 10.0 / pn : 0.0, pn);
+		}
+		if (zold)
+		{
+			const unsigned zw = rd_zold_waits.load();
+			log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: async guard: PD old depth per frame over 600 frames: %.2f loads served from the previous frame, "
+			       "%.2f waited for that frame first (%.0f us each), %.2f not served (exact wait)\n",
+			       rd_zold_served.load() / 600.0, zw / 600.0, zw ? double(rd_ns_zold.load()) / zw / 1000.0 : 0.0, rd_zold_missed.load() / 600.0);
+			rd_zold_served = 0; rd_zold_waits = 0; rd_zold_missed = 0; rd_ns_zold = 0;
+		}
+		unsigned n = std::min(rd_note_count.load(), 8u);
+		for (; rd_notes_logged < n; rd_notes_logged++)
+		{
+			const ReadNote &r = rd_notes[rd_notes_logged];
+			char pcs[32] = "";
+			if (r.pc)
+				snprintf(pcs, sizeof(pcs), ", host pc %llx", (unsigned long long)r.pc);
+			log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: async guard: read wait %u: %s at %06x%s; colour image now %06x w %u, depth %06x\n",
+			       rd_notes_logged + 1, r.who == 'R' ? "RSP DMA" : r.who == 'D' ? "other DMA" : "CPU", r.addr, pcs,
+			       color_addr, color_width, depth_addr);
+		}
+		rd_rsp_checks = rd_rsp_waits = rd_dma_checks = rd_dma_waits = rd_shuts = rd_dma_opens = 0;
+		rd_cpu_faults = 0; rd_cpu_waits = 0; rd_cpu_emulated = 0; rd_cpu_page_waits = 0;
+		rd_ns_rsp = 0; rd_ns_dma = 0; rd_ns_cpu = 0; rd_ns_page = 0; rd_ns_max = 0;
+		rd_seq_skips = 0; rd_pos_n = 0; rd_pos_sum = 0;
+	}
+	st_frames = st_drains = st_fwd = st_fwd_bytes = 0;
+	st_masked_base = masked;
+}
 }
 
 void dma_guard(uint32_t addr, uint32_t len)
 {
 	if (!synchronous)
 		AGuard::guard(addr, len);
+}
+
+void read_guard(uint32_t addr, uint32_t len)
+{
+	if (!synchronous)
+		AGuard::read_guard(addr, len);
+}
+
+void dma_guard_end()
+{
+	AGuard::dma_end();
 }
 
 bool dma_guard_on()
@@ -4811,6 +5546,8 @@ void process_commands()
 		}
 		if (command >= 8 && frontend && !nz_drop && !(FSkip::enabled && FSkip::drop(command, cmd_data[2 * cmd_cur], cmd_data[2 * cmd_cur + 1])))
 		{
+			if (!AGuard::fwd_pending.empty())
+				AGuard::flush_forwards();
 			frontend->enqueue_command(cmd_length * 2, &cmd_data[2 * cmd_cur]);
 			words_since_frame_context += cmd_length * 2;
 			if (Smart::enabled && synchronous)
@@ -5053,16 +5790,20 @@ static void apply_upscaling_change()
 {
 	if (!frontend || upscaling == active_upscaling)
 		return;
+	if (!AGuard::fwd_pending.empty())
+		AGuard::flush_forwards();
 	frontend->wait_for_timeline(frontend->signal_timeline());
 	Smart::reset_after_drain();
 	unsigned from = active_upscaling;
 	TexPack::stop();
+	frontend->disable_forwarding();
 	frontend.reset();
 	if (!create_frontend())
 	{
 		log_cb(RETRO_LOG_ERROR, "paraLLEl-RDP: switching upscaling %ux -> %ux failed.\n", from, upscaling);
 		return;
 	}
+	AGuard::reset_after_drain();
 	timeline_value = 0;
 	pending_timeline_value = 0;
 	log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: upscaling %ux -> %ux while running.\n", from, upscaling);
@@ -5070,6 +5811,7 @@ static void apply_upscaling_change()
 
 void deinit()
 {
+	AGuard::release_all(); // N64_AGUARD_READ=1's shut pages
 	Smart::deinit();
 	save_pipeline_cache(); // waits for a periodic save still running, then the last one here, before the device goes
 	begin_ts.reset();
@@ -5259,6 +6001,9 @@ void complete_frame()
 		return;
 	}
 
+	if (!AGuard::fwd_pending.empty())
+		AGuard::flush_forwards(); // before the scanout reads RDRAM on the GPU
+	AGuard::on_frame();
 	timeline_value = frontend->signal_timeline();
 	if (TexKeys::enabled)
 		TexKeys::on_frame();

@@ -86,5 +86,9 @@ void write_rdram_dram(void* opaque, uint32_t address, uint32_t value, uint32_t m
  * into RDRAM calls it first, so it can wait for RDP writes still to come to those pages. */
 extern void (*rdram_dma_guard)(uint32_t dram_addr, uint32_t length);
 extern int rdram_dma_guard_src;
+/* Dev (N64_AGUARD_READ): an SP or SI DMA reading RDRAM calls rdram_read_guard first (drawn bytes still to land wait
+ * for their stamp); every guarded DMA calls rdram_dma_guard_end after its copy (pages the guard opened shut again). */
+extern void (*rdram_read_guard)(uint32_t dram_addr, uint32_t length);
+extern void (*rdram_dma_guard_end)(void);
 
 #endif

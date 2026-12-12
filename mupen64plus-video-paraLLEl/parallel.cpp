@@ -73,6 +73,16 @@ extern "C" void parallel_dma_guard(uint32_t addr, uint32_t len)
 	RDP::dma_guard(addr, len);
 }
 
+extern "C" void parallel_read_guard(uint32_t addr, uint32_t len)
+{
+	RDP::read_guard(addr, len);
+}
+
+extern "C" void parallel_dma_guard_end(void)
+{
+	RDP::dma_guard_end();
+}
+
 extern "C" void parallel_ra_settle(void)
 {
 	RDP::ra_settle();

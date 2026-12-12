@@ -81,6 +81,12 @@ static void do_sp_dma(struct rsp_core* sp, const struct sp_dma* dma)
     }
     else
     {
+        /* Dev (N64_AGUARD_READ): drawn bytes still to land wait for their stamp before the copy. */
+        if (rdram_read_guard) {
+            rdram_dma_guard_src = 1;
+            rdram_read_guard(dramaddr, count * (length + skip));
+            rdram_dma_guard_src = 0;
+        }
         for(j=0; j<count; j++) {
             if (dramaddr < 0x800000)
                 pre_framebuffer_read(&sp->dp->fb, dramaddr);
@@ -103,6 +109,8 @@ static void do_sp_dma(struct rsp_core* sp, const struct sp_dma* dma)
         sp->regs[SP_DRAM_ADDR_REG] = dramaddr & 0xffffff;
         sp->regs[SP_RD_LEN_REG] = 0xff8;
     }
+
+    if (rdram_dma_guard_end) rdram_dma_guard_end();
 
     /* schedule end of dma event */
     cp0_update_count(sp->mi->r4300);

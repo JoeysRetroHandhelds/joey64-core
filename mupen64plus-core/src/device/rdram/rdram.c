@@ -31,6 +31,8 @@
 /* Joey64: async parallel-RDP DMA guard, see rdram.h */
 void (*rdram_dma_guard)(uint32_t dram_addr, uint32_t length);
 int rdram_dma_guard_src; /* dev: 1 while parallel-RSP's own DMA calls the guard */
+void (*rdram_read_guard)(uint32_t dram_addr, uint32_t length);
+void (*rdram_dma_guard_end)(void);
 
 #include <string.h>
 

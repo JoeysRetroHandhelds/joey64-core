@@ -18,6 +18,9 @@ extern "C" int joey64_rsp_dma_yield; // rsp_core.c: the last yield was a DMA pol
 // microcode's own DMA into RDRAM was the one write path the guard didn't see.
 extern "C" void (*rdram_dma_guard)(uint32_t dram_addr, uint32_t length);
 extern "C" int rdram_dma_guard_src;
+// Dev (N64_AGUARD_READ, 2026-12-10): the microcode's DMA reads of RDRAM, and the end of each guarded DMA.
+extern "C" void (*rdram_read_guard)(uint32_t dram_addr, uint32_t length);
+extern "C" void (*rdram_dma_guard_end)(void);
 #endif
 #include "../prsp_rdp_defer.h"
 
@@ -243,6 +246,15 @@ extern "C"
 		fprintf(stderr, "DMA READ: (0x%x <- 0x%x) len %u, count %u, skip %u\n", dest & 0x1ffc, source & 0x7ffffc,
 		        length, count + 1, skip);
 #endif
+#ifdef PARALLEL_INTEGRATION
+		// N64_AGUARD_READ (async parallel-RDP): drawn bytes still to land wait for their stamp before the copy.
+		if (rdram_read_guard)
+		{
+			rdram_dma_guard_src = 1;
+			rdram_read_guard(source & 0x7FFFFC, (count + 1) * (length + skip));
+			rdram_dma_guard_src = 0;
+		}
+#endif
 
 		do
 		{
@@ -302,6 +314,10 @@ extern "C"
 		*rsp->cp0.cr[CP0_REGISTER_DMA_DRAM] = source;
 		*rsp->cp0.cr[CP0_REGISTER_DMA_CACHE] = dest;
 		*rsp->cp0.cr[CP0_REGISTER_DMA_READ_LENGTH] = 0xff8;
+#ifdef PARALLEL_INTEGRATION
+		if (rdram_dma_guard_end)
+			rdram_dma_guard_end();
+#endif
 
 #ifdef INTENSE_DEBUG
 		log_rsp_mem_parallel();
@@ -356,7 +372,9 @@ extern "C"
 		static const int rsp_guard = !(getenv("N64_RDP_ASYNC_GUARD_RSP") && getenv("N64_RDP_ASYNC_GUARD_RSP")[0] == '0');
 		if (rdram_dma_guard && rsp_guard)
 		{
-			rdram_dma_guard_src = 1;
+			// 1: one run of bytes, all written; 2: the range holds skip gaps the DMA doesn't write (N64_AGUARD_FORWARD
+			// forwards only whole runs: a gap may hold drawn bytes still to come back).
+			rdram_dma_guard_src = skip == 0 ? 1 : 2;
 			rdram_dma_guard(dest & 0x7FFFFC, (count + 1) * (length + skip));
 			rdram_dma_guard_src = 0;
 		}
@@ -401,6 +419,8 @@ extern "C"
 		*rsp->cp0.cr[CP0_REGISTER_DMA_CACHE] = source;
 		*rsp->cp0.cr[CP0_REGISTER_DMA_DRAM] = dest;
 		*rsp->cp0.cr[CP0_REGISTER_DMA_WRITE_LENGTH] = 0xff8;
+		if (rdram_dma_guard_end)
+			rdram_dma_guard_end();
 #ifdef INTENSE_DEBUG
 		log_rsp_mem_parallel();
 #endif

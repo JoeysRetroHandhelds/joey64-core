@@ -179,6 +179,8 @@ public:
 	// This is useful so we don't needlessly queue up work when we might as well kick it to the GPU.
 	void notify_idle_command_thread();
 	void flush_and_signal();
+	// Joey64 (N64_AGUARD_READ=3): the draw number every draw up to which has gone to the GPU with its copy-back.
+	uint64_t draws_submitted() const { return submitted_draws; }
 	// flush_and_signal with the held-back upscaled passes too (native-first): before the picture is read.
 	void flush_and_signal_all();
 	// Records the upscaled passes native-first held back, in order.
@@ -191,6 +193,11 @@ public:
 	int resolve_shader_define(const char *name, const char *define) const;
 
 	void resolve_coherency_external(unsigned offset, unsigned length);
+	// Joey64 (N64_AGUARD_FORWARD, 2026-12-09): in stream order, after the work recorded so far, the host's bytes
+	// [addr, addr + len) go into the GPU's RDRAM and their write-mask bytes are cleared, so a later pass reads them
+	// and no later copy-back writes the GPU's older bytes over them. The async guard forwards an RSP DMA this way
+	// instead of waiting for the GPU (CommandProcessor::forward_write).
+	void forward_host_write(uint32_t addr, uint32_t len);
 	void submit_update_upscaled_domain_external(Vulkan::CommandBuffer &cmd,
 	                                            unsigned addr, unsigned pixels, unsigned pixel_size_log2);
 	unsigned get_scaling_factor() const;
@@ -434,6 +441,10 @@ private:
 	} ra_saved;
 	void ra_copy(Vulkan::Buffer &dst, Vulkan::Buffer &src);
 	unsigned pending_render_passes = 0;
+	// Joey64 draw numbers (N64_AGUARD_READ=3): draws in the passes recorded so far (taken at each flush_queues), and
+	// in the last submission whose copy-back carries a number.
+	uint64_t flushed_draws = 0;
+	uint64_t submitted_draws = 0;
 	unsigned pending_render_passes_upscaled = 0;
 	unsigned pending_primitives = 0;
 	unsigned pending_primitives_upscaled = 0;
@@ -594,7 +605,7 @@ private:
 	void lock_pages_for_gpu_write(uint32_t base_addr, uint32_t byte_count);
 
 	std::atomic_uint32_t active_submissions;
-	void enqueue_fence_wait(Vulkan::Fence fence);
+	void enqueue_fence_wait(Vulkan::Fence fence, uint64_t draw_seq = 0);
 	uint64_t last_submit_ns = 0;
 
 	std::mutex idle_lock;

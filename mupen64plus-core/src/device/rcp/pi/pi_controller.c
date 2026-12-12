@@ -154,6 +154,7 @@ static void dma_pi_write(struct pi_controller* pi)
     } else {
         if (rdram_dma_guard) rdram_dma_guard(dram_addr, length);
         cycles = handler->dma_write(opaque, dram, dram_addr, cart_addr, length);
+        if (rdram_dma_guard_end) rdram_dma_guard_end();
         post_framebuffer_write(&pi->dp->fb, dram_addr, length);
     }
 

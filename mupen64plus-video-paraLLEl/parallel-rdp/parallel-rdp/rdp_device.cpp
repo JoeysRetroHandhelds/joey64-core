@@ -26,6 +26,8 @@
 #include <algorithm>
 #include <atomic>
 #include <stdlib.h>
+#include <mutex>
+#include <vector>
 
 #ifdef __SSE2__
 #include <emmintrin.h>
@@ -52,9 +54,9 @@ CommandProcessor::CommandProcessor(Vulkan::Device &device_, void *rdram_ptr,
                                    CommandProcessorFlags flags_)
 	: device(device_), rdram_offset(rdram_offset_), rdram_size(rdram_size_), flags(flags_), renderer(*this),
 #ifdef PARALLEL_RDP_SHADER_DIR
-	  timeline_worker(Granite::Global::create_thread_context(), FenceExecutor{&device, &thread_timeline_value})
+	  timeline_worker(Granite::Global::create_thread_context(), FenceExecutor{&device, &thread_timeline_value, &thread_landed_draws})
 #else
-	  timeline_worker(FenceExecutor{&device, &thread_timeline_value})
+	  timeline_worker(FenceExecutor{&device, &thread_timeline_value, &thread_landed_draws})
 #endif
 {
 	BufferCreateInfo info = {};
@@ -588,6 +590,155 @@ void CommandProcessor::set_tile_replace(uint32_t tile, bool present, uint32_t of
 		offset, size, orig,
 	};
 	enqueue_command_inner(4, words);
+}
+
+// Joey64 forwarded writes (N64_AGUARD_FORWARD, 2026-12-09; the idea is armN64's gpuWrite, src/rdp.c, written anew for
+// parallel-RDP's copy-backs). The async guard used to wait for the GPU (a whole drain) before an RSP DMA wrote into
+// bytes a queued pass draws, so the late masked copy-back couldn't land on the DMA's bytes (a write-after-write
+// hazard). Forwarding lets the DMA land and keeps those bytes out of every copy-back queued up to the timeline value
+// that covers the drawing before it; copy-backs after that value come after the upload (forward_upload), which put
+// the DMA's bytes in the GPU's RDRAM and cleared their write mask. The fence worker runs copy-backs and timeline
+// signals in queue order, so a copy-back it runs while the value it has reached is below [value] is one of the
+// earlier ones.
+namespace
+{
+struct ForwardRange
+{
+	uint32_t addr, len;
+	uint64_t value;
+};
+static bool forward_on;
+static std::mutex forward_lock; // held over the list and every copy-back while forwarding is on
+static std::vector<ForwardRange> forward_list;
+static std::vector<uint8_t> forward_mask_tmp;
+static std::atomic<uint64_t> forward_masked;
+}
+
+void CommandProcessor::enable_forwarding()
+{
+	std::lock_guard<std::mutex> hold(forward_lock);
+	forward_list.clear(); // values from an earlier CommandProcessor's timeline mean nothing here
+	forward_on = !is_host_coherent;
+}
+
+void CommandProcessor::disable_forwarding()
+{
+	std::lock_guard<std::mutex> hold(forward_lock);
+	forward_list.clear();
+	forward_on = false;
+}
+
+bool CommandProcessor::forward_register(uint32_t addr, uint32_t len, uint64_t value)
+{
+	if (!forward_on || !len)
+		return false;
+	// Waits for a copy-back the worker is doing right now, so none is half done when the write lands.
+	std::lock_guard<std::mutex> hold(forward_lock);
+	if (timeline_reached(value))
+		return false; // every copy-back up to [value] has landed: nothing to keep out, no upload needed
+	forward_list.push_back({ addr, len, value });
+	return true;
+}
+
+// Joey64 depth snapshots (N64_PD_ZOLD, 2026-12-11): see rdp_device.hpp. The fence worker takes a requested
+// snapshot when it runs the timeline signal it belongs to: it runs copy-backs and signals in queue order, so at that
+// point every copy-back before the signal has landed and none after it has. Slots are a seqlock: tag 0 while one is
+// written; a reader copies, then checks the tag again.
+namespace
+{
+struct SnapRequest
+{
+	uint64_t value;
+	const uint8_t *src;
+	uint32_t addr, len;
+};
+struct SnapSlot
+{
+	std::atomic<uint64_t> tag{0};
+	uint32_t addr = 0, len = 0;
+	std::vector<uint8_t> data;
+};
+static std::atomic<bool> snap_on{false};
+static std::mutex snap_lock; // over snap_requests and the worker's writing of a slot
+static std::vector<SnapRequest> snap_requests;
+static SnapSlot snap_slots[4];
+static unsigned snap_next;
+
+static void snapshot_take(uint64_t value)
+{
+	std::lock_guard<std::mutex> hold(snap_lock);
+	for (size_t i = 0; i < snap_requests.size(); i++)
+	{
+		const SnapRequest r = snap_requests[i];
+		if (r.value != value)
+			continue;
+		SnapSlot &slot = snap_slots[snap_next++ & 3];
+		slot.tag.store(0, std::memory_order_relaxed);
+		std::atomic_thread_fence(std::memory_order_release);
+		if (slot.data.size() < r.len)
+			slot.data.resize(r.len);
+		memcpy(slot.data.data(), r.src, r.len);
+		slot.addr = r.addr;
+		slot.len = r.len;
+		slot.tag.store(value, std::memory_order_release);
+		break;
+	}
+	snap_requests.erase(std::remove_if(snap_requests.begin(), snap_requests.end(),
+	                                   [value](const SnapRequest &r) { return r.value <= value; }),
+	                    snap_requests.end());
+}
+}
+
+uint64_t CommandProcessor::signal_timeline_snapshot(const uint8_t *src, uint32_t addr, uint32_t len)
+{
+	if (src && len)
+	{
+		// Registered before the signal is queued, so the worker can't run the signal first.
+		std::lock_guard<std::mutex> hold(snap_lock);
+		snap_requests.push_back({ timeline_value + 1, src, addr, len });
+		snap_on.store(true, std::memory_order_release);
+	}
+	return signal_timeline();
+}
+
+bool CommandProcessor::snapshot_read(uint32_t addr, uint64_t value, uint8_t out[8]) const
+{
+	if (!value || !snap_on.load(std::memory_order_acquire))
+		return false;
+	const uint32_t a = addr & ~7u;
+	for (const SnapSlot &slot : snap_slots)
+	{
+		if (slot.tag.load(std::memory_order_acquire) != value)
+			continue;
+		if (a < slot.addr || a + 8 > slot.addr + slot.len)
+			return false;
+		memcpy(out, slot.data.data() + (a - slot.addr), 8);
+		std::atomic_thread_fence(std::memory_order_acquire);
+		return slot.tag.load(std::memory_order_relaxed) == value;
+	}
+	return false;
+}
+
+void CommandProcessor::snapshot_reset()
+{
+	std::lock_guard<std::mutex> hold(snap_lock);
+	snap_requests.clear();
+	for (SnapSlot &slot : snap_slots)
+		slot.tag.store(0, std::memory_order_release);
+	snap_on.store(false, std::memory_order_release);
+}
+
+void CommandProcessor::forward_upload(uint32_t addr, uint32_t len)
+{
+	if (!forward_on || !len)
+		return;
+	const uint32_t words[4] = { (uint32_t(Op::MetaTileReplace) << 24u) | 64u, addr, len, 0 };
+	enqueue_command_inner(4, words);
+}
+
+uint64_t CommandProcessor::forward_masked_bytes() const
+{
+	return forward_masked.load(std::memory_order_relaxed);
 }
 
 // Dumps keep one byte per hidden RDRAM entry in either layout.
@@ -1424,6 +1575,12 @@ void CommandProcessor::enqueue_command(unsigned num_words, const uint32_t *words
 	}
 
 	enqueue_command_inner(num_words, words);
+	{
+		// Draw numbers (wait_for_draws): counted the same way here and in enqueue_command_direct.
+		const uint32_t op = (words[0] >> 24) & 63;
+		if ((op >= 0x08 && op <= 0x0f) || op == 0x24 || op == 0x25 || op == 0x36)
+			enqueued_draws++;
+	}
 
 	if (dump_writer)
 	{
@@ -1471,6 +1628,7 @@ void CommandProcessor::enqueue_command_direct(unsigned, const uint32_t *words)
 		uint64_t val = words[1] | (uint64_t(words[2]) << 32);
 		CoherencyOperation signal_op;
 		signal_op.timeline_value = val;
+		signal_op.draw_seq = renderer.draws_submitted(); // every draw so far went to the GPU above
 		timeline_worker.push(std::move(signal_op));
 		break;
 	}
@@ -1531,6 +1689,12 @@ void CommandProcessor::enqueue_command_direct(unsigned, const uint32_t *words)
 			texpack_grow_run();
 			break;
 		}
+		if (words[0] & 64u)
+		{
+			// Joey64 forwarded write (forward_upload): words[1] address, words[2] length.
+			renderer.forward_host_write(words[1], words[2]);
+			break;
+		}
 		renderer.set_tile_replace(words[0] & 7u, (words[0] & 8u) != 0, words[1], words[2], words[3], (words[0] & 16u) != 0);
 		break;
 	}
@@ -1538,6 +1702,10 @@ void CommandProcessor::enqueue_command_direct(unsigned, const uint32_t *words)
 	default:
 		if (funcs[op])
 			(this->*funcs[op])(words);
+		// After the draw is in the renderer's queue (draws_processed; a flush inside the call leaves it out, which
+		// only makes its submission's number lower).
+		if ((op >= 0x08 && op <= 0x0f) || op == 0x24 || op == 0x25 || op == 0x36)
+			worker_draws.store(worker_draws.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
 		break;
 	}
 }
@@ -1746,6 +1914,27 @@ void CommandProcessor::wait_for_timeline(uint64_t index)
 	}
 }
 
+void CommandProcessor::wait_for_draws(uint64_t n, uint64_t index)
+{
+	if (!single_threaded_processing)
+	{
+		if (!draws_landed(n) && !timeline_reached(index))
+			ring.note_wait();
+		ring.kick();
+	}
+	const uint64_t joey_t0 = joey_now_ns();
+	timeline_worker.wait([this, n, index]() -> bool {
+		return thread_landed_draws >= n || thread_timeline_value >= index;
+	});
+	const uint64_t joey_dt = joey_now_ns() - joey_t0;
+	joey_wait_total_ns.fetch_add(joey_dt, std::memory_order_relaxed);
+	if (joey_waitstats_on())
+	{
+		joey_timeline_ns += joey_dt;
+		++joey_timeline_waits;
+	}
+}
+
 Vulkan::ImageHandle CommandProcessor::scanout(const ScanoutOptions &opts, VkImageLayout target_layout)
 {
 	Vulkan::QueryPoolHandle start_ts, end_ts;
@@ -1857,6 +2046,9 @@ void CommandProcessor::FenceExecutor::notify_work_locked(const CoherencyOperatio
 	// acquire load from the emulation thread without the worker's lock.
 	if (work.timeline_value)
 		__atomic_store_n(value, work.timeline_value, __ATOMIC_RELEASE);
+	// Operations run in order, so the newest one's draw number covers every draw before it.
+	if (work.draw_seq && work.draw_seq > *landed_draws)
+		__atomic_store_n(landed_draws, work.draw_seq, __ATOMIC_RELEASE);
 }
 
 bool CommandProcessor::FenceExecutor::is_sentinel(const CoherencyOperation &work) const
@@ -1922,12 +2114,52 @@ void CommandProcessor::FenceExecutor::perform_work(CoherencyOperation &work)
 	if (work.unlock_cookie)
 		work.unlock_cookie->fetch_sub(1, std::memory_order_relaxed);
 
+	// Joey64 (N64_PD_ZOLD): a depth snapshot asked for at this signal.
+	if (work.timeline_value && snap_on.load(std::memory_order_acquire))
+		snapshot_take(work.timeline_value);
+
 	if (work.src)
 	{
+		// Forwarded writes: see forward_register. The lock is taken only while forwarding is on (set before any work).
+		std::unique_lock<std::mutex> forward_hold(forward_lock, std::defer_lock);
+		if (forward_on)
+		{
+			forward_hold.lock();
+			// This copy-back belongs to the work before the next timeline value this worker reaches.
+			const uint64_t reached = *value;
+			forward_list.erase(std::remove_if(forward_list.begin(), forward_list.end(),
+			                                  [reached](const ForwardRange &r) { return r.value <= reached; }),
+			                   forward_list.end());
+		}
 		for (auto &copy : work.copies)
 		{
 			auto *mapped_data = static_cast<uint8_t *>(device->map_host_buffer(*work.src, MEMORY_ACCESS_READ_BIT, copy.src_offset, copy.size));
 			auto *mapped_mask = static_cast<uint8_t *>(device->map_host_buffer(*work.src, MEMORY_ACCESS_READ_BIT, copy.mask_offset, copy.size));
+			if (forward_on && !forward_list.empty())
+			{
+				const size_t lo = copy.dst_offset, hi = copy.dst_offset + copy.size;
+				bool copied = false;
+				for (auto &r : forward_list)
+				{
+					size_t a = std::max<size_t>(lo, r.addr), b = std::min<size_t>(hi, size_t(r.addr) + r.len);
+					if (a >= b)
+						continue;
+					if (!copied)
+					{
+						forward_mask_tmp.assign(mapped_mask, mapped_mask + copy.size);
+						copied = true;
+					}
+					uint64_t n = 0;
+					for (size_t i = a - lo; i < b - lo; i++)
+					{
+						n += forward_mask_tmp[i] != 0;
+						forward_mask_tmp[i] = 0;
+					}
+					forward_masked.fetch_add(n, std::memory_order_relaxed);
+				}
+				if (copied)
+					mapped_mask = forward_mask_tmp.data();
+			}
 			masked_memcpy(work.dst + copy.dst_offset, mapped_data, mapped_mask, copy.size);
 			for (unsigned i = 0; i < copy.counters; i++)
 			{

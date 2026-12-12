@@ -24,6 +24,8 @@ int parallel_smart_on(void);
 void parallel_smart_settle(void);
 void parallel_ra_settle(void);
 void parallel_dma_guard(uint32_t addr, uint32_t len);
+void parallel_read_guard(uint32_t addr, uint32_t len);
+void parallel_dma_guard_end(void);
 void parallel_set_hidden_frame(int av);
 
 void parallel_set_divot_filter(bool enable);
