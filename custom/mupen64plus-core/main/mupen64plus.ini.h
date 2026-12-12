@@ -14356,7 +14356,7 @@ char inifile[] =
 "GoodName=Space Dynamites (J) [!]\n"
 "CRC=37463412 EAC5388D\n"
 "Players=2\n"
-"SaveType=None\n"
+"SaveType=Eeprom 4KB\n"
 "\n"
 "[19BA66FEE088181BBB0ACA6894BB8971]\n"
 "GoodName=Space Dynamites (J) [b1]\n"
