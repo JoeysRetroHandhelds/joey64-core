@@ -1738,11 +1738,12 @@ void CommandProcessor::wait_for_timeline(uint64_t index)
 	const uint64_t joey_spin_ns = joey_spin_live == UINT64_MAX ? joey_spin_env_ns : joey_spin_live;
 	// N64_RDP_SPIN_MODE (2026-12-12, the Odin 2 Portal Yoshi loss): 0 = the first spin (bare poll, then the locked wait
 	// even when the poll saw the value: the fence worker still holds to_main_mutex while it stores, so the emulation
-	// thread blocked on that mutex and slept anyway); 1 (default) = a yield hint in the poll and no locked wait once the
-	// value is reached; 2 = as 1 with sched_yield() in the poll.
+	// thread blocked on that mutex and slept anyway); 1 = a yield hint in the poll and no locked wait once the value is
+	// reached (did not help: Yoshi 462 vs 495 off); 2 (default) = as 1 with sched_yield() in the poll, which gives the core
+	// back to whatever the poll was keeping off it (Yoshi 498 = off, Perfect Dark's spin gain kept).
 	static const int joey_spin_mode = [] {
 		const char *e = getenv("N64_RDP_SPIN_MODE");
-		return e && *e ? int(strtol(e, nullptr, 0)) : 1;
+		return e && *e ? int(strtol(e, nullptr, 0)) : 2;
 	}();
 	bool joey_spun = false;
 	if (joey_spin_ns && !timeline_reached(index))
