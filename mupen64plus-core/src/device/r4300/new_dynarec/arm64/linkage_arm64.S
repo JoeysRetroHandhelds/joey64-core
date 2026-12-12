@@ -221,6 +221,14 @@ GLOBAL_FUNCTION(fp_exception):
     bl     cop1_unusable
     br     x0
 
+/* Joey64: reserved / COP2 load-store opcode (do_rsvstub): w0 = pc (bit 0 = delay slot), w1 = opcode */
+GLOBAL_FUNCTION(jump_reserved):
+    str    w0, [x29, #fp_pcaddr]
+    str    w20, [x29, #fp_cycle_count]
+    mov    w0, w1
+    bl     reserved_exception
+    br     x0
+
 GLOBAL_FUNCTION(jump_syscall):
     str    w0, [x29, #fp_pcaddr]
     bl     SYSCALL_new

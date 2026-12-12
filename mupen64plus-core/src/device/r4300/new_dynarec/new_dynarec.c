@@ -252,6 +252,7 @@ static void ensure_dynarec_cache_alignment(void)
 #define STOREDL_STUB 20
 #define STOREDR_STUB 21
 #define INVCODE_STUB 22
+#define RSV_STUB 23 /* Joey64: reserved / COP2 load-store opcode raises its exception (rsv_assemble) */
 
 /* branch codes */
 #define TAKEN 1
@@ -326,6 +327,9 @@ void do_interrupt(void);
 void fp_exception(void);
 void jump_syscall(void);
 void jump_eret(void);
+#if NEW_DYNAREC == NEW_DYNAREC_ARM64
+void jump_reserved(void);
+#endif
 void dyna_linker(void);
 void dyna_linker_ds(void);
 void breakpoint(void);
@@ -3942,6 +3946,30 @@ void* cop1_unusable(void)
     return get_addr_ht(state->pcaddr);
 }
 
+/* Joey64 (2026-12-12, SD Hiryuu no Ken Densetsu): opcodes the R4300 has no instruction for (main-table RESERVED:
+ * 0x13, 0x1C-0x1F, 0x33, 0x3B) and the COP2 loads/stores (LWC2, LDC2, SWC2, SDC2) always raise an exception, as in
+ * the interpreters (RESERVED / RESERVED_COP2): Coprocessor Unusable (CE 2) when Status.CU2 is clear, else Reserved
+ * Instruction. new_dynarec decoded them as NI and emitted nothing, so they ran as NOPs. The game overwrites its own
+ * Rumble Pak prompt code with data, returns into it, and reaches `j 0x8ec382ec` with an SWC2 in the delay slot:
+ * the interpreters fault the thread there and the game keeps running its other threads; the dynarec took the jump
+ * and stopped at a bogus address. Called from jump_reserved with the opcode; pcaddr bit 0 = in a delay slot. */
+void* reserved_exception(u_int op)
+{
+    struct r4300_core* r4300 = &g_dev.r4300;
+    struct new_dynarec_hot_state* state = &r4300->new_dynarec_hot_state;
+    uint32_t cause;
+    r4300->delay_slot = state->pcaddr & 1;
+    state->pcaddr &= ~1;
+    if ((op & 0x33) == 0x32) /* 0x32 LWC2, 0x36 LDC2, 0x3A SWC2, 0x3E SDC2 */
+        cause = (state->cp0_regs[CP0_STATUS_REG] & CP0_STATUS_CU2) ? (CP0_CAUSE_EXCCODE_RI | CP0_CAUSE_CE2)
+                                                                   : (CP0_CAUSE_EXCCODE_CPU | CP0_CAUSE_CE2);
+    else
+        cause = CP0_CAUSE_EXCCODE_RI;
+    state->cp0_regs[CP0_CAUSE_REG] = cp0_cause_ip(state->cp0_regs) | cause;
+    exception_general(r4300);
+    return get_addr_ht(state->pcaddr);
+}
+
 void dynarec_gen_interrupt(void)
 {
     struct r4300_core* r4300 = &g_dev.r4300;
@@ -5718,6 +5746,45 @@ static void do_cop1stub(int n)
   emit_addimm(HOST_CCREG,cyc(ccadj[i]),HOST_CCREG); // CHECK: is this right?  There should probably be an extra cycle...
   emit_jmp((intptr_t)fp_exception);
 }
+
+#if NEW_DYNAREC == NEW_DYNAREC_ARM64
+static int rsv_raises(int i)
+{
+  u_int op=opcode[i];
+  if(itype[i]!=NI) return 0;
+  return op==0x13||(op>=0x1C&&op<=0x1F)||op==0x33||op==0x3B||op==0x32||op==0x36||op==0x3A||op==0x3E;
+}
+
+/* Joey64: see reserved_exception. Always taken: the stub writes the dirty registers back (as do_cop1stub) */
+static void rsv_assemble(int i,struct regstat *i_regs)
+{
+  if(!rsv_raises(i)) return;
+  intptr_t jaddr=(intptr_t)out;
+  emit_jmp(0);
+  add_stub(RSV_STUB,jaddr,(intptr_t)out,i,0,(intptr_t)i_regs,is_delayslot,0);
+}
+
+static void do_rsvstub(int n)
+{
+  literal_pool(256);
+  assem_debug("do_rsvstub %x",start+stubs[n][3]*4);
+  set_jump_target(stubs[n][1],(intptr_t)out);
+  int i=stubs[n][3];
+  struct regstat *i_regs=(struct regstat *)stubs[n][5];
+  int ds=stubs[n][6];
+  if(!ds) {
+    load_all_consts(regs[i].regmap_entry,regs[i].was32,regs[i].wasdirty,regs[i].wasconst,i);
+  }
+  wb_dirtys(i_regs->regmap_entry,i_regs->is32,i_regs->dirty);
+  if(get_reg(i_regs->regmap,CCREG)<0) {
+    emit_loadreg(CCREG,HOST_CCREG);
+  }
+  emit_movimm(start+(i*4)+ds,0); // Get PC
+  emit_movimm(opcode[i],1);
+  emit_addimm(HOST_CCREG,CLOCK_DIVIDER*ccadj[i],HOST_CCREG);
+  emit_jmp((intptr_t)jump_reserved);
+}
+#endif
 
 static void do_readstub(int n)
 {
@@ -7930,6 +7997,10 @@ static void ds_assemble(int i,struct regstat *i_regs)
       multdiv_assemble(i,i_regs);break;
     case MOV:
       mov_assemble(i,i_regs);break;
+#if NEW_DYNAREC == NEW_DYNAREC_ARM64
+    case NI:
+      rsv_assemble(i,i_regs);break;
+#endif
     case SYSCALL:
     case SPAN:
     case UJUMP:
@@ -7994,6 +8065,10 @@ static void ds_assemble_entry(int i)
       multdiv_assemble(t,&regs[t]);break;
     case MOV:
       mov_assemble(t,&regs[t]);break;
+#if NEW_DYNAREC == NEW_DYNAREC_ARM64
+    case NI:
+      rsv_assemble(t,&regs[t]);break;
+#endif
     case SYSCALL:
     case SPAN:
     case UJUMP:
@@ -9548,6 +9623,10 @@ static void pagespan_ds(void)
       multdiv_assemble(0,&regs[0]);break;
     case MOV:
       mov_assemble(0,&regs[0]);break;
+#if NEW_DYNAREC == NEW_DYNAREC_ARM64
+    case NI:
+      rsv_assemble(0,&regs[0]);break;
+#endif
     case SYSCALL:
     case SPAN:
     case UJUMP:
@@ -12842,6 +12921,10 @@ static int new_recompile_block_once(int addr)
           multdiv_assemble(i,&regs[i]);break;
         case MOV:
           mov_assemble(i,&regs[i]);break;
+#if NEW_DYNAREC == NEW_DYNAREC_ARM64
+        case NI:
+          rsv_assemble(i,&regs[i]);break;
+#endif
         case SYSCALL:
           syscall_assemble(i,&regs[i]);break;
         case UJUMP:
@@ -12938,6 +13021,10 @@ static int new_recompile_block_once(int addr)
         do_invstub(i);break;
       case FP_STUB:
         do_cop1stub(i);break;
+#if NEW_DYNAREC == NEW_DYNAREC_ARM64
+      case RSV_STUB:
+        do_rsvstub(i);break;
+#endif
     }
   }
 
