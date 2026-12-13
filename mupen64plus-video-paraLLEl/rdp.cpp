@@ -2142,7 +2142,10 @@ static void read_guard(uint32_t addr, uint32_t len)
 
 // SIGSEGV on the main RDRAM mapping (smart sync's handler hands it here). Any thread: the emulation thread's dynarec
 // or C code, or another thread reading RDRAM (a hash, a save). True: handled, the access runs again (or was done).
-static volatile uint32_t fault_retry = ~0u;
+// The page a thread last ran an access again for, a slot per thread id (tid & 63; packed tid << 32 | page, 0 = none),
+// so two threads that fault on the same page at once each get their own retry. No thread_local: at android-21 that is
+// emutls, which can malloc on a thread's first access, and this runs in a signal handler.
+static std::atomic<uint64_t> fault_retry[64];
 static bool cpu_fault(uint8_t *addr, void *uc)
 {
 	if (!read_cpu || !Smart::rdram || addr < Smart::rdram || addr >= Smart::rdram + 0x800000)
@@ -2151,17 +2154,22 @@ static bool cpu_fault(uint8_t *addr, void *uc)
 	const uint32_t hp = offset >> host_shift;
 	if (hp >= shut.size())
 		return false;
+	const uint64_t tid = uint32_t(gettid());
+	std::atomic<uint64_t> &retry = fault_retry[tid & 63];
 	if (!shut[hp])
 	{
 		// Opened by another thread between the fault and here: run the access again, once.
-		if (fault_retry != hp)
+		const uint64_t mine = tid << 32 | hp;
+		if (retry.load(std::memory_order_relaxed) != mine)
 		{
-			fault_retry = hp;
+			retry.store(mine, std::memory_order_relaxed);
 			return true;
 		}
 		return false;
 	}
-	fault_retry = ~0u;
+	uint64_t was = retry.load(std::memory_order_relaxed);
+	if (was >> 32 == tid)
+		retry.compare_exchange_strong(was, 0, std::memory_order_relaxed);
 	uintptr_t pc = 0;
 #if defined(__aarch64__)
 	pc = static_cast<ucontext_t *>(uc)->uc_mcontext.pc;
