@@ -380,7 +380,7 @@ private:
 
 // Joey64 (ten ideas #3, 2026-12-05/06): the most primitives a render pass can hold (the CPU-side caches and per-pass
 // buffers are this big). How many a pass takes before a forced flush is chosen at run time, N64_RDP_MAX_PRIMS (256, as
-// upstream, unless set; a dev switch: 512 measured no faster anywhere), and sizes the tile-binning buffers and the shaders'
+// upstream, unless set; the app sets 512, or 992 on Mali except the G615), and sizes the tile-binning buffers and the shaders'
 // MAX_PRIMITIVES. Must be a multiple of 32 and under 1024 (the push constant group_mask is 1u << groups).
 // 992 since 2026-12-11 (triangle cap 992 on Mali): the build holds the largest pass N64_RDP_MAX_PRIMS can ask for; the
 // pass size itself is still chosen at run time, so 256 and 512 passes are what they were.

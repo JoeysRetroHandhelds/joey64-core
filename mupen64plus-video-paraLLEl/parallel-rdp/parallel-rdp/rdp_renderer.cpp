@@ -387,9 +387,9 @@ int Renderer::resolve_shader_define(const char *name, const char *define) const
 }
 
 // Joey64 (ten ideas #3): primitives a render pass takes before a forced flush, N64_RDP_MAX_PRIMS=<n> (a multiple of 32, at
-// most Limits::MaxPrimitives); 256 (upstream's) unless set. A dev switch: the compile-time 512 builds looked 2-5% faster on
-// Mali-G52 and the Adreno 613, but run against run on 2026-12-06 512 was flat to 1% slower on the Pocket Block, Flip and
-// RG353P and 4-7% slower on the RG 55G1 (Adreno 740 -7% before), so nothing sets it.
+// most Limits::MaxPrimitives); 256 (upstream's) unless set. The app sets it since 2026-12-11 (GpuRules): 512 on every GPU,
+// 992 on Mali except the G615. (Run against run on 2026-12-06, before the 64K span setups, 512 was flat to 1% slower on the
+// Pocket Block, Flip and RG353P and 4-7% slower on the RG 55G1.)
 static unsigned joey_max_prims()
 {
 	static const unsigned n = [] {
