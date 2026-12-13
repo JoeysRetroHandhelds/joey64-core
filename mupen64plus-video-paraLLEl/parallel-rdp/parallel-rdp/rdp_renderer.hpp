@@ -258,7 +258,7 @@ private:
 
 	bool init_caps();
 	void init_blender_lut();
-	void init_buffers(const RendererOptions &options);
+	bool init_buffers(const RendererOptions &options);
 	bool init_internal_upscaling_factor(const RendererOptions &options);
 
 	struct

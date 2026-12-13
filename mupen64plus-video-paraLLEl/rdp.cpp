@@ -5765,8 +5765,17 @@ bool init()
 	return true;
 }
 
+// The biggest upscale that got its GPU buffers in this process (create_frontend steps down when one doesn't): a later
+// option change asking for more isn't tried again.
+static unsigned upscale_fit_cap = 8;
+
 static bool create_frontend()
 {
+	if (upscaling > upscale_fit_cap)
+	{
+		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: %ux upscaling didn't fit earlier, using %ux.\n", upscaling, upscale_fit_cap);
+		upscaling = upscale_fit_cap;
+	}
 	CommandProcessorFlags flags = 0;
 	switch (upscaling)
 	{
@@ -5802,9 +5811,18 @@ static bool create_frontend()
 
 	if (!frontend->device_is_supported())
 	{
-		log_cb(RETRO_LOG_ERROR, "This device probably does not support 8/16-bit storage. Make sure you're using up-to-date drivers!\n");
 		TexPack::stop();
 		frontend.reset();
+		// Joey64 (2026-12-12): a renderer that couldn't get its buffers at this upscale (out of GPU memory: malisx2 at
+		// 8x on a 2 GB RG353P) tries the next smaller one rather than failing the start.
+		if (upscaling > 1)
+		{
+			log_cb(RETRO_LOG_WARN, "paraLLEl-RDP: %ux upscaling didn't fit in GPU memory, trying %ux.\n", upscaling, upscaling / 2);
+			upscaling /= 2;
+			upscale_fit_cap = upscaling;
+			return create_frontend();
+		}
+		log_cb(RETRO_LOG_ERROR, "This device probably does not support 8/16-bit storage. Make sure you're using up-to-date drivers!\n");
 		return false;
 	}
 
@@ -5820,6 +5838,8 @@ static bool create_frontend()
 // may show the previous picture until the game draws again.
 static void apply_upscaling_change()
 {
+	if (upscaling > upscale_fit_cap)
+		upscaling = upscale_fit_cap;
 	if (!frontend || upscaling == active_upscaling)
 		return;
 	if (!AGuard::fwd_pending.empty())

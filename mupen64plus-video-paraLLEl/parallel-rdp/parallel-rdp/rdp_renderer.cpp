@@ -143,6 +143,20 @@ void Renderer::set_shader_bank(const ShaderBank *bank)
 std::atomic<bool> native_first_allowed{false};
 std::atomic<bool> native_first_flush_request{false};
 
+// Joey64 (2026-12-12): a buffer the driver couldn't allocate (out of GPU memory at a big upscale: malisx2 at 8x on a
+// 2 GB RG353P) is null; naming it crashed (SIGSEGV in Device::set_name from init_buffers). Now the renderer reports
+// it isn't supported and the frontend tries the next smaller upscale.
+static bool joey_named(Vulkan::Device &device, const Vulkan::BufferHandle &buffer, const char *name)
+{
+	if (!buffer)
+	{
+		LOGE("parallel-RDP: no GPU memory for %s.\n", name);
+		return false;
+	}
+	device.set_name(*buffer, name);
+	return true;
+}
+
 bool Renderer::init_renderer(const RendererOptions &options)
 {
 	{
@@ -201,7 +215,7 @@ bool Renderer::init_renderer(const RendererOptions &options)
 		info.domain = Vulkan::BufferDomain::Device;
 		info.misc = Vulkan::BUFFER_MISC_ZERO_INITIALIZE_BIT;
 		tmem_instances = device->create_buffer(info);
-		device->set_name(*tmem_instances, "tmem-instances");
+		if (!joey_named(*device, tmem_instances, "tmem-instances")) return false;
 		stream.tmem_upload_infos.reserve(Limits::MaxTMEMInstances);
 	}
 
@@ -212,11 +226,12 @@ bool Renderer::init_renderer(const RendererOptions &options)
 		info.domain = Vulkan::BufferDomain::Device;
 		info.misc = Vulkan::BUFFER_MISC_ZERO_INITIALIZE_BIT;
 		span_setups = device->create_buffer(info);
-		device->set_name(*span_setups, "span-setups");
+		if (!joey_named(*device, span_setups, "span-setups")) return false;
 	}
 
 	init_blender_lut();
-	init_buffers(options);
+	if (!init_buffers(options))
+		return false;
 	if (options.upscaling_factor > 1 && !init_internal_upscaling_factor(options))
 		return false;
 	return init_caps();
@@ -412,7 +427,7 @@ static unsigned joey_max_span_setups()
 	return joey_max_prims() > 512 ? Limits::MaxSpanSetups : std::min(Limits::MaxSpanSetups, 32u * 1024u);
 }
 
-void Renderer::init_buffers(const RendererOptions &options)
+bool Renderer::init_buffers(const RendererOptions &options)
 {
 	Vulkan::BufferCreateInfo info = {};
 	info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
@@ -428,14 +443,14 @@ void Renderer::init_buffers(const RendererOptions &options)
 	            (caps.max_height / ImplementationConstants::TileHeight);
 
 	tile_binning_buffer = device->create_buffer(info);
-	device->set_name(*tile_binning_buffer, "tile-binning-buffer");
+	if (!joey_named(*device, tile_binning_buffer, "tile-binning-buffer")) return false;
 
 	info.size = sizeof(uint32_t) *
 	            (caps.max_width / ImplementationConstants::TileWidth) *
 	            (caps.max_height / ImplementationConstants::TileHeight);
 
 	tile_binning_buffer_coarse = device->create_buffer(info);
-	device->set_name(*tile_binning_buffer_coarse, "tile-binning-buffer-coarse");
+	if (!joey_named(*device, tile_binning_buffer_coarse, "tile-binning-buffer-coarse")) return false;
 
 	if (!caps.ubershader)
 	{
@@ -445,20 +460,20 @@ void Renderer::init_buffers(const RendererOptions &options)
 		            (caps.max_height / ImplementationConstants::TileHeight);
 
 		per_tile_offsets = device->create_buffer(info);
-		device->set_name(*per_tile_offsets, "per-tile-offsets");
+		if (!joey_named(*device, per_tile_offsets, "per-tile-offsets")) return false;
 
 		info.size = sizeof(TileRasterWork) * Limits::MaxStaticRasterizationStates * caps.max_num_tile_instances;
 		tile_work_list = device->create_buffer(info);
-		device->set_name(*tile_work_list, "tile-work-list");
+		if (!joey_named(*device, tile_work_list, "tile-work-list")) return false;
 
 		info.size = sizeof(uint32_t) *
 		            caps.max_num_tile_instances *
 		            ImplementationConstants::TileWidth *
 		            ImplementationConstants::TileHeight;
 		per_tile_shaded_color = device->create_buffer(info);
-		device->set_name(*per_tile_shaded_color, "per-tile-shaded-color");
+		if (!joey_named(*device, per_tile_shaded_color, "per-tile-shaded-color")) return false;
 		per_tile_shaded_depth = device->create_buffer(info);
-		device->set_name(*per_tile_shaded_depth, "per-tile-shaded-depth");
+		if (!joey_named(*device, per_tile_shaded_depth, "per-tile-shaded-depth")) return false;
 
 		info.size = sizeof(uint8_t) *
 		            caps.max_num_tile_instances *
@@ -472,9 +487,10 @@ void Renderer::init_buffers(const RendererOptions &options)
 		else if (caps.no_storage_8bit)
 			info.size *= sizeof(uint16_t);
 		per_tile_shaded_coverage = device->create_buffer(info);
-		device->set_name(*per_tile_shaded_coverage, "per-tile-shaded-coverage");
-		device->set_name(*per_tile_shaded_shaded_alpha, "per-tile-shaded-shaded-alpha");
+		if (!joey_named(*device, per_tile_shaded_coverage, "per-tile-shaded-coverage")) return false;
+		if (!joey_named(*device, per_tile_shaded_shaded_alpha, "per-tile-shaded-shaded-alpha")) return false;
 	}
+	return true;
 }
 
 void Renderer::init_blender_lut()
@@ -719,7 +735,7 @@ bool Renderer::init_internal_upscaling_factor(const RendererOptions &options)
 
 	info.size = rdram_size;
 	upscaling_reference_rdram = device->create_buffer(info);
-	device->set_name(*upscaling_reference_rdram, "reference-rdram");
+	if (!joey_named(*device, upscaling_reference_rdram, "reference-rdram")) return false;
 
 	info.size = rdram_size * factor * factor;
 	// If we're super-sampling we'll need to carry forward a u8 writemask per unscaled pixel.
@@ -731,11 +747,15 @@ bool Renderer::init_internal_upscaling_factor(const RendererOptions &options)
 		info.size += 2 * Limits::MaxWidth * Limits::MaxHeight / 8;
 
 	upscaling_multisampled_rdram = device->create_buffer(info);
-	device->set_name(*upscaling_multisampled_rdram, "multisampled-rdram");
+	// Dev: N64_OOM_TEST=<factor> fails this allocation at that upscale and above, as a driver out of memory does.
+	if (const char *e = getenv("N64_OOM_TEST"))
+		if (*e && factor >= unsigned(atoi(e)))
+			upscaling_multisampled_rdram.reset();
+	if (!joey_named(*device, upscaling_multisampled_rdram, "multisampled-rdram")) return false;
 
 	info.size = hidden_rdram->get_create_info().size * factor * factor;
 	upscaling_multisampled_hidden_rdram = device->create_buffer(info);
-	device->set_name(*upscaling_multisampled_hidden_rdram, "multisampled-hidden-rdram");
+	if (!joey_named(*device, upscaling_multisampled_hidden_rdram, "multisampled-hidden-rdram")) return false;
 
 	{
 		auto cmd = device->request_command_buffer();
