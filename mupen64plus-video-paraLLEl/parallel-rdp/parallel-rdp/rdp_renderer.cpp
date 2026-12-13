@@ -161,6 +161,13 @@ void Renderer::set_shader_bank(const ShaderBank *bank)
 std::atomic<bool> native_first_allowed{false};
 std::atomic<bool> native_first_flush_request{false};
 
+// Dev N64_TILE_PACK_SLACK: 0 when unset or not a positive number (init and the bases read it the same way).
+static uint32_t joey_pack_slack()
+{
+	static const uint32_t s = [] { const char *e = getenv("N64_TILE_PACK_SLACK"); const int v = e ? atoi(e) : 0; return v > 0 ? uint32_t(v) : 0u; }();
+	return s;
+}
+
 // Joey64 (2026-12-12): a buffer the driver couldn't allocate (out of GPU memory at a big upscale: malisx2 at 8x on a
 // 2 GB RG353P) is null; naming it crashed (SIGSEGV in Device::set_name from init_buffers). Now the renderer reports
 // it isn't supported and the frontend tries the next smaller upscale.
@@ -488,15 +495,26 @@ bool Renderer::init_buffers(const RendererOptions &options)
 		}
 		if (joey_work_packed)
 		{
-			const char *e = getenv("N64_TILE_PACK_SLACK");
-			const VkDeviceSize k = e && atoi(e) > 0 ? VkDeviceSize(atoi(e)) : 1;
-			info.size = sizeof(TileRasterWork) * (k * caps.max_num_tile_instances + Limits::MaxStaticRasterizationStates * (joey_work_align + (k > 1 ? 64 : 0)));
+			// Dev N64_TILE_PACK_SLACK=<n> (n >= 1): room for n times each state's bound plus 64 (joey_write_work_bases).
+			const VkDeviceSize s = joey_pack_slack();
+			info.size = sizeof(TileRasterWork) * ((s ? s : 1) * caps.max_num_tile_instances + Limits::MaxStaticRasterizationStates * (joey_work_align + (s ? 64 : 0)));
 		}
 		else
 			info.size = sizeof(TileRasterWork) * Limits::MaxStaticRasterizationStates * caps.max_num_tile_instances;
-		LOGI("tile work list: %s, %.1f MB (scale %u)\n", joey_work_packed ? "packed" : "64 full slices", double(info.size) / (1024.0 * 1024.0), caps.upscaling);
+		LOGI("tile work list: %s, %.1f MB\n", joey_work_packed ? "packed" : "64 full slices", double(info.size) / (1024.0 * 1024.0));
 		tile_work_list = device->create_buffer(info);
 		if (!joey_named(*device, tile_work_list, "tile-work-list")) return false;
+
+		// The dispatch entries and, after them, each state's start in the tile work list (.x; joey_write_work_bases;
+		// entry 0's .w is the binning's instance counter). Made here so a failed allocation is a failed init, not a
+		// crash on the first frame; ensure_command_buffer clears it once.
+		Vulkan::BufferCreateInfo indirect_info = {};
+		indirect_info.size = 2 * 4 * sizeof(uint32_t) * Limits::MaxStaticRasterizationStates;
+		indirect_info.domain = Vulkan::BufferDomain::Device;
+		indirect_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+		indirect_dispatch_buffer = device->create_buffer(indirect_info);
+		joey_indirect_cleared = false;
+		if (!joey_named(*device, indirect_dispatch_buffer, "indirect-dispatch-buffer")) return false;
 
 		info.size = sizeof(uint32_t) *
 		            caps.max_num_tile_instances *
@@ -4378,18 +4396,9 @@ void Renderer::ensure_command_buffer()
 	if (!stream.cmd)
 		stream.cmd = device->request_command_buffer(Vulkan::CommandBuffer::Type::AsyncCompute);
 
-	if (!caps.ubershader && !indirect_dispatch_buffer)
+	if (!caps.ubershader && indirect_dispatch_buffer && !joey_indirect_cleared)
 	{
-		Vulkan::BufferCreateInfo indirect_info = {};
-		// Joey64: a second run of 64 entries after the dispatch ones holds each state's start in the tile work list
-		// (.x; joey_write_work_bases). Not in the dispatch entries' .w: entry 0's .w is the binning's instance counter.
-		indirect_info.size = 2 * 4 * sizeof(uint32_t) * Limits::MaxStaticRasterizationStates;
-		indirect_info.domain = Vulkan::BufferDomain::Device;
-		indirect_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-
-		indirect_dispatch_buffer = device->create_buffer(indirect_info);
-		device->set_name(*indirect_dispatch_buffer, "indirect-dispatch-buffer");
-
+		joey_indirect_cleared = true;
 		clear_indirect_buffer(*stream.cmd);
 		stream.cmd->barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
 		                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -5152,7 +5161,7 @@ void Renderer::set_span_setup_constants(Vulkan::CommandBuffer &cmd, bool upscale
 	cmd.set_specialization_constant(1, upscale ? Util::trailing_zeroes(caps.upscaling) : 0u);
 }
 
-// Joey64 (2026-12-12): writes each raster state's work-list base into its indirect entry's w (the binning shader adds it
+// Joey64 (2026-12-12): writes each raster state's work-list base at .x of the second run of indirect entries (the binning shader adds it
 // to the slot it allocates; the rasterizer binds [base, next base)). Every entry is rewritten (0, 1, 1, base), so the
 // clear shader's reset isn't needed before binning; the bound per state is the CPU's conservative tile count, which
 // already caps the GPU's writes (the flush on max_shaded_tiles relies on it).
@@ -5174,7 +5183,7 @@ void Renderer::joey_write_work_bases(Vulkan::CommandBuffer &cmd)
 		}
 		joey_work_base[i] = base;
 		// Dev N64_TILE_PACK_SLACK=<n>: n times each state's bound plus 64 (finding an undercount; 0/unset = the bound).
-		static const uint32_t slack = [] { const char *e = getenv("N64_TILE_PACK_SLACK"); return e ? uint32_t(atoi(e)) : 0u; }();
+		const uint32_t slack = joey_pack_slack();
 		uint32_t len = std::max(stream.state_tiles[i], 1u);
 		if (slack)
 			len = len * slack + 64;
@@ -5193,7 +5202,7 @@ void Renderer::joey_write_work_bases(Vulkan::CommandBuffer &cmd)
 	cmd.barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
 	            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
 	            VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-	// Inline (vkCmdUpdateBuffer, the data in the command buffer): 1 KB, under its 64 KB limit, no staging block.
+	// Inline (vkCmdUpdateBuffer, the data in the command buffer): 2 KB, under its 64 KB limit, no staging block.
 	// Dispatch entries as clear_indirect_buffer leaves them (0, 1, 1, 0), then the bases at .x of the second run.
 	uint32_t p[2 * 4 * Limits::MaxStaticRasterizationStates];
 	for (uint32_t i = 0; i < n; i++)

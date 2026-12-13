@@ -316,6 +316,7 @@ private:
 	uint32_t joey_work_base[Limits::MaxStaticRasterizationStates + 1] = {};
 	uint32_t joey_work_align = 1;
 	bool joey_work_packed = true;
+	bool joey_indirect_cleared = false;
 	void joey_write_work_bases(Vulkan::CommandBuffer &cmd);
 	Vulkan::BufferHandle per_tile_offsets;
 	Vulkan::BufferHandle per_tile_shaded_color;
