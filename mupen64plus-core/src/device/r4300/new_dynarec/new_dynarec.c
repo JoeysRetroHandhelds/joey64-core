@@ -5781,7 +5781,7 @@ static void do_rsvstub(int n)
   }
   emit_movimm(start+(i*4)+ds,0); // Get PC
   emit_movimm(opcode[i],1);
-  emit_addimm(HOST_CCREG,CLOCK_DIVIDER*ccadj[i],HOST_CCREG);
+  emit_addimm(HOST_CCREG,cyc(ccadj[i]),HOST_CCREG);
   emit_jmp((intptr_t)jump_reserved);
 }
 #endif
