@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -32,13 +33,19 @@ static inline int joey_fd_link(const char *path)
 	return (end == t + sizeof(pre) - 1 || *end || fd < 0) ? -1 : int(fd);
 }
 
-// A file of its own (a dup of the descriptor, at the start), so fclose leaves the app's descriptor open.
+// A file of its own, at the start, so fclose leaves the app's descriptor open. First a reopen of /proc/self/fd/<n>, which
+// has a file offset of its own, so two readers of one pack (and the app) never move each other's position; where the
+// device refuses the reopen (the case above), a dup of the descriptor, which shares the app's offset.
 static inline FILE *joey_fopen_read(const char *path)
 {
 	int fd = joey_fd_link(path);
 	if (fd < 0)
 		return fopen(path, "rb");
-	int d = dup(fd);
+	char own[32];
+	snprintf(own, sizeof(own), "/proc/self/fd/%d", fd);
+	int d = open(own, O_RDONLY | O_CLOEXEC);
+	if (d < 0)
+		d = dup(fd);
 	if (d < 0)
 		return nullptr;
 	FILE *f = fdopen(d, "rb");
