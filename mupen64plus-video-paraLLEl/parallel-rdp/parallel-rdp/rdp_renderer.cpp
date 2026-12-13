@@ -29,6 +29,7 @@
 #include "timer.hpp"
 #include <limits>
 #include <stdlib.h>
+#include <string.h>
 #if defined(__linux__) || defined(__ANDROID__)
 #include <sched.h>
 #include <sys/resource.h>
@@ -5233,6 +5234,37 @@ void Renderer::set_tile_binning_constants(Vulkan::CommandBuffer &cmd, bool upsca
 	cmd.set_specialization_constant(6, upscale ? caps.upscaling : 1u);
 }
 
+// Joey64: the Adreno model number in a Vulkan device name ("Adreno (TM) 613" from Qualcomm's driver, "Turnip Adreno (TM) 740"
+// from Turnip): the first run of digits after "Adreno". 0 when the name has none.
+static int joey_adreno_model(const char *name)
+{
+	const char *p = name ? strstr(name, "Adreno") : nullptr;
+	if (!p)
+		return 0;
+	p += 6;
+	while (*p && (*p < '0' || *p > '9'))
+		p++;
+	int model = 0;
+	while (*p >= '0' && *p <= '9')
+		model = model * 10 + (*p++ - '0');
+	return model;
+}
+
+// Joey64: the depth_blend strip used when N64_DB_STRIP is unset; logged once.
+static int joey_db_strip_for(Vulkan::Device *device)
+{
+	static const int measured_faster[] = { 610, 613, 650, 722, 830 };
+	const char *name = device->get_gpu_properties().deviceName;
+	const int model = joey_adreno_model(name);
+	int strip = 0;
+	for (int m : measured_faster)
+		if (model == m)
+			strip = 10;
+	LOGI("paraLLEl-RDP: depth_blend strip %d (%s) on %s.\n", strip,
+	     strip ? "register-cut blender" : "stock blender", name);
+	return strip;
+}
+
 void Renderer::set_depth_blend_constants(Vulkan::CommandBuffer &cmd, uint32_t fmt, bool same_addr,
                                          bool upscaled, bool force_write_mask)
 {
@@ -5248,8 +5280,13 @@ void Renderer::set_depth_blend_constants(Vulkan::CommandBuffer &cmd, uint32_t fm
 	                                   ((upscaled ? Util::trailing_zeroes(caps.upscaling) : 0u) << 1u));
 	// Joey64 DEV N64_DB_STRIP=1..11 (1-7: Tennis plan step 5 M2/M2b, timing only, pictures wrong; 8-11: register-cut candidates, pictures exact): depth_blend.comp's JOEY_STRIP,
 	// in bits 16+ of constant 6 (MAX_WIDTH stays in the low 16). Not for the ubershader, which reads constant 6 whole.
-	// Unset: constant 6 as before, so stock pipelines keep their keys.
-	static const int joey_strip = getenv("N64_DB_STRIP") ? atoi(getenv("N64_DB_STRIP")) : 0;
+	// Strip 0 (N64_DB_STRIP=0, or a GPU not on the list below): constant 6 as before, so stock pipelines keep their keys.
+	// Unset, the GPU picks (2026-12-13, dbchk stock vs candidates on every family we have): candidate 10 on the Adrenos
+	// measured faster with the register cut (613 +10-17% with 10; 610, 650, 722, 830 with 11, which 10 matches on the 613)
+	// where it adds waves; every other GPU keeps
+	// the stock blender and its stock pipeline keys (Adreno 740 at full waves already, 10 costs it 2-4% in the pass;
+	// Mali-G57 and G615 1-3%; untested Adrenos stay stock until measured). A GPU measured faster joins the list.
+	static const int joey_strip = getenv("N64_DB_STRIP") ? atoi(getenv("N64_DB_STRIP")) : joey_db_strip_for(device);
 	if (joey_strip > 0 && joey_strip <= 11 && !caps.ubershader)
 		cmd.set_specialization_constant(6, (upscaled ? caps.max_width : Limits::MaxWidth) | (uint32_t(joey_strip) << 16));
 }
