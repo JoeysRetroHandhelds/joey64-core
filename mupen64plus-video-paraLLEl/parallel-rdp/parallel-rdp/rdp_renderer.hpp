@@ -443,6 +443,9 @@ private:
 		// Joey64 N64_DBOX_STATS: the pass's primitive box (1x pixels), replayed with the pass.
 		int box_x0 = 0, box_y0 = 0, box_x1 = 0, box_y1 = 0;
 		bool box_any = false;
+		// Each raster state's tile bound when the pass was held: its replay sizes the tile work list slices with them
+		// (joey_write_work_bases), not with the stream's, which a later pass has refilled or reset_context zeroed.
+		uint32_t state_tiles[Limits::MaxStaticRasterizationStates] = {};
 	};
 	std::vector<DeferredUpscaled> deferred_upscaled;
 	std::vector<Vulkan::BufferHandle> deferred_tmem_pool;

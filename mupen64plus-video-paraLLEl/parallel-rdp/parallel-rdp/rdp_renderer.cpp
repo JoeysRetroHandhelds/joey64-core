@@ -952,6 +952,8 @@ void Renderer::joey_upscale_flush(Vulkan::CommandBuffer &cmd)
 				if (&slot != &joey_up_header[0] && slot >= old_cap)
 					slot = 0;
 			joey_up_used = old_cap;
+			// No try again at every flush (each a failed allocation while memory is short): the pool stays this size.
+			joey_up_cap_max = old_cap;
 		}
 		else
 		{
@@ -4560,6 +4562,7 @@ void Renderer::defer_upscaled_pass(bool need_tmem_upload)
 	d.depth_end = fb.depth_addr + get_byte_size_for_bound_depth_framebuffer();
 	d.box_x0 = joey_box_x0; d.box_y0 = joey_box_y0; d.box_x1 = joey_box_x1; d.box_y1 = joey_box_y1;
 	d.box_any = joey_box_any;
+	memcpy(d.state_tiles, stream.state_tiles, sizeof(d.state_tiles));
 
 	if (!deferred_tmem_pool.empty())
 	{
@@ -5439,6 +5442,7 @@ void Renderer::joey_write_work_bases(Vulkan::CommandBuffer &cmd)
 	const uint32_t cap = uint32_t(tile_work_list->get_create_info().size / sizeof(TileRasterWork));
 	uint32_t base = 0;
 	static bool warned;
+	const uint32_t *tiles = recording_deferred ? recording_deferred->state_tiles : stream.state_tiles;
 	for (uint32_t i = 0; i < n; i++)
 	{
 		if (!joey_work_packed)
@@ -5449,7 +5453,7 @@ void Renderer::joey_write_work_bases(Vulkan::CommandBuffer &cmd)
 		joey_work_base[i] = base;
 		// Dev N64_TILE_PACK_SLACK=<n>: n times each state's bound plus 64 (finding an undercount; 0/unset = the bound).
 		const uint32_t slack = joey_pack_slack();
-		uint32_t len = std::max(stream.state_tiles[i], 1u);
+		uint32_t len = std::max(tiles[i], 1u);
 		if (slack)
 			len = len * slack + 64;
 		len = (len + a - 1) / a * a;

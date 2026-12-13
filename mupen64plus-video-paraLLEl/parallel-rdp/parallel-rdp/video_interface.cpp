@@ -450,7 +450,8 @@ Vulkan::ImageHandle VideoInterface::vram_fetch_stage(const Registers &regs, unsi
 		unsigned pixel_size_log2 = ((regs.status & VI_CONTROL_TYPE_MASK) == VI_CONTROL_TYPE_RGBA8888_BIT) ? 2 : 1;
 		unsigned offset, length;
 		scanout_memory_range(offset, length);
-		renderer->submit_update_upscaled_domain_external(*async_cmd, offset, length, pixel_size_log2);
+		// scanout_memory_range gives bytes; the update counts pixels (passing bytes updated, and with paging mapped, 2-4x the scanout).
+		renderer->submit_update_upscaled_domain_external(*async_cmd, offset, length >> pixel_size_log2, pixel_size_log2);
 		async_cmd->barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
 		                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
 	}
