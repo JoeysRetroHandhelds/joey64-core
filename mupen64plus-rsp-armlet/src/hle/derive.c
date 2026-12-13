@@ -905,11 +905,6 @@ static int pairing_make(struct pairing *P, int ref, const struct dimg *U, int nk
     }
     /* _knobs */
     P->nks = knobs_of(P->rec, P->ks);
-#ifdef DERIVE_DEBUG
-    for (i = 0; i < nev; i++)
-        if (ev[i].j == 604)
-            fprintf(stderr, "EVDBG kind %d i %d j %d vr %x vu %x\n", ev[i].kind, ev[i].i, ev[i].j, ev[i].vr, ev[i].vu);
-#endif
     for (i = 0; i < nev; i++) {
         if (ev[i].kind != EV_IMM && ev[i].kind != EV_MEM)
             continue;
