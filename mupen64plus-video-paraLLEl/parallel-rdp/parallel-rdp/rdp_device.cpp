@@ -608,7 +608,7 @@ struct ForwardRange
 	uint32_t addr, len;
 	uint64_t value;
 };
-static bool forward_on;
+static std::atomic<bool> forward_on{false}; // written under forward_lock, read without it by the fence worker
 static std::mutex forward_lock; // held over the list and every copy-back while forwarding is on
 static std::vector<ForwardRange> forward_list;
 static std::vector<uint8_t> forward_mask_tmp;
@@ -2161,7 +2161,8 @@ void CommandProcessor::FenceExecutor::perform_work(CoherencyOperation &work)
 	{
 		// Forwarded writes: see forward_register. The lock is taken only while forwarding is on (set before any work).
 		std::unique_lock<std::mutex> forward_hold(forward_lock, std::defer_lock);
-		if (forward_on)
+		const bool forwarding = forward_on.load(std::memory_order_acquire);
+		if (forwarding)
 		{
 			forward_hold.lock();
 			// This copy-back belongs to the work before the next timeline value this worker reaches.
@@ -2174,7 +2175,7 @@ void CommandProcessor::FenceExecutor::perform_work(CoherencyOperation &work)
 		{
 			auto *mapped_data = static_cast<uint8_t *>(device->map_host_buffer(*work.src, MEMORY_ACCESS_READ_BIT, copy.src_offset, copy.size));
 			auto *mapped_mask = static_cast<uint8_t *>(device->map_host_buffer(*work.src, MEMORY_ACCESS_READ_BIT, copy.mask_offset, copy.size));
-			if (forward_on && !forward_list.empty())
+			if (forwarding && !forward_list.empty())
 			{
 				const size_t lo = copy.dst_offset, hi = copy.dst_offset + copy.size;
 				bool copied = false;
