@@ -9589,7 +9589,11 @@ static void pagespan_ds(void)
   if(itype[0]==STORE||itype[0]==STORELR||(opcode[0]&0x3b)==0x39)
     load_regs(regs[0].regmap_entry,regs[0].regmap,regs[0].was32,INVCP,INVCP);
   cop1_usable=0;
-  is_delayslot=0;
+  /* Joey64: this is a delay slot (its branch is the last word of the previous page). The FP_STUB / RSV_STUB
+   * exception stubs take the delay-slot flag from is_delayslot, so a COP1-unusable or reserved/COP2 exception
+   * here sets EPC to the branch and Cause.BD, as the in-page delay slot (ds_assemble) does. Their skipped
+   * load_all_consts is a no-op here: regs[0].wasconst is always 0 at a block entry. */
+  is_delayslot=1;
   switch(itype[0]) {
     case ALU:
       alu_assemble(0,&regs[0]);break;
@@ -9636,6 +9640,7 @@ static void pagespan_ds(void)
     case FJUMP:
       DebugMessage(M64MSG_VERBOSE, "Jump in the delay slot.  This is probably a bug.");
   }
+  is_delayslot=0;
   int btaddr=get_reg(regs[0].regmap,BTREG);
   if(btaddr<0) {
     btaddr=get_reg(regs[0].regmap,-1);
