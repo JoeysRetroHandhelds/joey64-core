@@ -2145,7 +2145,7 @@ static void read_guard(uint32_t addr, uint32_t len)
 
 // SIGSEGV on the main RDRAM mapping (smart sync's handler hands it here). Any thread: the emulation thread's dynarec
 // or C code, or another thread reading RDRAM (a hash, a save). True: handled, the access runs again (or was done).
-// The page a thread last ran an access again for, a slot per thread id (tid & 63; packed tid << 48 | opens << 24 | page,
+// The page a thread last ran an access again for, a slot per thread id (tid & 63; packed as in cpu_fault,
 // 0 = none), so two threads that fault on the same page at once each get their own retry. No thread_local: at
 // android-21 that is emutls, which can malloc on a thread's first access, and this runs in a signal handler.
 // page_opens counts every guard page opened: a retry is refused only when nothing opened since the thread's last
@@ -2163,14 +2163,18 @@ static bool cpu_fault(uint8_t *addr, void *uc)
 	std::atomic<uint64_t> &retry = fault_retry[tid & 63];
 	if (!shut[hp])
 	{
-		// Opened by another thread between the fault and here: run the access again, once.
-		const uint64_t mine = (tid & 0xffff) << 48 | uint64_t(page_opens.load(std::memory_order_acquire) & 0xffffff) << 24 | hp;
-		if (retry.load(std::memory_order_relaxed) != mine)
-		{
-			retry.store(mine, std::memory_order_relaxed);
-			return true;
-		}
-		return false;
+		// Opened by another thread between the fault and here: run the access again, once per page opened since this
+		// thread's last retry on the page, and at most 32 times in a row on one page (a real fault on an open page while
+		// other threads keep opening pages would otherwise retry for as long as they do; rc4 audit).
+		// Marker: tid (16 bits) << 48 | retries in a row (8) << 40 | opens (16) << 24 | page (24).
+		const uint64_t opens = page_opens.load(std::memory_order_acquire) & 0xffff;
+		const uint64_t was = retry.load(std::memory_order_relaxed);
+		const bool same = was >> 48 == (tid & 0xffff) && (was & 0xffffff) == hp;
+		const uint64_t row = same ? (was >> 40 & 0xff) : 0;
+		if (same && ((was >> 24 & 0xffff) == opens || row >= 32))
+			return false;
+		retry.store((tid & 0xffff) << 48 | (row + 1) << 40 | opens << 24 | hp, std::memory_order_relaxed);
+		return true;
 	}
 	uint64_t was = retry.load(std::memory_order_relaxed);
 	if (was >> 48 == (tid & 0xffff))
@@ -5824,6 +5828,9 @@ static bool create_frontend()
 		// 8x on a 2 GB RG353P) tries the next smaller one rather than failing the start.
 		if (upscaling > 1)
 		{
+			// The failed renderer's buffers go back to the driver only once the device is idle: before that a
+			// borderline smaller upscale could fail too (rc4 audit).
+			device->wait_idle();
 			log_cb(RETRO_LOG_WARN, "paraLLEl-RDP: %ux upscaling didn't fit in GPU memory, trying %ux.\n", upscaling, upscaling / 2);
 			upscaling /= 2;
 			upscale_fit_cap = upscaling;
