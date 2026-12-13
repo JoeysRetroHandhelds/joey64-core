@@ -502,7 +502,8 @@ bool Renderer::init_buffers(const RendererOptions &options)
 		}
 		else
 			info.size = sizeof(TileRasterWork) * Limits::MaxStaticRasterizationStates * caps.max_num_tile_instances;
-		LOGI("tile work list: %s, %.1f MB\n", joey_work_packed ? "packed" : "64 full slices", double(info.size) / (1024.0 * 1024.0));
+		LOGI("tile work list: %s, %.1f MB, bases uniform%s\n", joey_work_packed ? "packed" : "64 full slices", double(info.size) / (1024.0 * 1024.0),
+		     getenv("N64_BASES_XFER") && getenv("N64_BASES_XFER")[0] == '1' ? " + old transfer" : "");
 		tile_work_list = device->create_buffer(info);
 		if (!joey_named(*device, tile_work_list, "tile-work-list")) return false;
 
