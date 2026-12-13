@@ -777,6 +777,20 @@ bool Renderer::init_internal_upscaling_factor(const RendererOptions &options)
 	caps.super_sample_readback = options.super_sampled_readback;
 	caps.super_sample_readback_dither = options.super_sampled_readback_dither;
 
+	// The super-sampled write masks: a buffer of their own, bound at set 0 binding 9 of every depth_blend, ubershader and
+	// SSAA resolve dispatch (1x too: the shaders declare it), so the upscaled colour buffer fits a 128 MB storage buffer
+	// range at 4x. They were the tail of the colour buffer, past that range on Adreno 6xx/7xx.
+	if (!joey_write_mask)
+	{
+		Vulkan::BufferCreateInfo mask_info;
+		mask_info.domain = Vulkan::BufferDomain::Device;
+		mask_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+		mask_info.misc = Vulkan::BUFFER_MISC_ZERO_INITIALIZE_BIT;
+		mask_info.size = 2 * Limits::MaxWidth * Limits::MaxHeight / 8;
+		joey_write_mask = device->create_buffer(mask_info);
+		if (!joey_named(*device, joey_write_mask, "write-mask")) return false;
+	}
+
 	if (factor == 1)
 	{
 		upscaling_multisampled_hidden_rdram.reset();
@@ -801,26 +815,27 @@ bool Renderer::init_internal_upscaling_factor(const RendererOptions &options)
 	// Paged (joey_upscale_pages.h): the colour and hidden buffers start with a pool of slots and grow as passes write
 	// new RDRAM pages (joey_upscale_map / joey_upscale_flush).
 	const unsigned samples = factor * factor;
-	const VkDeviceSize mask_bytes = caps.super_sample_readback ? 2 * Limits::MaxWidth * Limits::MaxHeight / 8 : 0;
 	joey_up_hidden_entry = uint32_t(hidden_rdram->get_create_info().size / (rdram_size / 2));
 	joey_up_pages = uint32_t(rdram_size / JoeyUpPage);
+	const VkDeviceSize range = device->get_gpu_properties().limits.maxStorageBufferRange;
 	{
-		const VkDeviceSize range = device->get_gpu_properties().limits.maxStorageBufferRange;
-		const VkDeviceSize by_color = range > JoeyUpHeader + mask_bytes ?
-		                              (range - JoeyUpHeader - mask_bytes) / (VkDeviceSize(samples) * JoeyUpPage) : 1;
+		const VkDeviceSize by_color = range > JoeyUpHeader ?
+		                              (range - JoeyUpHeader) / (VkDeviceSize(samples) * JoeyUpPage) : 1;
 		const VkDeviceSize by_hidden = range / joey_up_hidden_entry > JoeyUpHeader / 2 ?
 		                               (range / joey_up_hidden_entry - JoeyUpHeader / 2) / (VkDeviceSize(samples) * (JoeyUpPage / 2)) : 1;
 		joey_up_cap_max = uint32_t(std::max<VkDeviceSize>(1, std::min<VkDeviceSize>({ VkDeviceSize(joey_up_pages + 1), by_color, by_hidden })));
 	}
-	// Flat (every page mapped in order, page p at slot p + 1, no page lookups in the shaders) unless memory is short:
-	// the page lookups cost Adreno 6xx 10-13% at 2x (RP5 650, Duo Lite 610). Short = the flat copies would take more
-	// than a sixteenth of the device's RAM (with 8 MB RDRAM and 16-bit hidden entries: 2x about 64 MB, 3x 144 MB,
-	// 4x 256 MB, so 4x pages below about 4 GB), or the flat allocation fails. The flat layout ignores the storage
-	// buffer range, as the unpaged layout before paging did (a 4x colour buffer is just over 128 MB).
-	// Dev: N64_UPSCALE_PAGED=1 always pages, =0 always flat.
-	const VkDeviceSize flat_bytes = JoeyUpHeader + VkDeviceSize(samples) * (joey_up_pages + 1) * JoeyUpPage + mask_bytes +
-	                                (JoeyUpHeader / 2 + VkDeviceSize(samples) * (joey_up_pages + 1) * (JoeyUpPage / 2)) *
-	                                joey_up_hidden_entry;
+	// Flat (each sample's plane plain RDRAM, no header or scratch slot, no page lookups in the shaders; the CPU keeps page p
+	// at slot p + 1 so the paged code paths work unchanged) unless memory is short or a flat buffer doesn't fit the
+	// storage buffer range: the page lookups cost Adreno 6xx 10-13% at 2x (RP5 650, Duo Lite 610). Short = the flat
+	// copies would take more than a sixteenth of the device's RAM (with 8 MB RDRAM and 16-bit hidden entries: 2x about
+	// 48 MB, 4x 192 MB, so 4x pages below about 3 GB), or the flat allocation fails. A 4x colour buffer is exactly 128 MB,
+	// so it fits Adreno 6xx/7xx's 128 MB range; 8x (512 MB) fits only larger ranges (Adreno 8xx, Mali).
+	// Dev: N64_UPSCALE_PAGED=1 always pages, =0 always flat (even past the range).
+	const VkDeviceSize flat_color = VkDeviceSize(samples) * joey_up_pages * JoeyUpPage;
+	const VkDeviceSize flat_hidden = VkDeviceSize(samples) * joey_up_pages * (JoeyUpPage / 2) * joey_up_hidden_entry;
+	const VkDeviceSize flat_bytes = flat_color + flat_hidden;
+	const bool flat_fits = flat_color <= range && flat_hidden <= range;
 	const char *paged_env = getenv("N64_UPSCALE_PAGED");
 	const bool paged_forced = paged_env && *paged_env;
 	uint64_t ram = 0;
@@ -831,7 +846,7 @@ bool Renderer::init_internal_upscaling_factor(const RendererOptions &options)
 			ram = uint64_t(phys_pages) * uint64_t(page_size);
 	}
 #endif
-	joey_up_flat = paged_forced ? paged_env[0] == '0' : !(ram && flat_bytes > ram / 16);
+	joey_up_flat = paged_forced ? paged_env[0] == '0' : flat_fits && !(ram && flat_bytes > ram / 16);
 	const uint32_t paged_cap_max = joey_up_cap_max;
 	for (;;)
 	{
@@ -866,9 +881,11 @@ bool Renderer::init_internal_upscaling_factor(const RendererOptions &options)
 		auto cmd = device->request_command_buffer();
 		cmd->fill_buffer(*upscaling_multisampled_hidden_rdram,
 		                 caps.no_storage_16bit ? 0x00000003u : caps.no_storage_8bit ? 0x00030003u : 0x03030303u);
+		// The flat layout has no header: its colour buffer starts with sample 0's RDRAM.
 		joey_up_header[0] = joey_up_cap;
-		device->get_device_table().vkCmdUpdateBuffer(cmd->get_command_buffer(), upscaling_multisampled_rdram->get_buffer(), 0,
-		                                             (1 + joey_up_pages) * sizeof(uint32_t), joey_up_header.data());
+		if (!joey_up_flat)
+			device->get_device_table().vkCmdUpdateBuffer(cmd->get_command_buffer(), upscaling_multisampled_rdram->get_buffer(), 0,
+			                                             (1 + joey_up_pages) * sizeof(uint32_t), joey_up_header.data());
 		cmd->barrier(VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
 		             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
 		             VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
@@ -876,27 +893,28 @@ bool Renderer::init_internal_upscaling_factor(const RendererOptions &options)
 	}
 	joey_up_dirty = false;
 	LOGI("upscaled RDRAM %s: %u of %u slots of 16 KB a sample at the start (%u pages mapped), colour %.1f MB + hidden %.1f MB, "
-	     "up to %u slots (flat %.1f MB, RAM %.0f MB)\n", joey_up_flat ? "flat" : "paged", joey_up_cap, joey_up_pages + 1,
+	     "up to %u slots (flat %.1f MB, RAM %.0f MB, range %.0f MB%s)\n", joey_up_flat ? "flat" : "paged", joey_up_cap, joey_up_pages + 1,
 	     joey_up_used - 1, double(upscaling_multisampled_rdram->get_create_info().size) / (1024.0 * 1024.0),
 	     double(upscaling_multisampled_hidden_rdram->get_create_info().size) / (1024.0 * 1024.0), joey_up_cap_max,
-	     double(flat_bytes) / (1024.0 * 1024.0), double(ram) / (1024.0 * 1024.0));
+	     double(flat_bytes) / (1024.0 * 1024.0), double(ram) / (1024.0 * 1024.0), double(range) / (1024.0 * 1024.0),
+	     flat_fits ? "" : ", flat doesn't fit");
 
 	return true;
 }
 
+// Flat: page p is at slot p + 1 on the CPU (every page mapped), and at plane offset p * 16 KB with no header on the GPU.
 VkDeviceSize Renderer::joey_up_color_offset(unsigned s, uint32_t slot) const
 {
+	if (joey_up_flat)
+		return (VkDeviceSize(s) * joey_up_pages + slot - 1) * JoeyUpPage;
 	return JoeyUpHeader + (VkDeviceSize(s) * joey_up_cap + slot) * JoeyUpPage;
 }
 
 VkDeviceSize Renderer::joey_up_hidden_offset(unsigned s, uint32_t slot) const
 {
+	if (joey_up_flat)
+		return (VkDeviceSize(s) * joey_up_pages + slot - 1) * (JoeyUpPage / 2) * joey_up_hidden_entry;
 	return (JoeyUpHeader / 2 + (VkDeviceSize(s) * joey_up_cap + slot) * (JoeyUpPage / 2)) * joey_up_hidden_entry;
-}
-
-VkDeviceSize Renderer::joey_up_mask_offset() const
-{
-	return JoeyUpHeader + VkDeviceSize(caps.upscaling * caps.upscaling) * joey_up_cap * JoeyUpPage;
 }
 
 // The colour (zero-initialised) and hidden buffers at cap slots a sample, made into the members (the caller keeps the old
@@ -909,14 +927,9 @@ bool Renderer::joey_up_create(uint32_t cap)
 	info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 	info.misc = Vulkan::BUFFER_MISC_ZERO_INITIALIZE_BIT;
 
-	info.size = JoeyUpHeader + VkDeviceSize(samples) * cap * JoeyUpPage;
-	// If we're super-sampling we'll need to carry forward a u8 writemask per unscaled pixel.
-	// The resolve pass will conditionally write a resolved pixel to avoid potential race conditions.
-	// We allocate 2 bits per pixel (color / depth write).
-	// The SSAA resolve shader will convert this to a VRAM write mask if we also need to handle incoherent
-	// RDRAM.
-	if (caps.super_sample_readback)
-		info.size += 2 * Limits::MaxWidth * Limits::MaxHeight / 8;
+	// Flat: plain RDRAM planes, no header or scratch slot (cap is joey_up_pages + 1 slots on the CPU side). The
+	// super-sampled write masks are joey_write_mask, no longer this buffer's tail.
+	info.size = joey_up_flat ? VkDeviceSize(samples) * joey_up_pages * JoeyUpPage : JoeyUpHeader + VkDeviceSize(samples) * cap * JoeyUpPage;
 
 	upscaling_multisampled_rdram = device->create_buffer(info);
 	// Dev: N64_OOM_TEST=<factor> fails this allocation at that upscale and above, as a driver out of memory does.
@@ -926,7 +939,8 @@ bool Renderer::joey_up_create(uint32_t cap)
 	if (!joey_named(*device, upscaling_multisampled_rdram, "multisampled-rdram")) return false;
 
 	info.misc = 0;
-	info.size = (JoeyUpHeader / 2 + VkDeviceSize(samples) * cap * (JoeyUpPage / 2)) * joey_up_hidden_entry;
+	info.size = joey_up_flat ? VkDeviceSize(samples) * joey_up_pages * (JoeyUpPage / 2) * joey_up_hidden_entry :
+	            (JoeyUpHeader / 2 + VkDeviceSize(samples) * cap * (JoeyUpPage / 2)) * joey_up_hidden_entry;
 	upscaling_multisampled_hidden_rdram = device->create_buffer(info);
 	if (!joey_named(*device, upscaling_multisampled_hidden_rdram, "multisampled-hidden-rdram")) return false;
 	joey_up_cap = cap;
@@ -2892,6 +2906,7 @@ void Renderer::submit_update_upscaled_domain(Vulkan::CommandBuffer &cmd, Resolve
 	cmd.set_storage_buffer(0, 2, *upscaling_reference_rdram);
 	cmd.set_storage_buffer(0, 3, *upscaling_multisampled_rdram);
 	cmd.set_storage_buffer(0, 4, *upscaling_multisampled_hidden_rdram);
+	cmd.set_storage_buffer(0, 9, *joey_write_mask);
 
 	cmd.set_specialization_constant_mask(0x7f);
 	cmd.set_specialization_constant(0, uint32_t(rdram_size));
@@ -2969,8 +2984,7 @@ void Renderer::submit_clear_super_sample_write_mask(Vulkan::CommandBuffer &cmd, 
 #else
 	cmd.set_program(shader_bank->clear_super_sampled_write_mask);
 #endif
-	cmd.set_storage_buffer(0, 0, *upscaling_multisampled_rdram, joey_up_mask_offset(),
-	                       2 * Limits::MaxWidth * Limits::MaxHeight / 8);
+	cmd.set_storage_buffer(0, 0, *joey_write_mask);
 
 	cmd.set_specialization_constant_mask(1);
 	cmd.set_specialization_constant(0, ImplementationConstants::DefaultWorkgroupSize);
@@ -3023,6 +3037,7 @@ void Renderer::submit_depth_blend(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &tm
 		cmd.set_storage_buffer(0, 0, *rdram, rdram_offset, rdram_size * (is_host_coherent ? 1 : 2));
 	cmd.set_storage_buffer(0, 1, upscaled ? *upscaling_multisampled_hidden_rdram : *hidden_rdram);
 	cmd.set_storage_buffer(0, 2, tmem);
+	cmd.set_storage_buffer(0, 9, *joey_write_mask);
 
 	if (!caps.ubershader)
 	{

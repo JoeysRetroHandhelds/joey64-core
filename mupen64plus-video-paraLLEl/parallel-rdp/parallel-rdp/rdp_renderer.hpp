@@ -222,6 +222,7 @@ private:
 
 	Vulkan::BufferHandle upscaling_reference_rdram;
 	Vulkan::BufferHandle upscaling_multisampled_rdram;
+	Vulkan::BufferHandle joey_write_mask;    // super-sampled write masks, set 0 binding 9 (memory_interfacing.h)
 	Vulkan::BufferHandle upscaling_multisampled_hidden_rdram;
 
 	void validate_draw_state() const;
@@ -332,14 +333,13 @@ private:
 	uint32_t joey_up_used = 0;              // slots handed out, slot 0 included
 	uint32_t joey_up_hidden_entry = 1;      // hidden RDRAM bytes per 16-bit half-word
 	bool joey_up_dirty = false;
-	bool joey_up_flat = false;               // flat layout: every page mapped in order, no page lookups in the shaders
+	bool joey_up_flat = false;               // flat layout: plain RDRAM planes, no header or scratch, no page lookups
 	bool joey_up_create(uint32_t cap);
 	void joey_upscale_map(uint32_t addr, uint32_t bytes);
 	void joey_upscale_flush(Vulkan::CommandBuffer &cmd);
 	// Colour-buffer byte offset of sample s's plane at slot; the hidden buffer's is joey_up_hidden_offset.
 	VkDeviceSize joey_up_color_offset(unsigned s, uint32_t slot) const;
 	VkDeviceSize joey_up_hidden_offset(unsigned s, uint32_t slot) const;
-	VkDeviceSize joey_up_mask_offset() const;
 	// The run of consecutive slots from the page holding addr: its first slot and the pages it covers through addr+bytes
 	// (fewer when the slots break off).
 	uint32_t joey_up_run(uint32_t addr, uint32_t bytes, uint32_t &first_slot) const;

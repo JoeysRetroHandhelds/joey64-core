@@ -121,6 +121,12 @@ layout(set = 0, binding = 3) readonly buffer RDRAMUpscaling32
     uint elems[];
 } vram_upscaled32;
 
+// Joey64: the super-sampled write masks, a buffer of their own (memory_interfacing.h).
+layout(set = 0, binding = 9) readonly buffer JoeyWriteMask
+{
+    uint data[];
+} joey_write_mask;
+
 layout(set = 0, binding = 4) readonly buffer RDRAMHiddenUpscaling
 {
     mem_hidden elems[];
@@ -239,7 +245,7 @@ void main()
 
     uint write_mask;
     if (coord.x < registers.width)
-        write_mask = vram_upscaled32.elems[joey_mask_base_word(uint(NUM_SAMPLES)) + mask_index];
+        write_mask = joey_write_mask.data[mask_index];
     else
         write_mask = 0u;
 

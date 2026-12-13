@@ -339,6 +339,13 @@ void init_tile(uvec2 coord, uint fb_width, uint fb_height, uint fb_addr_index, u
 	}
 }
 
+// Joey64: the write masks have their own buffer (Renderer::joey_write_mask), not the tail of the upscaled colour buffer,
+// so that buffer fits a 128 MB storage buffer range at 4x.
+layout(set = 0, binding = 9, std430) buffer JoeyWriteMask
+{
+	uint data[];
+} joey_write_mask;
+
 void emit_scaled_write_masks(uvec2 unscaled_coord, uint unscaled_fb_width)
 {
 	// Merge write masks across pixels.
@@ -362,14 +369,14 @@ void emit_scaled_write_masks(uvec2 unscaled_coord, uint unscaled_fb_width)
 		{
 			uint merged = subgroupOr(word);
 			if (subgroupElect())
-				atomicOr(vram32.data[joey_mask_base_word(uint(SCALING_FACTOR * SCALING_FACTOR)) + unscaled_block], merged);
+				atomicOr(joey_write_mask.data[unscaled_block], merged);
 			is_active = false;
 		}
 	} while (is_active);
 #else
 	// Just use atomics directly. With subgroup support, we can be a bit smarter about it.
 	if (word != 0u)
-		atomicOr(vram32.data[joey_mask_base_word(uint(SCALING_FACTOR * SCALING_FACTOR)) + unscaled_block], word);
+		atomicOr(joey_write_mask.data[unscaled_block], word);
 #endif
 }
 
