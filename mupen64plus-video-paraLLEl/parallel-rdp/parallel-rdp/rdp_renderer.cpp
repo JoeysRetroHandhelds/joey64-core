@@ -5200,6 +5200,13 @@ void Renderer::joey_write_work_bases(Vulkan::CommandBuffer &cmd)
 	}
 	joey_work_base[n] = joey_work_packed ? base : n * caps.max_num_tile_instances;
 
+	// The binning shader reads the bases from a uniform block in the per-frame constant ring (no transfer, no barriers).
+	memcpy(cmd.allocate_constant_data(0, 8, n * sizeof(uint32_t)), joey_work_base, n * sizeof(uint32_t));
+	// Dev N64_BASES_XFER=1: also the old 2 KB vkCmdUpdateBuffer into the indirect buffer and its two barriers (A/B of their cost; unread).
+	static const bool xfer = [] { const char *e = getenv("N64_BASES_XFER"); return e && e[0] == '1'; }();
+	if (!xfer)
+		return;
+
 	cmd.barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
 	            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
 	            VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
