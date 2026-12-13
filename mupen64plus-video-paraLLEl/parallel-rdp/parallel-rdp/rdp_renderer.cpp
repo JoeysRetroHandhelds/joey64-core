@@ -44,6 +44,10 @@
 
 namespace RDP
 {
+// Joey64 paged upscaled RDRAM: page and header sizes, as shaders/joey_upscale_pages.h has them.
+static constexpr uint32_t JoeyUpPage = 16384;
+static constexpr uint32_t JoeyUpHeader = 4096;
+
 bool joey_gpu_time_on(); // Joey64 N64_GPU_TIME (rdp_device.cpp)
 extern std::atomic<uint32_t> joey_flush_why[5], joey_submit_why[5]; // ten ideas #1/#3 counters, defined at maintain_queues
 // Joey64 DEV N64_TILEMEM_LOG=1 (2026-12-12): the CPU-side upper bounds the tile buffers must hold per pass
@@ -777,6 +781,9 @@ bool Renderer::init_internal_upscaling_factor(const RendererOptions &options)
 		upscaling_multisampled_hidden_rdram.reset();
 		upscaling_reference_rdram.reset();
 		upscaling_multisampled_rdram.reset();
+		joey_up_header.clear();
+		joey_up_pages = joey_up_cap = joey_up_used = 0;
+		joey_up_dirty = false;
 		return true;
 	}
 
@@ -789,7 +796,81 @@ bool Renderer::init_internal_upscaling_factor(const RendererOptions &options)
 	upscaling_reference_rdram = device->create_buffer(info);
 	if (!joey_named(*device, upscaling_reference_rdram, "reference-rdram")) return false;
 
-	info.size = rdram_size * factor * factor;
+	// Paged (joey_upscale_pages.h): the colour and hidden buffers start with a pool of slots and grow as passes write
+	// new RDRAM pages (joey_upscale_map / joey_upscale_flush).
+	const unsigned samples = factor * factor;
+	const VkDeviceSize mask_bytes = caps.super_sample_readback ? 2 * Limits::MaxWidth * Limits::MaxHeight / 8 : 0;
+	joey_up_hidden_entry = uint32_t(hidden_rdram->get_create_info().size / (rdram_size / 2));
+	joey_up_pages = uint32_t(rdram_size / JoeyUpPage);
+	{
+		const VkDeviceSize range = device->get_gpu_properties().limits.maxStorageBufferRange;
+		const VkDeviceSize by_color = range > JoeyUpHeader + mask_bytes ?
+		                              (range - JoeyUpHeader - mask_bytes) / (VkDeviceSize(samples) * JoeyUpPage) : 1;
+		const VkDeviceSize by_hidden = range / joey_up_hidden_entry > JoeyUpHeader / 2 ?
+		                               (range / joey_up_hidden_entry - JoeyUpHeader / 2) / (VkDeviceSize(samples) * (JoeyUpPage / 2)) : 1;
+		joey_up_cap_max = uint32_t(std::max<VkDeviceSize>(1, std::min<VkDeviceSize>({ VkDeviceSize(joey_up_pages + 1), by_color, by_hidden })));
+	}
+	joey_up_header.assign(JoeyUpHeader / 4, 0);
+	joey_up_used = 1;
+	static const bool paged = !(getenv("N64_UPSCALE_PAGED") && getenv("N64_UPSCALE_PAGED")[0] == '0');
+	if (!paged)
+		for (uint32_t page = 0; page < joey_up_pages && joey_up_used < joey_up_cap_max; page++)
+			joey_up_header[1 + page] = joey_up_used++;
+	// Dev: N64_UPSCALE_START=<slots> starts the pool at that many slots (paged or not).
+	const char *start_env = getenv("N64_UPSCALE_START");
+	uint32_t start_cap = paged ? std::min<uint32_t>(joey_up_cap_max, 129) : std::min<uint32_t>(joey_up_cap_max, joey_up_used);
+	if (start_env && atoi(start_env) > 0)
+		start_cap = std::min<uint32_t>(joey_up_cap_max, std::max<uint32_t>(uint32_t(atoi(start_env)), joey_up_used));
+	if (!joey_up_create(start_cap))
+		return false;
+
+	{
+		auto cmd = device->request_command_buffer();
+		cmd->fill_buffer(*upscaling_multisampled_hidden_rdram,
+		                 caps.no_storage_16bit ? 0x00000003u : caps.no_storage_8bit ? 0x00030003u : 0x03030303u);
+		joey_up_header[0] = joey_up_cap;
+		device->get_device_table().vkCmdUpdateBuffer(cmd->get_command_buffer(), upscaling_multisampled_rdram->get_buffer(), 0,
+		                                             (1 + joey_up_pages) * sizeof(uint32_t), joey_up_header.data());
+		cmd->barrier(VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+		             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+		             VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+		device->submit(cmd);
+	}
+	joey_up_dirty = false;
+	LOGI("upscaled RDRAM paged%s: %u of %u slots of 16 KB a sample at the start (%u pages mapped), colour %.1f MB + hidden %.1f MB, "
+	     "up to %u slots\n", paged ? "" : " off (N64_UPSCALE_PAGED=0, every page mapped)", joey_up_cap, joey_up_pages + 1,
+	     joey_up_used - 1, double(upscaling_multisampled_rdram->get_create_info().size) / (1024.0 * 1024.0),
+	     double(upscaling_multisampled_hidden_rdram->get_create_info().size) / (1024.0 * 1024.0), joey_up_cap_max);
+
+	return true;
+}
+
+VkDeviceSize Renderer::joey_up_color_offset(unsigned s, uint32_t slot) const
+{
+	return JoeyUpHeader + (VkDeviceSize(s) * joey_up_cap + slot) * JoeyUpPage;
+}
+
+VkDeviceSize Renderer::joey_up_hidden_offset(unsigned s, uint32_t slot) const
+{
+	return (JoeyUpHeader / 2 + (VkDeviceSize(s) * joey_up_cap + slot) * (JoeyUpPage / 2)) * joey_up_hidden_entry;
+}
+
+VkDeviceSize Renderer::joey_up_mask_offset() const
+{
+	return JoeyUpHeader + VkDeviceSize(caps.upscaling * caps.upscaling) * joey_up_cap * JoeyUpPage;
+}
+
+// The colour (zero-initialised) and hidden buffers at cap slots a sample, made into the members (the caller keeps the old
+// handles to copy from). The hidden buffer's contents are the caller's to set.
+bool Renderer::joey_up_create(uint32_t cap)
+{
+	const unsigned samples = caps.upscaling * caps.upscaling;
+	Vulkan::BufferCreateInfo info;
+	info.domain = Vulkan::BufferDomain::Device;
+	info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+	info.misc = Vulkan::BUFFER_MISC_ZERO_INITIALIZE_BIT;
+
+	info.size = JoeyUpHeader + VkDeviceSize(samples) * cap * JoeyUpPage;
 	// If we're super-sampling we'll need to carry forward a u8 writemask per unscaled pixel.
 	// The resolve pass will conditionally write a resolved pixel to avoid potential race conditions.
 	// We allocate 2 bits per pixel (color / depth write).
@@ -801,25 +882,117 @@ bool Renderer::init_internal_upscaling_factor(const RendererOptions &options)
 	upscaling_multisampled_rdram = device->create_buffer(info);
 	// Dev: N64_OOM_TEST=<factor> fails this allocation at that upscale and above, as a driver out of memory does.
 	if (const char *e = getenv("N64_OOM_TEST"))
-		if (*e && factor >= unsigned(atoi(e)))
+		if (*e && caps.upscaling >= unsigned(atoi(e)))
 			upscaling_multisampled_rdram.reset();
 	if (!joey_named(*device, upscaling_multisampled_rdram, "multisampled-rdram")) return false;
 
-	info.size = hidden_rdram->get_create_info().size * factor * factor;
+	info.misc = 0;
+	info.size = (JoeyUpHeader / 2 + VkDeviceSize(samples) * cap * (JoeyUpPage / 2)) * joey_up_hidden_entry;
 	upscaling_multisampled_hidden_rdram = device->create_buffer(info);
 	if (!joey_named(*device, upscaling_multisampled_hidden_rdram, "multisampled-hidden-rdram")) return false;
+	joey_up_cap = cap;
+	return true;
+}
 
+// Marks the RDRAM pages under [addr, addr + bytes) (wrapping at the end of RDRAM) as written upscaled, handing each new
+// page the next slot. CPU side only: joey_upscale_flush puts it on the GPU.
+void Renderer::joey_upscale_map(uint32_t addr, uint32_t bytes)
+{
+	if (!upscaling_multisampled_rdram || bytes == 0 || joey_up_pages == 0)
+		return;
+	const uint32_t first = (addr & (rdram_size - 1)) / JoeyUpPage;
+	const uint32_t last = uint32_t(((addr & (rdram_size - 1)) + uint64_t(bytes) - 1) / JoeyUpPage);
+	const uint32_t count = std::min(last - first + 1, joey_up_pages);
+	static bool full_logged;
+	for (uint32_t i = 0; i < count; i++)
 	{
-		auto cmd = device->request_command_buffer();
-		cmd->fill_buffer(*upscaling_multisampled_hidden_rdram,
-		                 caps.no_storage_16bit ? 0x00000003u : caps.no_storage_8bit ? 0x00030003u : 0x03030303u);
-		cmd->barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-		             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-		             VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
-		device->submit(cmd);
+		const uint32_t page = (first + i) % joey_up_pages;
+		if (joey_up_header[1 + page] != 0)
+			continue;
+		if (joey_up_used >= joey_up_cap_max)
+		{
+			// Only when nearly all of RDRAM is drawn upscaled under a small storage buffer range: the page shares the
+			// scratch slot.
+			if (!full_logged)
+				LOGE("upscaled RDRAM pages: all %u slots taken, page 0x%x shares the scratch slot\n", joey_up_cap_max, page * JoeyUpPage);
+			full_logged = true;
+			continue;
+		}
+		joey_up_header[1 + page] = joey_up_used++;
+		joey_up_dirty = true;
+	}
+}
+
+// Grows the buffers when more slots are handed out than they hold (copying every sample's plane over), and writes the
+// header, in cmd. Runs before any GPU use of the upscaled buffers after joey_upscale_map.
+void Renderer::joey_upscale_flush(Vulkan::CommandBuffer &cmd)
+{
+	if (!joey_up_dirty || !upscaling_multisampled_rdram)
+		return;
+	joey_up_dirty = false;
+
+	cmd.barrier(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_MEMORY_READ_BIT,
+	            VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
+
+	if (joey_up_used > joey_up_cap)
+	{
+		const unsigned samples = caps.upscaling * caps.upscaling;
+		const uint32_t old_cap = joey_up_cap;
+		Vulkan::BufferHandle old_color = upscaling_multisampled_rdram;
+		Vulkan::BufferHandle old_hidden = upscaling_multisampled_hidden_rdram;
+		const uint32_t new_cap = std::min(joey_up_cap_max, std::max(old_cap * 2, joey_up_used));
+		if (!joey_up_create(new_cap))
+		{
+			// Out of memory: keep the old buffers; the pages past them share the scratch slot.
+			LOGE("upscaled RDRAM pages: growing to %u slots failed, staying at %u\n", new_cap, old_cap);
+			upscaling_multisampled_rdram = old_color;
+			upscaling_multisampled_hidden_rdram = old_hidden;
+			joey_up_cap = old_cap;
+			for (auto &slot : joey_up_header)
+				if (&slot != &joey_up_header[0] && slot >= old_cap)
+					slot = 0;
+			joey_up_used = old_cap;
+		}
+		else
+		{
+			cmd.fill_buffer(*upscaling_multisampled_hidden_rdram,
+			                caps.no_storage_16bit ? 0x00000003u : caps.no_storage_8bit ? 0x00030003u : 0x03030303u);
+			cmd.barrier(VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+			            VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+			const VkDeviceSize plane = VkDeviceSize(old_cap) * JoeyUpPage;
+			const VkDeviceSize hidden_plane = VkDeviceSize(old_cap) * (JoeyUpPage / 2) * joey_up_hidden_entry;
+			const VkDeviceSize hidden_header = (JoeyUpHeader / 2) * joey_up_hidden_entry;
+			for (unsigned i = 0; i < samples; i++)
+			{
+				cmd.copy_buffer(*upscaling_multisampled_rdram, joey_up_color_offset(i, 0),
+				                *old_color, JoeyUpHeader + i * plane, plane);
+				cmd.copy_buffer(*upscaling_multisampled_hidden_rdram, joey_up_hidden_offset(i, 0),
+				                *old_hidden, hidden_header + i * hidden_plane, hidden_plane);
+			}
+			LOGI("upscaled RDRAM pages: %u -> %u slots of 16 KB a sample (%u pages written), colour %.1f MB + hidden %.1f MB\n",
+			     old_cap, joey_up_cap, joey_up_used - 1,
+			     double(upscaling_multisampled_rdram->get_create_info().size) / (1024.0 * 1024.0),
+			     double(upscaling_multisampled_hidden_rdram->get_create_info().size) / (1024.0 * 1024.0));
+		}
 	}
 
-	return true;
+	joey_up_header[0] = joey_up_cap;
+	device->get_device_table().vkCmdUpdateBuffer(cmd.get_command_buffer(), upscaling_multisampled_rdram->get_buffer(), 0,
+	                                             (1 + joey_up_pages) * sizeof(uint32_t), joey_up_header.data());
+	cmd.barrier(VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+	            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+}
+
+uint32_t Renderer::joey_up_run(uint32_t addr, uint32_t bytes, uint32_t &first_slot) const
+{
+	const uint32_t first = (addr & (rdram_size - 1)) / JoeyUpPage;
+	const uint32_t last = uint32_t(((addr & (rdram_size - 1)) + uint64_t(bytes ? bytes : 1) - 1) / JoeyUpPage);
+	first_slot = joey_up_header[1 + first % joey_up_pages];
+	uint32_t n = 1;
+	while (first + n <= last && first + n < joey_up_pages && first_slot != 0 &&
+	       joey_up_header[1 + first + n] == first_slot + n)
+		n++;
+	return n;
 }
 
 void Renderer::set_rdram(Vulkan::Buffer *buffer, uint8_t *host_rdram, size_t offset, size_t size, bool coherent)
@@ -2638,6 +2811,12 @@ void Renderer::submit_update_upscaled_domain(Vulkan::CommandBuffer &cmd, Resolve
                                              unsigned width, unsigned height,
                                              unsigned pixel_size_log2)
 {
+	// Paged upscaled RDRAM: the colour and depth pages this touches get slots first (a whole word either side).
+	joey_upscale_map(addr & ~3u, (width * height + 4u) << pixel_size_log2);
+	if (depth_addr != addr)
+		joey_upscale_map(depth_addr & ~3u, (width * height + 4u) * 2u);
+	joey_upscale_flush(cmd);
+
 #ifdef PARALLEL_RDP_SHADER_DIR
 	if (stage == ResolveStage::Pre)
 		cmd.set_program("rdp://update_upscaled_domain_pre.comp");
@@ -2737,13 +2916,13 @@ void Renderer::submit_clear_super_sample_write_mask(Vulkan::CommandBuffer &cmd, 
 	unsigned num_workgroups = (num_words + ImplementationConstants::DefaultWorkgroupSize - 1) /
 	                          ImplementationConstants::DefaultWorkgroupSize;
 
+	joey_upscale_flush(cmd);
 #ifdef PARALLEL_RDP_SHADER_DIR
 	cmd.set_program("rdp://clear_super_sampled_write_mask.comp");
 #else
 	cmd.set_program(shader_bank->clear_super_sampled_write_mask);
 #endif
-
-	cmd.set_storage_buffer(0, 0, *upscaling_multisampled_rdram, rdram_size * caps.upscaling * caps.upscaling,
+	cmd.set_storage_buffer(0, 0, *upscaling_multisampled_rdram, joey_up_mask_offset(),
 	                       2 * Limits::MaxWidth * Limits::MaxHeight / 8);
 
 	cmd.set_specialization_constant_mask(1);
@@ -2784,7 +2963,15 @@ void Renderer::submit_depth_blend(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &tm
 	set_depth_blend_constants(cmd, uint32_t(fb.fmt), fb.addr == fb.depth_addr, upscaled, force_write_mask);
 
 	if (upscaled)
+	{
+		// Paged upscaled RDRAM: the image's colour and depth pages get slots first.
+		const unsigned size_log2 = fb.fmt == FBFormat::RGBA8888 ? 2 : (fb.fmt == FBFormat::RGBA5551 || fb.fmt == FBFormat::IA88) ? 1 : 0;
+		joey_upscale_map(fb.addr & ~3u, (fb.width * fb.deduced_height + 4u) << size_log2);
+		if (fb.depth_addr != fb.addr)
+			joey_upscale_map(fb.depth_addr & ~3u, (fb.width * fb.deduced_height + 4u) * 2u);
+		joey_upscale_flush(cmd);
 		cmd.set_storage_buffer(0, 0, *upscaling_multisampled_rdram);
+	}
 	else
 		cmd.set_storage_buffer(0, 0, *rdram, rdram_offset, rdram_size * (is_host_coherent ? 1 : 2));
 	cmd.set_storage_buffer(0, 1, upscaled ? *upscaling_multisampled_hidden_rdram : *hidden_rdram);
@@ -4098,6 +4285,13 @@ bool Renderer::fill_rectangle_fast(uint32_t xh, uint32_t yh, uint32_t xl, uint32
 			why = "no rows";
 		else if (fb.addr + uint64_t(y1 + 1) * fb.width * 2 > rdram_size)
 			why = "past the end of RDRAM";
+		else if (part && caps.upscaling > 1)
+		{
+			// Paged upscaled RDRAM: the rectangle's pages get slots before submit_fill_rect writes them run by run.
+			const uint32_t first_byte = fb.addr + (uint32_t(y0) * fb.width + x0) * 2;
+			const uint32_t bytes = (uint32_t(y1 - y0) * fb.width + (x1 - x0 + 1)) * 2;
+			joey_upscale_map(first_byte, bytes);
+		}
 	}
 
 	if (why)
@@ -4156,6 +4350,11 @@ void Renderer::submit_fill_fast(Vulkan::CommandBuffer &cmd, uint32_t y0, uint32_
 	const VkDeviceSize entry = caps.no_storage_16bit ? 4 : caps.no_storage_8bit ? 2 : 1;
 	const uint32_t hidden_word = entry == 4 ? hidden : entry == 2 ? hidden * 0x00010001u : hidden * 0x01010101u;
 
+	if (caps.upscaling > 1)
+	{
+		joey_upscale_map(uint32_t(pix0 * 2), uint32_t(pixels * 2));
+		joey_upscale_flush(cmd);
+	}
 	cmd.barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
 	            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
 	            VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
@@ -4170,13 +4369,26 @@ void Renderer::submit_fill_fast(Vulkan::CommandBuffer &cmd, uint32_t y0, uint32_
 	{
 		// The reference matches RDRAM, so the next pass's upscaled-domain update copies nothing up here.
 		cmd.fill_buffer(*upscaling_reference_rdram, word, pix0 * 2, pixels * 2);
+		// Paged: each run of consecutive slots is one fill a plane (joey_upscale_flush ran before the first barrier).
 		const unsigned samples = caps.upscaling * caps.upscaling;
-		const VkDeviceSize hidden_slice = hidden_rdram->get_create_info().size;
-		for (unsigned i = 0; i < samples; i++)
+		uint32_t byte = uint32_t(pix0 * 2);
+		const uint32_t end = uint32_t((pix0 + pixels) * 2);
+		while (byte < end)
 		{
-			cmd.fill_buffer(*upscaling_multisampled_rdram, word, i * VkDeviceSize(rdram_size) + pix0 * 2, pixels * 2);
-			cmd.fill_buffer(*upscaling_multisampled_hidden_rdram, hidden_word, i * hidden_slice + pix0 * entry,
-			                pixels * entry);
+			uint32_t slot = 0;
+			const uint32_t n = joey_up_run(byte, end - byte, slot);
+			const uint32_t run_end = std::min(end, (byte / JoeyUpPage + n) * JoeyUpPage);
+			const uint32_t in_page = byte & (JoeyUpPage - 1);
+			// Slot 0 is the scratch page every unmapped page reads; a page left there (the pool full) is not written.
+			if (slot != 0)
+				for (unsigned i = 0; i < samples; i++)
+				{
+					cmd.fill_buffer(*upscaling_multisampled_rdram, word, joey_up_color_offset(i, slot) + in_page, run_end - byte);
+					cmd.fill_buffer(*upscaling_multisampled_hidden_rdram, hidden_word,
+					                joey_up_hidden_offset(i, slot) + VkDeviceSize(in_page / 2) * entry,
+					                VkDeviceSize((run_end - byte) / 2) * entry);
+				}
+			byte = run_end;
 		}
 	}
 
@@ -4223,6 +4435,9 @@ void Renderer::submit_fill_rect(Vulkan::CommandBuffer &cmd, uint32_t x0, uint32_
 	const uint32_t entry = caps.no_storage_16bit ? 4 : caps.no_storage_8bit ? 2 : 1;
 	const uint32_t hidden_word = entry == 4 ? hidden : entry == 2 ? hidden * 0x00010001u : hidden * 0x01010101u;
 
+	// Paged upscaled RDRAM: fill_rectangle_fast mapped the rectangle's pages.
+	if (caps.upscaling > 1)
+		joey_upscale_flush(cmd);
 	cmd.barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
 	            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
 	            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
@@ -4230,13 +4445,18 @@ void Renderer::submit_fill_rect(Vulkan::CommandBuffer &cmd, uint32_t x0, uint32_
 	cmd.set_program(fill_rect_program);
 
 	// One plane: bound at [offset, offset + range), the rectangle from base_byte in it.
+	// piece: n_rows rows of span_px pixels (default: the whole rectangle).
+	auto piece = [&](const Vulkan::Buffer &buf, VkDeviceSize offset, VkDeviceSize range, uint32_t base_byte,
+	                 uint32_t size, uint32_t xor_bytes, uint32_t value, uint32_t span_px, uint32_t n_rows) {
+		cmd.set_storage_buffer(0, 0, buf, offset, range);
+		Push p = { base_byte, fb.width * size, span_px * size, n_rows, xor_bytes, value };
+		cmd.push_constants(&p, 0, sizeof(p));
+		const uint32_t words = (span_px * size + 3) / 4 + 1;
+		cmd.dispatch((words + 63) / 64, n_rows, 1);
+	};
 	auto plane = [&](const Vulkan::Buffer &buf, VkDeviceSize offset, VkDeviceSize range, uint32_t base_byte,
 	                 uint32_t size, uint32_t xor_bytes, uint32_t value) {
-		cmd.set_storage_buffer(0, 0, buf, offset, range);
-		Push p = { base_byte, fb.width * size, span * size, rows, xor_bytes, value };
-		cmd.push_constants(&p, 0, sizeof(p));
-		const uint32_t words = (span * size + 3) / 4 + 1;
-		cmd.dispatch((words + 63) / 64, rows, 1);
+		piece(buf, offset, range, base_byte, size, xor_bytes, value, span, rows);
 	};
 
 	// Native RDRAM (16-bit pixels swapped in each word), its write mask without host-coherent RDRAM, hidden RDRAM.
@@ -4250,13 +4470,56 @@ void Renderer::submit_fill_rect(Vulkan::CommandBuffer &cmd, uint32_t x0, uint32_
 	{
 		// The reference matches RDRAM, so the next pass's upscaled-domain update copies nothing up here.
 		plane(*upscaling_reference_rdram, 0, upscaling_reference_rdram->get_create_info().size, pix0 * 2, 2, 2, word);
+		// Paged: one binding per run of consecutive slots. Rows wholly in a run are one dispatch; a row that crosses
+		// from one run into the next (a row is far shorter than a page, so it crosses at most one boundary) is filled
+		// as its two pieces. Runs left on the scratch slot (the pool full) are not written.
 		const unsigned samples = caps.upscaling * caps.upscaling;
-		const VkDeviceSize hidden_slice = hidden_rdram->get_create_info().size;
-		for (unsigned i = 0; i < samples; i++)
+		const uint32_t first_byte = pix0 * 2;
+		const uint32_t row_bytes = fb.width * 2, span_bytes = span * 2;
+		const uint32_t end_byte = first_byte + (rows - 1) * row_bytes + span_bytes;
+		uint32_t a = first_byte;
+		while (a < end_byte)
 		{
-			plane(*upscaling_multisampled_rdram, i * VkDeviceSize(rdram_size), rdram_size, pix0 * 2, 2, 2, word);
-			plane(*upscaling_multisampled_hidden_rdram, i * hidden_slice, hidden_slice, pix0 * entry, entry, 0,
-			      hidden_word);
+			uint32_t slot = 0;
+			const uint32_t n = joey_up_run(a, end_byte - a, slot);
+			const uint32_t run_base = a & ~(JoeyUpPage - 1);
+			const uint32_t b = std::min(end_byte, run_base + n * JoeyUpPage);
+			const VkDeviceSize range = VkDeviceSize(n) * JoeyUpPage;
+			// One piece of the run: n_rows rows of px pixels from byte start (inside [a, b)).
+			auto emit = [&](uint32_t start, uint32_t px, uint32_t n_rows) {
+				if (slot == 0 || px == 0 || n_rows == 0)
+					return;
+				const uint32_t in_run = start - run_base;
+				for (unsigned i = 0; i < samples; i++)
+				{
+					piece(*upscaling_multisampled_rdram, joey_up_color_offset(i, slot), range, in_run, 2, 2, word,
+					      px, n_rows);
+					piece(*upscaling_multisampled_hidden_rdram, joey_up_hidden_offset(i, slot), range / 2 * entry,
+					      in_run / 2 * entry, entry, 0, hidden_word, px, n_rows);
+				}
+			};
+			// Rows that start in [a, b): r0 is the first, r1 one past the last.
+			const uint32_t r0 = a <= first_byte ? 0 : (a - first_byte + row_bytes - 1) / row_bytes;
+			uint32_t r1 = (b - first_byte + row_bytes - 1) / row_bytes;
+			r1 = std::min(r1, rows);
+			// The tail of a row that started before a (in the previous run).
+			if (r0 > 0)
+			{
+				const uint32_t prev = first_byte + (r0 - 1) * row_bytes;
+				if (prev + span_bytes > a)
+					emit(a, (prev + span_bytes - a) / 2, 1);
+			}
+			if (r1 > r0)
+			{
+				// The last row that starts here may run past b into the next run.
+				const uint32_t last = first_byte + (r1 - 1) * row_bytes;
+				const bool last_crosses = last + span_bytes > b;
+				const uint32_t whole = r1 - r0 - (last_crosses ? 1 : 0);
+				emit(first_byte + r0 * row_bytes, span, whole);
+				if (last_crosses)
+					emit(last, (b - last) / 2, 1);
+			}
+			a = b;
 		}
 	}
 

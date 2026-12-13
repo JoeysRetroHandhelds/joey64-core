@@ -105,6 +105,10 @@ layout(set = 0, binding = 4) buffer RDRAMHiddenUpscaling
     mem_hidden elems[];
 } hidden_vram_upscaled;
 
+// Joey64 (2026-12-13): upscaled RDRAM is paged.
+#define JOEY_UP_WORD(i) vram_upscaled32.elems[i]
+#include "joey_upscale_pages.h"
+
 void update_rdram_8(uint index)
 {
     index &= RDRAM_MASK_8;
@@ -124,12 +128,12 @@ void update_rdram_8(uint index)
         for (int i = 0; i < NUM_SAMPLES; i++)
         {
 #if NO_STORAGE_8BIT
-            store_u8_to_u32(vram_upscaled32.elems, index + i * RDRAM_SIZE, real_word);
+            store_u8_to_u32(vram_upscaled32.elems, joey_paged(index, 0u, uint(i)), real_word);
 #else
-            vram_upscaled8.elems[index + i * RDRAM_SIZE] = uint8_t(real_word);
+            vram_upscaled8.elems[joey_paged(index, 0u, uint(i))] = uint8_t(real_word);
 #endif
             if ((mirrored_index & 1u) != 0u)
-                hidden_vram_upscaled.elems[(mirrored_index >> 1u) + i * (RDRAM_SIZE >> 1)] = mem_hidden(real_hidden_word);
+                hidden_vram_upscaled.elems[joey_paged(mirrored_index >> 1u, 1u, uint(i))] = mem_hidden(real_hidden_word);
         }
 #if NO_STORAGE_8BIT
         store_u8_to_u32(vram_reference32.elems, index, real_word);
@@ -158,11 +162,11 @@ void update_rdram_16(uint index)
         for (int i = 0; i < NUM_SAMPLES; i++)
         {
 #if NO_STORAGE_16BIT
-            store_u16_to_u32(vram_upscaled32.elems, index + i * (RDRAM_SIZE >> 1), real_word);
+            store_u16_to_u32(vram_upscaled32.elems, joey_paged(index, 1u, uint(i)), real_word);
 #else
-            vram_upscaled16.elems[index + i * (RDRAM_SIZE >> 1)] = uint16_t(real_word);
+            vram_upscaled16.elems[joey_paged(index, 1u, uint(i))] = uint16_t(real_word);
 #endif
-            hidden_vram_upscaled.elems[mirrored_index + i * (RDRAM_SIZE >> 1)] = mem_hidden(real_hidden_word);
+            hidden_vram_upscaled.elems[joey_paged(mirrored_index, 1u, uint(i))] = mem_hidden(real_hidden_word);
         }
 #if NO_STORAGE_16BIT
         store_u16_to_u32(vram_reference32.elems, index, real_word);
@@ -186,9 +190,9 @@ void update_rdram_32(uint index)
 
         for (int i = 0; i < NUM_SAMPLES; i++)
         {
-            vram_upscaled32.elems[index + i * (RDRAM_SIZE >> 2)] = real_word;
-            hidden_vram_upscaled.elems[2u * index + i * (RDRAM_SIZE >> 1)] = mem_hidden(real_hidden_word0);
-            hidden_vram_upscaled.elems[2u * index + 1u + i * (RDRAM_SIZE >> 1)] = mem_hidden(real_hidden_word1);
+            vram_upscaled32.elems[joey_paged(index, 2u, uint(i))] = real_word;
+            hidden_vram_upscaled.elems[joey_paged(2u * index, 1u, uint(i))] = mem_hidden(real_hidden_word0);
+            hidden_vram_upscaled.elems[joey_paged(2u * index + 1u, 1u, uint(i))] = mem_hidden(real_hidden_word1);
         }
         vram_reference32.elems[index] = real_word;
     }

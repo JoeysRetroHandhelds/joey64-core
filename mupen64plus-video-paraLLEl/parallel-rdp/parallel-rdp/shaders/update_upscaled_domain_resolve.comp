@@ -126,15 +126,19 @@ layout(set = 0, binding = 4) readonly buffer RDRAMHiddenUpscaling
     mem_hidden elems[];
 } hidden_vram_upscaled;
 
+// Joey64 (2026-12-13): upscaled RDRAM is paged.
+#define JOEY_UP_WORD(i) vram_upscaled32.elems[i]
+#include "joey_upscale_pages.h"
+
 void copy_rdram_8(uint index)
 {
     uint r = 0u;
     for (int i = 0; i < NUM_SAMPLES; i++)
     {
 #if NO_STORAGE_8BIT
-        uint real_word = load_u8_from_u32(vram_upscaled32.elems, index);
+        uint real_word = load_u8_from_u32(vram_upscaled32.elems, joey_paged(index, 0u, 0u));
 #else
-        uint real_word = uint(vram_upscaled8.elems[index]);
+        uint real_word = uint(vram_upscaled8.elems[joey_paged(index, 0u, 0u)]);
 #endif
         r += real_word;
     }
@@ -170,7 +174,7 @@ void copy_rdram_16(uint index, uint x, uint y)
     uvec4 rgba = uvec4(0u);
     for (int i = 0; i < NUM_SAMPLES; i++)
     {
-        uint real_word = upscaled16_load(index + i * (RDRAM_SIZE >> 1));
+        uint real_word = upscaled16_load(joey_paged(index, 1u, uint(i)));
         rgba += decode_rgba5551(real_word);
     }
 
@@ -193,7 +197,7 @@ void copy_rdram_16_single_sample(uint index)
     // Copies the first sample. We cannot meaningfully filter depth samples.
     // The first sample should overlap exactly with the single-sampled version.
     // Coverage clipping might slightly change the result, but shouldn't be different enough to break things.
-    uint upscaled_word = upscaled16_load(index);
+    uint upscaled_word = upscaled16_load(joey_paged(index, 1u, 0u));
     single16_store(index, upscaled_word);
 }
 
@@ -212,7 +216,7 @@ void copy_rdram_32(uint index)
     uvec4 rgba = uvec4(0u);
     for (int i = 0; i < NUM_SAMPLES; i++)
     {
-        uint real_word = vram_upscaled32.elems[index + i * (RDRAM_SIZE >> 2)];
+        uint real_word = vram_upscaled32.elems[joey_paged(index, 2u, uint(i))];
         rgba += decode_rgba8(real_word);
     }
 
@@ -234,7 +238,7 @@ void main()
 
     uint write_mask;
     if (coord.x < registers.width)
-        write_mask = vram_upscaled32.elems[NUM_SAMPLES * (RDRAM_SIZE >> 2) + mask_index];
+        write_mask = vram_upscaled32.elems[joey_mask_base_word(uint(NUM_SAMPLES)) + mask_index];
     else
         write_mask = 0u;
 

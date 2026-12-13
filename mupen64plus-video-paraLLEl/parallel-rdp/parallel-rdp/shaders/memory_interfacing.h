@@ -43,6 +43,14 @@ const uint RDRAM_MASK_8 = RDRAM_SIZE - 1u;
 const uint RDRAM_MASK_16 = RDRAM_MASK_8 >> 1u;
 const uint RDRAM_MASK_32 = RDRAM_MASK_8 >> 2u;
 
+// Joey64 (2026-12-13): upscaled RDRAM is paged (joey_upscale_pages.h); native RDRAM (SCALING_LOG2 0) is not.
+#define JOEY_UP_WORD(i) vram32.data[i]
+#include "joey_upscale_pages.h"
+uint joey_up(uint e, uint k, uint slice)
+{
+	return SCALING_LOG2 == 0 ? e : joey_paged(e, k, slice);
+}
+
 layout(constant_id = 1) const int FB_FMT = 0;
 layout(constant_id = 2) const bool FB_COLOR_DEPTH_ALIAS = false;
 
@@ -88,7 +96,7 @@ void load_vram_color(uint index, uint slice)
 	case FB_FMT_I8:
 	{
 		index &= RDRAM_MASK_8;
-		index += slice * RDRAM_SIZE;
+		index = joey_up(index, 0u, slice);
 		u8 word = u8(vram_load_u8(index ^ 3u));
 		current_color = u8x4(word, word, word, u8(hidden_vram.data[index >> 1]));
 		break;
@@ -97,7 +105,7 @@ void load_vram_color(uint index, uint slice)
 	case FB_FMT_RGBA5551:
 	{
 		index &= RDRAM_MASK_16;
-		index += slice * (RDRAM_SIZE >> 1);
+		index = joey_up(index, 1u, slice);
 		uint word = vram16_load(index ^ 1u);
 		uvec3 rgb = uvec3(word >> 8u, word >> 3u, word << 2u) & 0xf8u;
 		current_color = u8x4(rgb, (u8(hidden_vram.data[index]) << U8_C(5)) | u8((word & 1) << 7));
@@ -107,7 +115,7 @@ void load_vram_color(uint index, uint slice)
 	case FB_FMT_IA88:
 	{
 		index &= RDRAM_MASK_16;
-		index += slice * (RDRAM_SIZE >> 1);
+		index = joey_up(index, 1u, slice);
 		uint word = vram16_load(index ^ 1u);
 		current_color = u8x4(u8x3(word >> 8u), word & 0xff);
 		break;
@@ -116,7 +124,7 @@ void load_vram_color(uint index, uint slice)
 	case FB_FMT_RGBA8888:
 	{
 		index &= RDRAM_MASK_32;
-		index += slice * (RDRAM_SIZE >> 2);
+		index = joey_up(index, 2u, slice);
 		uint word = vram32.data[index];
 		current_color = u8x4((uvec4(word) >> uvec4(24, 16, 8, 0)) & uvec4(0xff));
 		break;
@@ -180,7 +188,7 @@ void alias_depth_to_color()
 void load_vram_depth(uint index, uint slice)
 {
 	index &= RDRAM_MASK_16;
-	index += slice * (RDRAM_SIZE >> 1);
+	index = joey_up(index, 1u, slice);
 	u16 word = u16(vram16_load(index ^ 1u));
 	current_depth = word >> U16_C(2);
 	current_dz = u8(hidden_vram.data[index]) | u8((word & U16_C(3)) << U16_C(2));
@@ -218,7 +226,7 @@ void store_vram_color(uint index, uint slice)
 		case FB_FMT_I4:
 		{
 			index &= RDRAM_MASK_8;
-			index += slice * RDRAM_SIZE;
+			index = joey_up(index, 0u, slice);
 			vram_store_u8(index ^ 3u, 0);
 			if ((index & 1u) != 0u)
 				hidden_vram.data[index >> 1u] = mem_hidden(current_color.a);
@@ -228,7 +236,7 @@ void store_vram_color(uint index, uint slice)
 		case FB_FMT_I8:
 		{
 			index &= RDRAM_MASK_8;
-			index += slice * RDRAM_SIZE;
+			index = joey_up(index, 0u, slice);
 			uint col = (index & 1) != 0 ? current_color.g : current_color.r;
 			vram_store_u8(index ^ 3u, col);
 			if ((index & 1u) != 0u)
@@ -239,7 +247,7 @@ void store_vram_color(uint index, uint slice)
 		case FB_FMT_RGBA5551:
 		{
 			index &= RDRAM_MASK_16;
-			index += slice * (RDRAM_SIZE >> 1);
+			index = joey_up(index, 1u, slice);
 			uvec4 c = uvec4(current_color);
 			c.rgb &= 0xf8u;
 			uint cov = c.w >> 5u;
@@ -252,7 +260,7 @@ void store_vram_color(uint index, uint slice)
 		case FB_FMT_IA88:
 		{
 			index &= RDRAM_MASK_16;
-			index += slice * (RDRAM_SIZE >> 1);
+			index = joey_up(index, 1u, slice);
 			uvec2 col = current_color.ra;
 			uint word = (col.x << 8u) | col.y;
 			vram16_store(index ^ 1u, word);
@@ -263,7 +271,7 @@ void store_vram_color(uint index, uint slice)
 		case FB_FMT_RGBA8888:
 		{
 			index &= RDRAM_MASK_32;
-			index += slice * (RDRAM_SIZE >> 2);
+			index = joey_up(index, 2u, slice);
 			uvec4 col = current_color;
 			uint word = (col.r << 24u) | (col.g << 16u) | (col.b << 8u) | (col.a << 0u);
 			vram32.data[index] = word;
@@ -291,7 +299,7 @@ void store_vram_depth(uint index, uint slice)
 		if (current_depth_dirty)
 		{
 			index &= RDRAM_MASK_16;
-			index += slice * (RDRAM_SIZE >> 1);
+			index = joey_up(index, 1u, slice);
 			vram16_store(index ^ 1u, (current_depth << U16_C(2)) | (current_dz >> U16_C(2)));
 			hidden_vram.data[index] = mem_hidden(current_dz & U16_C(3));
 		}
@@ -352,14 +360,14 @@ void emit_scaled_write_masks(uvec2 unscaled_coord, uint unscaled_fb_width)
 		{
 			uint merged = subgroupOr(word);
 			if (subgroupElect())
-				atomicOr(vram32.data[SCALING_FACTOR * SCALING_FACTOR * (RDRAM_SIZE >> 2) + unscaled_block], merged);
+				atomicOr(vram32.data[joey_mask_base_word(uint(SCALING_FACTOR * SCALING_FACTOR)) + unscaled_block], merged);
 			is_active = false;
 		}
 	} while (is_active);
 #else
 	// Just use atomics directly. With subgroup support, we can be a bit smarter about it.
 	if (word != 0u)
-		atomicOr(vram32.data[SCALING_FACTOR * SCALING_FACTOR * (RDRAM_SIZE >> 2) + unscaled_block], word);
+		atomicOr(vram32.data[joey_mask_base_word(uint(SCALING_FACTOR * SCALING_FACTOR)) + unscaled_block], word);
 #endif
 }
 

@@ -58,6 +58,14 @@ const int RDRAM_MASK_32 = RDRAM_MASK_16 >> 1;
 layout(constant_id = 2) const int SCALING_LOG2 = 0;
 const int SCALING_FACTOR = 1 << SCALING_LOG2;
 
+// Joey64 (2026-12-13): upscaled RDRAM is paged; native RDRAM (SCALING_LOG2 0) is not.
+#define JOEY_UP_WORD(i) vram32.elems[i]
+#include "joey_upscale_pages.h"
+int joey_up(int e, uint k, int slice)
+{
+	return SCALING_LOG2 == 0 ? e : int(joey_paged(uint(e), k, uint(slice)));
+}
+
 #include "vi_status.h"
 
 uvec4 fetch_color(ivec2 coord)
@@ -71,7 +79,7 @@ uvec4 fetch_color(ivec2 coord)
 	{
 		int linear_coord = coord.y * registers.fb_width + coord.x + registers.fb_offset;
 		linear_coord &= RDRAM_MASK_32;
-		linear_coord += slice * (RDRAM_SIZE >> 2);
+		linear_coord = joey_up(linear_coord, 2u, slice);
 		uint word = uint(vram32.elems[linear_coord]);
 		color = (uvec4(word) >> uvec4(24, 16, 8, 5)) & uvec4(0xff, 0xff, 0xff, 7);
 	}
@@ -79,7 +87,7 @@ uvec4 fetch_color(ivec2 coord)
 	{
 		int linear_coord = coord.y * registers.fb_width + coord.x + registers.fb_offset;
 		linear_coord &= RDRAM_MASK_16;
-		linear_coord += slice * (RDRAM_SIZE >> 1);
+		linear_coord = joey_up(linear_coord, 1u, slice);
 		#if NO_STORAGE_16BIT
 		uint word = load_u16_from_u32(vram32.elems, linear_coord ^ 1);
 #else

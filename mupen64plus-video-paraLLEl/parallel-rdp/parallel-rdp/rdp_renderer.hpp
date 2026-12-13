@@ -318,6 +318,28 @@ private:
 	bool joey_work_packed = true;
 	bool joey_indirect_cleared = false;
 	void joey_write_work_bases(Vulkan::CommandBuffer &cmd);
+
+	// Joey64 paged upscaled RDRAM (2026-12-13, shaders/joey_upscale_pages.h): the upscaled colour and hidden buffers hold
+	// only the 16 KB RDRAM pages a pass has written (slots handed out in order, never freed), not all of RDRAM per sample.
+	// joey_upscale_map marks pages (CPU side); joey_upscale_flush grows the buffers and writes the header in a command
+	// buffer, and runs before any GPU use of them. Dev N64_UPSCALE_PAGED=0: every page mapped at the start (the old memory).
+	std::vector<uint32_t> joey_up_header;   // word 0 capacity, word 1 + page the slot (0: the scratch slot)
+	uint32_t joey_up_pages = 0;             // RDRAM pages
+	uint32_t joey_up_cap = 0;               // slots the buffers hold (slot 0 is the scratch slot)
+	uint32_t joey_up_cap_max = 0;           // slots the storage buffer range allows
+	uint32_t joey_up_used = 0;              // slots handed out, slot 0 included
+	uint32_t joey_up_hidden_entry = 1;      // hidden RDRAM bytes per 16-bit half-word
+	bool joey_up_dirty = false;
+	bool joey_up_create(uint32_t cap);
+	void joey_upscale_map(uint32_t addr, uint32_t bytes);
+	void joey_upscale_flush(Vulkan::CommandBuffer &cmd);
+	// Colour-buffer byte offset of sample s's plane at slot; the hidden buffer's is joey_up_hidden_offset.
+	VkDeviceSize joey_up_color_offset(unsigned s, uint32_t slot) const;
+	VkDeviceSize joey_up_hidden_offset(unsigned s, uint32_t slot) const;
+	VkDeviceSize joey_up_mask_offset() const;
+	// The run of consecutive slots from the page holding addr: its first slot and the pages it covers through addr+bytes
+	// (fewer when the slots break off).
+	uint32_t joey_up_run(uint32_t addr, uint32_t bytes, uint32_t &first_slot) const;
 	Vulkan::BufferHandle per_tile_offsets;
 	Vulkan::BufferHandle per_tile_shaded_color;
 	Vulkan::BufferHandle per_tile_shaded_depth;
