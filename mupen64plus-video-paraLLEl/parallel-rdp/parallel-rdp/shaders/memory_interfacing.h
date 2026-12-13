@@ -34,7 +34,9 @@ layout(constant_id = 0) const uint RDRAM_SIZE = 0;
 
 layout(constant_id = 7) const int RDRAM_INCOHERENT_SCALING = 0;
 const bool RDRAM_INCOHERENT = (RDRAM_INCOHERENT_SCALING & 1) != 0;
-const int SCALING_LOG2 = RDRAM_INCOHERENT_SCALING >> 1;
+// Bits 1-7 the upscale's log2; bit 8 (Joey64) the flat upscaled RDRAM layout (joey_upscale_pages.h).
+const int SCALING_LOG2 = (RDRAM_INCOHERENT_SCALING >> 1) & 0x7f;
+const bool JOEY_UP_FLAT = (RDRAM_INCOHERENT_SCALING & 0x100) != 0;
 const int SCALING_FACTOR = 1 << SCALING_LOG2;
 const bool RDRAM_UNSCALED_WRITE_MASK = RDRAM_INCOHERENT && SCALING_LOG2 == 0;
 const bool RDRAM_SCALED_WRITE_MASK = RDRAM_INCOHERENT && SCALING_LOG2 != 0;

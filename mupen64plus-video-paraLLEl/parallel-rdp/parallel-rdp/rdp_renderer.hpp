@@ -207,6 +207,8 @@ public:
 	const uint8_t *debug_write_mask();
 
 	const Vulkan::Buffer *get_upscaled_rdram_buffer() const;
+	// Joey64: the upscaled RDRAM copies in the flat layout (every page mapped in order; shaders' JOEY_UP_FLAT).
+	bool joey_upscale_flat() const { return joey_up_flat; }
 	const Vulkan::Buffer *get_upscaled_hidden_rdram_buffer() const;
 
 	void lock_command_processing();
@@ -330,6 +332,7 @@ private:
 	uint32_t joey_up_used = 0;              // slots handed out, slot 0 included
 	uint32_t joey_up_hidden_entry = 1;      // hidden RDRAM bytes per 16-bit half-word
 	bool joey_up_dirty = false;
+	bool joey_up_flat = false;               // flat layout: every page mapped in order, no page lookups in the shaders
 	bool joey_up_create(uint32_t cap);
 	void joey_upscale_map(uint32_t addr, uint32_t bytes);
 	void joey_upscale_flush(Vulkan::CommandBuffer &cmd);

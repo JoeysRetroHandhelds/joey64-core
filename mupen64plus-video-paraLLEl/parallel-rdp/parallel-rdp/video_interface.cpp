@@ -518,10 +518,12 @@ Vulkan::ImageHandle VideoInterface::vram_fetch_stage(const Registers &regs, unsi
 	push.x_res = extract_width;
 	push.y_res = extract_height;
 
-	async_cmd->set_specialization_constant_mask(7);
+	async_cmd->set_specialization_constant_mask(0xf);
 	async_cmd->set_specialization_constant(0, uint32_t(rdram_size));
 	async_cmd->set_specialization_constant(1, regs.status & (VI_CONTROL_TYPE_MASK | VI_CONTROL_META_AA_BIT));
 	async_cmd->set_specialization_constant(2, Util::trailing_zeroes(scaling_factor));
+	// extract_vram.comp's JOEY_UP_FLAT (joey_upscale_pages.h).
+	async_cmd->set_specialization_constant(3, uint32_t(scaling_factor > 1 && renderer->joey_upscale_flat()));
 
 	async_cmd->push_constants(&push, 0, sizeof(push));
 	async_cmd->dispatch((extract_width + 15) / 16,

@@ -60,6 +60,7 @@ const int SCALING_FACTOR = 1 << SCALING_LOG2;
 
 // Joey64 (2026-12-13): upscaled RDRAM is paged; native RDRAM (SCALING_LOG2 0) is not.
 #define JOEY_UP_WORD(i) vram32.elems[i]
+layout(constant_id = 3) const bool JOEY_UP_FLAT = false;
 #include "joey_upscale_pages.h"
 int joey_up(int e, uint k, int slice)
 {

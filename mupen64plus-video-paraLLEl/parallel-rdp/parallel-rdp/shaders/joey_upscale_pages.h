@@ -7,7 +7,10 @@
 // capacity pages after the header (sample-major, so consecutive slots are contiguous in a plane). The hidden buffer
 // has the same layout at half the bytes (one entry a 16-bit half-word, its header unused padding), so a colour
 // half-word's position is also its hidden entry's.
-// The including shader defines RDRAM_SIZE and JOEY_UP_WORD(i), which reads word i of the upscaled colour buffer.
+// The including shader defines RDRAM_SIZE, JOEY_UP_WORD(i), which reads word i of the upscaled colour buffer, and the
+// constant bool JOEY_UP_FLAT: the renderer's flat layout (Renderer::joey_up_flat), every page mapped in order (page p at
+// slot p + 1, capacity RDRAM_SIZE / 16 KB + 1), so an address is arithmetic on constants with no header read. The page
+// lookups cost Adreno 6xx 10-13% at 2x (RP5 650, Duo Lite 610), so the renderer pages only where memory is short.
 
 const uint JOEY_PAGE_SHIFT = 14u;
 const uint JOEY_PAGE_BYTES = 1u << JOEY_PAGE_SHIFT;
@@ -21,6 +24,8 @@ uint joey_page0 = 0xffffffffu, joey_slot0 = 0u, joey_page1 = 0xffffffffu, joey_s
 
 uint joey_cap()
 {
+	if (JOEY_UP_FLAT)
+		return uint(RDRAM_SIZE) / JOEY_PAGE_BYTES + 1u;
 	if (joey_cap_cached == 0xffffffffu)
 		joey_cap_cached = JOEY_UP_WORD(0u);
 	return joey_cap_cached;
@@ -44,6 +49,8 @@ uint joey_slot_of(uint page)
 uint joey_paged(uint e, uint k, uint slice)
 {
 	uint b = (e << k) & (uint(RDRAM_SIZE) - 1u);
+	if (JOEY_UP_FLAT)
+		return (JOEY_HEADER_BYTES + JOEY_PAGE_BYTES + slice * joey_cap() * JOEY_PAGE_BYTES + b) >> k;
 	uint slot = joey_slot_of(b >> JOEY_PAGE_SHIFT);
 	return (JOEY_HEADER_BYTES + (slice * joey_cap() + slot) * JOEY_PAGE_BYTES + (b & (JOEY_PAGE_BYTES - 1u))) >> k;
 }

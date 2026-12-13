@@ -33,6 +33,7 @@
 #if defined(__linux__) || defined(__ANDROID__)
 #include <sched.h>
 #include <sys/resource.h>
+#include <unistd.h>
 #endif
 #ifdef PARALLEL_RDP_SHADER_DIR
 #include "global_managers.hpp"
@@ -784,6 +785,7 @@ bool Renderer::init_internal_upscaling_factor(const RendererOptions &options)
 		joey_up_header.clear();
 		joey_up_pages = joey_up_cap = joey_up_used = 0;
 		joey_up_dirty = false;
+		joey_up_flat = false;
 		return true;
 	}
 
@@ -810,19 +812,55 @@ bool Renderer::init_internal_upscaling_factor(const RendererOptions &options)
 		                               (range / joey_up_hidden_entry - JoeyUpHeader / 2) / (VkDeviceSize(samples) * (JoeyUpPage / 2)) : 1;
 		joey_up_cap_max = uint32_t(std::max<VkDeviceSize>(1, std::min<VkDeviceSize>({ VkDeviceSize(joey_up_pages + 1), by_color, by_hidden })));
 	}
-	joey_up_header.assign(JoeyUpHeader / 4, 0);
-	joey_up_used = 1;
-	static const bool paged = !(getenv("N64_UPSCALE_PAGED") && getenv("N64_UPSCALE_PAGED")[0] == '0');
-	if (!paged)
-		for (uint32_t page = 0; page < joey_up_pages && joey_up_used < joey_up_cap_max; page++)
-			joey_up_header[1 + page] = joey_up_used++;
-	// Dev: N64_UPSCALE_START=<slots> starts the pool at that many slots (paged or not).
-	const char *start_env = getenv("N64_UPSCALE_START");
-	uint32_t start_cap = paged ? std::min<uint32_t>(joey_up_cap_max, 129) : std::min<uint32_t>(joey_up_cap_max, joey_up_used);
-	if (start_env && atoi(start_env) > 0)
-		start_cap = std::min<uint32_t>(joey_up_cap_max, std::max<uint32_t>(uint32_t(atoi(start_env)), joey_up_used));
-	if (!joey_up_create(start_cap))
-		return false;
+	// Flat (every page mapped in order, page p at slot p + 1, no page lookups in the shaders) unless memory is short:
+	// the page lookups cost Adreno 6xx 10-13% at 2x (RP5 650, Duo Lite 610). Short = the flat copies would take more
+	// than a sixteenth of the device's RAM (with 8 MB RDRAM and 16-bit hidden entries: 2x about 64 MB, 3x 144 MB,
+	// 4x 256 MB, so 4x pages below about 4 GB), or the flat allocation fails. The flat layout ignores the storage
+	// buffer range, as the unpaged layout before paging did (a 4x colour buffer is just over 128 MB).
+	// Dev: N64_UPSCALE_PAGED=1 always pages, =0 always flat.
+	const VkDeviceSize flat_bytes = JoeyUpHeader + VkDeviceSize(samples) * (joey_up_pages + 1) * JoeyUpPage + mask_bytes +
+	                                (JoeyUpHeader / 2 + VkDeviceSize(samples) * (joey_up_pages + 1) * (JoeyUpPage / 2)) *
+	                                joey_up_hidden_entry;
+	const char *paged_env = getenv("N64_UPSCALE_PAGED");
+	const bool paged_forced = paged_env && *paged_env;
+	uint64_t ram = 0;
+#if defined(_SC_PHYS_PAGES) && defined(_SC_PAGESIZE)
+	{
+		const long phys_pages = sysconf(_SC_PHYS_PAGES), page_size = sysconf(_SC_PAGESIZE);
+		if (phys_pages > 0 && page_size > 0)
+			ram = uint64_t(phys_pages) * uint64_t(page_size);
+	}
+#endif
+	joey_up_flat = paged_forced ? paged_env[0] == '0' : !(ram && flat_bytes > ram / 16);
+	const uint32_t paged_cap_max = joey_up_cap_max;
+	for (;;)
+	{
+		joey_up_header.assign(JoeyUpHeader / 4, 0);
+		joey_up_used = 1;
+		uint32_t start_cap;
+		if (joey_up_flat)
+		{
+			joey_up_cap_max = joey_up_pages + 1;
+			for (uint32_t page = 0; page < joey_up_pages; page++)
+				joey_up_header[1 + page] = joey_up_used++;
+			start_cap = joey_up_cap_max;
+		}
+		else
+		{
+			joey_up_cap_max = paged_cap_max;
+			// Dev: N64_UPSCALE_START=<slots> starts the pool at that many slots.
+			const char *start_env = getenv("N64_UPSCALE_START");
+			start_cap = std::min<uint32_t>(joey_up_cap_max, 129);
+			if (start_env && atoi(start_env) > 0)
+				start_cap = std::min<uint32_t>(joey_up_cap_max, std::max<uint32_t>(uint32_t(atoi(start_env)), joey_up_used));
+		}
+		if (joey_up_create(start_cap))
+			break;
+		if (!joey_up_flat || paged_forced)
+			return false;
+		LOGE("upscaled RDRAM: the flat %.1f MB failed, paging instead\n", double(flat_bytes) / (1024.0 * 1024.0));
+		joey_up_flat = false;
+	}
 
 	{
 		auto cmd = device->request_command_buffer();
@@ -837,10 +875,11 @@ bool Renderer::init_internal_upscaling_factor(const RendererOptions &options)
 		device->submit(cmd);
 	}
 	joey_up_dirty = false;
-	LOGI("upscaled RDRAM paged%s: %u of %u slots of 16 KB a sample at the start (%u pages mapped), colour %.1f MB + hidden %.1f MB, "
-	     "up to %u slots\n", paged ? "" : " off (N64_UPSCALE_PAGED=0, every page mapped)", joey_up_cap, joey_up_pages + 1,
+	LOGI("upscaled RDRAM %s: %u of %u slots of 16 KB a sample at the start (%u pages mapped), colour %.1f MB + hidden %.1f MB, "
+	     "up to %u slots (flat %.1f MB, RAM %.0f MB)\n", joey_up_flat ? "flat" : "paged", joey_up_cap, joey_up_pages + 1,
 	     joey_up_used - 1, double(upscaling_multisampled_rdram->get_create_info().size) / (1024.0 * 1024.0),
-	     double(upscaling_multisampled_hidden_rdram->get_create_info().size) / (1024.0 * 1024.0), joey_up_cap_max);
+	     double(upscaling_multisampled_hidden_rdram->get_create_info().size) / (1024.0 * 1024.0), joey_up_cap_max,
+	     double(flat_bytes) / (1024.0 * 1024.0), double(ram) / (1024.0 * 1024.0));
 
 	return true;
 }
@@ -2860,6 +2899,12 @@ void Renderer::submit_update_upscaled_domain(Vulkan::CommandBuffer &cmd, Resolve
 	cmd.set_specialization_constant(2, int(addr == depth_addr));
 	cmd.set_specialization_constant(3, ImplementationConstants::DefaultWorkgroupSize);
 	cmd.set_specialization_constant(4, caps.upscaling * caps.upscaling);
+	if (stage != ResolveStage::Post)
+	{
+		// The pre and resolve passes' JOEY_UP_FLAT (joey_upscale_pages.h).
+		cmd.set_specialization_constant_mask(0xff);
+		cmd.set_specialization_constant(7, uint32_t(joey_up_flat));
+	}
 	if (stage == ResolveStage::SSAAResolve)
 	{
 		cmd.set_specialization_constant(5, uint32_t(caps.super_sample_readback_dither));
@@ -5551,8 +5596,10 @@ void Renderer::set_depth_blend_constants(Vulkan::CommandBuffer &cmd, uint32_t fm
 	cmd.set_specialization_constant(4, ImplementationConstants::TileHeight);
 	cmd.set_specialization_constant(5, joey_max_prims());
 	cmd.set_specialization_constant(6, upscaled ? caps.max_width : Limits::MaxWidth);
+	// Bit 8: the flat upscaled RDRAM layout (memory_interfacing.h JOEY_UP_FLAT).
 	cmd.set_specialization_constant(7, uint32_t(force_write_mask || (!is_host_coherent && !upscaled)) |
-	                                   ((upscaled ? Util::trailing_zeroes(caps.upscaling) : 0u) << 1u));
+	                                   ((upscaled ? Util::trailing_zeroes(caps.upscaling) : 0u) << 1u) |
+	                                   (upscaled && joey_up_flat ? 0x100u : 0u));
 	// Joey64 DEV N64_DB_STRIP=1..11 (1-7: Tennis plan step 5 M2/M2b, timing only, pictures wrong; 8-11: register-cut candidates, pictures exact): depth_blend.comp's JOEY_STRIP,
 	// in bits 16+ of constant 6 (MAX_WIDTH stays in the low 16). Not for the ubershader, which reads constant 6 whole.
 	// Strip 0 (N64_DB_STRIP=0, or a GPU not on the list below): constant 6 as before, so stock pipelines keep their keys.
