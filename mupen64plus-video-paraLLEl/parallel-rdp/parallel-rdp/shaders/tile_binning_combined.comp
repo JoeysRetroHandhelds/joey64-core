@@ -261,7 +261,8 @@ void main()
         {
             uint variant_index = uint(instance_static_depth_tmem(primitive_index).x);
             uint work_offset = allocate_work_offset(variant_index);
-            tile_raster_work.elems[work_offset + uint(TILE_INSTANCE_STRIDE) * variant_index] =
+            // Joey64: each state's start in the packed work list, after the 64 dispatch entries (rdp_renderer.cpp joey_write_work_bases).
+            tile_raster_work.elems[work_offset + indirect_counts.elems[64u + variant_index].x] =
                 uvec4(tile.x, tile.y, instance_offset, primitive_index);
             instance_offset++;
         }

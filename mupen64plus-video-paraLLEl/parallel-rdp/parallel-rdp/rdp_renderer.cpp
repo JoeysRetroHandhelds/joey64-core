@@ -45,6 +45,24 @@ namespace RDP
 {
 bool joey_gpu_time_on(); // Joey64 N64_GPU_TIME (rdp_device.cpp)
 extern std::atomic<uint32_t> joey_flush_why[5], joey_submit_why[5]; // ten ideas #1/#3 counters, defined at maintain_queues
+// Joey64 DEV N64_TILEMEM_LOG=1 (2026-12-12): the CPU-side upper bounds the tile buffers must hold per pass
+// (stream.max_shaded_tiles in total, and the same bound split per static raster state, the tile_work_list slice each
+// state gets), so the buffers can be sized to what passes need instead of 32768 x scale^2 per state.
+static unsigned joey_tm_last_tiles;
+static unsigned joey_tm_state_bound[Limits::MaxStaticRasterizationStates];
+static unsigned joey_tm_peak_total, joey_tm_peak_state, joey_tm_peak_states, joey_tm_passes, joey_tm_tilefull;
+static uint64_t joey_tm_sum_total;
+static std::chrono::steady_clock::time_point joey_tm_last_log;
+static int joey_tm_on = -1;
+static bool joey_tilemem_log_on()
+{
+	if (joey_tm_on < 0)
+	{
+		const char *e = getenv("N64_TILEMEM_LOG");
+		joey_tm_on = (e && *e == '1') ? 1 : 0;
+	}
+	return joey_tm_on == 1;
+}
 // Joey64 DEV N64_FLUSH_STATS=1 (2026-12-11, Tennis plan step 5 M1): which call ends each drawn render pass, with the pass's
 // primitives, logged every 2000 drawn passes. Tags: 1 flush_and_signal, 2 flush_and_signal_all, 3 skip-upscaled change,
 // 4 run-ahead save/restore, 5 colour framebuffer change (address/width/format), 6 depth framebuffer address change,
@@ -462,7 +480,21 @@ bool Renderer::init_buffers(const RendererOptions &options)
 		per_tile_offsets = device->create_buffer(info);
 		if (!joey_named(*device, per_tile_offsets, "per-tile-offsets")) return false;
 
-		info.size = sizeof(TileRasterWork) * Limits::MaxStaticRasterizationStates * caps.max_num_tile_instances;
+		{
+			const char *e = getenv("N64_TILE_PACK");
+			joey_work_packed = !(e && *e == '0');
+			const VkDeviceSize a = device->get_gpu_properties().limits.minStorageBufferOffsetAlignment;
+			joey_work_align = uint32_t(std::max<VkDeviceSize>(1, (a + sizeof(TileRasterWork) - 1) / sizeof(TileRasterWork)));
+		}
+		if (joey_work_packed)
+		{
+			const char *e = getenv("N64_TILE_PACK_SLACK");
+			const VkDeviceSize k = e && atoi(e) > 0 ? VkDeviceSize(atoi(e)) : 1;
+			info.size = sizeof(TileRasterWork) * (k * caps.max_num_tile_instances + Limits::MaxStaticRasterizationStates * (joey_work_align + (k > 1 ? 64 : 0)));
+		}
+		else
+			info.size = sizeof(TileRasterWork) * Limits::MaxStaticRasterizationStates * caps.max_num_tile_instances;
+		LOGI("tile work list: %s, %.1f MB (scale %u)\n", joey_work_packed ? "packed" : "64 full slices", double(info.size) / (1024.0 * 1024.0), caps.upscaling);
 		tile_work_list = device->create_buffer(info);
 		if (!joey_named(*device, tile_work_list, "tile-work-list")) return false;
 
@@ -1360,6 +1392,51 @@ unsigned Renderer::compute_conservative_max_num_tiles(const TriangleSetup &setup
 	return (end_x - start_x + 1) * (end_y - start_y + 1);
 }
 
+// Joey64 (packed tile work list): the tiles the binning shader can give this primitive, by its own rules (binning.h
+// bin_primitive), which differ from compute_conservative_max_num_tiles at the edges: fill/copy rectangles reach one
+// pixel further right (x_bias 4), Y is clipped at the scissor's last pixel rather than its last sub-line, and an X range
+// outside the scissor is clamped onto its edge (one tile) instead of dropped. The 64 full slices never noticed; packed,
+// a state's slice is its bound, so an undercount spills into the next state (F-Zero X's HUD at 1x).
+unsigned Renderer::joey_binned_tiles(const TriangleSetup &setup) const
+{
+	const int scaling = int(caps.upscaling);
+	const int lo_y = scaling * (int(stream.scissor_state.ylo) >> 2);
+	const int hi_y = scaling * ((int(stream.scissor_state.yhi) + 3) >> 2) - 1;
+	int start_y = std::max(lo_y * int(SUBPIXELS_Y), scaling * int(setup.yh));
+	int end_y = std::min(hi_y * int(SUBPIXELS_Y) + int(SUBPIXELS_Y - 1), scaling * int(setup.yl) - 1);
+	if (end_y < start_y)
+		return 0;
+
+	const bool flip = (setup.flags & TRIANGLE_SETUP_FLIP_BIT) != 0;
+	const int ym0 = std::min(std::max(scaling * int(setup.ym) - 1, start_y), end_y);
+	const int ym1 = std::min(std::max(scaling * int(setup.ym), start_y), end_y);
+	auto a = interpolate_x(setup, start_y, flip, scaling);
+	auto b = interpolate_x(setup, end_y, flip, scaling);
+	auto c = interpolate_x(setup, ym0, flip, scaling);
+	auto d = interpolate_x(setup, ym1, flip, scaling);
+	int64_t x0 = std::min(std::min(a.first, b.first), std::min(c.first, d.first));
+	int64_t x1 = std::max(std::max(a.second, b.second), std::max(c.second, d.second));
+
+	const int x_bias = (setup.flags & TRIANGLE_SETUP_FILL_COPY_RASTER_BIT) != 0 ? 4 : 3;
+	const int64_t sx0 = scaling * (int(stream.scissor_state.xlo) >> 2);
+	const int64_t sx1 = scaling * ((int(stream.scissor_state.xhi) + x_bias) >> 2) - 1;
+	if (std::max(std::abs(x0), std::abs(x1)) > 2047 * scaling)
+	{
+		x0 = sx0;
+		x1 = sx1;
+	}
+	x0 = std::min(std::max(x0, sx0), sx1);
+	x1 = std::min(std::max(x1, sx0), sx1);
+	if (x1 < x0)
+		return 0;
+
+	const int64_t tx0 = std::max<int64_t>(x0, 0) / ImplementationConstants::TileWidth;
+	const int64_t tx1 = std::max<int64_t>(x1, 0) / ImplementationConstants::TileWidth;
+	const int ty0 = std::max(start_y, 0) / int(SUBPIXELS_Y * ImplementationConstants::TileHeight);
+	const int ty1 = std::max(end_y, 0) / int(SUBPIXELS_Y * ImplementationConstants::TileHeight);
+	return unsigned((tx1 - tx0 + 1) * (ty1 - ty0 + 1));
+}
+
 // Joey64 DEV N64_DBOX_STATS=1 (2026-12-11, joey64-notes reviews/tennis-dispatch-plan-2026-12-11.md step 2): the
 // depth-blend dispatch covers every 8x8 tile of the framebuffer each render pass, and a tile no primitive was binned to
 // returns after one load. These counters say how many of those workgroups lie outside the union of the pass's primitive
@@ -1897,6 +1974,10 @@ void Renderer::draw_shaded_primitive(TriangleSetup &setup, const AttributeSetup 
 	fixup_triangle_setup(setup);
 
 	unsigned num_tiles = compute_conservative_max_num_tiles(setup);
+	// Packed: the shader's own count where it's higher (joey_binned_tiles), in the pass total too, so the flush on
+	// max_shaded_tiles still keeps the whole pass inside the list.
+	if (joey_work_packed && !caps.ubershader)
+		num_tiles = std::max(num_tiles, joey_binned_tiles(setup));
 	if (joey_dbox_stats_on() || joey_dbox_on())
 		joey_box_add(setup, stream.scissor_state);
 
@@ -1908,6 +1989,7 @@ void Renderer::draw_shaded_primitive(TriangleSetup &setup, const AttributeSetup 
 
 	if (!caps.ubershader)
 		stream.max_shaded_tiles += num_tiles;
+	joey_tm_last_tiles = num_tiles;
 
 	update_deduced_height(setup);
 	stream.span_info_offsets.add(allocate_span_jobs(setup));
@@ -1965,6 +2047,10 @@ void Renderer::draw_shaded_primitive(TriangleSetup &setup, const AttributeSetup 
 		}
 	}
 	indices.static_index = stream.static_raster_state_cache.add(raster_state);
+	if (!caps.ubershader && indices.static_index < Limits::MaxStaticRasterizationStates)
+		stream.state_tiles[indices.static_index] += joey_tm_last_tiles;
+	if (joey_tilemem_log_on() && indices.static_index < Limits::MaxStaticRasterizationStates)
+		joey_tm_state_bound[indices.static_index] += joey_tm_last_tiles;
 	indices.depth_blend_index = stream.depth_blend_state_cache.add(stream.depth_blend_state);
 	indices.tile_instance_index = uint8_t(stream.tmem_upload_infos.size());
 	for (unsigned i = 0; i < 8; i++)
@@ -2368,8 +2454,8 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 	for (size_t i = 0; i < num_raster_states(); i++)
 	{
 		cmd.set_storage_buffer(1, 0, *tile_work_list,
-		                       i * sizeof(TileRasterWork) * caps.max_num_tile_instances,
-		                       sizeof(TileRasterWork) * caps.max_num_tile_instances);
+		                       VkDeviceSize(joey_work_base[i]) * sizeof(TileRasterWork),
+		                       VkDeviceSize(joey_work_base[i + 1] - joey_work_base[i]) * sizeof(TileRasterWork));
 		if (quad)
 			cmd.set_storage_buffer(1, 1, *indirect_dispatch_buffer, 4 * sizeof(uint32_t) * i, 4 * sizeof(uint32_t));
 
@@ -2438,6 +2524,7 @@ void Renderer::submit_tile_binning_combined(Vulkan::CommandBuffer &cmd, bool ups
 		cmd.set_storage_buffer(0, 7, *tile_work_list);
 	}
 
+	joey_write_work_bases(cmd);
 	set_tile_binning_constants(cmd, upscale);
 
 	struct PushData
@@ -3155,7 +3242,35 @@ void Renderer::reset_context()
 	stream.state_indices.reset();
 	stream.span_info_offsets.reset();
 	stream.span_info_jobs.reset();
+	if (joey_tilemem_log_on() && stream.max_shaded_tiles)
+	{
+		unsigned st = 0, used = 0;
+		for (unsigned i = 0; i < Limits::MaxStaticRasterizationStates; i++)
+		{
+			if (joey_tm_state_bound[i])
+				used++;
+			st = std::max(st, joey_tm_state_bound[i]);
+			joey_tm_state_bound[i] = 0;
+		}
+		joey_tm_peak_total = std::max(joey_tm_peak_total, stream.max_shaded_tiles);
+		joey_tm_peak_state = std::max(joey_tm_peak_state, st);
+		joey_tm_peak_states = std::max(joey_tm_peak_states, used);
+		joey_tm_sum_total += stream.max_shaded_tiles;
+		joey_tm_passes++;
+		if (stream.max_shaded_tiles + caps.max_tiles_x * caps.max_tiles_y > caps.max_num_tile_instances)
+			joey_tm_tilefull++;
+		auto now = std::chrono::steady_clock::now();
+		if (now - joey_tm_last_log > std::chrono::seconds(5))
+		{
+			joey_tm_last_log = now;
+			LOGI("tilemem: scale %u, cap %u tile instances a pass (x%u states), peak bound %u total, %u in one state, %u states; mean %.0f; %u passes, %u hit the cap; tiles %ux%u\n",
+			     caps.upscaling, caps.max_num_tile_instances, Limits::MaxStaticRasterizationStates, joey_tm_peak_total, joey_tm_peak_state,
+			     joey_tm_peak_states, joey_tm_passes ? double(joey_tm_sum_total) / joey_tm_passes : 0.0, joey_tm_passes, joey_tm_tilefull,
+			     caps.max_tiles_x, caps.max_tiles_y);
+		}
+	}
 	stream.max_shaded_tiles = 0;
+	memset(stream.state_tiles, 0, sizeof(stream.state_tiles));
 
 	fb.deduced_height = 0;
 	fb.depth_write_height = 0;
@@ -4266,9 +4381,11 @@ void Renderer::ensure_command_buffer()
 	if (!caps.ubershader && !indirect_dispatch_buffer)
 	{
 		Vulkan::BufferCreateInfo indirect_info = {};
-		indirect_info.size = 4 * sizeof(uint32_t) * Limits::MaxStaticRasterizationStates;
+		// Joey64: a second run of 64 entries after the dispatch ones holds each state's start in the tile work list
+		// (.x; joey_write_work_bases). Not in the dispatch entries' .w: entry 0's .w is the binning's instance counter.
+		indirect_info.size = 2 * 4 * sizeof(uint32_t) * Limits::MaxStaticRasterizationStates;
 		indirect_info.domain = Vulkan::BufferDomain::Device;
-		indirect_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+		indirect_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 
 		indirect_dispatch_buffer = device->create_buffer(indirect_info);
 		device->set_name(*indirect_dispatch_buffer, "indirect-dispatch-buffer");
@@ -5033,6 +5150,67 @@ void Renderer::set_span_setup_constants(Vulkan::CommandBuffer &cmd, bool upscale
 	cmd.set_specialization_constant_mask(3);
 	cmd.set_specialization_constant(0, (upscale ? caps.upscaling : 1) * ImplementationConstants::DefaultWorkgroupSize);
 	cmd.set_specialization_constant(1, upscale ? Util::trailing_zeroes(caps.upscaling) : 0u);
+}
+
+// Joey64 (2026-12-12): writes each raster state's work-list base into its indirect entry's w (the binning shader adds it
+// to the slot it allocates; the rasterizer binds [base, next base)). Every entry is rewritten (0, 1, 1, base), so the
+// clear shader's reset isn't needed before binning; the bound per state is the CPU's conservative tile count, which
+// already caps the GPU's writes (the flush on max_shaded_tiles relies on it).
+void Renderer::joey_write_work_bases(Vulkan::CommandBuffer &cmd)
+{
+	if (caps.ubershader || !indirect_dispatch_buffer)
+		return;
+	const uint32_t n = Limits::MaxStaticRasterizationStates, a = joey_work_align;
+	// With N64_TILE_PACK_SLACK the buffer may be too small: the capacity check below clamps (and says so once).
+	const uint32_t cap = uint32_t(tile_work_list->get_create_info().size / sizeof(TileRasterWork));
+	uint32_t base = 0;
+	static bool warned;
+	for (uint32_t i = 0; i < n; i++)
+	{
+		if (!joey_work_packed)
+		{
+			joey_work_base[i] = i * caps.max_num_tile_instances;
+			continue;
+		}
+		joey_work_base[i] = base;
+		// Dev N64_TILE_PACK_SLACK=<n>: n times each state's bound plus 64 (finding an undercount; 0/unset = the bound).
+		static const uint32_t slack = [] { const char *e = getenv("N64_TILE_PACK_SLACK"); return e ? uint32_t(atoi(e)) : 0u; }();
+		uint32_t len = std::max(stream.state_tiles[i], 1u);
+		if (slack)
+			len = len * slack + 64;
+		len = (len + a - 1) / a * a;
+		if (base + len > cap)
+		{
+			if (!warned)
+				LOGE("tile work list: state %u needs %u past %u entries\n", i, base + len, cap);
+			warned = true;
+			len = cap > base ? cap - base : 0;
+		}
+		base += len;
+	}
+	joey_work_base[n] = joey_work_packed ? base : n * caps.max_num_tile_instances;
+
+	cmd.barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+	            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
+	            VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+	// Inline (vkCmdUpdateBuffer, the data in the command buffer): 1 KB, under its 64 KB limit, no staging block.
+	// Dispatch entries as clear_indirect_buffer leaves them (0, 1, 1, 0), then the bases at .x of the second run.
+	uint32_t p[2 * 4 * Limits::MaxStaticRasterizationStates];
+	for (uint32_t i = 0; i < n; i++)
+	{
+		p[4 * i + 0] = 0;
+		p[4 * i + 1] = 1;
+		p[4 * i + 2] = 1;
+		p[4 * i + 3] = 0;
+		p[4 * (n + i) + 0] = joey_work_base[i];
+		p[4 * (n + i) + 1] = 0;
+		p[4 * (n + i) + 2] = 0;
+		p[4 * (n + i) + 3] = 0;
+	}
+	device->get_device_table().vkCmdUpdateBuffer(cmd.get_command_buffer(), indirect_dispatch_buffer->get_buffer(), 0, sizeof(p), p);
+	cmd.barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+	            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+	            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT);
 }
 
 void Renderer::set_tile_binning_constants(Vulkan::CommandBuffer &cmd, bool upscale)
