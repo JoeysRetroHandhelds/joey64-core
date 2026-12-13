@@ -782,6 +782,10 @@ static int loop_reg(int i, int r, int hr)
   return hr;
 }
 
+#if NEW_DYNAREC == NEW_DYNAREC_ARM64
+static int rsv_raises(int i);
+#endif
+
 // Basic liveness analysis for MIPS registers
 static void unneeded_registers(int istart,int iend,int r)
 {
@@ -981,6 +985,15 @@ static void unneeded_registers(int istart,int iend,int r)
       u=1;
       uu=1;
     }
+#if NEW_DYNAREC == NEW_DYNAREC_ARM64
+    else if(rsv_raises(i))
+    {
+      /* Joey64: a reserved / COP2 load-store opcode always raises (rsv_assemble): keep every register live
+       * up to it, as for SYSCALL, so the exception handler sees them all written back */
+      u=1;
+      uu=1;
+    }
+#endif
     else if(itype[i]==COP0 && (source[i]&0x3f)==0x18)
     {
       // ERET instruction (return from interrupt)
