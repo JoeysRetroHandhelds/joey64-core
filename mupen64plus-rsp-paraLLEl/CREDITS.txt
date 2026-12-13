@@ -21,4 +21,4 @@ MIT or LGPL-3.0-or-later. In the core they are on only with the env N64_RSP_BJIT
 Task-level native graphics path (the PRSP_NATIVE hooks in parallel.cpp, rsp/cp0.cpp, rsp_jit.cpp, rsp_jit.hpp, state.hpp,
 prsp_native.h and prsp_rdp_defer.h): from beebono's parallel-rsp fork (https://github.com/beebono/parallel-rsp), licensed like
 upstream parallel-rsp. They serve arMLEt (beebono's mupen64plus-rsp-armlet, GPL-2.0-or-later, in ../mupen64plus-rsp-armlet with
-its COPYING and NOTICE.md). In Joey64 they are on only with the dev env N64_RSP_NATIVE=1 together with N64_RSP_BJIT=1.
+its COPYING and NOTICE.md). In the core they are on only with the env N64_RSP_NATIVE=1 together with N64_RSP_BJIT=1; Joey64 sets both on every GPU.

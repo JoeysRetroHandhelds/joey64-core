@@ -887,7 +887,7 @@ void retro_deinit(void)
     deinit_audio_libretro();
 #ifdef JOEY64_ARMLET
     {
-        /* dev N64_RSP_NATIVE=1 (arMLEt, mupen64plus-rsp-armlet/src/joey64_armlet.c): its validator thread is stopped and joined at RomClosed;
+        /* N64_RSP_NATIVE=1 (arMLEt, on by default in Joey64; mupen64plus-rsp-armlet/src/joey64_armlet.c): its validator thread is stopped and joined at RomClosed;
          * this covers a run that ended without it. Nothing when the switch is off. */
         extern void joey64_armlet_shutdown(void);
         joey64_armlet_shutdown();

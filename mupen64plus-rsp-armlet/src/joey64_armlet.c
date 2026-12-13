@@ -8,7 +8,7 @@
  * call the audio hook did not take, which does what HleForwardTask() does, and arMLEt's own "run this task on the JIT" goes to
  * prsp_jit_task() (prsp_bridge.h).
  *
- * Off unless the dev env N64_RSP_NATIVE=1 is set, and then only together with N64_RSP_BJIT=1 (the fork's hooks belong to that JIT).
+ * Off unless the env N64_RSP_NATIVE=1 is set (Joey64 sets it on every GPU), and then only together with N64_RSP_BJIT=1 (the fork's hooks belong to that JIT).
  * Off, joey64_armlet_active stays 0 and parallel.cpp never calls in here. Read at InitiateRSP.
  *
  * The RDP: upstream the native path needs foir behind arMLEt's coalescing callback (rdp_defer.c), because the commit replays the task's

@@ -1350,7 +1350,7 @@ static bool joey_dbox_stats_on()
 	static const bool on = getenv("N64_DBOX_STATS") && getenv("N64_DBOX_STATS")[0] == '1';
 	return on;
 }
-// Joey64 DEV N64_DBOX=1 (step 3 of the same plan): the depth-blend dispatch covers only the workgroups inside that union
+// Joey64 N64_DBOX=1 (step 3 of the same plan; off in the core unless set, Joey64 sets it on every GPU): the depth-blend dispatch covers only the workgroups inside that union
 // (the shader takes the first tile from the high 16 bits of fb_width / fb_height); a pass with no primitive skips it.
 // Exact by construction: a tile outside the union has no binned primitive and returned at once before.
 static bool joey_dbox_on()

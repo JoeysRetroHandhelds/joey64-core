@@ -73,8 +73,8 @@ ifeq ($(HAVE_PARALLEL_RSP), 1)
    COREFLAGS += -DHAVE_MMAP=1
 endif
 
-# arMLEt's task-level native graphics path (beebono; mupen64plus-rsp-armlet/, dev env N64_RSP_NATIVE=1 with N64_RSP_BJIT=1, off by
-# default): arm64 only. PRSP_NATIVE / PRSP_RDP_DEFER compile parallel-RSP's hooks for it in (inert until arMLEt turns them on);
+# arMLEt's task-level native graphics path (beebono; mupen64plus-rsp-armlet/, env N64_RSP_NATIVE=1 with N64_RSP_BJIT=1; off in
+# the core unless set, Joey64 sets both on every GPU): arm64 only. PRSP_NATIVE / PRSP_RDP_DEFER compile parallel-RSP's hooks for it in (inert until arMLEt turns them on);
 # they change CPUState, so every file that sees parallel-RSP's headers gets them (the vu_inline library below too).
 JOEY64_ARMLET :=
 ifeq ($(TARGET_ARCH_ABI),arm64-v8a)

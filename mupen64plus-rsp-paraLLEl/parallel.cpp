@@ -40,7 +40,7 @@ extern "C"
 	static bool hle_audio;
 
 #ifdef PRSP_NATIVE
-	// Joey64 dev switch N64_RSP_NATIVE=1 (with N64_RSP_BJIT=1): beebono's arMLEt task-level native graphics path
+	// Joey64 switch N64_RSP_NATIVE=1 (with N64_RSP_BJIT=1; the app sets both on every GPU): beebono's arMLEt task-level native graphics path
 	// (mupen64plus-rsp-armlet/src/joey64_armlet.c). Off, none of it runs and nothing below changes.
 	extern int joey64_armlet_active;
 	int joey64_armlet_pre_init(RSP_INFO *info);
