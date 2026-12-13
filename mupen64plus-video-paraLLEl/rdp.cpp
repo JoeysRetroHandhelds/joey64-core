@@ -1906,6 +1906,7 @@ static StampDraws stamp_ring[16];
 static unsigned stamp_ring_n;
 static vector<uint8_t> shut;     // per host page: shut by the read guard
 static bool any_shut;
+static std::atomic<uint32_t> page_opens{0}; // guard pages opened (cpu_fault's retry rule)
 static uint32_t host_shift;
 static vector<uint32_t> dma_opened; // host pages a DMA opened, shut again by dma_end
 static std::atomic_flag shut_lock = ATOMIC_FLAG_INIT;
@@ -2068,6 +2069,7 @@ static void release_all()
 			{
 				set_prot(uint32_t(hp), PROT_READ | PROT_WRITE);
 				shut[hp] = 0;
+				page_opens.fetch_add(1, std::memory_order_release);
 			}
 	any_shut = false;
 	dma_opened.clear();
@@ -2084,6 +2086,7 @@ static void dma_open(uint32_t addr, uint32_t end)
 		{
 			set_prot(hp, PROT_READ | PROT_WRITE);
 			shut[hp] = 0;
+			page_opens.fetch_add(1, std::memory_order_release);
 			dma_opened.push_back(hp);
 			rd_dma_opens++;
 		}
@@ -2142,9 +2145,11 @@ static void read_guard(uint32_t addr, uint32_t len)
 
 // SIGSEGV on the main RDRAM mapping (smart sync's handler hands it here). Any thread: the emulation thread's dynarec
 // or C code, or another thread reading RDRAM (a hash, a save). True: handled, the access runs again (or was done).
-// The page a thread last ran an access again for, a slot per thread id (tid & 63; packed tid << 32 | page, 0 = none),
-// so two threads that fault on the same page at once each get their own retry. No thread_local: at android-21 that is
-// emutls, which can malloc on a thread's first access, and this runs in a signal handler.
+// The page a thread last ran an access again for, a slot per thread id (tid & 63; packed tid << 48 | opens << 24 | page,
+// 0 = none), so two threads that fault on the same page at once each get their own retry. No thread_local: at
+// android-21 that is emutls, which can malloc on a thread's first access, and this runs in a signal handler.
+// page_opens counts every guard page opened: a retry is refused only when nothing opened since the thread's last
+// retry on that page (a real fault), so a marker left by a retry that worked never refuses a later race (rc3 audit).
 static std::atomic<uint64_t> fault_retry[64];
 static bool cpu_fault(uint8_t *addr, void *uc)
 {
@@ -2159,7 +2164,7 @@ static bool cpu_fault(uint8_t *addr, void *uc)
 	if (!shut[hp])
 	{
 		// Opened by another thread between the fault and here: run the access again, once.
-		const uint64_t mine = tid << 32 | hp;
+		const uint64_t mine = (tid & 0xffff) << 48 | uint64_t(page_opens.load(std::memory_order_acquire) & 0xffffff) << 24 | hp;
 		if (retry.load(std::memory_order_relaxed) != mine)
 		{
 			retry.store(mine, std::memory_order_relaxed);
@@ -2168,7 +2173,7 @@ static bool cpu_fault(uint8_t *addr, void *uc)
 		return false;
 	}
 	uint64_t was = retry.load(std::memory_order_relaxed);
-	if (was >> 32 == tid)
+	if (was >> 48 == (tid & 0xffff))
 		retry.compare_exchange_strong(was, 0, std::memory_order_relaxed);
 	uintptr_t pc = 0;
 #if defined(__aarch64__)
@@ -2223,6 +2228,7 @@ static bool cpu_fault(uint8_t *addr, void *uc)
 		{
 			set_prot(hp, PROT_READ | PROT_WRITE);
 			shut[hp] = 0;
+			page_opens.fetch_add(1, std::memory_order_release);
 			return true;
 		}
 	}
@@ -2244,6 +2250,7 @@ static bool cpu_fault(uint8_t *addr, void *uc)
 	{
 		set_prot(hp, PROT_READ | PROT_WRITE);
 		shut[hp] = 0;
+		page_opens.fetch_add(1, std::memory_order_release);
 	}
 	return true;
 }
