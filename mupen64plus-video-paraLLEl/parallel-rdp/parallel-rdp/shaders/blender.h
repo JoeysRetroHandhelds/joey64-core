@@ -142,4 +142,75 @@ u8x3 blender(BlendInputs inputs, u8x4 blend_modes,
 	return rgb0 & U8_C(0xff);
 }
 
+#ifdef JOEY_DB_STRIP_ON
+// Joey64 DEV N64_DB_STRIP 8-11 (depth_blend register cut, 2026-12-12): blender() on packed colours, one uint each
+// (bytes r, g, b, a from the low end) and plain ints, so the four inputs hold 4 registers rather than 17, and the
+// result comes back packed (rgb, alpha 0). The same arithmetic as blender(): every product fits 16 bits, so i16 and
+// int give the same bits.
+uint joey_pack(ivec4 c)
+{
+	c &= 0xff;
+	return uint(c.x) | (uint(c.y) << 8u) | (uint(c.z) << 16u) | (uint(c.w) << 24u);
+}
+
+ivec3 joey_rgb(uint w)
+{
+	return ivec3((uvec3(w) >> uvec3(0u, 8u, 16u)) & 0xffu);
+}
+
+uint joey_pick(int mode, uint pixel, uint memory, uint blend, uint fog)
+{
+	return mode == 0 ? pixel : (mode == 1 ? memory : (mode == 2 ? blend : fog));
+}
+
+uint joey_blender(uint pixel, uint memory, uint blend, uint fog, int shade_alpha, uint modes,
+                  bool force_blend, bool blend_en, bool color_on_coverage, bool coverage_wrap, ivec2 blend_shift,
+                  bool final_cycle)
+{
+	int m1a = int(modes & 0xffu);
+	int m1b = int((modes >> 8u) & 0xffu);
+	int m2a = int((modes >> 16u) & 0xffu);
+	int m2b = int(modes >> 24u);
+
+	uint c1 = joey_pick(m2a, pixel, memory, blend, fog);
+	if (final_cycle && color_on_coverage && !coverage_wrap)
+		return c1 & 0xffffffu;
+
+	uint c0 = joey_pick(m1a, pixel, memory, blend, fog);
+	int pixel_alpha = int(pixel >> 24u);
+	if (final_cycle && (!blend_en || (m1b == BLEND_MODE_1B_PIXEL_ALPHA && m2b == BLEND_MODE_2B_INV_PIXEL_ALPHA &&
+	                                  pixel_alpha == 0xff)))
+		return c0 & 0xffffffu;
+
+	int a0 = m1b == BLEND_MODE_1B_PIXEL_ALPHA ? pixel_alpha :
+	         (m1b == BLEND_MODE_1B_FOG_ALPHA ? int(fog >> 24u) :
+	          (m1b == BLEND_MODE_1B_SHADE_ALPHA ? shade_alpha : 0));
+	int a1 = m2b == BLEND_MODE_2B_INV_PIXEL_ALPHA ? (~a0 & 0xff) :
+	         (m2b == BLEND_MODE_2B_MEMORY_ALPHA ? int(memory >> 24u) :
+	          (m2b == BLEND_MODE_2B_ONE ? 0xff : 0));
+	a0 >>= 3;
+	a1 >>= 3;
+	if (m2b == BLEND_MODE_2B_MEMORY_ALPHA)
+	{
+		a0 = (a0 >> blend_shift.x) & 0x3c;
+		a1 = (a1 >> blend_shift.y) | 3;
+	}
+
+	ivec3 blended = joey_rgb(c0) * a0 + joey_rgb(c1) * (a1 + 1);
+	ivec3 rgb;
+	if (!final_cycle || force_blend)
+		rgb = blended >> 5;
+	else
+	{
+		int blend_sum = (a0 >> 2) + (a1 >> 2) + 1;
+		blended = (blended >> 2) & 0x7ff;
+		rgb.r = int(texelFetch(uBlenderDividerLUT, (blend_sum << 11) | blended.x).x);
+		rgb.g = int(texelFetch(uBlenderDividerLUT, (blend_sum << 11) | blended.y).x);
+		rgb.b = int(texelFetch(uBlenderDividerLUT, (blend_sum << 11) | blended.z).x);
+	}
+	rgb &= 0xff;
+	return uint(rgb.r) | (uint(rgb.g) << 8u) | (uint(rgb.b) << 16u);
+}
+#endif
+
 #endif

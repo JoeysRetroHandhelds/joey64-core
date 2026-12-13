@@ -591,6 +591,90 @@ void depth_blend(int x, int y, uint primitive_index, ShadedData shaded)
 		u8x3 rgb;
 		if (JOEY_STRIP == 6)
 			rgb = u8x3((ivec3(combined.rgb) + ivec3(memory_color.rgb) + ivec3(derived.fog_color.rgb)) & 0xff);
+		else if (JOEY_STRIP == 8)
+		{
+			// 8: packed colours (joey_blender), the two cycles as two calls as stock.
+			uint pixel = joey_pack(ivec4(combined));
+			uint memory = joey_pack(ivec4(memory_color));
+			uint fog = joey_pack(ivec4(derived.fog_color));
+			uint blend = joey_pack(ivec4(derived.blend_color));
+			if (blend_multicycle)
+				pixel = (pixel & 0xff000000u) |
+				        joey_blender(pixel, memory, blend, fog, int(shade_alpha), joey_pack(ivec4(depth_blend.blend_modes0)),
+				                     force_blend, blend_en, color_on_coverage, coverage_wrap, ivec2(blend_shift), false);
+			uint res = joey_blender(pixel, memory, blend, fog, int(shade_alpha),
+			                        joey_pack(ivec4(blend_multicycle ? depth_blend.blend_modes1 : depth_blend.blend_modes0)),
+			                        force_blend, blend_en, color_on_coverage, coverage_wrap, ivec2(blend_shift), true);
+			rgb = u8x3(joey_rgb(res));
+		}
+		else if (JOEY_STRIP == 9)
+		{
+			// 9: stock blender(), inlined once: the cycles run as a loop whose count the compiler can't know.
+			int cyc = blend_multicycle ? 0 : 1;
+			for (;;)
+			{
+				bool fin = cyc == 1;
+				u8x3 res = blender(blender_inputs, fin ? (blend_multicycle ? depth_blend.blend_modes1 : depth_blend.blend_modes0) : depth_blend.blend_modes0,
+				                   force_blend, blend_en, color_on_coverage, coverage_wrap, blend_shift, fin);
+				if (fin)
+				{
+					rgb = res;
+					break;
+				}
+				blender_inputs.pixel_color.rgb = res;
+				cyc = 1;
+			}
+		}
+		else if (JOEY_STRIP >= 10)
+		{
+			// 10: packed colours and one inlined joey_blender() (the loop of 9). 11: as 10, with the fog and blend
+			// colours and the blend modes read from the buffers where they are used, not held from the top.
+			uint pixel = joey_pack(ivec4(combined));
+			uint memory = joey_pack(ivec4(memory_color));
+			uint fog, blend;
+			if (JOEY_STRIP == 11)
+			{
+#if NO_STORAGE_8BIT
+				fog = derived_setup.elems[primitive_index].fog_color_packed;
+				blend = derived_setup.elems[primitive_index].blend_color_packed;
+#else
+				fog = joey_pack(ivec4(derived_setup.elems[primitive_index].fog_color));
+				blend = joey_pack(ivec4(derived_setup.elems[primitive_index].blend_color));
+#endif
+			}
+			else
+			{
+				fog = joey_pack(ivec4(derived.fog_color));
+				blend = joey_pack(ivec4(derived.blend_color));
+			}
+			int cyc = blend_multicycle ? 0 : 1;
+			uint res;
+			for (;;)
+			{
+				bool fin = cyc == 1;
+				bool second = fin && blend_multicycle;
+				uint modes;
+				if (JOEY_STRIP == 11)
+				{
+#if NO_STORAGE_8BIT
+					modes = second ? depth_blend_state.elems[blend_state_index].blend_modes1_packed :
+					                 depth_blend_state.elems[blend_state_index].blend_modes0_packed;
+#else
+					modes = joey_pack(ivec4(second ? depth_blend_state.elems[blend_state_index].blend_modes1 :
+					                                 depth_blend_state.elems[blend_state_index].blend_modes0));
+#endif
+				}
+				else
+					modes = joey_pack(ivec4(second ? depth_blend.blend_modes1 : depth_blend.blend_modes0));
+				res = joey_blender(pixel, memory, blend, fog, int(shade_alpha), modes,
+				                   force_blend, blend_en, color_on_coverage, coverage_wrap, ivec2(blend_shift), fin);
+				if (fin)
+					break;
+				pixel = (pixel & 0xff000000u) | res;
+				cyc = 1;
+			}
+			rgb = u8x3(joey_rgb(res));
+		}
 		else
 		{
 			if (blend_multicycle)

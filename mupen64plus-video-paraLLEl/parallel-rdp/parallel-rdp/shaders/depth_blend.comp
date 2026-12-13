@@ -37,6 +37,9 @@ layout(local_size_x_id = 3, local_size_y_id = 4) in;
 // (memory_interfacing.h, only with JOEY_DB_STRIP_ON): 4 = every primitive's derived setup and depth/blend state read from
 // primitive 0 (one address per workgroup), 5 = no depth_test(), 6 = no blender(), 7 = no memory colour decode. A
 // never-true runtime test or kept writes keep the remaining work alive so the compiler cannot drop it.
+// 8-11 (2026-12-12, register cut; pictures exact, blender.h joey_blender): 8 = the blender on packed colours, 9 = the
+// stock blender inlined once (the cycles as a loop), 10 = both, 11 = 10 with the fog / blend colours and blend modes
+// read where they are used.
 layout(constant_id = 6) const int MAX_WIDTH_AND_STRIP = 1024;
 const int MAX_WIDTH = MAX_WIDTH_AND_STRIP & 0xffff;
 const int JOEY_STRIP = MAX_WIDTH_AND_STRIP >> 16;
