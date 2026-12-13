@@ -1867,16 +1867,26 @@ static bool little_cores_only()
 	if (!f)
 		return false;
 	char line[256];
-	unsigned n = 0;
+	unsigned n = 0, impl = 0;
 	bool all = true;
 	while (fgets(line, sizeof(line), f))
 	{
 		const char *c = strchr(line, ':');
-		unsigned part;
-		if (strncmp(line, "CPU part", 8) != 0 || !c || sscanf(c + 1, " %x", &part) != 1)
+		unsigned v;
+		if (!c || sscanf(c + 1, " %x", &v) != 1)
+			continue;
+		// Each CPU's "CPU implementer" line comes before its "CPU part"; part numbers mean these cores only from Arm (0x41)
+		if (strncmp(line, "CPU implementer", 15) == 0)
+		{
+			impl = v;
+			continue;
+		}
+		if (strncmp(line, "CPU part", 8) != 0)
 			continue;
 		n++;
-		all = all && (part == 0xd01 || part == 0xd03 || part == 0xd04 || part == 0xd05); // A32, A53, A35, A55
+		all = all && impl == 0x41 &&
+		      (v == 0xd01 || v == 0xd03 || v == 0xd04 || v == 0xd05 || v == 0xd46 || v == 0xd80); // A32, A53, A35, A55, A510, A520
+		impl = 0;
 	}
 	fclose(f);
 	return n && all;
