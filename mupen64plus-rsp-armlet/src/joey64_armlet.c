@@ -39,6 +39,7 @@ void parallelProcessRDPList(void);
 /* The core's hooks for RDRAM parallel-RDP may still be using (mupen64plus-core rdram.c / memory.h), which parallel-RSP's own DMA goes through: the async DMA guard
  * (NULL unless parallel-RDP set it; rdram_dma_guard_src tags the call as the RSP's) and smart sync's copy alias (a weak default in memory.c returns NULL). */
 extern void (*rdram_dma_guard)(uint32_t dram_addr, uint32_t length);
+extern void (*rdram_dma_guard_end)(void);
 extern int rdram_dma_guard_src;
 void *rdp_smart_alias_base(uint32_t offset, uint32_t len, int write);
 
@@ -55,6 +56,13 @@ static void host_dma_guard(uint32_t dram, uint32_t len)
     rdram_dma_guard_src = 1;
     rdram_dma_guard(dram & 0x7ffffc, len);
     rdram_dma_guard_src = 0;
+}
+
+/* after the guarded writes, as the fork's DMA ends: the read guard (N64_AGUARD_READ) shuts again the pages the guard opened */
+static void host_dma_guard_end(void)
+{
+    if (rdram_dma_guard_end)
+        rdram_dma_guard_end();
 }
 
 int joey64_armlet_active;
@@ -167,6 +175,7 @@ void joey64_armlet_post_init(void)
     ARMLET_NATIVE_INIT(c);              /* after parallel-rsp: the hook needs its CPU state */
     armlet_host_rdram = c->rsp.RDRAM;   /* (the fork's RDRAM view is RSP_INFO.RDRAM: parallel.cpp set_rdram) */
     armlet_host_dma_guard = host_dma_guard;
+    armlet_host_dma_guard_end = host_dma_guard_end;
     armlet_host_rdram_alias = rdp_smart_alias_base;
     armlet_hle_init(c);
     l_open = 1;

@@ -165,6 +165,8 @@ void hle_rdram_write(struct hle_task *t, uint32_t dram, const uint32_t *words, u
  * (the live RDRAM, not a probe's or the validator's copy):
  * - armlet_host_dma_guard(dram, len): called before the commit's replay writes [dram, dram + len), as the fork's own DMA write calls the host's DMA guard (async
  *   parallel-RDP: waits for copy-backs still to come to those bytes). One call per run of adjacent writes between RDP register writes.
+ * - armlet_host_dma_guard_end(): called once the guarded writes are done, as the fork's DMA calls the host's guard end after its copy (the read guard shuts
+ *   again the pages the guard opened).
  * - armlet_host_rdram_alias(off, len, write): the RDRAM base for a copy of [off, off + len) that knows its range (a second mapping of the same memory that needn't
  *   wait on pages the video plugin has locked), or NULL for the normal one. Used by hle_rdram_write, its undo, the replay and hle_dma_read's direct copy. */
 /* DEV (2026-12-10): ARMLET_PROF=1 (joey64_armlet.c) */
@@ -186,6 +188,7 @@ extern void (*armlet_host_process_rdp_list)(void);
 int armlet_hle_stream_skip(void);
 extern const void *armlet_host_rdram;
 extern void (*armlet_host_dma_guard)(uint32_t dram, uint32_t len);
+extern void (*armlet_host_dma_guard_end)(void);
 extern void *(*armlet_host_rdram_alias)(uint32_t off, uint32_t len, int write);
 /* MTC0 to an SP / DPC register as the microcode does it. A write to DPC_END hands the list [DPC_CURRENT, end) to the RDP: buffered until the task commits, then
  * replayed in order with the DMA writes through the coalescing path (so the video plugin sees exactly what it sees after a JIT run). DPC_START and DPC_STATUS

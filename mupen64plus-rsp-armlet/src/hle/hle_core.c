@@ -254,6 +254,7 @@ static void dx_rdram_write(struct hle_dx *x, uint32_t dram, const uint32_t *word
 /* the host's hooks for RDRAM the video plugin may still be using (hle.h) */
 const void *armlet_host_rdram;
 void (*armlet_host_dma_guard)(uint32_t dram, uint32_t len);
+void (*armlet_host_dma_guard_end)(void);
 void *(*armlet_host_rdram_alias)(uint32_t off, uint32_t len, int write);
 
 /* the base to copy [off, off + len) of `ram` through: the host's alias when `ram` is the live RDRAM and the host offers one for the range, else `ram` */
@@ -295,12 +296,14 @@ void hle_rdram_write(struct hle_task *t, uint32_t dram, const uint32_t *words, u
     struct rec *r;
     size_t off;
     uint8_t *ram;
+    int guarded;
     if (t->dx) {
         dx_rdram_write(t->dx, dram & 0x7ffff8, words, nbytes);
         return;
     }
     dram &= 0x7ffff8;
-    if (K.stream && armlet_host_dma_guard && t->rdram == armlet_host_rdram)
+    guarded = K.stream && armlet_host_dma_guard && t->rdram == armlet_host_rdram;
+    if (guarded)
         armlet_host_dma_guard(dram, nbytes);        /* (what the fork's DMA write does first; nothing to do under synchronous parallel-RDP) */
     g_undo = grow(g_undo, &g_cap_undo, g_n_undo + 1, sizeof(*g_undo));
     g_uarena = grow(g_uarena, &g_cap_uarena, g_n_uarena + nbytes, 1);
@@ -312,6 +315,8 @@ void hle_rdram_write(struct hle_task *t, uint32_t dram, const uint32_t *words, u
     memcpy(g_uarena + g_n_uarena, ram + dram, nbytes);
     g_n_uarena += nbytes;
     memcpy(ram + dram, words, nbytes);
+    if (guarded && armlet_host_dma_guard_end)
+        armlet_host_dma_guard_end();
     if (K.stream)
         return;                                     /* (streamed: nothing is replayed) */
     r = rec_new();
@@ -1023,6 +1028,7 @@ static void replay(struct armlet_ctx *c)
 {
     size_t i, guarded = 0;
     const int guard = armlet_host_dma_guard && K.v.rdram == armlet_host_rdram;
+    int run_open = 0;   /* a guarded run of DMA writes not ended yet: the host's guard end follows its last write */
     (void)c;
     for (i = 0; i < K.n_recs; i++) {
         const struct rec *r = &K.recs[i];
@@ -1030,8 +1036,10 @@ static void replay(struct armlet_ctx *c)
             uint32_t d = r->a, j;
             unsigned row;
             size_t off = r->off;
-            if (guard && i >= guarded)
+            if (guard && i >= guarded) {
                 guarded = guard_dma_run(i);
+                run_open = 1;
+            }
 #ifdef ARMLET_RDP_DEFER
             prsp_rdp_defer_dma_write(r->a, r->b, r->c, r->d);
 #endif
@@ -1047,6 +1055,11 @@ static void replay(struct armlet_ctx *c)
             uint8_t keep[0x1000];
             uint32_t i2, base = r->b & ~7u, endv = r->a, total;
             size_t j = i;
+            if (run_open) {
+                if (armlet_host_dma_guard_end)
+                    armlet_host_dma_guard_end();
+                run_open = 0;
+            }
             if (r->rd == 9)
                 *K.v.cr[10] = r->b;     /* DPC_CURRENT as it was when the microcode wrote DPC_END */
             if (r->c) {
@@ -1081,6 +1094,8 @@ static void replay(struct armlet_ctx *c)
             prsp_native_mtc0(r->rd, r->a);
         }
     }
+    if (run_open && armlet_host_dma_guard_end)
+        armlet_host_dma_guard_end();
 }
 
 static void count_reason(const char *why)
