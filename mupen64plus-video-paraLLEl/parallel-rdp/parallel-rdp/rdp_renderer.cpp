@@ -57,7 +57,7 @@ extern std::atomic<uint32_t> joey_flush_why[5], joey_submit_why[5]; // ten ideas
 static unsigned joey_tm_last_tiles;
 static unsigned joey_tm_state_bound[Limits::MaxStaticRasterizationStates];
 static unsigned joey_tile_cap_div = 1;
-// N64_TILE_FIT=1 (dev, 2026-12-14): with a divided cap, a pass flushes only when the next primitive's own tile count
+// Tile fit (on with a divided cap since 2026-12-14, N64_TILE_FIT=0 the old scissor reserve): with a divided cap, a pass flushes only when the next primitive's own tile count
 // would not fit (checked before it is added), not when a whole scissor's worth might not (THPS2 at 2x on the O3P:
 // 9375 -> 10426 passes and -1.1% with the scissor reserve).
 static bool joey_tile_fit = false;
@@ -232,7 +232,7 @@ bool Renderer::init_renderer(const RendererOptions &options)
 		{
 			joey_tile_cap_div = div;
 			const char *f = getenv("N64_TILE_FIT");
-			joey_tile_fit = f && f[0] == '1';
+			joey_tile_fit = !(f && f[0] == '0');
 			caps.max_num_tile_instances = std::max(grid, caps.max_num_tile_instances / div);
 			LOGI("tile cap: %u tile instances a pass (divided by %u, grid %u)%s.\n", caps.max_num_tile_instances, div, grid,
 			     joey_tile_fit ? ", flush when the next primitive won't fit" : "");
