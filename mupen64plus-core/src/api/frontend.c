@@ -27,6 +27,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__linux__) || defined(__ANDROID__)
+#include <stdint.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 #define M64P_CORE_PROTOTYPES 1
 #include "callbacks.h"
@@ -53,6 +58,31 @@ static int l_ROMOpen = 0;
 static int l_DiskOpen = 0;
 static int l_CallerUsingSDL = 0;
 
+/* Joey64 (memory): g_dev is ~92 MB, 64 MB of it the dynarec code cache. A plain memset wrote every page of it, so the
+ * whole struct stayed resident and dirty (smaps: the 64 MB rwx .bss map fully in Rss in every game). The page-aligned
+ * middle is given back with MADV_DONTNEED instead (private anonymous memory reads back as zeros, as memset left it);
+ * only the partial pages at the ends are cleared by hand. Pages come back when first written. Dev env N64_DEV_MEMSET=1:
+ * the old full memset. */
+static void zero_device(void)
+{
+#if defined(__linux__) || defined(__ANDROID__)
+    const char* e = getenv("N64_DEV_MEMSET");
+    long ps = sysconf(_SC_PAGESIZE);
+    uintptr_t b = (uintptr_t)&g_dev, end = b + sizeof(struct device);
+    if (!(e && e[0] == '1') && ps > 0) {
+        uintptr_t mb = (b + ps - 1) & ~(uintptr_t)(ps - 1), me = end & ~(uintptr_t)(ps - 1);
+        if (me > mb && madvise((void*)mb, me - mb, MADV_DONTNEED) == 0) {
+            memset((void*)b, 0, mb - b);
+            memset((void*)me, 0, end - me);
+            DebugMessage(M64MSG_INFO, "device zeroed: %zu MB given back (madvise), %zu bytes cleared",
+                         (size_t)((me - mb) >> 20), (size_t)((mb - b) + (end - me)));
+            return;
+        }
+    }
+#endif
+    memset(&g_dev, 0, sizeof(struct device));
+}
+
 /* functions exported outside of libmupen64plus to front-end application */
 EXPORT m64p_error CALL CoreStartup(int APIVersion, const char *ConfigPath, const char *DataPath, void *Context,
                                    void (*DebugCallback)(void *, int, const char *), void *Context2,
@@ -77,7 +107,7 @@ EXPORT m64p_error CALL CoreStartup(int APIVersion, const char *ConfigPath, const
     }
 
     /* Initialize the main device structure to all zeros */
-    memset(&g_dev, 0, sizeof(struct device));
+    zero_device();
 
     /* allocate base memory */
     g_mem_base = init_mem_base();
