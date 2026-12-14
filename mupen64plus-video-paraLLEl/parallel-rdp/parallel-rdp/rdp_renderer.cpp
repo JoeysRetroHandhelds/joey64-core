@@ -263,6 +263,21 @@ bool Renderer::init_renderer(const RendererOptions &options)
 	init_blender_lut();
 	if (!init_buffers(options))
 		return false;
+	// The super-sampled write masks: a buffer of their own, bound at set 0 binding 9 of every depth_blend, ubershader and
+	// SSAA resolve dispatch (1x too: the shaders declare it, so it is made here for every factor, before
+	// init_internal_upscaling_factor, which 1x never calls), so the upscaled colour buffer fits a 128 MB storage buffer
+	// range at 4x. They were the tail of the colour buffer, past that range on Adreno 6xx/7xx.
+	if (!joey_write_mask)
+	{
+		Vulkan::BufferCreateInfo mask_info;
+		mask_info.domain = Vulkan::BufferDomain::Device;
+		mask_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+		mask_info.misc = Vulkan::BUFFER_MISC_ZERO_INITIALIZE_BIT;
+		mask_info.size = 2 * Limits::MaxWidth * Limits::MaxHeight / 8;
+		joey_write_mask = device->create_buffer(mask_info);
+		if (!joey_named(*device, joey_write_mask, "write-mask")) return false;
+	}
+
 	if (options.upscaling_factor > 1 && !init_internal_upscaling_factor(options))
 		return false;
 	return init_caps();
@@ -776,20 +791,6 @@ bool Renderer::init_internal_upscaling_factor(const RendererOptions &options)
 	caps.upscaling = factor;
 	caps.super_sample_readback = options.super_sampled_readback;
 	caps.super_sample_readback_dither = options.super_sampled_readback_dither;
-
-	// The super-sampled write masks: a buffer of their own, bound at set 0 binding 9 of every depth_blend, ubershader and
-	// SSAA resolve dispatch (1x too: the shaders declare it), so the upscaled colour buffer fits a 128 MB storage buffer
-	// range at 4x. They were the tail of the colour buffer, past that range on Adreno 6xx/7xx.
-	if (!joey_write_mask)
-	{
-		Vulkan::BufferCreateInfo mask_info;
-		mask_info.domain = Vulkan::BufferDomain::Device;
-		mask_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-		mask_info.misc = Vulkan::BUFFER_MISC_ZERO_INITIALIZE_BIT;
-		mask_info.size = 2 * Limits::MaxWidth * Limits::MaxHeight / 8;
-		joey_write_mask = device->create_buffer(mask_info);
-		if (!joey_named(*device, joey_write_mask, "write-mask")) return false;
-	}
 
 	if (factor == 1)
 	{
