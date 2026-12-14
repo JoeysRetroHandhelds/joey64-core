@@ -57,6 +57,10 @@ extern std::atomic<uint32_t> joey_flush_why[5], joey_submit_why[5]; // ten ideas
 static unsigned joey_tm_last_tiles;
 static unsigned joey_tm_state_bound[Limits::MaxStaticRasterizationStates];
 static unsigned joey_tile_cap_div = 1;
+// N64_TILE_FIT=1 (dev, 2026-12-14): with a divided cap, a pass flushes only when the next primitive's own tile count
+// would not fit (checked before it is added), not when a whole scissor's worth might not (THPS2 at 2x on the O3P:
+// 9375 -> 10426 passes and -1.1% with the scissor reserve).
+static bool joey_tile_fit = false;
 static unsigned joey_tm_peak_total, joey_tm_peak_state, joey_tm_peak_states, joey_tm_passes, joey_tm_tilefull;
 static uint64_t joey_tm_sum_total;
 static std::chrono::steady_clock::time_point joey_tm_last_log;
@@ -227,8 +231,11 @@ bool Renderer::init_renderer(const RendererOptions &options)
 		if (div > 1)
 		{
 			joey_tile_cap_div = div;
+			const char *f = getenv("N64_TILE_FIT");
+			joey_tile_fit = f && f[0] == '1';
 			caps.max_num_tile_instances = std::max(grid, caps.max_num_tile_instances / div);
-			LOGI("tile cap: %u tile instances a pass (divided by %u, grid %u).\n", caps.max_num_tile_instances, div, grid);
+			LOGI("tile cap: %u tile instances a pass (divided by %u, grid %u)%s.\n", caps.max_num_tile_instances, div, grid,
+			     joey_tile_fit ? ", flush when the next primitive won't fit" : "");
 		}
 	}
 
@@ -1292,7 +1299,7 @@ void Renderer::set_depth_framebuffer(uint32_t addr)
 
 void Renderer::set_scissor_state(const ScissorState &state)
 {
-	if (joey_tile_cap_div > 1 && stream.max_shaded_tiles &&
+	if (joey_tile_cap_div > 1 && !joey_tile_fit && stream.max_shaded_tiles &&
 	    stream.max_shaded_tiles + joey_tile_reserve(state) > caps.max_num_tile_instances)
 	{
 		joey_flush_why[4].fetch_add(1, std::memory_order_relaxed);
@@ -1306,6 +1313,8 @@ unsigned Renderer::joey_tile_reserve(const ScissorState &s) const
 	const unsigned grid = caps.max_tiles_x * caps.max_tiles_y;
 	if (joey_tile_cap_div <= 1)
 		return grid;
+	if (joey_tile_fit)
+		return 0; // the next primitive is checked against the cap before it is added
 	// The same clip as compute_conservative_max_num_tiles / joey_binned_tiles, one tile wider and taller each way for
 	// fill/copy rectangles' extra pixel and an X range clamped onto the scissor's edge.
 	const int scaling = int(caps.upscaling);
@@ -2265,8 +2274,17 @@ void Renderer::draw_shaded_primitive(TriangleSetup &setup, const AttributeSetup 
 	unsigned num_tiles = compute_conservative_max_num_tiles(setup);
 	// Packed: the shader's own count where it's higher (joey_binned_tiles), in the pass total too, so the flush on
 	// max_shaded_tiles still keeps the whole pass inside the list.
-	if (joey_work_packed && !caps.ubershader)
+	if ((joey_work_packed || joey_tile_fit) && !caps.ubershader)
 		num_tiles = std::max(num_tiles, joey_binned_tiles(setup));
+	// With fit, num_tiles is the larger of both counts (above: the binner's reaches a tile further at rectangles' edges), plus a row
+	// and a column of slack, so a primitive can never write past the cap.
+	if (joey_tile_fit && !caps.ubershader && stream.max_shaded_tiles &&
+	    stream.max_shaded_tiles + num_tiles + caps.max_tiles_x + caps.max_tiles_y >
+	    caps.max_num_tile_instances)
+	{
+		joey_flush_why[4].fetch_add(1, std::memory_order_relaxed);
+		{ joey_flush_tag = 11; flush_queues(); }
+	}
 	if (joey_dbox_stats_on() || joey_dbox_on())
 		joey_box_add(setup, stream.scissor_state);
 
