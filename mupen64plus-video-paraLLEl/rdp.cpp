@@ -28,6 +28,7 @@
 #include <sys/stat.h>
 #include <dirent.h>
 #include <unistd.h>
+#include <sched.h>
 #include <semaphore.h>
 #include <pthread.h>
 #include <atomic>
@@ -2030,6 +2031,30 @@ static uint64_t read_wait(const Need &n)
 	return dt;
 }
 
+// cpu_fault's waits run in a SIGSEGV handler. The emulation thread takes the normal wait (its own locks are never
+// held across RDRAM accesses). Any other thread (smart sync's copy, a recompiler worker, the texture-pack loader,
+// native RSP code) may hold a lock that wait needs, so it only polls the timeline (one atomic load), yielding, and
+// after 100 ms goes on without the GPU's bytes rather than deadlock (audit S3). Counted in rd_cpu_gaveup.
+static std::atomic<unsigned> rd_cpu_gaveup{0};
+static std::atomic<uint32_t> emu_tid{0}; // the thread that shuts pages (the emulation thread); cpu_fault's waits
+static uint64_t fault_wait(const Need &n, uint32_t tid)
+{
+	const uint32_t emu = emu_tid.load(std::memory_order_relaxed);
+	if (!emu || tid == emu)
+		return read_wait(n);
+	const uint64_t t0 = rd_now_ns();
+	while (!frontend->timeline_reached(n.stamp))
+	{
+		if (rd_now_ns() - t0 > 100000000ull)
+		{
+			rd_cpu_gaveup.fetch_add(1, std::memory_order_relaxed);
+			break;
+		}
+		sched_yield();
+	}
+	return rd_now_ns() - t0;
+}
+
 // Host page hp: the newest stamp of its marked blocks still to land (0: nothing left to wait for).
 static uint64_t host_need(uint32_t hp)
 {
@@ -2045,6 +2070,7 @@ static void shut_pages(const vector<uint32_t> &list)
 {
 	if (!read_cpu)
 		return;
+	emu_tid.store(uint32_t(gettid()), std::memory_order_relaxed);
 	ShutHold hold;
 	for (uint32_t p : list)
 	{
@@ -2204,7 +2230,7 @@ static bool cpu_fault(uint8_t *addr, void *uc)
 			{
 				Need prev;
 				prev.stamp = want;
-				rd_ns_zold.fetch_add(read_wait(prev), std::memory_order_relaxed);
+				rd_ns_zold.fetch_add(fault_wait(prev, uint32_t(tid)), std::memory_order_relaxed);
 				rd_zold_waits.fetch_add(1, std::memory_order_relaxed);
 			}
 			uint8_t blk[8];
@@ -2218,7 +2244,7 @@ static bool cpu_fault(uint8_t *addr, void *uc)
 	}
 	if (need)
 	{
-		rd_ns_cpu.fetch_add(read_wait(need), std::memory_order_relaxed);
+		rd_ns_cpu.fetch_add(fault_wait(need, uint32_t(tid)), std::memory_order_relaxed);
 		rd_cpu_waits.fetch_add(1, std::memory_order_relaxed);
 		read_note('C', offset, pc);
 	}
@@ -2246,7 +2272,7 @@ static bool cpu_fault(uint8_t *addr, void *uc)
 	{
 		Need all;
 		all.stamp = rest;
-		rd_ns_page.fetch_add(read_wait(all), std::memory_order_relaxed);
+		rd_ns_page.fetch_add(fault_wait(all, uint32_t(tid)), std::memory_order_relaxed);
 	}
 	rd_cpu_page_waits.fetch_add(1, std::memory_order_relaxed);
 	ShutHold hold;
@@ -2298,7 +2324,7 @@ static void init()
 		stamp_draw.assign(read_mode == 3 ? pages : 0, 0);
 		stamp_ring_n = 0;
 		rd_rsp_checks = rd_rsp_waits = rd_dma_checks = rd_dma_waits = rd_shuts = rd_dma_opens = 0;
-		rd_cpu_faults = 0; rd_cpu_waits = 0; rd_cpu_emulated = 0; rd_cpu_page_waits = 0;
+		rd_cpu_faults = 0; rd_cpu_waits = 0; rd_cpu_emulated = 0; rd_cpu_page_waits = 0; rd_cpu_gaveup = 0;
 		rd_ns_rsp = 0; rd_ns_dma = 0; rd_ns_cpu = 0; rd_ns_page = 0; rd_ns_max = 0;
 		rd_seq_skips = 0; rd_pos_n = 0; rd_pos_sum = 0;
 		rd_note_count = 0; rd_notes_logged = 0;
@@ -2644,10 +2670,10 @@ static void on_frame()
 	{
 		// Read log: reads checked and waits by reader (RSP DMA, other DMA, CPU), per frame.
 		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: async guard: reads per frame over 600 frames: RSP %.2f checked %.2f waits; other DMA %.2f checked %.2f waits; "
-		       "CPU %.2f faults %.2f waits, %.2f through the alias, %.2f whole-page waits; %.2f page shuts, %.2f DMA opens%s\n",
+		       "CPU %.2f faults %.2f waits, %.2f through the alias, %.2f whole-page waits, %u gave up (other threads); %.2f page shuts, %.2f DMA opens%s\n",
 		       rd_rsp_checks / 600.0, rd_rsp_waits / 600.0, rd_dma_checks / 600.0, rd_dma_waits / 600.0,
 		       rd_cpu_faults.load() / 600.0, rd_cpu_waits.load() / 600.0, rd_cpu_emulated.load() / 600.0, rd_cpu_page_waits.load() / 600.0,
-		       rd_shuts / 600.0, rd_dma_opens / 600.0, read_cpu ? "" : " (CPU traps off)");
+		       rd_cpu_gaveup.load(), rd_shuts / 600.0, rd_dma_opens / 600.0, read_cpu ? "" : " (CPU traps off)");
 		// Wait time per read wait (round 3), by reader, and READ=3's draw-number figures.
 		{
 			auto avg_us = [](uint64_t ns, unsigned n) { return n ? double(ns) / n / 1000.0 : 0.0; };
@@ -2681,7 +2707,7 @@ static void on_frame()
 			       color_addr, color_width, depth_addr);
 		}
 		rd_rsp_checks = rd_rsp_waits = rd_dma_checks = rd_dma_waits = rd_shuts = rd_dma_opens = 0;
-		rd_cpu_faults = 0; rd_cpu_waits = 0; rd_cpu_emulated = 0; rd_cpu_page_waits = 0;
+		rd_cpu_faults = 0; rd_cpu_waits = 0; rd_cpu_emulated = 0; rd_cpu_page_waits = 0; rd_cpu_gaveup = 0;
 		rd_ns_rsp = 0; rd_ns_dma = 0; rd_ns_cpu = 0; rd_ns_page = 0; rd_ns_max = 0;
 		rd_seq_skips = 0; rd_pos_n = 0; rd_pos_sum = 0;
 	}
