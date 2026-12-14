@@ -573,6 +573,8 @@ private:
 
 	unsigned compute_conservative_max_num_tiles(const TriangleSetup &setup) const;
 	unsigned joey_binned_tiles(const TriangleSetup &setup) const;
+	// N64_TILE_CAP_DIV (dev): the tiles one primitive can still add under scissor [s] (the flush reserve).
+	unsigned joey_tile_reserve(const ScissorState &s) const;
 
 	void deduce_static_texture_state(unsigned tile, unsigned max_lod_level);
 	void deduce_noise_state();

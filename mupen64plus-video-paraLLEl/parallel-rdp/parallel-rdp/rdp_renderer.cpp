@@ -56,6 +56,7 @@ extern std::atomic<uint32_t> joey_flush_why[5], joey_submit_why[5]; // ten ideas
 // state gets), so the buffers can be sized to what passes need instead of 32768 x scale^2 per state.
 static unsigned joey_tm_last_tiles;
 static unsigned joey_tm_state_bound[Limits::MaxStaticRasterizationStates];
+static unsigned joey_tile_cap_div = 1;
 static unsigned joey_tm_peak_total, joey_tm_peak_state, joey_tm_peak_states, joey_tm_passes, joey_tm_tilefull;
 static uint64_t joey_tm_sum_total;
 static std::chrono::steady_clock::time_point joey_tm_last_log;
@@ -212,6 +213,22 @@ bool Renderer::init_renderer(const RendererOptions &options)
 	caps.max_tiles_x = options.upscaling_factor * ImplementationConstants::MaxTilesX;
 	caps.max_tiles_y = options.upscaling_factor * ImplementationConstants::MaxTilesY;
 	caps.max_num_tile_instances = options.upscaling_factor * options.upscaling_factor * Limits::MaxTileInstances;
+	// Joey64 dev N64_TILE_CAP_DIV=<n> (2026-12-14, memory cuts): the per-tile shaded buffers (colour, depth, coverage,
+	// shade alpha: 352 MB at 4x) and the tile work list are sized by this cap, worst case for every pass; 18 games at 4x
+	// peaked at 34% of it (tilepk-rp5). Divided by n, never below one full grid of tiles; the flush then keeps room for
+	// the tiles the current scissor allows (joey_tile_reserve) instead of a full grid, and a scissor change that wouldn't
+	// fit flushes first (set_scissor_state).
+	if (const char *e = getenv("N64_TILE_CAP_DIV"))
+	{
+		const unsigned div = unsigned(std::max(1, atoi(e)));
+		const unsigned grid = caps.max_tiles_x * caps.max_tiles_y;
+		if (div > 1)
+		{
+			joey_tile_cap_div = div;
+			caps.max_num_tile_instances = std::max(grid, caps.max_num_tile_instances / div);
+			LOGI("tile cap: %u tile instances a pass (divided by %u, grid %u).\n", caps.max_num_tile_instances, div, grid);
+		}
+	}
 
 #ifdef PARALLEL_RDP_SHADER_DIR
 	pipeline_worker.reset(new WorkerThread<Vulkan::DeferredPipelineCompile, PipelineExecutor>(
@@ -1273,7 +1290,28 @@ void Renderer::set_depth_framebuffer(uint32_t addr)
 
 void Renderer::set_scissor_state(const ScissorState &state)
 {
+	if (joey_tile_cap_div > 1 && stream.max_shaded_tiles &&
+	    stream.max_shaded_tiles + joey_tile_reserve(state) > caps.max_num_tile_instances)
+	{
+		joey_flush_why[4].fetch_add(1, std::memory_order_relaxed);
+		{ joey_flush_tag = 10; flush_queues(); }
+	}
 	stream.scissor_state = state;
+}
+
+unsigned Renderer::joey_tile_reserve(const ScissorState &s) const
+{
+	const unsigned grid = caps.max_tiles_x * caps.max_tiles_y;
+	if (joey_tile_cap_div <= 1)
+		return grid;
+	// The same clip as compute_conservative_max_num_tiles / joey_binned_tiles, one tile wider and taller each way for
+	// fill/copy rectangles' extra pixel and an X range clamped onto the scissor's edge.
+	const int scaling = int(caps.upscaling);
+	const int x0 = scaling * (int(s.xlo) >> 2), x1 = scaling * ((int(s.xhi) + 3) >> 2);
+	const int y0 = scaling * (int(s.ylo) >> 2), y1 = scaling * ((int(s.yhi) + 3) >> 2);
+	const unsigned tx = unsigned(std::max(0, x1 / int(ImplementationConstants::TileWidth) - x0 / int(ImplementationConstants::TileWidth))) + 3;
+	const unsigned ty = unsigned(std::max(0, y1 / int(ImplementationConstants::TileHeight) - y0 / int(ImplementationConstants::TileHeight))) + 3;
+	return std::min(grid, std::min(tx, caps.max_tiles_x) * std::min(ty, caps.max_tiles_y));
 }
 
 void Renderer::set_static_rasterization_state(const StaticRasterizationState &state)
@@ -2393,7 +2431,7 @@ bool Renderer::need_flush() const
 	bool span_info_full =
 			(stream.span_info_jobs.size() * ImplementationConstants::DefaultWorkgroupSize + Limits::MaxHeight > joey_max_span_setups());
 	bool max_shaded_tiles =
-			(stream.max_shaded_tiles + caps.max_tiles_x * caps.max_tiles_y > caps.max_num_tile_instances);
+			(stream.max_shaded_tiles + joey_tile_reserve(stream.scissor_state) > caps.max_num_tile_instances);
 
 #ifdef VULKAN_DEBUG
 	if (cache_full)
@@ -3527,7 +3565,7 @@ void Renderer::reset_context()
 		joey_tm_peak_states = std::max(joey_tm_peak_states, used);
 		joey_tm_sum_total += stream.max_shaded_tiles;
 		joey_tm_passes++;
-		if (stream.max_shaded_tiles + caps.max_tiles_x * caps.max_tiles_y > caps.max_num_tile_instances)
+		if (stream.max_shaded_tiles + joey_tile_reserve(stream.scissor_state) > caps.max_num_tile_instances)
 			joey_tm_tilefull++;
 		auto now = std::chrono::steady_clock::now();
 		if (now - joey_tm_last_log > std::chrono::seconds(5))
