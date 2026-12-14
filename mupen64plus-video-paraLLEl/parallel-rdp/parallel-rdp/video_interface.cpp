@@ -740,6 +740,11 @@ Vulkan::ImageHandle VideoInterface::scale_stage(Vulkan::CommandBuffer &cmd, cons
 	Vulkan::QueryPoolHandle start_ts, end_ts;
 	bool fetch_bug = need_fetch_bug_emulation(regs, scaling_factor);
 	bool serrate = (regs.status & VI_CONTROL_SERRATE_BIT) != 0 && !options.upscale_deinterlacing;
+	// Joey64 (dev switch N64_VI_HALF=1): at 2x and up the last VI pass draws every other column of its 640 x scale
+	// output (2560 at 4x, twice what any handheld screen shows of a 4:3 picture), each sampled midway between the two
+	// columns it stands for. The frontend draws the picture at 4:3 whatever its size.
+	static const bool vi_half = getenv("N64_VI_HALF") && atoi(getenv("N64_VI_HALF")) != 0;
+	const int xs = vi_half && final_pass && scaling_factor >= 2 ? 1 : 0;
 
 	Vulkan::ImageCreateInfo rt_info = Vulkan::ImageCreateInfo::render_target(
 			VI_SCANOUT_WIDTH * scaling_factor,
@@ -789,6 +794,8 @@ Vulkan::ImageHandle VideoInterface::scale_stage(Vulkan::CommandBuffer &cmd, cons
 		LOGE("Too large crop of %u x %u for RT %u x %u.\n",
 			 crop_left + crop_right, crop_top + crop_bottom, rt_info.width, rt_info.height);
 	}
+
+	rt_info.width = (rt_info.width + (1u << xs) - 1u) >> xs;
 
 	rt_info.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
 	rt_info.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -861,7 +868,7 @@ Vulkan::ImageHandle VideoInterface::scale_stage(Vulkan::CommandBuffer &cmd, cons
 		uint32_t info_y_shift;
 	} push = {};
 
-	push.info_y_shift = Util::floor_log2(scaling_factor);
+	uint32_t info_y_shift = Util::floor_log2(scaling_factor);
 
 	if (serrate)
 	{
@@ -871,8 +878,10 @@ Vulkan::ImageHandle VideoInterface::scale_stage(Vulkan::CommandBuffer &cmd, cons
 		push.serrate_mask = 1;
 		bool field_state = regs.v_current_line == 0;
 		push.serrate_select = int(field_state);
-		push.info_y_shift++;
+		info_y_shift++;
 	}
+	// Low byte: the row shift; bits 8-9: the column shift (vi_scale.frag).
+	push.info_y_shift = (info_y_shift & 0xffu) | (uint32_t(xs) << 8u);
 
 	push.h_offset = int(crop_left);
 	push.v_offset = int(crop_top);
@@ -893,7 +902,7 @@ Vulkan::ImageHandle VideoInterface::scale_stage(Vulkan::CommandBuffer &cmd, cons
 
 	cmd.push_constants(&push, 0, sizeof(push));
 
-	const auto shift_rect = [](VkRect2D &rect, int x, int y) {
+	const auto shift_rect = [xs](VkRect2D &rect, int x, int y) {
 		rect.offset.x += x;
 		rect.offset.y += y;
 
@@ -914,6 +923,15 @@ Vulkan::ImageHandle VideoInterface::scale_stage(Vulkan::CommandBuffer &cmd, cons
 			rect.extent.width = 0;
 		if (rect.extent.height & 0x80000000u)
 			rect.extent.height = 0;
+
+		// N64_VI_HALF: the columns the halved image draws for [x, x + width).
+		if (xs && rect.extent.width)
+		{
+			uint32_t x0 = uint32_t(rect.offset.x) >> xs;
+			uint32_t x1 = (uint32_t(rect.offset.x) + rect.extent.width + (1u << xs) - 1u) >> xs;
+			rect.offset.x = int32_t(x0);
+			rect.extent.width = x1 - x0;
+		}
 	};
 
 	if (!degenerate && divot_image && regs.h_res > 0 && regs.v_res > 0)

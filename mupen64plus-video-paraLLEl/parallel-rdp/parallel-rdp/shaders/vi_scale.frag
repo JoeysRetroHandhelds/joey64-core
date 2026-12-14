@@ -77,9 +77,13 @@ layout(constant_id = 2) const bool FETCH_BUG = false;
 void main()
 {
     // Handles crop where we start scanning out at an offset.
-    ivec2 coord = ivec2(gl_FragCoord.xy) + registers.frag_coord_offset;
+    // Joey64: info_y_shift's low byte is the row shift, bits 8-9 the column shift (N64_VI_HALF: each drawn column
+    // stands for 1 << x_shift columns of the full output).
+    int y_shift = registers.info_y_shift & 0xff;
+    int x_shift = (registers.info_y_shift >> 8) & 3;
+    ivec2 coord = ivec2(int(gl_FragCoord.x) << x_shift, int(gl_FragCoord.y)) + registers.frag_coord_offset;
 
-    int info_index = coord.y >> registers.info_y_shift;
+    int info_index = coord.y >> y_shift;
     ivec4 horiz_info0 = texelFetch(uHorizontalInfo, 2 * info_index + 0);
     ivec4 horiz_info1 = texelFetch(uHorizontalInfo, 2 * info_index + 1);
 
@@ -109,7 +113,7 @@ void main()
     if (GAMMA_DITHER)
         reseed_noise(coord.x, coord.y, registers.frame_count);
 
-    int x = coord.x * x_add + x_start;
+    int x = coord.x * x_add + x_start + (x_shift != 0 ? ((x_add << x_shift) - x_add) >> 1 : 0);
     int y = (coord.y - y_base) * y_add + y_start;
     ivec2 base_coord = ivec2(x, y) >> 10;
     uvec3 c00 = texelFetch(uDivotOutput, ivec3(base_coord, 0), 0).rgb;
