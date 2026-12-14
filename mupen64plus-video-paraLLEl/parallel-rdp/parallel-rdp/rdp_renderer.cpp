@@ -218,10 +218,11 @@ bool Renderer::init_renderer(const RendererOptions &options)
 	// peaked at 34% of it (tilepk-rp5). Divided by n, never below one full grid of tiles; the flush then keeps room for
 	// the tiles the current scissor allows (joey_tile_reserve) instead of a full grid, and a scissor change that wouldn't
 	// fit flushes first (set_scissor_state).
-	// Halved by default (2026-12-14: 8 games x 2 rounds at 4x, speed within 1%, -176 MB); N64_TILE_CAP_DIV=1 is the old cap.
+	// Halved by default from 2x up (2026-12-14: 8 games x 2 rounds at 4x, speed within 1%, -176 MB); N64_TILE_CAP_DIV=1 is
+	// the old cap. 1x keeps the full cap: THPS2 at 1x ran 2.5% slower halved (more cap flushes) for about 11 MB.
 	{
 		const char *e = getenv("N64_TILE_CAP_DIV");
-		const unsigned div = e ? unsigned(std::max(1, atoi(e))) : 2u;
+		const unsigned div = e ? unsigned(std::max(1, atoi(e))) : (options.upscaling_factor >= 2 ? 2u : 1u);
 		const unsigned grid = caps.max_tiles_x * caps.max_tiles_y;
 		if (div > 1)
 		{
