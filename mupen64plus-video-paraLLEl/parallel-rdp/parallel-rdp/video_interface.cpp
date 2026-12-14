@@ -740,10 +740,11 @@ Vulkan::ImageHandle VideoInterface::scale_stage(Vulkan::CommandBuffer &cmd, cons
 	Vulkan::QueryPoolHandle start_ts, end_ts;
 	bool fetch_bug = need_fetch_bug_emulation(regs, scaling_factor);
 	bool serrate = (regs.status & VI_CONTROL_SERRATE_BIT) != 0 && !options.upscale_deinterlacing;
-	// Joey64 (dev switch N64_VI_HALF=1): at 2x and up the last VI pass draws every other column of its 640 x scale
-	// output (2560 at 4x, twice what any handheld screen shows of a 4:3 picture), each sampled midway between the two
-	// columns it stands for. The frontend draws the picture at 4:3 whatever its size.
-	static const bool vi_half = getenv("N64_VI_HALF") && atoi(getenv("N64_VI_HALF")) != 0;
+	// Joey64 VI half (on by default, N64_VI_HALF=0 off): at 2x and up the last VI pass draws every other column of its
+	// 640 x scale output (2560 at 4x, twice what any handheld screen shows of a 4:3 picture), each sampled midway between
+	// the two columns it stands for. The frontend draws the picture at 4:3 whatever its size. Measured +2 to +6.6% at 4x
+	// on Mali-G52/G57/G615 and Adreno 650/740; on OoT 4x 1% of pixels change by more than 8/255, all on hard vertical edges.
+	static const bool vi_half = !(getenv("N64_VI_HALF") && atoi(getenv("N64_VI_HALF")) == 0);
 	const int xs = vi_half && final_pass && scaling_factor >= 2 ? 1 : 0;
 
 	Vulkan::ImageCreateInfo rt_info = Vulkan::ImageCreateInfo::render_target(
