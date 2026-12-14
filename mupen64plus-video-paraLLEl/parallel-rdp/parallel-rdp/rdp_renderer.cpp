@@ -213,14 +213,15 @@ bool Renderer::init_renderer(const RendererOptions &options)
 	caps.max_tiles_x = options.upscaling_factor * ImplementationConstants::MaxTilesX;
 	caps.max_tiles_y = options.upscaling_factor * ImplementationConstants::MaxTilesY;
 	caps.max_num_tile_instances = options.upscaling_factor * options.upscaling_factor * Limits::MaxTileInstances;
-	// Joey64 dev N64_TILE_CAP_DIV=<n> (2026-12-14, memory cuts): the per-tile shaded buffers (colour, depth, coverage,
+	// Joey64 N64_TILE_CAP_DIV=<n> (2026-12-14, memory cuts): the per-tile shaded buffers (colour, depth, coverage,
 	// shade alpha: 352 MB at 4x) and the tile work list are sized by this cap, worst case for every pass; 18 games at 4x
 	// peaked at 34% of it (tilepk-rp5). Divided by n, never below one full grid of tiles; the flush then keeps room for
 	// the tiles the current scissor allows (joey_tile_reserve) instead of a full grid, and a scissor change that wouldn't
 	// fit flushes first (set_scissor_state).
-	if (const char *e = getenv("N64_TILE_CAP_DIV"))
+	// Halved by default (2026-12-14: 8 games x 2 rounds at 4x, speed within 1%, -176 MB); N64_TILE_CAP_DIV=1 is the old cap.
 	{
-		const unsigned div = unsigned(std::max(1, atoi(e)));
+		const char *e = getenv("N64_TILE_CAP_DIV");
+		const unsigned div = e ? unsigned(std::max(1, atoi(e))) : 2u;
 		const unsigned grid = caps.max_tiles_x * caps.max_tiles_y;
 		if (div > 1)
 		{
