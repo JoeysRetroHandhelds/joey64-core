@@ -1469,6 +1469,8 @@ bool armlet_probe_gate(struct armlet_ctx *c, const struct armlet_ucode_id *u)
     int st;
     if (!P.init)
         return true;
+    if (P.validator && armlet_det())
+        armlet_valid_drain();                       /* (Joey64: the earlier tasks' results are in before this task's choice) */
     for (i = 0; i < PAIR_MAX; i++)
         if (P.pairs[i].state && !P.pairs[i].loaded && P.pairs[i].tid == u->id && (P.pairs[i].pol || P.pairs[i].force))
             break;

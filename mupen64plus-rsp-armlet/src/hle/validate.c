@@ -140,6 +140,28 @@ int armlet_valid_room(void)
     return 0;
 }
 
+/* Joey64 (2026-12-15): the emulation thread waits until every captured task has been judged (its result handed to the owner),
+ * so the latch state a task sees depends only on the tasks before it, never on the validator's speed */
+void armlet_valid_drain(void)
+{
+    unsigned i;
+    if (!V.on)
+        return;
+    for (;;) {
+        int busy = 0;
+        for (i = 0; i < V.n && !busy; i++) {
+            int st = atomic_load_explicit(&V.slots[i].state, memory_order_acquire);
+            busy = st == S_QUEUED || st == S_RUNNING;
+        }
+        if (!busy)
+            return;
+        {
+            struct timespec ts = { 0, 20000 };
+            nanosleep(&ts, NULL);
+        }
+    }
+}
+
 int armlet_valid_arm(const struct val_target *t)
 {
     unsigned i;
