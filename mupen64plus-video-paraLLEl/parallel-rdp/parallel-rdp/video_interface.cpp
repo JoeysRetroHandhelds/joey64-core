@@ -26,6 +26,8 @@
 #include "luts.hpp"
 #include "bitops.hpp"
 #include <cmath>
+#include <chrono>
+#include <cstdlib>
 
 #ifndef PARALLEL_RDP_SHADER_DIR
 #include "shaders/slangmosh.hpp"
@@ -731,6 +733,30 @@ void VideoInterface::bind_horizontal_info_view(Vulkan::CommandBuffer &cmd, const
 	cmd.set_buffer_view(0, 1, *scanout_parameters_view);
 }
 
+// Joey64 dev N64_VI_IMAGE_TIME=1: CPU time of the per-frame VI image creates (scale, downscale and deinterlace), logged
+// every 600 creates, to decide whether a reuse pool is worth it (queue: a new scanout image every presented frame).
+static Vulkan::ImageHandle joey_vi_create(Vulkan::Device &device, const Vulkan::ImageCreateInfo &info)
+{
+	static const bool on = [] { const char *e = getenv("N64_VI_IMAGE_TIME"); return e && *e == '1'; }();
+	if (!on)
+		return device.create_image(info);
+	static uint64_t sum_ns, max_ns;
+	static unsigned n;
+	const auto t0 = std::chrono::steady_clock::now();
+	auto img = device.create_image(info);
+	const uint64_t ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+	sum_ns += ns;
+	max_ns = std::max(max_ns, ns);
+	if (++n == 600)
+	{
+		LOGI("VI images: 600 created (last %u x %u), mean %.1f us, max %.1f us\n", info.width, info.height,
+		     double(sum_ns) / 600.0 / 1000.0, double(max_ns) / 1000.0);
+		sum_ns = max_ns = 0;
+		n = 0;
+	}
+	return img;
+}
+
 Vulkan::ImageHandle VideoInterface::scale_stage(Vulkan::CommandBuffer &cmd, const Vulkan::Image *divot_image,
                                                 Registers regs, const HorizontalInfoLines &lines,
                                                 unsigned scaling_factor, bool degenerate,
@@ -808,7 +834,7 @@ Vulkan::ImageHandle VideoInterface::scale_stage(Vulkan::CommandBuffer &cmd, cons
 		rt_info.external.memory_handle_type = options.export_handle_type;
 	}
 
-	scale_image = device->create_image(rt_info);
+	scale_image = joey_vi_create(*device, rt_info);
 
 	if (!scale_image)
 	{
@@ -1074,7 +1100,7 @@ Vulkan::ImageHandle VideoInterface::downscale_stage(Vulkan::CommandBuffer &cmd, 
 			rt_info.external.memory_handle_type = options.export_handle_type;
 		}
 
-		downscale_image = device->create_image(rt_info);
+		downscale_image = joey_vi_create(*device, rt_info);
 
 		if (!downscale_image)
 		{
@@ -1118,7 +1144,7 @@ Vulkan::ImageHandle VideoInterface::upscale_deinterlace(Vulkan::CommandBuffer &c
 		rt_info.external.memory_handle_type = options.export_handle_type;
 	}
 
-	deinterlaced_image = device->create_image(rt_info);
+	deinterlaced_image = joey_vi_create(*device, rt_info);
 
 	if (!deinterlaced_image)
 	{
