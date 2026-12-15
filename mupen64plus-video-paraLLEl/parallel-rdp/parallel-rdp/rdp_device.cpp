@@ -800,8 +800,12 @@ void CommandProcessor::clear_buffer(Vulkan::Buffer &buffer, uint32_t value)
 	}
 	else
 	{
-		auto *mapped = device.map_host_buffer(buffer, MEMORY_ACCESS_WRITE_BIT);
-		memset(mapped, value & 0xff, buffer.get_create_info().size);
+		// The whole 32-bit pattern, as fill_buffer writes it: the 16- and 32-bit hidden layouts are not byte-replicated
+		// (a byte memset of 0x00030003 gave every 16-bit hidden entry 0x0303, which the VI read as full coverage).
+		auto *mapped = static_cast<uint32_t *>(device.map_host_buffer(buffer, MEMORY_ACCESS_WRITE_BIT));
+		const size_t words = buffer.get_create_info().size / sizeof(uint32_t);
+		for (size_t i = 0; i < words; i++)
+			mapped[i] = value;
 		device.unmap_host_buffer(buffer, MEMORY_ACCESS_WRITE_BIT);
 	}
 }
