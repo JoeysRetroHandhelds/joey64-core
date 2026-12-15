@@ -177,7 +177,19 @@ void CPU::invalidate_code()
 				memcpy(saved_chunks[chunk_key(cached_imem, i)].f, table, sizeof(ChunkBlocks));
 				auto itr = saved_chunks.find(chunk_key(state.imem, i));
 				if (itr != saved_chunks.end())
+				{
 					memcpy(table, itr->second.f, sizeof(ChunkBlocks));
+#ifdef PRSP_NATIVE
+					// A native-routine stub saved with the chunk may have been dropped since (native_invalidate,
+					// native_set_pcs): never bring one back; the native path installs it again on entry (core audit).
+					for (unsigned k = 0; k < CODE_BLOCK_WORDS; k++)
+					{
+						auto st = native_stubs.find(i * CODE_BLOCK_WORDS + k);
+						if (st != native_stubs.end() && table[k] && static_cast<const void *>(table[k]) == st->second.code)
+							table[k] = nullptr;
+					}
+#endif
+				}
 				else
 					memset(table, 0, CODE_BLOCK_WORDS * sizeof(blocks[0]));
 			}
@@ -3143,6 +3155,8 @@ void CPU::native_set_pcs(const uint16_t *entries, unsigned n_entries, const uint
 void CPU::native_drop_all()
 {
 	memset(blocks, 0, sizeof(blocks));
+	// Saved chunk tables were compiled against the old entry and split pcs (N64_RSP_CHUNK_CACHE).
+	saved_chunks.clear();
 	for (auto &kv : native_stubs)
 	{
 		kv.second.installed = false;
