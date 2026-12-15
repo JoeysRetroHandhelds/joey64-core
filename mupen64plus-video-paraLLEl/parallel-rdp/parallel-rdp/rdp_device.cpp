@@ -673,11 +673,16 @@ static void snapshot_take(uint64_t value)
 		const SnapRequest r = snap_requests[i];
 		if (r.value != value)
 			continue;
+		// A slot's buffer is made once at the largest range (the caller sends 1 MB at most) and never resized: a
+		// reader past its tag check may still be copying from it (audit S5, a larger range reallocated under it).
+		constexpr uint32_t snap_max = 0x100000;
+		if (r.len > snap_max)
+			break;
 		SnapSlot &slot = snap_slots[snap_next++ & 3];
 		slot.tag.store(0, std::memory_order_relaxed);
 		std::atomic_thread_fence(std::memory_order_release);
-		if (slot.data.size() < r.len)
-			slot.data.resize(r.len);
+		if (slot.data.empty())
+			slot.data.resize(snap_max); // first use: no reader has seen this slot tagged yet
 		memcpy(slot.data.data(), r.src, r.len);
 		slot.addr = r.addr;
 		slot.len = r.len;

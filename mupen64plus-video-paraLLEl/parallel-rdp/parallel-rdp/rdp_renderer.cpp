@@ -544,7 +544,11 @@ bool Renderer::init_buffers(const RendererOptions &options)
 		{
 			// Dev N64_TILE_PACK_SLACK=<n> (n >= 1): room for n times each state's bound plus 64 (joey_write_work_bases).
 			const VkDeviceSize s = joey_pack_slack();
-			info.size = sizeof(TileRasterWork) * ((s ? s : 1) * caps.max_num_tile_instances + Limits::MaxStaticRasterizationStates * (joey_work_align + (s ? 64 : 0)));
+			// With slack an empty state still takes s * 1 + 64 entries (its bound is at least 1), so the n states add up to
+			// s * (bound + n) + n * (align + 64): sized for that, the clamp never cuts a state short (was s * bound).
+			const VkDeviceSize n = Limits::MaxStaticRasterizationStates;
+			info.size = sizeof(TileRasterWork) * (s ? s * (caps.max_num_tile_instances + n) + n * (joey_work_align + 64)
+			                                        : caps.max_num_tile_instances + n * joey_work_align);
 		}
 		else
 			info.size = sizeof(TileRasterWork) * Limits::MaxStaticRasterizationStates * caps.max_num_tile_instances;
