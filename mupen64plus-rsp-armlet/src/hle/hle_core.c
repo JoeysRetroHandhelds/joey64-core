@@ -1297,7 +1297,11 @@ int armlet_hle_run(struct armlet_ctx *c, const struct armlet_ucode_id *u)
             return 0;
         if (MUT(491, 0, 1))                             /* (test builds: runs without the lock; the TSan run must report the race) */
             return hle_run_locked(c, uc);
-        if (MUT(490, armlet_hle_fe_wait(FE_WAIT_NS), -1)) {
+        /* Joey64 (2026-12-15): wait for the replay to end, however long, so a native task never falls back to the JIT by
+         * timing (see armlet_probe_gate); N64_ARMLET_DET=0: the old FE_WAIT_NS limit. */
+        if (armlet_det()) {
+            armlet_hle_fe_lock();
+        } else if (MUT(490, armlet_hle_fe_wait(FE_WAIT_NS), -1)) {
             K.tasks++;
             K.declined++;
             K.why = "the validator held the front-end lock";

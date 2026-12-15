@@ -1485,17 +1485,23 @@ bool armlet_probe_gate(struct armlet_ctx *c, const struct armlet_ucode_id *u)
         }
         if (st != LATCH_LATCHED)
             return false;                           /* (unlatched for good: the JIT) */
-        if (P.validator && ++p->tick >= atomic_load_explicit(&p->interval, memory_order_relaxed) && pol_arm(p, &p->b->uc) == 0) {
-            p->tick = 0;                            /* a latched build's sample: this task runs on the JIT and is validated (no free slot: the next task) */
-            return false;
+        if (P.validator && ++p->tick >= atomic_load_explicit(&p->interval, memory_order_relaxed)) {
+            /* a latched build's sample: this task runs on the JIT and is validated when the validator has a free slot. Joey64
+             * (2026-12-15): the task goes to the JIT whether or not a slot was free, so which tasks run natively depends only
+             * on the task count, never on the validator's timing (with "no free slot: the next task", the Duo's Sin and
+             * Punishment drifted in 3 of 10 launches; netplay replays must make the same choices). N64_ARMLET_DET=0: as before. */
+            if (pol_arm(p, &p->b->uc) == 0 || armlet_det()) {
+                p->tick = 0;
+                return false;
+            }
         }
         return true;
     }
     /* a task of another ucode: a latched loaded text is sampled in the tasks that may load it */
     if (P.validator && (lp = loaded_pair(LATCH_LATCHED)) != NULL) {
         const struct hle_ucode *h = host_build(u);
-        if (h && ++lp->tick >= atomic_load_explicit(&lp->interval, memory_order_relaxed) && pol_arm(lp, h) == 0) {
-            lp->tick = 0;
+        if (h && ++lp->tick >= atomic_load_explicit(&lp->interval, memory_order_relaxed) && (pol_arm(lp, h) == 0 || armlet_det())) {
+            lp->tick = 0;                           /* (Joey64: to the JIT with or without a free slot, as above) */
             return false;
         }
     }

@@ -178,6 +178,17 @@ void armlet_hle_fe_enable(int on);              /* off: no locking at all (no va
 int armlet_hle_fe_trylock(void);                /* 0: taken (or locking is off) */
 int armlet_hle_fe_wait(unsigned ns);            /* the emulation thread's wait for a replay in progress, at most ns: 0 taken, -1 still busy */
 void armlet_hle_fe_lock(void);
+/* Joey64: deterministic native/JIT choices (on unless N64_ARMLET_DET=0): a sampled task and a task meeting a replay in
+ * progress never depend on the validator's timing. */
+static inline int armlet_det(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("N64_ARMLET_DET");
+        v = !(e && e[0] == '0');
+    }
+    return v;
+}
 void armlet_hle_fe_unlock(void);
 uint64_t armlet_hle_fe_busy(void);
 void armlet_hle_core_init(void);
