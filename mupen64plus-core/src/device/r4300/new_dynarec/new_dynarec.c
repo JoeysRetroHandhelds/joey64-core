@@ -978,6 +978,18 @@ static void unneeded_registers(int istart,int iend,int r)
           }
         }
       }
+#if NEW_DYNAREC == NEW_DYNAREC_ARM64
+      /* Joey64: a delay slot that always raises (reserved / COP2 load-store, rsv_assemble) keeps every register live
+       * at the branch, as the rule below does for one outside a delay slot: the target's liveness merged in above
+       * could leave a register unwritten for the exception handler (0.2.16 rc3 audit, item 4) */
+      if(i+1<slen && rsv_raises(i+1))
+      {
+        u=1;
+        uu=1;
+        branch_unneeded_reg[i]=1;
+        branch_unneeded_reg_upper[i]=1;
+      }
+#endif
     }
     else if(itype[i]==SYSCALL)
     {
