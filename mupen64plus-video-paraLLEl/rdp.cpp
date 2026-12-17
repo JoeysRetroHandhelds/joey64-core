@@ -29,6 +29,7 @@
 #include <sys/stat.h>
 #include <dirent.h>
 #include <unistd.h>
+#include <unistd.h>
 #include <sched.h>
 #include <semaphore.h>
 #include <pthread.h>
@@ -503,6 +504,19 @@ static void load_pipeline_cache()
 }
 
 // Reads the driver's cache and writes it when it changed; on the saver thread or, at shutdown, the caller's.
+// Joey64 (rf1-1217, Azahar RF idea 1 (d)): the driver cache's bytes reach the storage before the rename, so a power
+// loss (a handheld's battery running out mid-play) can't leave a renamed file whose data never landed: the whole-file
+// hash then fails and the next start is cold. Called off the emulation thread only (the saver thread, the warm-up,
+// shutdown). N64_RDP_CACHE_FSYNC=0: close without it, as before.
+static bool close_synced(FILE *f)
+{
+	static const bool on = !(getenv("N64_RDP_CACHE_FSYNC") && getenv("N64_RDP_CACHE_FSYNC")[0] == '0');
+	bool ok = fflush(f) == 0;
+	if (on && ok)
+		ok = fsync(fileno(f)) == 0;
+	return fclose(f) == 0 && ok;
+}
+
 static void write_pipeline_cache(Device *dev, const string &path, size_t built)
 {
 	auto start = std::chrono::steady_clock::now();
@@ -518,7 +532,7 @@ static void write_pipeline_cache(Device *dev, const string &path, size_t built)
 	if (!f)
 		return;
 	bool ok = fwrite(data.data(), 1, size, f) == size;
-	ok = fclose(f) == 0 && ok;
+	ok = close_synced(f) && ok;
 	if (ok && rename(tmp.c_str(), path.c_str()) == 0)
 	{
 		pipeline_cache_saved_size = size;
@@ -6651,7 +6665,7 @@ extern "C" __attribute__((visibility("default"))) int joey64_rdp_warmup(PFN_vkGe
 			FILE *f = size && device->get_pipeline_cache_data(blob.data(), size) ? fopen(tmp.c_str(), "wb") : nullptr;
 			bool ok = f && fwrite(blob.data(), 1, size, f) == size;
 			if (f)
-				ok = fclose(f) == 0 && ok;
+				ok = close_synced(f) && ok;
 			if (ok && rename(tmp.c_str(), path.c_str()) == 0)
 				prune_pipeline_caches(folder, path);
 			else
