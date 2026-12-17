@@ -129,6 +129,17 @@ static inline void rej_ld_flx(const struct hle_task *t, struct rej_flx_lit *fl)
     }
 }
 
+#include <stdlib.h>
+static inline int rej206_lit_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("ARMLET_REJ206_LIT");
+        on = !(e && e[0] == '0');
+    }
+    return on;
+}
+
 /* G_VTX, the part before the vertices: the lights set up when they changed (lit vertices), the MVP matrix when it is stale. Returns NULL, or the reason the task declines. */
 static inline const char *rej_vtx_pre(struct hle_task *t, uint32_t w0)
 {
@@ -137,6 +148,8 @@ static inline const char *rej_vtx_pre(struct hle_task *t, uint32_t w0)
         return "G_VTX with an unusual count";
     if (MUT(382, hle_dm16(t, F2_CLIP_RATIO) & 0x8000, 0))      /* the guard-band ratio multiplies as a signed lane in the microcode; the ratios of the GBI are 1 .. 6 */
         return "guard-band ratio out of range";
+    if (lit && f2L == &l_lay_rej_fifo206 && !rej206_lit_on())    /* (A/B switch: ARMLET_REJ206_LIT=0 keeps the old decline) */
+        return "lit vertices of a Rej text whose lighting is not modelled";
     if (lit && f2L->no_lit)
         return "lit vertices of a Rej text whose lighting is not modelled";
     if (lit && (f2L->rej_flags & REJ_LIT_FLX)) {
