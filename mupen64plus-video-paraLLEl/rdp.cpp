@@ -24,6 +24,7 @@
 #include <signal.h>
 #include <dlfcn.h>
 #include <ucontext.h>
+#include <stdarg.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <dirent.h>
@@ -6495,3 +6496,179 @@ void parallel_audio_buffer_status(bool active, unsigned occupancy, bool underrun
 	if (occupancy < RDP::FSkip::d_cb_min.load()) RDP::FSkip::d_cb_min = occupancy;
 }
 
+
+#if defined(ANDROID)
+#include <android/log.h>
+static void joey_warm_log(enum retro_log_level level, const char *fmt, ...)
+{
+	va_list ap;
+	va_start(ap, fmt);
+	__android_log_vprint(level >= RETRO_LOG_ERROR ? ANDROID_LOG_ERROR : level == RETRO_LOG_WARN ? ANDROID_LOG_WARN : ANDROID_LOG_INFO,
+	                     "core", fmt, ap);
+	va_end(ap);
+}
+#endif
+
+// Joey64 (2026-12-17, pipeline warm-up at library import; Joey: "do it part of the rom import"): with no game loaded,
+// makes the Vulkan instance and device the way a game start does (the host's instance extensions, the core's
+// application info and create_device, so the driver keys its cache entries the same), builds parallel-RDP's known
+// pipelines and the records in [list_path] (a PRDPPIPE list, as parallel-rdp-pipelines-*.bin) at [scale] into the
+// driver's pipeline cache, and writes it as <folder>/parallel-rdp-pipeline-cache-<uuid>.bin, the file a game start
+// loads. A pipeline cache only skips compiles, so a game's output can't change. The caller sets the same GPU switches
+// (environment) a game start would. Returns 0 built, 1 that driver's cache file was there already (nothing done unless
+// [force]), negative on failure; [out] gets "uuid=<hex> ...".
+extern "C" __attribute__((visibility("default"))) int joey64_rdp_warmup(PFN_vkGetInstanceProcAddr gipa, const char *folder,
+                                                                         const char *list_path, unsigned scale, unsigned helpers,
+                                                                         int force, char *out, unsigned out_len)
+{
+	using namespace RDP;
+	auto t0 = std::chrono::steady_clock::now();
+#define say(...) do { if (out && out_len) snprintf(out, out_len, __VA_ARGS__); } while (0)
+#if defined(ANDROID)
+	if (!log_cb)
+		log_cb = joey_warm_log;
+#endif
+	if (!gipa || !folder)
+		return -1;
+	if (!Vulkan::Context::init_loader(gipa))
+	{
+		say("no loader");
+		return -2;
+	}
+	auto createInstance = reinterpret_cast<PFN_vkCreateInstance>(gipa(VK_NULL_HANDLE, "vkCreateInstance"));
+	if (!createInstance)
+		return -2;
+	// As VkContext::init: the core's application info, surface extensions.
+	const char *inst_exts[] = { VK_KHR_SURFACE_EXTENSION_NAME, "VK_KHR_android_surface" };
+	VkInstanceCreateInfo ici = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
+	ici.pApplicationInfo = parallel_get_application_info();
+	ici.enabledExtensionCount = 2;
+	ici.ppEnabledExtensionNames = inst_exts;
+	VkInstance instance = VK_NULL_HANDLE;
+	if (createInstance(&ici, nullptr, &instance) != VK_SUCCESS)
+	{
+		say("no instance");
+		return -3;
+	}
+	auto destroyInstance = reinterpret_cast<PFN_vkDestroyInstance>(gipa(instance, "vkDestroyInstance"));
+	auto enumGpus = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(gipa(instance, "vkEnumeratePhysicalDevices"));
+	auto enumExts = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(gipa(instance, "vkEnumerateDeviceExtensionProperties"));
+	auto destroyDevice = reinterpret_cast<PFN_vkDestroyDevice>(gipa(instance, "vkDestroyDevice"));
+	bool display_timing = false;
+	{
+		uint32_t n = 1;
+		VkPhysicalDevice first = VK_NULL_HANDLE;
+		VkResult r = enumGpus ? enumGpus(instance, &n, &first) : VK_ERROR_INITIALIZATION_FAILED;
+		if ((r == VK_SUCCESS || r == VK_INCOMPLETE) && first && enumExts)
+		{
+			uint32_t en = 0;
+			enumExts(first, nullptr, &en, nullptr);
+			vector<VkExtensionProperties> avail(en);
+			enumExts(first, nullptr, &en, avail.data());
+			for (auto &e : avail)
+				if (strcmp(e.extensionName, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME) == 0)
+					display_timing = true;
+		}
+	}
+	const char *dev_exts[] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME };
+	VkPhysicalDeviceFeatures no_features = {};
+	retro_vulkan_context ctx = {};
+	if (!parallel_create_device(&ctx, instance, VK_NULL_HANDLE, VK_NULL_HANDLE, gipa, dev_exts, display_timing ? 2 : 1,
+	                            nullptr, 0, &no_features))
+	{
+		destroyInstance(instance, nullptr);
+		say("no device");
+		return -4;
+	}
+
+	int result = 0;
+	device.reset(new Device);
+	device->set_context(*context);
+	const auto &uuid = device->get_gpu_properties().pipelineCacheUUID;
+	char hex[2 * VK_UUID_SIZE + 1];
+	for (unsigned i = 0; i < VK_UUID_SIZE; ++i)
+		snprintf(hex + 2 * i, 3, "%02x", uuid[i]);
+	const string path = string(folder) + "/" + kPipelineCachePrefix + hex + ".bin";
+	struct stat st;
+	if (!force && stat(path.c_str(), &st) == 0 && st.st_size > 0)
+	{
+		say("uuid=%s there=%lld", hex, (long long)st.st_size);
+		result = 1;
+	}
+	else
+	{
+		vector<uint8_t> data = force ? read_whole_file(path) : vector<uint8_t>();
+		device->init_pipeline_cache(data.empty() ? nullptr : data.data(), data.size());
+		device->init_frame_contexts(1);
+		// 8 MB of RDRAM, aligned for host import as mupen64plus' own is (64 KiB).
+		const unsigned rdram_size = 8 * 1024 * 1024;
+		void *rdram = nullptr;
+		if (posix_memalign(&rdram, 64 * 1024, rdram_size) != 0)
+			rdram = nullptr;
+		unsigned built = 0, urgent = 0, background = 0;
+		vector<PipelineRecord> records;
+		read_pipeline_list(list_path ? string(list_path) : string(), records);
+		if (rdram)
+		{
+			memset(rdram, 0, rdram_size);
+			CommandProcessorFlags flags = 0;
+			if (scale == 2)
+				flags |= COMMAND_PROCESSOR_FLAG_UPSCALING_2X_BIT;
+			else if (scale == 4)
+				flags |= COMMAND_PROCESSOR_FLAG_UPSCALING_4X_BIT;
+			else if (scale == 8)
+				flags |= COMMAND_PROCESSOR_FLAG_UPSCALING_8X_BIT;
+			if (scale > 1 && super_sampled_read_back)
+				flags |= COMMAND_PROCESSOR_FLAG_SUPER_SAMPLED_READ_BACK_BIT;
+			if (super_sampled_dither)
+				flags |= COMMAND_PROCESSOR_FLAG_SUPER_SAMPLED_DITHER_BIT;
+			{
+				unique_ptr<CommandProcessor> proc(new CommandProcessor(*device, rdram, 0, rdram_size, rdram_size / 2, flags));
+				if (proc->device_is_supported())
+				{
+					RDP::Quirks quirks;
+					quirks.set_native_texture_lod(native_texture_lod);
+					quirks.set_native_resolution_tex_rect(native_tex_rect);
+					proc->set_quirks(quirks);
+					proc->build_pipelines_ahead(records.data(), records.size(), urgent, background);
+					built = proc->wait_all_pipelines(helpers);
+				}
+				else
+					result = -5;
+			}
+			device->wait_idle();
+		}
+		else
+			result = -6;
+		if (result == 0)
+		{
+			size_t size = device->get_pipeline_cache_size();
+			vector<uint8_t> blob(size);
+			string tmp = path + ".tmp";
+			FILE *f = size && device->get_pipeline_cache_data(blob.data(), size) ? fopen(tmp.c_str(), "wb") : nullptr;
+			bool ok = f && fwrite(blob.data(), 1, size, f) == size;
+			if (f)
+				ok = fclose(f) == 0 && ok;
+			if (ok && rename(tmp.c_str(), path.c_str()) == 0)
+				prune_pipeline_caches(folder, path);
+			else
+			{
+				remove(tmp.c_str());
+				result = -7;
+			}
+			double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+			say("uuid=%s built=%u list=%u queued=%u bytes=%u ms=%.0f", hex, built, unsigned(records.size()),
+			    urgent + background, unsigned(size), ms);
+			log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: warm-up %s: %u pipelines (%u listed), %u bytes, %.0f ms.\n", hex, built,
+			       unsigned(records.size()), unsigned(size), ms);
+		}
+		free(rdram);
+	}
+	device.reset();
+	context.reset();
+	if (destroyDevice && ctx.device)
+		destroyDevice(ctx.device, nullptr);
+	destroyInstance(instance, nullptr);
+	return result;
+#undef say
+}

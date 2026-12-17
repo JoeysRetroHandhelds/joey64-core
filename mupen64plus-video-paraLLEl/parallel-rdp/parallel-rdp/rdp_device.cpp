@@ -222,6 +222,11 @@ void CommandProcessor::build_pipelines_ahead(const Vulkan::PipelineRecord *recor
 	renderer.wait_pipelines_ahead();
 }
 
+unsigned CommandProcessor::wait_all_pipelines(unsigned helpers)
+{
+	return is_supported ? renderer.wait_all_pipelines(helpers) : 0;
+}
+
 void CommandProcessor::init_renderer()
 {
 	if (!rdram)

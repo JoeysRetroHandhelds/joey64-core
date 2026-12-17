@@ -145,6 +145,8 @@ public:
 	                           unsigned &num_urgent, unsigned &num_background);
 	// Returns once the worker has built the first kind.
 	void wait_pipelines_ahead();
+	// Joey64 (2026-12-17, pipeline warm-up without a game): waits for every queued build, with [helpers] more threads.
+	unsigned wait_all_pipelines(unsigned helpers);
 
 	// setup may be mutated to apply various fixups to triangle setup.
 	void draw_flat_primitive(TriangleSetup &setup);

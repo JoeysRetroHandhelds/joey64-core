@@ -183,6 +183,8 @@ public:
 	// keep building in the background). Call before the first command is queued.
 	void build_pipelines_ahead(const Vulkan::PipelineRecord *records, size_t count,
 	                           unsigned &num_urgent, unsigned &num_background);
+	// Joey64 (2026-12-17): every queued build finished (the warm-up without a game); returns how many were built.
+	unsigned wait_all_pipelines(unsigned helpers);
 
 	// Queues up state and drawing commands.
 	void enqueue_command(unsigned num_words, const uint32_t *words);

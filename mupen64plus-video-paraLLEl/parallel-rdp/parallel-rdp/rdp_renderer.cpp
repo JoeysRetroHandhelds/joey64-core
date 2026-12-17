@@ -5987,6 +5987,30 @@ static std::chrono::milliseconds ahead_wait_limit()
 	return std::chrono::milliseconds(ms > 0 ? ms : 0);
 }
 
+// Joey64 (2026-12-17): the warm-up without a game (rdp.cpp joey64_rdp_warmup) builds the known pipelines and a list
+// into the driver's pipeline cache, then waits here for all of them, [helpers] threads taking builds beside the worker.
+unsigned Renderer::wait_all_pipelines(unsigned helpers)
+{
+	if (!pipeline_worker)
+		return 0;
+	std::atomic_bool helping{true};
+	std::vector<std::thread> threads;
+	for (unsigned i = 0; i < helpers; i++)
+		threads.emplace_back([this, &helping]() {
+			joey_name_thread("j64-rdp-warm");
+			pipeline_worker->help([this, &helping]() {
+				return !helping.load(std::memory_order_acquire) || pipeline_worker_stop.load(std::memory_order_acquire);
+			});
+		});
+	pipeline_worker->wait([this]() {
+		return pipelines_done.load(std::memory_order_acquire) >= pipelines_pushed.load(std::memory_order_acquire);
+	});
+	helping.store(false, std::memory_order_release);
+	for (auto &t : threads)
+		t.join();
+	return pipelines_done.load(std::memory_order_acquire);
+}
+
 void Renderer::wait_pipelines_ahead()
 {
 	if (!pipeline_worker)
