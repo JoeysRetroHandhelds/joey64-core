@@ -359,7 +359,10 @@ static void build_pipelines_ahead()
 	joey_prepare_tick = [] { save_pipeline_cache(true); };
 	const char *env = getenv("N64_RDP_PREBUILD");
 	// An empty list still builds the known pipelines (Renderer::known_pipelines, N64_RDP_KNOWN=0 turns those off).
-	if ((env && env[0] == '0') || !frontend)
+	// Joey64 (2026-12-17): pre-build off (Adreno) still starts the exact general rasterizer and the first learned
+	// variants on the worker, with no wait (Renderer::build_pipelines_ahead); N64_RDP_EARLY=0 skips that too.
+	const char *early = getenv("N64_RDP_EARLY");
+	if ((env && env[0] == '0' && early && early[0] == '0') || !frontend)
 		return;
 	static const bool all = [] { const char *e = getenv("N64_RDP_PREBUILD_LIST"); return e && strcmp(e, "all") == 0; }();
 	// No game id (CRCs both zero): the shared list, as before.

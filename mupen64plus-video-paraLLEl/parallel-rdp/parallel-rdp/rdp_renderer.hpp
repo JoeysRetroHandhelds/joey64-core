@@ -610,7 +610,8 @@ private:
 		std::atomic_uint *done; // work items finished, counted after each one
 		const std::atomic_bool *stop; // set at teardown: queued work is dropped
 		const std::atomic_bool *may_idle; // launch's own list is built: what's left is background (N64_COMPILE_IDLE)
-		bool is_sentinel(const Vulkan::DeferredPipelineCompile &compile) const;
+		std::atomic<uint64_t> *early_key;
+        bool is_sentinel(const Vulkan::DeferredPipelineCompile &compile) const;
 		void perform_work(const Vulkan::DeferredPipelineCompile &compile) const;
 		void notify_work_locked(const Vulkan::DeferredPipelineCompile &compile) const;
 	};
@@ -618,6 +619,9 @@ private:
 	std::unique_ptr<WorkerThread<Vulkan::DeferredPipelineCompile, PipelineExecutor>> pipeline_worker;
 	std::atomic_uint pipelines_pushed{0};
 	std::atomic_uint pipelines_done{0};
+    std::atomic<uint64_t> cbef_early_key{0};
+    bool cbef_general_only = false;
+    unsigned cbef_probe_left = 16;
 	std::atomic_bool pipeline_worker_stop{false};
 	std::atomic_bool pipeline_worker_may_idle{false};
 	unsigned pipelines_ahead_target = 0;

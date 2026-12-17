@@ -241,10 +241,10 @@ bool Renderer::init_renderer(const RendererOptions &options)
 
 #ifdef PARALLEL_RDP_SHADER_DIR
 	pipeline_worker.reset(new WorkerThread<Vulkan::DeferredPipelineCompile, PipelineExecutor>(
-			Granite::Global::create_thread_context(), { device, &pipelines_done, &pipeline_worker_stop, &pipeline_worker_may_idle }));
+			Granite::Global::create_thread_context(), { device, &pipelines_done, &pipeline_worker_stop, &pipeline_worker_may_idle, &cbef_early_key }));
 #else
 	pipeline_worker.reset(new WorkerThread<Vulkan::DeferredPipelineCompile, PipelineExecutor>(
-			{ device, &pipelines_done, &pipeline_worker_stop, &pipeline_worker_may_idle }));
+			{ device, &pipelines_done, &pipeline_worker_stop, &pipeline_worker_may_idle, &cbef_early_key }));
 #endif
 
 #ifdef PARALLEL_RDP_SHADER_DIR
@@ -2782,7 +2782,16 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 		                                   (state.texture_fmt << 16u));
 		cmd.set_specialization_constant_mask(0xff);
 
-		if (!caps.force_sync && !cmd.flush_pipeline_state_without_blocking())
+		if (cbef_general_only && cbef_probe_left && num_raster_states() > 1)
+        {
+            Vulkan::DeferredPipelineCompile probe;
+            cmd.extract_pipeline_state(probe);
+            LOGI("paraLLEl-RDP early: demand %016llx ready=%u slot=%u count=%u\n", (unsigned long long)probe.hash,
+                 unsigned(probe.program->get_pipeline(probe.hash).pipeline != VK_NULL_HANDLE),
+                 unsigned(i), unsigned(num_raster_states()));
+            --cbef_probe_left;
+        }
+        if (!caps.force_sync && !cmd.flush_pipeline_state_without_blocking())
 		{
 			Vulkan::DeferredPipelineCompile compile;
 			cmd.extract_pipeline_state(compile);
@@ -2805,6 +2814,23 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 			}
 			cmd.set_specialization_constant_mask(7);
 			cmd.set_specialization_constant(2, scale_log2_bit);
+            // Only a fallback dispatch with the very same hash needs this job.
+            if (cbef_general_only && cbef_early_key.load(std::memory_order_acquire))
+            {
+                Vulkan::DeferredPipelineCompile needed;
+                cmd.extract_pipeline_state(needed);
+                if (needed.hash && cbef_early_key.load(std::memory_order_acquire) == needed.hash)
+                {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    pipeline_worker->wait([this] {
+                        return cbef_early_key.load(std::memory_order_acquire) == 0 ||
+                               pipeline_worker_stop.load(std::memory_order_acquire);
+                    });
+                    LOGI("paraLLEl-RDP early: first demand %016llx waited %lld us\n", (unsigned long long)needed.hash,
+                         (long long)std::chrono::duration_cast<std::chrono::microseconds>(
+                           std::chrono::steady_clock::now()-t0).count());
+                }
+            }
 		}
 
 		cmd.dispatch_indirect(quad ? *quad_indirect : *indirect_dispatch_buffer, 4 * sizeof(uint32_t) * i);
@@ -5540,8 +5566,13 @@ bool Renderer::PipelineExecutor::is_sentinel(const Vulkan::DeferredPipelineCompi
 	return compile.hash == 0;
 }
 
-void Renderer::PipelineExecutor::notify_work_locked(const Vulkan::DeferredPipelineCompile &) const
+void Renderer::PipelineExecutor::notify_work_locked(const Vulkan::DeferredPipelineCompile &item) const
 {
+    if (early_key && item.hash && early_key->load(std::memory_order_relaxed) == item.hash)
+    {
+        early_key->store(0, std::memory_order_release);
+        LOGI("paraLLEl-RDP early: general finished %016llx\n", (unsigned long long)item.hash);
+    }
 	done->fetch_add(1, std::memory_order_release);
 }
 
@@ -5850,6 +5881,56 @@ void Renderer::build_pipelines_ahead(const Vulkan::PipelineRecord *records, size
 
 	// The known pipelines first: no draw can do without them.
 	std::vector<Vulkan::DeferredPipelineCompile> known = known_pipelines();
+	// Joey64 (2026-12-17, RP5 cold start): with pre-build off (Adreno), the worker still starts on the exact general
+	// rasterizer at load, while the boot frames before a state load run, and then on the first few of this game's
+	// learned specialised rasterizer variants. Nothing waits for them at load; a fallback draw that needs the general
+	// while the worker has it waits for that build instead of compiling it a second time. Every other variant is
+	// requested on demand as before. N64_RDP_PREBUILD=g (general only) / h (general + learned) pick it with pre-build
+	// otherwise on; N64_RDP_EARLY=0 turns it off with pre-build off; N64_RDP_EARLY_KEYS=<n> learned variants (4).
+	const char *mode = getenv("N64_RDP_PREBUILD");
+	static const bool early_on = [] { const char *e = getenv("N64_RDP_EARLY"); return !(e && e[0] == '0'); }();
+	static const unsigned early_keys = [] {
+		const char *e = getenv("N64_RDP_EARLY_KEYS");
+		return e ? unsigned(strtoul(e, nullptr, 0)) : 4u;
+	}();
+	const bool early_learned = mode && (mode[0] == 'h' || (mode[0] == '0' && early_on));
+    if (mode && (mode[0] == 'g' || early_learned))
+    {
+        cbef_general_only = true;
+        // First exact general shader only. Retain normal lazy compilation if unavailable.
+        if (!caps.ubershader && !texpack_bank)
+            for (auto &item : known)
+                if (item.program == shader_bank->rasterizer && item.hash &&
+                    item.program->get_pipeline(item.hash).pipeline == VK_NULL_HANDLE)
+                {
+                    cbef_early_key.store(item.hash, std::memory_order_release);
+                    LOGI("paraLLEl-RDP early: general queued %016llx\n", (unsigned long long)item.hash);
+                    pipelines_pushed.fetch_add(1, std::memory_order_relaxed);
+                    pipeline_worker->push(std::move(item));
+                    break;
+                }
+        if (early_learned && !caps.ubershader && !texpack_bank && !caps.force_sync)
+        {
+            // Same worker, bounded prefix of the local game's previously built variants.
+            // Retain normal demand scheduling and fallback for late or rejected variants.
+            for (size_t i = 0; i < count && num_background < early_keys; ++i)
+            {
+                Vulkan::DeferredPipelineCompile item;
+                if (!device->resolve_pipeline_record(records[i], item) ||
+                    item.program != shader_bank->rasterizer ||
+                    item.potential_static_state.spec_constant_mask != 0xff ||
+                    ((item.potential_static_state.spec_constants[2] >> RASTERIZATION_UPSCALING_LOG2_BIT_OFFSET) & 3u)
+                       != Util::trailing_zeroes(caps.upscaling) ||
+                    item.program->get_pipeline(item.hash).pipeline != VK_NULL_HANDLE)
+                    continue;
+                LOGI("paraLLEl-RDP early: learned queued %016llx from %u\n", (unsigned long long)item.hash, unsigned(i));
+                pipelines_pushed.fetch_add(1, std::memory_order_relaxed);
+                pipeline_worker->push(std::move(item));
+                ++num_background;
+            }
+        }
+        return;
+    }
 	if (!known.empty())
 		LOGI("paraLLEl-RDP: %u known pipelines to build at load.\n", unsigned(known.size()));
 
@@ -5932,7 +6013,7 @@ void Renderer::build_pipelines_ahead(const Vulkan::PipelineRecord *records, size
 			num_background++;
 		}
 		unsigned threads = unsigned(strtoul(getenv("N64_RDP_PREBUILD_THREADS"), nullptr, 0));
-		PipelineExecutor exec = { device, &pipelines_done, &pipeline_worker_stop, nullptr };
+		PipelineExecutor exec = { device, &pipelines_done, &pipeline_worker_stop, nullptr, nullptr };
 		for (unsigned t = 0; t < threads; t++)
 		{
 			prebuild_threads.emplace_back([job, exec]() {
@@ -6013,6 +6094,8 @@ unsigned Renderer::wait_all_pipelines(unsigned helpers)
 
 void Renderer::wait_pipelines_ahead()
 {
+    if (cbef_general_only)
+        return;
 	if (!pipeline_worker)
 		return;
 	static const bool prepare = [] { const char *e = getenv("N64_RDP_PREPARE"); return e && e[0] == '1'; }();
