@@ -18691,7 +18691,6 @@ char inifile[] =
 "GoodName=Iggy's Reckin' Balls (USA) (Beta)\n"
 "CRC=1984156C A8BE4F3C\n"
 "SaveType=None\n"
-"DisableExtraMem=1\n"
 "Players=2\n"
 "Rumble=Yes\n"
 "Mempak=Yes\n"
