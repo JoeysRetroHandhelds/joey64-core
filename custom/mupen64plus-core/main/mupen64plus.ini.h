@@ -2301,6 +2301,8 @@ char inifile[] =
 "SaveType=None\n"
 "Mempak=Yes\n"
 "Rumble=Yes\n"
+"CountPerOp=1\n"
+"CountPerOpDenomPot=1\n"
 "\n"
 "[16D7676C2394E422076F7CB855DE901B]\n"
 "GoodName=Bust-A-Move 3 DX (E) [b1]\n"
