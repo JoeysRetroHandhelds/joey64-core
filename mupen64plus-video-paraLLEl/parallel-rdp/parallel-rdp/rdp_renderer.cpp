@@ -5909,6 +5909,80 @@ void Renderer::build_pipelines_ahead(const Vulkan::PipelineRecord *records, size
                     pipeline_worker->push(std::move(item));
                     break;
                 }
+        // N64_RDP_EARLY=2 (2026-12-17, RP5 cold-start design 2): the other known pipelines and every learned record
+        // go to N64_RDP_EARLY_THREADS (2) helper threads at nice 5, no wait; after that list the helpers take the
+        // worker's demand requests beside it for N64_RDP_EARLY_HELP_MS (15000) from load. MM cold 2x on the 865: the
+        // known pipelines still compiled synchronously at first use (~140 ms in the first gameplay gap) and the first
+        // demand variants queued behind each other on the one worker (83 ms intervals on the general shader).
+        static const int early_level = [] { const char *e = getenv("N64_RDP_EARLY"); return e ? atoi(e) : 1; }();
+        if (early_level >= 2 && mode[0] == '0' && !caps.ubershader && !texpack_bank && !caps.force_sync)
+        {
+            const uint64_t general = cbef_early_key.load(std::memory_order_acquire);
+            auto job = std::make_shared<PrebuildJob>();
+            for (auto &item : known)
+                if (item.hash && item.hash != general && item.program->get_pipeline(item.hash).pipeline == VK_NULL_HANDLE)
+                    job->list.push_back(std::move(item));
+            job->num_known = unsigned(job->list.size());
+            for (size_t i = 0; i < count; ++i)
+            {
+                Vulkan::DeferredPipelineCompile item;
+                if (!device->resolve_pipeline_record(records[i], item) || item.hash == general ||
+                    item.program->get_pipeline(item.hash).pipeline != VK_NULL_HANDLE)
+                    continue;
+                if (item.program == shader_bank->rasterizer && item.potential_static_state.spec_constant_mask == 0xff &&
+                    ((item.potential_static_state.spec_constants[2] >> RASTERIZATION_UPSCALING_LOG2_BIT_OFFSET) & 3u)
+                        != Util::trailing_zeroes(caps.upscaling))
+                    continue;
+                job->list.push_back(std::move(item));
+            }
+            num_background = unsigned(job->list.size());
+            static const unsigned threads = [] {
+                const char *e = getenv("N64_RDP_EARLY_THREADS");
+                return e ? std::min(unsigned(strtoul(e, nullptr, 0)), 4u) : 2u;
+            }();
+            static const long help_ms = [] {
+                const char *e = getenv("N64_RDP_EARLY_HELP_MS");
+                return e ? strtol(e, nullptr, 0) : 15000L;
+            }();
+            LOGI("paraLLEl-RDP early: %u known and %u learned on %u helper threads, helping demand for %ld ms\n",
+                 job->num_known, unsigned(job->list.size()) - job->num_known, threads, help_ms);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(help_ms);
+            PipelineExecutor exec = { device, &pipelines_done, &pipeline_worker_stop, nullptr, nullptr };
+            auto *worker = pipeline_worker.get();
+            for (unsigned t = 0; t < threads; t++)
+            {
+                prebuild_threads.emplace_back([job, exec, worker, deadline]() {
+                    joey_name_thread("j64-rdp-early");
+#if defined(__linux__) || defined(__ANDROID__)
+                    setpriority(PRIO_PROCESS, 0, 5);
+#endif
+                    const auto t0 = std::chrono::steady_clock::now();
+                    unsigned built = 0;
+                    for (;;)
+                    {
+                        unsigned i = job->next.fetch_add(1, std::memory_order_relaxed);
+                        if (i >= job->list.size() || exec.stop->load(std::memory_order_acquire))
+                            break;
+                        exec.perform_work(job->list[i]);
+                        built++;
+                    }
+                    const long list_ms = long(std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - t0).count());
+                    unsigned helped = 0;
+                    auto stop = [&]() {
+                        return exec.stop->load(std::memory_order_acquire) || std::chrono::steady_clock::now() >= deadline;
+                    };
+                    while (!stop())
+                    {
+                        helped += worker->help(stop);
+                        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+                    }
+                    LOGI("paraLLEl-RDP early: helper built %u of the list in %ld ms, then %u demand requests\n",
+                         built, list_ms, helped);
+                });
+            }
+            return;
+        }
         if (early_learned && !caps.ubershader && !texpack_bank && !caps.force_sync)
         {
             // Same worker, bounded prefix of the local game's previously built variants.
