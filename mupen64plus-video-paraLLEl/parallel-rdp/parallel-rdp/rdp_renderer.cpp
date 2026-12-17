@@ -5888,7 +5888,7 @@ void Renderer::build_pipelines_ahead(const Vulkan::PipelineRecord *records, size
 	// requested on demand as before. N64_RDP_PREBUILD=g (general only) / h (general + learned) pick it with pre-build
 	// otherwise on; N64_RDP_EARLY=0 turns it off with pre-build off; N64_RDP_EARLY_KEYS=<n> learned variants (4).
 	const char *mode = getenv("N64_RDP_PREBUILD");
-	static const bool early_on = [] { const char *e = getenv("N64_RDP_EARLY"); return !(e && e[0] == '0'); }();
+	static const bool early_on = [] { const char *e = getenv("N64_RDP_EARLY"); return e && (e[0] == '1' || e[0] == '2'); }();
 	static const unsigned early_keys = [] {
 		const char *e = getenv("N64_RDP_EARLY_KEYS");
 		return e ? unsigned(strtoul(e, nullptr, 0)) : 4u;

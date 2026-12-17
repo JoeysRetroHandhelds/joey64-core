@@ -229,6 +229,9 @@ public:
 		return tag;
 	}
 
+	// Joey64 (rf1-1217): the tag's name, for the compile log (N64_RDP_COMPILE_LOG=1).
+	const char *joey_name = nullptr;
+
 private:
 	void set_shader(ShaderStage stage, Shader *handle);
 	uint64_t tag = 0;

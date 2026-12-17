@@ -25,6 +25,7 @@
 #include <atomic>
 #define JOEY_CC_LOG(...) LOGI(__VA_ARGS__)
 #include <stdlib.h>
+#include <time.h>
 #include "device.hpp"
 #include "format.hpp"
 #include "thread_id.hpp"
@@ -1072,8 +1073,22 @@ static void joey_cc_count(bool tried, bool hit, int64_t ns)
 
 static void log_compile_time(const char *tag, Hash hash,
                              int64_t time_ns, VkResult result,
-                             CommandBuffer::CompileMode mode)
+                             CommandBuffer::CompileMode mode, const Program *program = nullptr)
 {
+	// Joey64 (rf1-1217, Azahar RF idea 1 census): N64_RDP_COMPILE_LOG=1 logs every pipeline build, any length: which
+	// program, which thread mode, how long, and when it ended (CLOCK_MONOTONIC ns, to set against the first picture).
+	static const bool census = [] { const char *e = getenv("N64_RDP_COMPILE_LOG"); return e && e[0] == '1'; }();
+	if (census)
+	{
+		struct timespec ts;
+		clock_gettime(CLOCK_MONOTONIC, &ts);
+		LOGI("compile: %s %s %016llx mode %s thread %u %.1f us end %lld\n",
+		     program && program->joey_name ? program->joey_name : "-", tag, static_cast<unsigned long long>(hash),
+		     mode == CommandBuffer::CompileMode::Sync ? "sync" :
+		     mode == CommandBuffer::CompileMode::FailOnCompileRequired ? "fail" : "async",
+		     get_current_thread_index(), 1e-3 * double(time_ns),
+		     (long long)ts.tv_sec * 1000000000ll + ts.tv_nsec);
+	}
 	bool stall = time_ns >= 5 * 1000 * 1000 && mode != CommandBuffer::CompileMode::AsyncThread;
 #ifndef VULKAN_DEBUG
 	// If a compile takes more than 5 ms and it's not happening on an async thread,
@@ -1246,7 +1261,7 @@ Pipeline CommandBuffer::build_compute_pipeline(Device *device, const DeferredPip
 		vr = table.vkCreateComputePipelines(device->get_device(), compile.cache, 1, &info, nullptr, &compute_pipeline);
 	}
 	auto end_ts = Util::get_current_time_nsecs();
-	log_compile_time("compute", compile.hash, end_ts - start_ts, vr, mode);
+	log_compile_time("compute", compile.hash, end_ts - start_ts, vr, mode, compile.program);
 	if (mode == CompileMode::FailOnCompileRequired)
 		joey_cc_count(true, vr == VK_SUCCESS && compute_pipeline != VK_NULL_HANDLE, end_ts - start_ts);
 
@@ -1654,7 +1669,7 @@ Pipeline CommandBuffer::build_graphics_pipeline(Device *device, const DeferredPi
 		res = table.vkCreateGraphicsPipelines(device->get_device(), compile.cache, 1, &pipe, nullptr, &pipeline);
 	}
 	auto end_ts = Util::get_current_time_nsecs();
-	log_compile_time("graphics", compile.hash, end_ts - start_ts, res, mode);
+	log_compile_time("graphics", compile.hash, end_ts - start_ts, res, mode, compile.program);
 
 	if (res != VK_SUCCESS || pipeline == VK_NULL_HANDLE)
 	{

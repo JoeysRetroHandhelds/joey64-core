@@ -899,6 +899,7 @@ void Device::tag_program(Program *program, const char *name)
 {
 	if (!program || program->get_tag())
 		return;
+	program->joey_name = name;
 	Util::Hasher h;
 	h.string("joey64-program-tag");
 	h.string(name);
