@@ -31,13 +31,6 @@ layout(set = 0, binding = 0, std430) readonly buffer VRAM8Buffer
 } vram8;
 #endif
 
-#if !NO_STORAGE_16BIT
-layout(set = 0, binding = 0, std430) readonly buffer VRAM16Buffer
-{
-    mem_u16 data[];
-} vram16;
-#endif
-
 layout(set = 0, binding = 0, std430) readonly buffer VRAM32Buffer
 {
     uint data[];
@@ -115,7 +108,13 @@ layout(set = 0, binding = 2, std430) writeonly buffer TMEMInstances
 {
     TileInstance instances[];
 } tile_instances;
-#define vram16_load(i) uint(vram16.data[i])
+// Joey64 (2026-12-17): RDRAM is read through the 32-bit view here in every storage mode, not a 16-bit view of
+// binding 0. On Turnip (Adreno 740; the Joey64 build and Turnip Gen8 both) the 16-bit RDRAM reads in this shader
+// came back wrong now and then: TMEM got stale texels, seen as dotted lines around text (Mario Party 2's speech
+// bubbles, Mario Kart 64's pause menu), in a different place every run, more often on the ubershader. With the 32-bit
+// read and nothing else changed, 44 of 44 test pictures match the all-32-bit path (the unfixed build: 39 of 44
+// differ). Same value, one extract.
+#define vram16_load(i) ((vram32.data[uint(i) >> 1u] >> ((uint(i) & 1u) * 16u)) & 0xffffu)
 #define tmem_load(i) uint(tmem16.data[i])
 #define tmem_store(i, v) tmem16.data[i] = mem_u16(v)
 #define instance_store(n, i, v) tile_instances.instances[n].data[i] = mem_u16(v)
