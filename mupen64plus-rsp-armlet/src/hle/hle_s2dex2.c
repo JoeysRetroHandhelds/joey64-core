@@ -299,7 +299,11 @@ static const struct f3dex2_build l_b_s2_kirby = {
 HLE_UCODE(l_s2_kirby) = { .id = 0xc9655420d2f5f8cfull, .name = "S2DEX fifo 2.06 (Kirby 64, loaded by G_LOAD_UCODE)", .fam = &f3dex2_fam, .fam_data = &l_b_s2_kirby, S2DEAD };
 
 /* Resident Evil 2's S2DEX (fifo 2.06 in its banner; 75 % of its graphics tasks start with it) is the same text as Kirby 64's, the first 0xf48 bytes word for word (the key is the same), and runs as a task of its own: the same build. */
-HLE_UCODE(l_s2_re2) = { .id = 0x5f33af89e713878bull, .name = "S2DEX fifo 2.06 (Resident Evil 2)", .fam = &f3dex2_fam, .fam_data = &l_b_s2_kirby, S2DEAD };
+/* Resident Evil 2's tasks G_LOAD_UCODE F3DEX.Rej 2.06 and end in it: its light setup stores whole lanes, so the padding bytes of the light slots (+3, +7: lane 3 of the setup's vector, which holds
+ * what earlier code left in the register) are dead as in the Rej texts (no command reads them; DMEM is reloaded by every task) */
+static const struct hle_dead_range l_dead_s2_re2[] = { { 0x418, 0x890 }, { 0x8c0, 0xc90 }, { 0xfc8, 0xfcc }, { 0x203, 0x204 }, { 0x207, 0x208 }, { 0x21b, 0x21c }, { 0x21f, 0x220 }, { 0x233, 0x234 }, { 0x237, 0x238 }, { 0x24b, 0x24c }, { 0x24f, 0x250 }, { 0x263, 0x264 }, { 0x267, 0x268 }, { 0x27b, 0x27c }, { 0x27f, 0x280 }, { 0x293, 0x294 }, { 0x297, 0x298 }, { 0x2ab, 0x2ac }, { 0x2af, 0x2b0 } };
+HLE_UCODE(l_s2_re2) = { .id = 0x5f33af89e713878bull, .name = "S2DEX fifo 2.06 (Resident Evil 2)", .fam = &f3dex2_fam, .fam_data = &l_b_s2_kirby, .ring_off = 0xfe8, .dead = l_dead_s2_re2,
+    .n_dead = sizeof(l_dead_s2_re2) / sizeof(l_dead_s2_re2[0]) };
 
 /* The text Ocarina of Time's F3DZEX loads (928 declines in 1500 frames before this build; the banner in its data says "Gfx[Safe] S2DEX fifo 2.05", the survey called it 2.06): the 2.06 text with a G_RDPPIPESYNC written in front of the flush
  * check (three instructions at 0x644, and a nop at 0x6cc, so the code behind 0x650 sits 0xc, behind 0x6cc 0x10 higher than in Kirby 64's text) and output buffers of 792 bytes instead of 800 (the threshold, the toggled pointer, the byte count

@@ -211,7 +211,7 @@ static const struct hle_dead_range l_dead_rej_203l[] = { { 0x910, 0xfb8 }, { 0xf
     { 0x263, 0x264 }, { 0x267, 0x268 }, { 0x27b, 0x27c }, { 0x27f, 0x280 }, { 0x293, 0x294 }, { 0x297, 0x298 }, { 0x2ab, 0x2ac }, { 0x2af, 0x2b0 }, { 0x2c3, 0x2c4 }, { 0x2c7, 0x2c8 } };
 HLE_UCODE(l_rej_7de8) = { .id = 0x7de803fdbd8fb8b0ull, .name = "F3DLX.Rej fifo 2.03 (F-Zero X)", .fam = &f3dex2_fam, .fam_data = &l_b_rej_203, .ring_off = 0xfe8, .dead = l_dead_rej_203l, .n_dead = sizeof(l_dead_rej_203l) / sizeof(l_dead_rej_203l[0]) };
 #endif
-HLE_UCODE(l_rej_9512) = { .id = 0x95129dc7d307dd43ull, .name = "F3DEX.Rej fifo 2.06 (Resident Evil 2)", .fam = &f3dex2_fam, .fam_data = &l_b_rej_206, .ring_off = 0xfe8, .dead = l_dead_rej_203, .n_dead = 2 };
+HLE_UCODE(l_rej_9512) = { .id = 0x95129dc7d307dd43ull, .name = "F3DEX.Rej fifo 2.06 (Resident Evil 2)", .fam = &f3dex2_fam, .fam_data = &l_b_rej_206, .ring_off = 0xfe8, .dead = l_dead_rej_203l, .n_dead = sizeof(l_dead_rej_203l) / sizeof(l_dead_rej_203l[0]) };
 #if REJ_FZX
 HLE_UCODE(l_rej_c750) = { .id = 0xc750be26762c28b0ull, .name = "F3DFLX.Rej fifo 2.03F (F-Zero X)", .fam = &f3dex2_fam, .fam_data = &l_b_rej_flx, .ring_off = 0xfe8, .dead = l_dead_rej_flx, .n_dead = 7 };
 #endif
