@@ -508,11 +508,14 @@ void do_SP_Task(struct rsp_core* sp)
     {
         static int keep_halt = -1;
         if (keep_halt < 0) { const char* e = getenv("N64_RSP_HALT_KEEP"); keep_halt = !(e && e[0] == '0'); }
-        /* Snatcher64 v1.1 (#2926) uses SIG2 while its RSP task is still running.
-         * TASKDONE aliases SIG2. Keep the task's signal until it yields or halts.
-         * Match the current image, since other homebrew shares its cartridge ID. */
-        if ((!keep_halt || schedule) &&
-            !(sp->rsp_task_locked && memcmp(ROM_SETTINGS.MD5, "A6C92F0E7E7D64A98295BCCCF5B39B15", 32) == 0))
+        /* Not while the task is still running (BattleTryst, Snatcher64 v1.1). HALT and BROKE are clear then, so this
+         * cleared only TASKDONE, which is SIG2, and rsp_interrupt_event resumes a running task without setting it
+         * again: a SIG2 the task set itself in that run was lost. libdragon's syncpoints are SIG2 + SET_INTR, so the
+         * CPU's handler saw the interrupt but no syncpoint, and rspq_syncpoint_wait timed out.
+         * Dev: N64_RSP_KEEP_SIG2=0 clears it as before. */
+        static int keep_sig2 = -1;
+        if (keep_sig2 < 0) { const char* e = getenv("N64_RSP_KEEP_SIG2"); keep_sig2 = !(e && e[0] == '0'); }
+        if ((!keep_halt || schedule) && !(keep_sig2 && sp->rsp_task_locked))
             sp->regs[SP_STATUS_REG] &=
                 ~(SP_STATUS_TASKDONE | SP_STATUS_BROKE | SP_STATUS_HALT);
     }
