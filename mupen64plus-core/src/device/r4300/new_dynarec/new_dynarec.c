@@ -2814,6 +2814,18 @@ void dynarec_gen_interrupt(void);
 void *get_addr(u_int vaddr);
 void *get_addr_ht(u_int vaddr);
 static int drc_hot = -1, drc_force;
+
+/* Joey64 (2026-12-18, BattleTryst, report 2817): LL, LLD, SC and SCD have no dynarec code (type NI, and not among
+ * the opcodes rsv_assemble raises), so they compiled to nothing: LLD never loaded and SCD neither stored nor set its
+ * result. libdragon's atomics (its rand() state, lld/scd until scd succeeds) then spun for good with interrupts off
+ * after the first frame. They run in the pure interpreter instead (its LL bit; ERET clears it in both cores): a
+ * block ends before one (pass 1), the lookup of its address always comes here (drc_cold), and drc_interp_block runs
+ * it whatever the interrupt margin. One in a branch delay slot of a compiled block still compiles to nothing. */
+static int drc_is_llsc(u_int op)
+{
+  u_int p = op >> 26;
+  return p == 0x30 || p == 0x34 || p == 0x38 || p == 0x3C;
+}
 static unsigned char drc_heat[65536];
 
 static int drc_in_rdram(u_int a)
@@ -2828,6 +2840,10 @@ static void drc_service(void);
 /* 1: run vaddr in the interpreter this time; 0: compile it. */
 static int drc_cold(u_int vaddr)
 {
+  if (!drc_force && !(vaddr & 3) && drc_in_rdram(vaddr)) {
+    uint32_t* op = fast_mem_access(&g_dev.r4300, vaddr);
+    if (op && drc_is_llsc(*op)) return 1;
+  }
   if (drc_thread_on() > 0) return drc_thread_cold(vaddr);
   if (drc_hot < 0) {
     const char* e = getenv("N64_DRC_HOT");
@@ -2889,6 +2905,8 @@ static int drc_classify(struct r4300_core* r4300, u_int op)
     return drc_mem_ok(r4300, op) ? 3 : 0;
   case 0x31: case 0x35: case 0x39: case 0x3D:
     return drc_cu1(r4300) && drc_mem_ok(r4300, op) ? 3 : 0;
+  case 0x30: case 0x34: case 0x38: case 0x3C:                    /* LL LLD SC SCD (drc_is_llsc) */
+    return drc_mem_ok(r4300, op) ? 3 : 0;
   default:
     return 0;                                                     /* COP0, COP2, CACHE, LL/SC, reserved */
   }
@@ -2961,7 +2979,8 @@ void *drc_interp_block(void)
     if (k == 0) { why = drc_why(r4300, op); break; }
     if (k == 2 && !drc_branch_ok(r4300, at, op)) { why = 8; break; }
     /* the count this adds (up to the delay slot), plus a margin, must stay short of the next interrupt */
-    if ((int64_t)(((at + 8 - r4300->cp0.last_addr) >> 2) + 4) * cpo >= -(int64_t)*cc) { why = 9; break; }
+    if (!(n == 0 && drc_is_llsc(op)) &&
+        (int64_t)(((at + 8 - r4300->cp0.last_addr) >> 2) + 4) * cpo >= -(int64_t)*cc) { why = 9; break; }
     pure_interp_step(r4300);
     n++;
     if (k == 2 || r4300->interp_PC.addr != at + 4 || *cc >= 0) break; /* branched, an exception, or due */
@@ -10672,6 +10691,8 @@ static int new_recompile_block_once(int addr)
 #if NEW_DYNAREC == NEW_DYNAREC_ARM64
     /* Joey64 (audit 3 part 6b L3): the shorter block of a retry (drc_cap), never between a branch and its delay slot */
     if (i>=drc_cap-1&&itype[i]!=UJUMP&&itype[i]!=CJUMP&&itype[i]!=SJUMP&&itype[i]!=RJUMP&&itype[i]!=FJUMP) done=1;
+    /* Joey64 (2026-12-18): LL/LLD/SC/SCD run in the interpreter (drc_is_llsc): end the block before one */
+    if (start+i*4+4<pagelimit&&drc_is_llsc(source[i+1])&&itype[i]!=UJUMP&&itype[i]!=CJUMP&&itype[i]!=SJUMP&&itype[i]!=RJUMP&&itype[i]!=FJUMP) done=1;
 #endif
     // Stop if we're compiling junk
     if(itype[i]==NI&&opcode[i]==0x11) {
