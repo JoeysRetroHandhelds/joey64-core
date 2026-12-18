@@ -763,22 +763,30 @@ bool Device::init_pipeline_cache(const uint8_t *data, size_t size)
 	if (pipeline_cache != VK_NULL_HANDLE)
 		table->vkDestroyPipelineCache(device, pipeline_cache, nullptr);
 	pipeline_cache = VK_NULL_HANDLE;
-	VkResult res = table->vkCreatePipelineCache(device, &info, nullptr, &pipeline_cache);
+	// The driver writes into a handle of our own: on an error Vulkan leaves the output undefined, and a non-null value
+	// left in pipeline_cache would reach the export, command buffers and the destroy (scaling 02, poison). The member
+	// gets the handle only after a create that worked.
+	pipeline_cache_accepted = false;
+	VkPipelineCache made = VK_NULL_HANDLE;
+	VkResult res = table->vkCreatePipelineCache(device, &info, nullptr, &made);
 	// Joey64 (2026-12-17, scaling 02): data the checks passed but the driver refused gets one try with no data, so the
 	// run still has a cache (device loss and out-of-memory aren't retried). pipeline_cache_accepted says whether the
 	// file's data is in the cache: the caller credits the file's length only then, or a rebuilt cache of the same length
 	// was never written and the refused file stayed for every later start.
-	pipeline_cache_accepted = res == VK_SUCCESS && info.initialDataSize != 0;
 	if (res != VK_SUCCESS && info.initialDataSize != 0 && res != VK_ERROR_DEVICE_LOST &&
 	    res != VK_ERROR_OUT_OF_HOST_MEMORY && res != VK_ERROR_OUT_OF_DEVICE_MEMORY)
 	{
 		LOGW("The driver refused the pipeline cache data (%d), creating a fresh cache.\n", int(res));
-		pipeline_cache = VK_NULL_HANDLE;
+		made = VK_NULL_HANDLE;
 		info.pInitialData = nullptr;
 		info.initialDataSize = 0;
-		res = table->vkCreatePipelineCache(device, &info, nullptr, &pipeline_cache);
+		res = table->vkCreatePipelineCache(device, &info, nullptr, &made);
 	}
-	return res == VK_SUCCESS;
+	if (res != VK_SUCCESS || made == VK_NULL_HANDLE)
+		return false;
+	pipeline_cache = made;
+	pipeline_cache_accepted = info.initialDataSize != 0;
+	return true;
 }
 
 void Device::init_pipeline_cache()

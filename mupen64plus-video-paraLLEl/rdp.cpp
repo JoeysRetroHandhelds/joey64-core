@@ -6619,96 +6619,104 @@ extern "C" __attribute__((visibility("default"))) int joey64_rdp_warmup(PFN_vkGe
 	else
 	{
 		vector<uint8_t> data = force ? read_whole_file(path) : vector<uint8_t>();
-		device->init_pipeline_cache(data.empty() ? nullptr : data.data(), data.size());
-		device->init_frame_contexts(1);
-		// 8 MB of RDRAM, aligned for host import as mupen64plus' own is (64 KiB).
-		const unsigned rdram_size = 8 * 1024 * 1024;
-		void *rdram = nullptr;
-		if (posix_memalign(&rdram, 64 * 1024, rdram_size) != 0)
-			rdram = nullptr;
-		unsigned built = 0, urgent = 0, background = 0;
-		vector<PipelineRecord> records;
-		// Joey64 (rf1-1217): list_path may name several lists joined by ':' (the shared common list, then the library's
-		// per-game records); each is read and checked on its own, a damaged one is skipped, and a pipeline already listed
-		// is not listed twice.
+		// A cache that can't be made stops the warm-up (rc -8): there is nothing to fill or save (scaling 02, poison).
+		if (!device->init_pipeline_cache(data.empty() ? nullptr : data.data(), data.size()))
 		{
-			string all = list_path ? string(list_path) : string();
-			std::unordered_map<uint64_t, bool> have;
-			size_t at = 0, lists = 0;
-			while (at <= all.size() && !all.empty())
-			{
-				size_t end = all.find(':', at);
-				if (end == string::npos)
-					end = all.size();
-				vector<PipelineRecord> part;
-				read_pipeline_list(all.substr(at, end - at), part);
-				lists += part.empty() ? 0 : 1;
-				for (auto &r : part)
-					if (have.emplace(r.pipeline_hash, true).second)
-						records.push_back(r);
-				at = end + 1;
-			}
-			log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: warm-up list: %u records from %u lists.\n", unsigned(records.size()), unsigned(lists));
-		}
-		if (rdram)
-		{
-			memset(rdram, 0, rdram_size);
-			CommandProcessorFlags flags = 0;
-			if (scale == 2)
-				flags |= COMMAND_PROCESSOR_FLAG_UPSCALING_2X_BIT;
-			else if (scale == 4)
-				flags |= COMMAND_PROCESSOR_FLAG_UPSCALING_4X_BIT;
-			else if (scale == 8)
-				flags |= COMMAND_PROCESSOR_FLAG_UPSCALING_8X_BIT;
-			// Joey64 (rf1-1217): read back as Joey64 plays (the app sets super-sampled read back on for every game; this
-			// process never gets the core options), and the read-back passes in the known set. N64_WARM_SSRB=0: as before.
-			static const bool ssrb_as_app = !(getenv("N64_WARM_SSRB") && getenv("N64_WARM_SSRB")[0] == '0');
-			if (scale > 1 && (super_sampled_read_back || ssrb_as_app))
-				flags |= COMMAND_PROCESSOR_FLAG_SUPER_SAMPLED_READ_BACK_BIT;
-			if (super_sampled_dither)
-				flags |= COMMAND_PROCESSOR_FLAG_SUPER_SAMPLED_DITHER_BIT;
-			RDP::joey_known_extended = ssrb_as_app;
-			{
-				unique_ptr<CommandProcessor> proc(new CommandProcessor(*device, rdram, 0, rdram_size, rdram_size / 2, flags));
-				if (proc->device_is_supported())
-				{
-					RDP::Quirks quirks;
-					quirks.set_native_texture_lod(native_texture_lod);
-					quirks.set_native_resolution_tex_rect(native_tex_rect);
-					proc->set_quirks(quirks);
-					proc->build_pipelines_ahead(records.data(), records.size(), urgent, background);
-					built = proc->wait_all_pipelines(helpers);
-				}
-				else
-					result = -5;
-			}
-			device->wait_idle();
+			say("uuid=%s cache-init-failed", hex);
+			result = -8;
 		}
 		else
-			result = -6;
-		if (result == 0)
 		{
-			size_t size = device->get_pipeline_cache_size();
-			vector<uint8_t> blob(size);
-			string tmp = path + ".tmp";
-			FILE *f = size && device->get_pipeline_cache_data(blob.data(), size) ? fopen(tmp.c_str(), "wb") : nullptr;
-			bool ok = f && fwrite(blob.data(), 1, size, f) == size;
-			if (f)
-				ok = close_synced(f) && ok;
-			if (ok && rename(tmp.c_str(), path.c_str()) == 0)
-				prune_pipeline_caches(folder, path);
-			else
+			device->init_frame_contexts(1);
+			// 8 MB of RDRAM, aligned for host import as mupen64plus' own is (64 KiB).
+			const unsigned rdram_size = 8 * 1024 * 1024;
+			void *rdram = nullptr;
+			if (posix_memalign(&rdram, 64 * 1024, rdram_size) != 0)
+				rdram = nullptr;
+			unsigned built = 0, urgent = 0, background = 0;
+			vector<PipelineRecord> records;
+			// Joey64 (rf1-1217): list_path may name several lists joined by ':' (the shared common list, then the library's
+			// per-game records); each is read and checked on its own, a damaged one is skipped, and a pipeline already listed
+			// is not listed twice.
 			{
-				remove(tmp.c_str());
-				result = -7;
+				string all = list_path ? string(list_path) : string();
+				std::unordered_map<uint64_t, bool> have;
+				size_t at = 0, lists = 0;
+				while (at <= all.size() && !all.empty())
+				{
+					size_t end = all.find(':', at);
+					if (end == string::npos)
+						end = all.size();
+					vector<PipelineRecord> part;
+					read_pipeline_list(all.substr(at, end - at), part);
+					lists += part.empty() ? 0 : 1;
+					for (auto &r : part)
+						if (have.emplace(r.pipeline_hash, true).second)
+							records.push_back(r);
+					at = end + 1;
+				}
+				log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: warm-up list: %u records from %u lists.\n", unsigned(records.size()), unsigned(lists));
 			}
-			double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-			say("uuid=%s built=%u list=%u queued=%u bytes=%u ms=%.0f", hex, built, unsigned(records.size()),
-			    urgent + background, unsigned(size), ms);
-			log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: warm-up %s: %u pipelines (%u listed), %u bytes, %.0f ms.\n", hex, built,
-			       unsigned(records.size()), unsigned(size), ms);
+			if (rdram)
+			{
+				memset(rdram, 0, rdram_size);
+				CommandProcessorFlags flags = 0;
+				if (scale == 2)
+					flags |= COMMAND_PROCESSOR_FLAG_UPSCALING_2X_BIT;
+				else if (scale == 4)
+					flags |= COMMAND_PROCESSOR_FLAG_UPSCALING_4X_BIT;
+				else if (scale == 8)
+					flags |= COMMAND_PROCESSOR_FLAG_UPSCALING_8X_BIT;
+				// Joey64 (rf1-1217): read back as Joey64 plays (the app sets super-sampled read back on for every game; this
+				// process never gets the core options), and the read-back passes in the known set. N64_WARM_SSRB=0: as before.
+				static const bool ssrb_as_app = !(getenv("N64_WARM_SSRB") && getenv("N64_WARM_SSRB")[0] == '0');
+				if (scale > 1 && (super_sampled_read_back || ssrb_as_app))
+					flags |= COMMAND_PROCESSOR_FLAG_SUPER_SAMPLED_READ_BACK_BIT;
+				if (super_sampled_dither)
+					flags |= COMMAND_PROCESSOR_FLAG_SUPER_SAMPLED_DITHER_BIT;
+				RDP::joey_known_extended = ssrb_as_app;
+				{
+					unique_ptr<CommandProcessor> proc(new CommandProcessor(*device, rdram, 0, rdram_size, rdram_size / 2, flags));
+					if (proc->device_is_supported())
+					{
+						RDP::Quirks quirks;
+						quirks.set_native_texture_lod(native_texture_lod);
+						quirks.set_native_resolution_tex_rect(native_tex_rect);
+						proc->set_quirks(quirks);
+						proc->build_pipelines_ahead(records.data(), records.size(), urgent, background);
+						built = proc->wait_all_pipelines(helpers);
+					}
+					else
+						result = -5;
+				}
+				device->wait_idle();
+			}
+			else
+				result = -6;
+			if (result == 0)
+			{
+				size_t size = device->get_pipeline_cache_size();
+				vector<uint8_t> blob(size);
+				string tmp = path + ".tmp";
+				FILE *f = size && device->get_pipeline_cache_data(blob.data(), size) ? fopen(tmp.c_str(), "wb") : nullptr;
+				bool ok = f && fwrite(blob.data(), 1, size, f) == size;
+				if (f)
+					ok = close_synced(f) && ok;
+				if (ok && rename(tmp.c_str(), path.c_str()) == 0)
+					prune_pipeline_caches(folder, path);
+				else
+				{
+					remove(tmp.c_str());
+					result = -7;
+				}
+				double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+				say("uuid=%s built=%u list=%u queued=%u bytes=%u ms=%.0f", hex, built, unsigned(records.size()),
+				    urgent + background, unsigned(size), ms);
+				log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: warm-up %s: %u pipelines (%u listed), %u bytes, %.0f ms.\n", hex, built,
+				       unsigned(records.size()), unsigned(size), ms);
+			}
+			free(rdram);
 		}
-		free(rdram);
 	}
 	device.reset();
 	context.reset();
