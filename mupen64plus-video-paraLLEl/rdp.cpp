@@ -6635,10 +6635,14 @@ extern "C" __attribute__((visibility("default"))) int joey64_rdp_warmup(PFN_vkGe
 				flags |= COMMAND_PROCESSOR_FLAG_UPSCALING_4X_BIT;
 			else if (scale == 8)
 				flags |= COMMAND_PROCESSOR_FLAG_UPSCALING_8X_BIT;
-			if (scale > 1 && super_sampled_read_back)
+			// Joey64 (rf1-1217): read back as Joey64 plays (the app sets super-sampled read back on for every game; this
+			// process never gets the core options), and the read-back passes in the known set. N64_WARM_SSRB=0: as before.
+			static const bool ssrb_as_app = !(getenv("N64_WARM_SSRB") && getenv("N64_WARM_SSRB")[0] == '0');
+			if (scale > 1 && (super_sampled_read_back || ssrb_as_app))
 				flags |= COMMAND_PROCESSOR_FLAG_SUPER_SAMPLED_READ_BACK_BIT;
 			if (super_sampled_dither)
 				flags |= COMMAND_PROCESSOR_FLAG_SUPER_SAMPLED_DITHER_BIT;
+			RDP::joey_known_extended = ssrb_as_app;
 			{
 				unique_ptr<CommandProcessor> proc(new CommandProcessor(*device, rdram, 0, rdram_size, rdram_size / 2, flags));
 				if (proc->device_is_supported())

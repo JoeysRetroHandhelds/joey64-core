@@ -5735,6 +5735,8 @@ void Renderer::set_depth_blend_constants(Vulkan::CommandBuffer &cmd, uint32_t fm
 // blend, one 282 ms frame on the Odin 3 Portal, 472 ms on the RP5 (N64_RDP_PIPE_LOG, 2026-11-30). So the first
 // run-ahead frame at an upscale queues them on the worker in the background; nothing waits for them. Where the
 // pre-build ran they are built already and nothing is queued. N64_RA_PREWARM=0: off.
+bool joey_known_extended = false;
+
 void Renderer::prewarm_native_draws()
 {
 #ifndef PARALLEL_RDP_SHADER_DIR
@@ -5849,6 +5851,44 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 
 		cmd.set_program(shader_bank->clear_write_mask);
 		add();
+	}
+
+	// Joey64 (rf1-1217, Azahar RF idea 1 (b)): the import warm-up (joey64_rdp_warmup) also builds the super-sampled
+	// read-back passes, which Joey64 runs in every upscaled game (the app always sets the option) and which no list
+	// above had: a cold Duo 4x start after the warm-up still compiled three compute pipelines in play, one for 230 ms.
+	// The same constants as submit_update_upscaled_domain / submit_clear_super_sample_write_mask; only for the warm-up
+	// (joey_known_extended), so a game's own load builds what it did before.
+	if (joey_known_extended && !native_only && caps.upscaling > 1 && caps.super_sample_readback)
+	{
+		cmd.set_program(shader_bank->clear_super_sampled_write_mask);
+		cmd.set_specialization_constant_mask(1);
+		cmd.set_specialization_constant(0, ImplementationConstants::DefaultWorkgroupSize);
+		add();
+		Vulkan::Program *stages[3] = { shader_bank->update_upscaled_domain_pre, shader_bank->update_upscaled_domain_post,
+		                               shader_bank->update_upscaled_domain_resolve };
+		for (unsigned stage = 0; stage < 3; stage++)
+			for (unsigned pixel_size_log2 = 0; pixel_size_log2 <= 2; pixel_size_log2++)
+				for (unsigned same_addr = 0; same_addr < 2; same_addr++)
+				{
+					cmd.set_program(stages[stage]);
+					cmd.set_specialization_constant_mask(0x7f);
+					cmd.set_specialization_constant(0, uint32_t(rdram_size));
+					cmd.set_specialization_constant(1, pixel_size_log2);
+					cmd.set_specialization_constant(2, same_addr);
+					cmd.set_specialization_constant(3, ImplementationConstants::DefaultWorkgroupSize);
+					cmd.set_specialization_constant(4, caps.upscaling * caps.upscaling);
+					if (stage != 1)
+					{
+						cmd.set_specialization_constant_mask(0xff);
+						cmd.set_specialization_constant(7, uint32_t(joey_up_flat));
+					}
+					if (stage == 2)
+					{
+						cmd.set_specialization_constant(5, uint32_t(caps.super_sample_readback_dither));
+						cmd.set_specialization_constant(6, uint32_t(!is_host_coherent));
+					}
+					add();
+				}
 	}
 
 	cmd.set_specialization_constant_mask(0);
