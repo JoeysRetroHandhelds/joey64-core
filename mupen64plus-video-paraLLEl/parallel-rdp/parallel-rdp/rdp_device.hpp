@@ -181,6 +181,7 @@ public:
 	// Builds the compute pipelines an earlier run listed, ahead of their first
 	// use, and returns once those a draw cannot do without are built (the rest
 	// keep building in the background). Call before the first command is queued.
+	void allow_idle_compiles();
 	void build_pipelines_ahead(const Vulkan::PipelineRecord *records, size_t count,
 	                           unsigned &num_urgent, unsigned &num_background);
 	// Joey64 (2026-12-17): every queued build finished (the warm-up without a game); returns how many were built.

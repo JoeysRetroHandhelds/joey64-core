@@ -367,7 +367,13 @@ static void build_pipelines_ahead()
 	// variants on the worker, with no wait (Renderer::build_pipelines_ahead), with N64_RDP_EARLY=1 or 2 (rf1-1217: off by default for A/B).
 	const char *early = getenv("N64_RDP_EARLY");
 	if ((env && env[0] == '0' && !(early && (early[0] == '1' || early[0] == '2'))) || !frontend)
+	{
+		// No launch wait to end, so wait_pipelines_ahead never marks the worker free to idle: N64_COMPILE_IDLE did
+		// nothing on Adreno alone (O2P rf1 arm I, 12-18: no idle line in 8 launches).
+		if (frontend)
+			frontend->allow_idle_compiles();
 		return;
+	}
 	static const bool all = [] { const char *e = getenv("N64_RDP_PREBUILD_LIST"); return e && strcmp(e, "all") == 0; }();
 	// No game id (CRCs both zero): the shared list, as before.
 	const vector<PipelineRecord> &prebuild_list = all || pipeline_game_path.empty() ? pipeline_list : pipeline_game_list;

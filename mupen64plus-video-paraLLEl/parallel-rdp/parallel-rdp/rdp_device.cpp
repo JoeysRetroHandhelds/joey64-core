@@ -235,6 +235,12 @@ unsigned CommandProcessor::wait_all_pipelines(unsigned helpers)
 	return is_supported ? renderer.wait_all_pipelines(helpers) : 0;
 }
 
+void CommandProcessor::allow_idle_compiles()
+{
+	if (is_supported)
+		renderer.allow_idle_compiles();
+}
+
 void CommandProcessor::init_renderer()
 {
 	if (!rdram)

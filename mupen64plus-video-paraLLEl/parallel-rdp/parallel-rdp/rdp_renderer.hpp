@@ -159,6 +159,8 @@ public:
 	                           unsigned &num_urgent, unsigned &num_background);
 	// Returns once the worker has built the first kind.
 	void wait_pipelines_ahead();
+	// Pre-build off (no launch wait): compile threads may go idle from load (N64_COMPILE_IDLE only).
+	void allow_idle_compiles();
 	// Joey64 (2026-12-17, pipeline warm-up without a game): waits for every queued build, with [helpers] more threads.
 	unsigned wait_all_pipelines(unsigned helpers);
 

@@ -6418,6 +6418,19 @@ static bool slowest_cores(cpu_set_t &set)
 }
 #endif
 
+// Set when the launch has no pre-build wait (pre-build off, Adreno): the worker's queue then holds only demand requests whose
+// draws already fell back, so nothing waits for it from load and N64_COMPILE_IDLE may apply at once. A flag of its own
+// (not pipeline_worker_may_idle), so N64_VARIANTS_FIRST's order is unchanged.
+static std::atomic<bool> joey_idle_without_wait{false};
+
+void Renderer::allow_idle_compiles()
+{
+	if (!compile_idle_wanted())
+		return;
+	joey_idle_without_wait.store(true, std::memory_order_release);
+	LOGI("paraLLEl-RDP: no pre-build wait at load: compile threads may go idle from the start (N64_COMPILE_IDLE).\n");
+}
+
 static void compile_thread_idle(const char *who)
 {
 	thread_local bool done = false;
@@ -6505,7 +6518,7 @@ void Renderer::PipelineExecutor::perform_work(const Vulkan::DeferredPipelineComp
 	    compile.program->get_pipeline(compile.hash).pipeline != VK_NULL_HANDLE)
 		return;
 	// Past launch's wait, everything queued has a fallback or is a prewarm: nothing waits for it.
-	if (may_idle && may_idle->load(std::memory_order_acquire))
+	if ((may_idle && may_idle->load(std::memory_order_acquire)) || joey_idle_without_wait.load(std::memory_order_acquire))
 		compile_thread_idle("the pipeline worker");
 	auto start_ts = device->write_calibrated_timestamp();
 	const auto joey_t0 = std::chrono::steady_clock::now();
