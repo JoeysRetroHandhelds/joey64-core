@@ -763,7 +763,22 @@ bool Device::init_pipeline_cache(const uint8_t *data, size_t size)
 	if (pipeline_cache != VK_NULL_HANDLE)
 		table->vkDestroyPipelineCache(device, pipeline_cache, nullptr);
 	pipeline_cache = VK_NULL_HANDLE;
-	return table->vkCreatePipelineCache(device, &info, nullptr, &pipeline_cache) == VK_SUCCESS;
+	VkResult res = table->vkCreatePipelineCache(device, &info, nullptr, &pipeline_cache);
+	// Joey64 (2026-12-17, scaling 02): data the checks passed but the driver refused gets one try with no data, so the
+	// run still has a cache (device loss and out-of-memory aren't retried). pipeline_cache_accepted says whether the
+	// file's data is in the cache: the caller credits the file's length only then, or a rebuilt cache of the same length
+	// was never written and the refused file stayed for every later start.
+	pipeline_cache_accepted = res == VK_SUCCESS && info.initialDataSize != 0;
+	if (res != VK_SUCCESS && info.initialDataSize != 0 && res != VK_ERROR_DEVICE_LOST &&
+	    res != VK_ERROR_OUT_OF_HOST_MEMORY && res != VK_ERROR_OUT_OF_DEVICE_MEMORY)
+	{
+		LOGW("The driver refused the pipeline cache data (%d), creating a fresh cache.\n", int(res));
+		pipeline_cache = VK_NULL_HANDLE;
+		info.pInitialData = nullptr;
+		info.initialDataSize = 0;
+		res = table->vkCreatePipelineCache(device, &info, nullptr, &pipeline_cache);
+	}
+	return res == VK_SUCCESS;
 }
 
 void Device::init_pipeline_cache()

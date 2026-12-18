@@ -491,7 +491,11 @@ static void load_pipeline_cache()
 	}
 	// Granite checks the GPU's cache UUID and a hash, and starts fresh when they don't match.
 	device->init_pipeline_cache(data.empty() ? nullptr : data.data(), data.size());
-	pipeline_cache_saved_size = data.size();
+	// Only a file Granite took counts as saved (scaling 02): a refused one (another driver's, a bad hash) is written over
+	// at the next save even when the rebuilt cache has its exact length.
+	pipeline_cache_saved_size = device->pipeline_cache_took_data() ? data.size() : 0;
+	if (!data.empty() && !device->pipeline_cache_took_data())
+		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: pipeline cache file refused (%u bytes), it is written over at the next save.\n", unsigned(data.size()));
 	frames_since_cache_check = 0;
 	syncs_since_frame_context = 0;
 	words_since_frame_context = 0;

@@ -274,6 +274,8 @@ public:
 	size_t get_pipeline_cache_size();
 	bool get_pipeline_cache_data(uint8_t *data, size_t size);
 	bool init_pipeline_cache(const uint8_t *data, size_t size);
+	// Whether the last init_pipeline_cache took the given data (Joey64, scaling 02).
+	bool pipeline_cache_took_data() const { return pipeline_cache_accepted; }
 
 	// The compute pipelines built in this run (up to a cap), as records, and a
 	// record from an earlier run turned back into a compile request. Resolving
@@ -791,6 +793,7 @@ private:
 	FramebufferAllocator framebuffer_allocator;
 	TransientAttachmentAllocator transient_allocator;
 	VkPipelineCache pipeline_cache = VK_NULL_HANDLE;
+	bool pipeline_cache_accepted = false;
 	std::mutex pipeline_records_lock;
 	std::vector<PipelineRecord> pipeline_records;
 	std::mutex tagged_programs_lock;
