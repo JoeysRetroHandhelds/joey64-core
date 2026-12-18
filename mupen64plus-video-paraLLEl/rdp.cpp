@@ -6624,7 +6624,28 @@ extern "C" __attribute__((visibility("default"))) int joey64_rdp_warmup(PFN_vkGe
 			rdram = nullptr;
 		unsigned built = 0, urgent = 0, background = 0;
 		vector<PipelineRecord> records;
-		read_pipeline_list(list_path ? string(list_path) : string(), records);
+		// Joey64 (rf1-1217): list_path may name several lists joined by ':' (the shared common list, then the library's
+		// per-game records); each is read and checked on its own, a damaged one is skipped, and a pipeline already listed
+		// is not listed twice.
+		{
+			string all = list_path ? string(list_path) : string();
+			std::unordered_map<uint64_t, bool> have;
+			size_t at = 0, lists = 0;
+			while (at <= all.size() && !all.empty())
+			{
+				size_t end = all.find(':', at);
+				if (end == string::npos)
+					end = all.size();
+				vector<PipelineRecord> part;
+				read_pipeline_list(all.substr(at, end - at), part);
+				lists += part.empty() ? 0 : 1;
+				for (auto &r : part)
+					if (have.emplace(r.pipeline_hash, true).second)
+						records.push_back(r);
+				at = end + 1;
+			}
+			log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: warm-up list: %u records from %u lists.\n", unsigned(records.size()), unsigned(lists));
+		}
 		if (rdram)
 		{
 			memset(rdram, 0, rdram_size);
