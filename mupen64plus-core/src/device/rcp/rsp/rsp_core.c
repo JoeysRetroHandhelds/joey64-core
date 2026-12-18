@@ -527,7 +527,10 @@ void rsp_interrupt_event(void* opaque)
     }
     extern enum rsp_plugin_type current_rsp_type;
     static int keeprun = -1;
-    if (keeprun < 0) { const char* e = getenv("N64_RSP_KEEPRUN"); keeprun = e ? (e[0] == '1') : 2; }
+    if (keeprun < 0) {
+        const char* e = getenv("N64_RSP_KEEPRUN"); keeprun = e ? (e[0] == '1') : 2;
+        DebugMessage(M64MSG_INFO, "RSP keep-running: %s (N64_RSP_KEEPRUN%s%s)", keeprun == 1 ? "on" : keeprun == 0 ? "off" : "auto (on for parallel-RSP, off on cxd4)", e ? "=" : " unset", e ? e : "");
+    }
     if ((keeprun == 1 || (keeprun == 2 && current_rsp_type != RSP_PLUGIN_CXD4)) && sp->rsp_task_locked && !(sp->regs[SP_STATUS_REG] & (SP_STATUS_HALT | SP_STATUS_BROKE)))
     {
         do_SP_Task(sp);

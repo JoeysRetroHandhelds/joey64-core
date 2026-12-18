@@ -12,6 +12,7 @@
 #ifdef PRSP_NATIVE
 #include <string.h>
 #include "prsp_native.h"
+extern "C" void DebugMessage(int level, const char *message, ...); // mupen64plus-core api/callbacks.c
 #endif
 
 #define RSP_PARALLEL_VERSION 0x0101
@@ -255,6 +256,7 @@ extern "C"
 		RSP::rsp = Rsp_Info;
 		const char *env = getenv("N64_HLE_AUDIO");
 		hle_audio = !(env && *env == '0');
+		DebugMessage(M64MSG_INFO, "RSP audio: %s (N64_HLE_AUDIO%s%s)", hle_audio ? "HLE" : "LLE, HLE off", env ? "=" : " unset", env ? env : "");
 		if (hle_audio)
 			hleInitiateRSP(Rsp_Info, nullptr);
 		*RSP::rsp.SP_PC_REG = 0x04001000 & 0x00000FFF; /* task init bug on Mupen64 */
