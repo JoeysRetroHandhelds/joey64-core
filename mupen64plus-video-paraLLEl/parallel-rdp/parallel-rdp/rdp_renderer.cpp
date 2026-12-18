@@ -6907,6 +6907,26 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 	return list;
 }
 
+// Joey64 (2026-12-18, RG477M Mario Party 2): a list record for a program this run never binds is not built ahead.
+// The ubershader is bound only with caps.ubershader; a list learned with it on (or on another driver) still held its
+// records, and building them ahead aborted malisx2 in j64-rdp-pipe at load (10 ubershader records alone: 2/2 SIGABRT,
+// the list without them 2/2 alive). N64_RDP_PREBUILD_UNUSED=1 builds them as before.
+bool Renderer::program_unused_this_run(const Vulkan::Program *program) const
+{
+	static const bool keep = [] { const char *e = getenv("N64_RDP_PREBUILD_UNUSED"); return e && e[0] == '1'; }();
+	if (keep || caps.ubershader)
+		return false;
+#ifndef PARALLEL_RDP_SHADER_DIR
+	if (shader_bank && program == shader_bank->ubershader)
+		return true;
+	if (texpack_bank && (program == texpack_bank->ubershader || program == texpack_bank->ubershader_img))
+		return true;
+#else
+	(void)program;
+#endif
+	return false;
+}
+
 void Renderer::build_pipelines_ahead(const Vulkan::PipelineRecord *records, size_t count,
                                      unsigned &num_urgent, unsigned &num_background)
 {
@@ -6964,6 +6984,7 @@ void Renderer::build_pipelines_ahead(const Vulkan::PipelineRecord *records, size
             {
                 Vulkan::DeferredPipelineCompile item;
                 if (!device->resolve_pipeline_record(records[i], item) || item.hash == general ||
+                    program_unused_this_run(item.program) ||
                     item.program->get_pipeline(item.hash).pipeline != VK_NULL_HANDLE)
                     continue;
                 if (item.program == shader_bank->rasterizer && item.potential_static_state.spec_constant_mask == 0xff &&
@@ -7088,6 +7109,7 @@ void Renderer::build_pipelines_ahead(const Vulkan::PipelineRecord *records, size
 		Vulkan::DeferredPipelineCompile compile;
 		// Skip what this run no longer has, or has built already.
 		if (!device->resolve_pipeline_record(records[i], compile) ||
+		    program_unused_this_run(compile.program) ||
 		    compile.program->get_pipeline(compile.hash).pipeline != VK_NULL_HANDLE)
 			continue;
 

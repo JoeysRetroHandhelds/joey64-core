@@ -148,6 +148,9 @@ public:
 
 	bool init_renderer(const RendererOptions &options);
 
+	// A list record whose program this run never binds (the ubershader without caps.ubershader).
+	bool program_unused_this_run(const Vulkan::Program *program) const;
+
 	// Hands the compute pipelines an earlier run listed to the pipeline worker:
 	// first those a draw cannot do without, then the rasterizer variants a draw
 	// can replace with the ubershader meanwhile. Counts both kinds. Call after
