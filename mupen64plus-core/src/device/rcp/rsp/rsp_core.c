@@ -31,6 +31,7 @@
 #include "device/rcp/ri/ri_controller.h"
 #include "device/rdram/rdram.h"
 #include "main/main.h"
+#include "main/rom.h"
 #if defined(PROFILE)
 #include "main/profile.h"
 #endif
@@ -511,10 +512,8 @@ void rsp_interrupt_event(void* opaque)
      * Keep running the task instead of waiting for the CPU to write
      * SP_STATUS: Pokemon Stadium 2's GB Tower leaves its RSP task running
      * and never writes SP_STATUS again, so it hung on a black screen.
-     * Joey64 (2026-11-29, queue 5ae): not on cxd4. Boss Game Studios' games (World Driver Championship, Stunt Racer 64)
-     * run cxd4 and froze about 6 s in with this (0 frames presented, no sound) from core 2313465 on; waiting for the CPU
-     * as before plays them (RG477M). Joey64 runs cxd4 only for those games (app kCxd4RspGames); Stadium's GB Tower runs
-     * parallel-RSP. Dev: N64_RSP_KEEPRUN=0 never, =1 on every RSP. */
+     * cxd4 and the two Boss racing games wait for the CPU instead.
+     * N64_RSP_KEEPRUN=0 never, =1 on every RSP. */
     /* Joey64 (2026-11-29, queue 5y): deliver an SP interrupt the task raised itself. It was dropped unless INTR_BREAK
      * was set, so libdragon's rspq_syncpoint_wait never saw its syncpoint (Alien Sun: "wait loop timed out"). simple64
      * and ares raise it. Dev: N64_RSP_TASK_INTR=0 drops it as before. */
@@ -528,10 +527,19 @@ void rsp_interrupt_event(void* opaque)
     extern enum rsp_plugin_type current_rsp_type;
     static int keeprun = -1;
     if (keeprun < 0) { const char* e = getenv("N64_RSP_KEEPRUN"); keeprun = e ? (e[0] == '1') : 2; }
-    if ((keeprun == 1 || (keeprun == 2 && current_rsp_type != RSP_PLUGIN_CXD4)) && sp->rsp_task_locked && !(sp->regs[SP_STATUS_REG] & (SP_STATUS_HALT | SP_STATUS_BROKE)))
+    /* ROM_HEADER is the original byte-order header. Read the current cartridge
+     * on each yield so restarting the core cannot carry this rule to another game. */
+    if (sp->rsp_task_locked && !(sp->regs[SP_STATUS_REG] & (SP_STATUS_HALT | SP_STATUS_BROKE)))
     {
-        do_SP_Task(sp);
-        return;
+        const unsigned char *code = (const unsigned char *)&ROM_HEADER + 0x3b;
+        const int wait_for_cpu = current_rsp_type == RSP_PLUGIN_CXD4 ||
+            (current_rsp_type == RSP_PLUGIN_PARALLEL &&
+             (memcmp(code, "NWO", 3) == 0 || memcmp(code, "NR3", 3) == 0));
+        if (keeprun == 1 || (keeprun == 2 && !wait_for_cpu))
+        {
+            do_SP_Task(sp);
+            return;
+        }
     }
 
     if (!sp->rsp_task_locked)
