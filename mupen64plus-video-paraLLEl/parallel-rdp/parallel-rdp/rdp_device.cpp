@@ -39,6 +39,7 @@
 #ifndef PARALLEL_RDP_SHADER_DIR
 #include "shaders/slangmosh.hpp"
 #include "shaders/slangmosh_texpack.hpp"
+#include "sample_bank.hpp"
 #endif
 
 using namespace Vulkan;
@@ -267,7 +268,7 @@ void CommandProcessor::init_renderer()
 
 #ifndef PARALLEL_RDP_SHADER_DIR
 	Vulkan::ResourceLayout layout;
-	shader_bank.reset(new ShaderBank(device, layout, [&](const char *name, const char *define) -> int {
+	BankDevice bank_device{device, renderer.sample_major()};	shader_bank.reset(new ShaderBank(bank_device, layout, [&](const char *name, const char *define) -> int {
 		if (strncmp(name, "vi_", 3) == 0)
 			return vi.resolve_shader_define(name, define);
 		else
@@ -410,7 +411,7 @@ void *CommandProcessor::enable_texpack(size_t max_bytes, size_t &bytes, TexpackI
 		{
 			texpack_image = img;
 			Vulkan::ResourceLayout layout;
-			texpack_bank.reset(new TexpackShaderBank(device, layout, [&](const char *name, const char *define) -> int {
+			BankDevice bank_device{device, renderer.sample_major()};			texpack_bank.reset(new TexpackShaderBank(bank_device, layout, [&](const char *name, const char *define) -> int {
 				return renderer.resolve_shader_define(name, define);
 			}));
 			renderer.set_texpack(texpack_bank.get(), {}, img);
@@ -445,7 +446,7 @@ void *CommandProcessor::enable_texpack(size_t max_bytes, size_t &bytes, TexpackI
 		return nullptr;
 
 	Vulkan::ResourceLayout layout;
-	texpack_bank.reset(new TexpackShaderBank(device, layout, [&](const char *name, const char *define) -> int {
+	BankDevice bank_device{device, renderer.sample_major()};	texpack_bank.reset(new TexpackShaderBank(bank_device, layout, [&](const char *name, const char *define) -> int {
 		return renderer.resolve_shader_define(name, define);
 	}));
 	renderer.set_texpack(texpack_bank.get(), std::move(texels), {});

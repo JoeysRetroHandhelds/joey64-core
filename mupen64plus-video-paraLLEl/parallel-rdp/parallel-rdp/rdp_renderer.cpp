@@ -41,6 +41,7 @@
 #include "os_filesystem.hpp"
 #else
 #include "shaders/slangmosh.hpp"
+#include "sm8250.hpp"
 #include "shaders/slangmosh_texpack.hpp"
 #endif
 
@@ -902,6 +903,7 @@ bool Renderer::init_internal_upscaling_factor(const RendererOptions &options)
 	}
 
 	caps.upscaling = factor;
+	use_planes = factor > 1 && use_sample_planes(device->get_gpu_properties().deviceName);
 	caps.super_sample_readback = options.super_sampled_readback;
 	caps.super_sample_readback_dither = options.super_sampled_readback_dither;
 
@@ -1006,7 +1008,10 @@ bool Renderer::init_internal_upscaling_factor(const RendererOptions &options)
 		device->submit(cmd);
 	}
 	joey_up_dirty = false;
-	LOGI("Snap interleaved words scale=%u\n",unsigned(caps.upscaling));
+	if (use_planes)
+		LOGI("SM8250 sample-major upscale %ux\n", unsigned(factor));
+	else
+		LOGI("Snap interleaved words scale=%u\n",unsigned(caps.upscaling));
     LOGI("upscaled RDRAM %s: %u of %u slots of 16 KB a sample at the start (%u pages mapped), colour %.1f MB + hidden %.1f MB, "
 	     "up to %u slots (flat %.1f MB, RAM %.0f MB, range %.0f MB%s)\n", joey_up_flat ? "flat" : "paged", joey_up_cap, joey_up_pages + 1,
 	     joey_up_used - 1, double(upscaling_multisampled_rdram->get_create_info().size) / (1024.0 * 1024.0),
@@ -1132,11 +1137,24 @@ void Renderer::joey_upscale_flush(Vulkan::CommandBuffer &cmd)
 			const VkDeviceSize plane = VkDeviceSize(old_cap) * JoeyUpPage;
 			const VkDeviceSize hidden_plane = VkDeviceSize(old_cap) * (JoeyUpPage / 2) * joey_up_hidden_entry;
 			const VkDeviceSize hidden_header = (JoeyUpHeader / 2) * joey_up_hidden_entry;
-			cmd.copy_buffer(*upscaling_multisampled_rdram, JoeyUpHeader,
-                            *old_color, JoeyUpHeader, plane * samples);
-            cmd.copy_buffer(*upscaling_multisampled_hidden_rdram, hidden_header,
-                            *old_hidden, hidden_header, hidden_plane * samples);
-            LOGI("upscaled RDRAM pages: %u -> %u slots of 16 KB a sample (%u pages written), colour %.1f MB + hidden %.1f MB\n",
+			if (use_planes)
+			{
+				for (unsigned i = 0; i < samples; i++)
+				{
+				    cmd.copy_buffer(*upscaling_multisampled_rdram, joey_up_color_offset(i, 0),
+				                    *old_color, JoeyUpHeader + i * plane, plane);
+				    cmd.copy_buffer(*upscaling_multisampled_hidden_rdram, joey_up_hidden_offset(i, 0),
+				                    *old_hidden, hidden_header + i * hidden_plane, hidden_plane);
+				}
+			}
+			else
+			{
+				cmd.copy_buffer(*upscaling_multisampled_rdram, JoeyUpHeader,
+				                *old_color, JoeyUpHeader, plane * samples);
+				cmd.copy_buffer(*upscaling_multisampled_hidden_rdram, hidden_header,
+				                *old_hidden, hidden_header, hidden_plane * samples);
+			}
+			LOGI("upscaled RDRAM pages: %u -> %u slots of 16 KB a sample (%u pages written), colour %.1f MB + hidden %.1f MB\n",
 			     old_cap, joey_up_cap, joey_up_used - 1,
 			     double(upscaling_multisampled_rdram->get_create_info().size) / (1024.0 * 1024.0),
 			     double(upscaling_multisampled_hidden_rdram->get_create_info().size) / (1024.0 * 1024.0));
@@ -2490,7 +2508,7 @@ void Renderer::draw_shaded_primitive(TriangleSetup &setup, const AttributeSetup 
     if (texel_program && (indices.padding[1] || indices.padding[2] || indices.padding[3] || indices.padding[4]))
         raster_state.texture_fmt |= 0x80000000u;
     indices.static_index = stream.static_raster_state_cache.add(raster_state);
-    if (!caps.ubershader && indices.static_index < Limits::MaxStaticRasterizationStates)
+    if (!use_planes && !caps.ubershader && indices.static_index < Limits::MaxStaticRasterizationStates)
         stream.snap_states[indices.static_index] |= ((setup.flags & TRIANGLE_SETUP_DISABLE_UPSCALING_BIT) ? 1 : 2)
                                                  | ((stream.depth_blend_state.flags & DEPTH_BLEND_MULTI_CYCLE_BIT) ? 4 : 0);
 	if (!caps.ubershader && indices.static_index < Limits::MaxStaticRasterizationStates)
@@ -3308,7 +3326,7 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 	// Quad shading: its dispatches are a quarter of each state's count (four tiles a workgroup), made on the GPU from
 	// the binning pass's counts, before this pass's own bindings (it uses set 0's first two).
 	const bool quad = upscaling && quad_ready();
-    if (upscaling && !quad && !snap_checked) init_snap();
+    if (upscaling && !use_planes && !quad && !snap_checked) init_snap();
 
     const auto *classes = recording_deferred ? recording_deferred->snap_states : stream.snap_states;
     bool snapped = upscaling && snap_r && !quad && !texpack_bank && !debug_channel;
@@ -5292,7 +5310,7 @@ bool Renderer::fill_rectangle_fast(uint32_t xh, uint32_t yh, uint32_t xl, uint32
 		// Part rows: lines the span setup would drop (xh past xl, all over or under the scissor) stay drawn.
 		x0 = std::max(xh, s.xlo) >> 2;
 		x1 = std::min(std::min(xl, s.xhi) >> 2, fb.width - 1);
-		if ((caps.upscaling > 1 && ((x0 | (x1+1)) & 1u)) || part_off || !fill_rect_ready())
+		if ((!use_planes && caps.upscaling > 1 && ((x0 | (x1+1)) & 1u)) || part_off || !fill_rect_ready())
 			why = "not whole rows";
 		else if (xh > xl || std::max(xh, s.xlo) >= s.xhi || xl < s.xlo || x0 > x1)
 			why = "part rows the RDP would skip";
@@ -5411,16 +5429,29 @@ void Renderer::submit_fill_fast(Vulkan::CommandBuffer &cmd, uint32_t y0, uint32_
 			const uint32_t in_page = byte & (JoeyUpPage - 1);
 			// Slot 0 is the scratch page every unmapped page reads; a page left there (the pool full) is not written.
 			if (slot != 0)
+			{
+				if (use_planes)
 				{
-                    // slot zero is reserved on the paged path. Flat CPU slots start at one.
-                    VkDeviceSize first = (VkDeviceSize(joey_up_flat ? slot-1 : slot) * JoeyUpPage + in_page) * samples;
-                    VkDeviceSize bytes = VkDeviceSize(run_end-byte) * samples;
-                    VkDeviceSize header = joey_up_flat ? 0 : JoeyUpHeader;
-                    cmd.fill_buffer(*upscaling_multisampled_rdram, word, header+first, bytes);
-                    cmd.fill_buffer(*upscaling_multisampled_hidden_rdram, hidden_word,
-                                    ((header+first)/2)*entry, (bytes/2)*entry);
-                }
-            byte = run_end;
+					for (unsigned i = 0; i < samples; i++)
+					{
+					    cmd.fill_buffer(*upscaling_multisampled_rdram, word, joey_up_color_offset(i, slot) + in_page, run_end - byte);
+					    cmd.fill_buffer(*upscaling_multisampled_hidden_rdram, hidden_word,
+					                    joey_up_hidden_offset(i, slot) + VkDeviceSize(in_page / 2) * entry,
+					                    VkDeviceSize((run_end - byte) / 2) * entry);
+					}
+				}
+				else
+				{
+					// slot zero is reserved on the paged path. Flat CPU slots start at one.
+					VkDeviceSize first = (VkDeviceSize(joey_up_flat ? slot-1 : slot) * JoeyUpPage + in_page) * samples;
+					VkDeviceSize bytes = VkDeviceSize(run_end-byte) * samples;
+					VkDeviceSize header = joey_up_flat ? 0 : JoeyUpHeader;
+					cmd.fill_buffer(*upscaling_multisampled_rdram, word, header+first, bytes);
+					cmd.fill_buffer(*upscaling_multisampled_hidden_rdram, hidden_word,
+					                ((header+first)/2)*entry, (bytes/2)*entry);
+				}
+			}
+			byte = run_end;
 		}
 	}
 
@@ -5522,19 +5553,32 @@ void Renderer::submit_fill_rect(Vulkan::CommandBuffer &cmd, uint32_t x0, uint32_
 				if (slot == 0 || px == 0 || n_rows == 0)
 					return;
 				const uint32_t in_run = start - run_base;
-				const VkDeviceSize base = VkDeviceSize(joey_up_flat ? slot-1 : slot) * JoeyUpPage * samples;
-                const VkDeviceSize first = base + (joey_up_flat ? 0 : JoeyUpHeader);
-                // The value repeats in both halves. No halfword swap is needed.
-                piece(*upscaling_multisampled_rdram, first, VkDeviceSize(range)*samples,
-                      in_run*samples, 2*samples, 0, word, px, n_rows);
-                piece(*upscaling_multisampled_hidden_rdram, first/2*entry, VkDeviceSize(range)/2*entry*samples,
-                      in_run/2*entry*samples, entry*samples, 0, hidden_word, px, n_rows);
-                static bool logged_pairs = false;
-                if (!logged_pairs) {
-                    LOGI("Snap interleaved pair fill %u rows %u samples %u\n",px,n_rows,samples);
-                    logged_pairs = true;
-                }
-            };
+				if (use_planes)
+				{
+					for (unsigned i = 0; i < samples; i++)
+					{
+					    piece(*upscaling_multisampled_rdram, joey_up_color_offset(i, slot), range, in_run, 2, 2, word,
+					          px, n_rows);
+					    piece(*upscaling_multisampled_hidden_rdram, joey_up_hidden_offset(i, slot), range / 2 * entry,
+					          in_run / 2 * entry, entry, 0, hidden_word, px, n_rows);
+					}
+				}
+				else
+				{
+					const VkDeviceSize base = VkDeviceSize(joey_up_flat ? slot-1 : slot) * JoeyUpPage * samples;
+					const VkDeviceSize first = base + (joey_up_flat ? 0 : JoeyUpHeader);
+					// The value repeats in both halves. No halfword swap is needed.
+					piece(*upscaling_multisampled_rdram, first, VkDeviceSize(range)*samples,
+					      in_run*samples, 2*samples, 0, word, px, n_rows);
+					piece(*upscaling_multisampled_hidden_rdram, first/2*entry, VkDeviceSize(range)/2*entry*samples,
+					      in_run/2*entry*samples, entry*samples, 0, hidden_word, px, n_rows);
+					static bool logged_pairs = false;
+					if (!logged_pairs) {
+					    LOGI("Snap interleaved pair fill %u rows %u samples %u\n",px,n_rows,samples);
+					    logged_pairs = true;
+					}
+				}
+			};
 			// Rows that start in [a, b): r0 is the first, r1 one past the last.
 			const uint32_t r0 = a <= first_byte ? 0 : (a - first_byte + row_bytes - 1) / row_bytes;
 			uint32_t r1 = (b - first_byte + row_bytes - 1) / row_bytes;
