@@ -22,6 +22,7 @@
 
 #define NOMINMAX
 #include "rdp_renderer.hpp"
+#include "../../joey/rg353p_native.hpp"
 #include "rdp_device.hpp"
 #include "logging.hpp"
 #include "bitops.hpp"
@@ -150,6 +151,7 @@ void Renderer::set_texpack(const TexpackShaderBank *bank, Vulkan::BufferHandle t
 void Renderer::set_tile_replace(uint32_t tile, bool present, uint32_t offset, uint32_t size, uint32_t orig, bool mips)
 {
 	// Packed into the upper 20 bits of the tile's slo/shi/tlo/thi; layout in shaders/load_tile_info.h.
+	if (memo_on) memo_dirty |= 1u << (tile & 7);
 	auto &r = tile_replace[tile & 7];
 	if (!present)
 	{
@@ -306,7 +308,88 @@ bool Renderer::init_renderer(const RendererOptions &options)
 
 	if (options.upscaling_factor > 1 && !init_internal_upscaling_factor(options))
 		return false;
-	return init_caps();
+    if (!joey_rg353p_native(options.upscaling_factor))
+        return init_caps();
+    if (!init_caps()) return false;
+    if (caps.upscaling != 1) return true;
+    memo_on = true;
+    memo_dirty = 255;
+    LOGI("RG353P native renderer active at 1x\n");
+    rg353_init();
+    lodGate = true;
+    if (!lod_program && caps.upscaling == 1 &&
+        !caps.ubershader && caps.supports_small_integer_arithmetic && !caps.no_storage_8bit && !caps.no_storage_16bit)
+    {
+        static const uint32_t code[] = {
+#include "../../joey/lod.inc"
+        };
+        Vulkan::ResourceLayout layout = {};
+        layout.sets[0].storage_buffer_mask = 0x1fff;
+        layout.sets[1].storage_buffer_mask = 1;
+        layout.sets[2].uniform_buffer_mask = 1;
+        for (unsigned b = 0; b < 13; b++) layout.sets[0].array_size[b] = 1;
+        layout.sets[1].array_size[0] = layout.sets[2].array_size[0] = 1;
+        layout.spec_constant_mask = 0xff;
+        lod_program = device->request_program(code, sizeof(code), &layout);
+        if (lod_program) device->tag_program(lod_program, "joey.rg353.lod");
+    }
+
+    if (caps.upscaling == 1 && !wide_tmem)
+    {
+        static const uint32_t code[] = {
+#include "../../joey/wide_tmem.inc"
+        };
+        Vulkan::ResourceLayout layout = {};
+        layout.sets[0].storage_buffer_mask = 7;
+        layout.sets[1].uniform_buffer_mask = 1;
+        for (unsigned b = 0; b < 3; b++) layout.sets[0].array_size[b] = 1;
+        layout.sets[1].array_size[0] = 1;
+        layout.spec_constant_mask = 1;
+        layout.push_constant_size = 4;
+        wide_tmem = device->request_program(code, sizeof(code), &layout);
+        if (wide_tmem) device->tag_program(wide_tmem, "joey.rg353.tmem");
+    }
+
+    {
+
+    if (caps.upscaling == 1 && !rgba_tmem)
+    {
+        static const uint32_t code[] = {
+#include "../../joey/rgba_tmem.inc"
+        };
+        Vulkan::ResourceLayout layout = {};
+        layout.sets[0].storage_buffer_mask = 7;
+        layout.sets[1].uniform_buffer_mask = 1;
+        for (unsigned b = 0; b < 3; b++) layout.sets[0].array_size[b] = 1;
+        layout.sets[1].array_size[0] = 1;
+        layout.spec_constant_mask = 1;
+        layout.push_constant_size = 4;
+        rgba_tmem = device->request_program(code, sizeof(code), &layout);
+        if (rgba_tmem) device->tag_program(rgba_tmem, "joey.rg353.rgba");
+    }
+    }
+
+    rect_enabled = true;
+    if (!texel_program && caps.upscaling == 1 &&
+        !caps.ubershader && caps.supports_small_integer_arithmetic && !caps.no_storage_8bit && !caps.no_storage_16bit)
+    {
+        static const uint32_t code[] = {
+#include "../../joey/texel.inc"
+        };
+        Vulkan::ResourceLayout layout = {};
+        layout.sets[0].storage_buffer_mask = 0x1fff;
+        layout.sets[1].storage_buffer_mask = 1;
+        layout.sets[2].uniform_buffer_mask = 1;
+        for (unsigned b = 0; b < 13; b++) layout.sets[0].array_size[b] = 1;
+        layout.sets[1].array_size[0] = layout.sets[2].array_size[0] = 1;
+        layout.spec_constant_mask = 0xff;
+        texel_program = device->request_program(code, sizeof(code), &layout);
+        if (texel_program) device->tag_program(texel_program, "joey.rg353.rect");
+    }
+
+    rg353_bin_init();
+    overlay_init();
+    return true;
 }
 
 void Renderer::set_device(Vulkan::Device *device_)
@@ -1275,6 +1358,7 @@ void Renderer::ra_state(bool restore)
 		constants = ra_saved_cpu.constants;
 		fb = ra_saved_cpu.fb_state;
 		memcpy(tiles, ra_saved_cpu.tiles, sizeof(tiles));
+	memo_dirty = 255;
 		stream.scissor_state = ra_saved_cpu.scissor_state;
 		stream.static_raster_state = ra_saved_cpu.static_raster_state;
 		stream.depth_blend_state = ra_saved_cpu.depth_blend_state;
@@ -2357,13 +2441,65 @@ void Renderer::draw_shaded_primitive(TriangleSetup &setup, const AttributeSetup 
 			raster_state.dither |= RASTERIZATION_DITHER_Z_LATE_BIT;
 		}
 	}
-	indices.static_index = stream.static_raster_state_cache.add(raster_state);
+
+    if (texel_program && rect_enabled && !texpack_bank && !debug_channel)
+    {
+        const auto &rs = stream.static_raster_state;
+        const auto &db = stream.depth_blend_state;
+        const auto &sc = stream.scissor_state;
+        const auto &t = tiles[setup.tile & 7];
+        const auto &m = t.meta;
+        const auto &blend = db.blend_cycles[0];
+        uint32_t comb[2];
+        memcpy(comb, &rs.combiner[1], sizeof(comb));
+        // One-cycle CI8, TLUT RGBA, texel0 pass-through, alpha test against
+        // blend color and both dither sources from the stock pixel noise.
+        if (rs.flags == 0x3186c010u && rs.dither == 10 &&
+            comb[0] == 0x011f0f0fu && comb[1] == 0x01070707u &&
+            db.flags == (DEPTH_BLEND_DITHER_ENABLE_BIT | DEPTH_BLEND_IMAGE_READ_ENABLE_BIT | DEPTH_BLEND_FORCE_BLEND_BIT) &&
+            db.coverage_mode == CoverageMode::Zap &&
+            blend.blend_1a == BlendMode1A::PixelColor && blend.blend_1b == BlendMode1B::PixelAlpha &&
+            blend.blend_2a == BlendMode2A::MemoryColor && blend.blend_2b == BlendMode2B::InvPixelAlpha &&
+            (setup.flags & ~(TRIANGLE_SETUP_DISABLE_UPSCALING_BIT | TRIANGLE_SETUP_NATIVE_LOD_BIT)) == TRIANGLE_SETUP_FLIP_BIT &&
+            !setup.xh && !setup.dxhdy && !setup.dxmdy && !setup.dxldy &&
+            setup.xm == setup.xl && setup.xl > 0 && setup.xl <= (1023 << 15) &&
+            setup.yh >= 0 && !(setup.yh & 3) && setup.yl > setup.yh && setup.yl <= 4096 &&
+            sc.xlo == 0 && sc.ylo <= setup.yh &&
+            !attr.s && !attr.t && attr.dsdx == (1<<21) && !attr.dtdx && !attr.dsde &&
+            attr.dtde == (1<<21) && !attr.dsdy && attr.dtdy == (1<<21) &&
+            m.size == TextureSize::Bpp8 && m.fmt == TextureFormat::CI &&
+            !m.shift_s && !m.shift_t && !m.offset && !(m.stride & 7) && m.stride < 512 &&
+            !t.size.slo && !t.size.tlo)
+        {
+            unsigned width = std::min((setup.xl+32767)>>15, (int(sc.xhi)+3)>>2);
+            unsigned y0 = unsigned(setup.yh)>>2;
+            int rows = ((std::min(int(setup.yl),int(sc.yhi))+3)>>2) - int(y0);
+            if (width && rows > 0 && rows < 64 &&
+                (!(m.flags & TILE_INFO_CLAMP_S_BIT) || (t.size.shi >> 2) >= width-1) &&
+                (!(m.flags & TILE_INFO_CLAMP_T_BIT) || (t.size.thi >> 2) >= unsigned(rows-1)) &&
+                (!m.mask_s || (m.mask_s <= 15 && (1u << m.mask_s) >= width)) &&
+                (!m.mask_t || (m.mask_t <= 15 && (1u << m.mask_t) >= unsigned(rows))))
+            {
+                uint32_t bits = width | (y0 << 10) | (unsigned(rows) << 20) | ((m.stride >> 3) << 26);
+                indices.padding[0] = uint8_t(constants.blend_color);
+                memcpy(indices.padding+1,&bits,4);
+                if (++rect_count == 1)
+                    LOGI("RG353 rect count %u width %u rows %d stride %u\n",rect_count,width,rows,m.stride);
+            }
+        }
+    }
+
+    if (texel_program && (indices.padding[1] || indices.padding[2] || indices.padding[3] || indices.padding[4]))
+        raster_state.texture_fmt |= 0x80000000u;
+    indices.static_index = stream.static_raster_state_cache.add(raster_state);
 	if (!caps.ubershader && indices.static_index < Limits::MaxStaticRasterizationStates)
 		stream.state_tiles[indices.static_index] += joey_tm_last_tiles;
 	if (joey_tilemem_log_on() && indices.static_index < Limits::MaxStaticRasterizationStates)
 		joey_tm_state_bound[indices.static_index] += joey_tm_last_tiles;
 	indices.depth_blend_index = stream.depth_blend_state_cache.add(stream.depth_blend_state);
 	indices.tile_instance_index = uint8_t(stream.tmem_upload_infos.size());
+    if (!memo_on)
+    {
 	for (unsigned i = 0; i < 8; i++)
 	{
 		if (tile_replace[i].bits[3])
@@ -2379,7 +2515,64 @@ void Renderer::draw_shaded_primitive(TriangleSetup &setup, const AttributeSetup 
 		else
 			indices.tile_indices[i] = stream.tile_info_state_cache.add(tiles[i]);
 	}
-	stream.state_indices.add(indices);
+    }
+    else
+    {
+        static_assert(sizeof(indices.tile_indices) == sizeof(memo_tiles), "tile layout");
+        memcpy(indices.tile_indices, memo_tiles, sizeof(memo_tiles));
+        unsigned pending = memo_dirty;
+        while (pending)
+        {
+            unsigned i = unsigned(__builtin_ctz(pending));
+            pending &= pending - 1;
+		if (tile_replace[i].bits[3])
+		{
+			// Joey64 texture packs: the replacement rides in the tile's unused coordinate bits.
+			TileInfo t = tiles[i];
+			t.size.slo |= tile_replace[i].bits[0];
+			t.size.shi |= tile_replace[i].bits[1];
+			t.size.tlo |= tile_replace[i].bits[2];
+			t.size.thi |= tile_replace[i].bits[3];
+			indices.tile_indices[i] = stream.tile_info_state_cache.add(t);
+		}
+		else
+			indices.tile_indices[i] = stream.tile_info_state_cache.add(tiles[i]);
+        }
+        if (memo_dirty)
+            memcpy(memo_tiles, indices.tile_indices, sizeof(memo_tiles));
+        memo_hits += 8 - __builtin_popcount(memo_dirty);
+        memo_dirty = 0;
+        if (memo_draws < 1024 && ++memo_draws == 1024)
+            LOGI("RG353 tilememo pass %u hits %llu\n",memo_draws,(unsigned long long)memo_hits);
+    }
+	if (rg353_program)
+    {
+        const auto n = stream.state_indices.size();
+        if (n == 0)
+        {
+            rg353_prefix = 0;
+            rg353_repeated = false;
+        }
+        // The first state is always index zero. Reject a later occurrence
+        // outside the prefix because rasterization is skipped by state.
+        if (indices.static_index == 0)
+        {
+            const auto &db = stream.depth_blend_state;
+            if (rg353_prefix == n &&
+                db.flags == (DEPTH_BLEND_AA_BIT | DEPTH_BLEND_DITHER_ENABLE_BIT) &&
+                db.coverage_mode == CoverageMode::Clamp &&
+                db.blend_cycles[0].blend_1a == BlendMode1A::PixelColor)
+                ++rg353_prefix;
+            else
+                rg353_repeated = true;
+        }
+    }
+    if (rg353_bin) rg353_cover(setup, unsigned(stream.state_indices.size()));
+    if (overlay_program && stream.state_indices.size() == 0)
+        memset(fused_tiles, 0, sizeof(fused_tiles));
+    if (overlay_program && (raster_state.texture_fmt & 0x80000000u))
+        fused_tiles[indices.static_index] += joey_tm_last_tiles;
+    stream.state_indices.add(indices);
 
 	fb.color_write_pending = true;
 	if (stream.depth_blend_state.flags & DEPTH_BLEND_DEPTH_UPDATE_BIT)
@@ -2538,7 +2731,6 @@ void Renderer::update_tmem_instances(Vulkan::CommandBuffer &cmd)
 	       stream.tmem_upload_infos.size() * sizeof(UploadInfo));
 
 	auto count = uint32_t(stream.tmem_upload_infos.size());
-
 #ifdef PARALLEL_RDP_SHADER_DIR
 	cmd.set_program("rdp://tmem_update.comp", {{ "DEBUG_ENABLE", debug_channel ? 1 : 0 }});
 #else
@@ -2548,11 +2740,67 @@ void Renderer::update_tmem_instances(Vulkan::CommandBuffer &cmd)
 	cmd.push_constants(&count, 0, sizeof(count));
 	cmd.set_specialization_constant_mask(1);
 	cmd.set_specialization_constant(0, ImplementationConstants::DefaultWorkgroupSize);
+    bool rgba = false;
+    bool wide = wide_tmem && !debug_channel && !texpack_bank && count >= 8;
+    for (unsigned i = 0; wide && i < count; ++i)
+    {
+        const auto &u = stream.tmem_upload_infos.data()[i];
+        // One invocation owns exactly one 64-bit word across all snapshots.
+        // Aligned TLUT loads splat a single value across all four lanes.
+        if (u.tmem_offset & 7) wide = false;
+        else if (u.mode == int(UploadMode::TLUT))
+            wide = !(u.vram_addr & 1) && u.vram_size == 2 && u.tmem_size >= 0 && u.tmem_size <= 2;
+
+        else if (u.tmem_size == 3)
+        {
+            // Each pair of 64-bit loads must have identical DXT parity.
+            // A power of two up to 32768 divides 65536 into even runs.
+            wide = rgba_tmem && u.vram_size == 3 && u.tmem_fmt == 0 && !(u.vram_addr & 3) &&
+                   u.mode == int(UploadMode::Block) && u.tmem_stride_words == 0 &&
+                   u.width > 0 && u.width <= 1024 && !(u.width & 3) &&
+                   u.dxt >= 0 && u.dxt <= 32768 && !(u.dxt & (u.dxt - 1));
+            rgba |= wide;
+        }
+        else
+            wide = u.tmem_fmt != int(TextureFormat::YUV) && u.tmem_size == u.vram_size &&
+                   (u.vram_size == 1 || u.vram_size == 2) &&
+                   !(u.width & 3) && u.height > 0 &&
+                   ((u.mode == int(UploadMode::Block) && u.tmem_stride_words == 0) ||
+                    (u.mode == int(UploadMode::Tile) && u.tmem_stride_words >= 0 &&
+                     !(u.tmem_stride_words & 3)));
+    }
+    if (wide)
+    {
+        auto *chosen = rgba ? rgba_tmem : wide_tmem;
+        cmd.set_program(chosen);
+        if (!caps.force_sync)
+        {
+            Vulkan::DeferredPipelineCompile compile;
+            cmd.extract_pipeline_state(compile);
+            if (chosen->get_pipeline(compile.hash).pipeline == VK_NULL_HANDLE)
+            {
+                if (pipeline_worker && pending_async_pipelines.insert(compile.hash).second)
+                {
+                    LOGI("RG353 tmem queued\n");
+                    pipelines_pushed.fetch_add(1, std::memory_order_relaxed);
+                    pipeline_worker->push(std::move(compile));
+                }
+                wide = false;
+                cmd.set_program(shader_bank->tmem_update);
+            }
+        }
+        if (wide && (++wide_passes == 1))
+            LOGI("RG353 tmem pass %u uploads %u\n", wide_passes, count);
+    }
+
+    if (wide && rgba && (++rgba_passes == 1))
+        LOGI("RG353 rgba pass %u uploads %u\n",rgba_passes,count);
+
 
 	Vulkan::QueryPoolHandle start_ts, end_ts;
 	if (caps.timestamp >= 2)
 		start_ts = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-	cmd.dispatch(2048 / ImplementationConstants::DefaultWorkgroupSize, 1, 1);
+	cmd.dispatch((wide ? 512 : 2048) / ImplementationConstants::DefaultWorkgroupSize, 1, 1);
 	if (caps.timestamp >= 2)
 	{
 		end_ts = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
@@ -2609,6 +2857,329 @@ void Renderer::clear_indirect_buffer(Vulkan::CommandBuffer &cmd)
 	cmd.set_specialization_constant(0, ImplementationConstants::DefaultWorkgroupSize);
 	cmd.dispatch(Limits::MaxStaticRasterizationStates / ImplementationConstants::DefaultWorkgroupSize, 1, 1);
 	cmd.end_region();
+}
+
+// 8x8 native 16-bit framebuffer path. Only normal filtered
+// palette draws are eligible. All other draws keep their original tile slots.
+void Renderer::rg353_bin_init()
+{
+    if (caps.upscaling != 1 || caps.ubershader ||
+        !caps.supports_small_integer_arithmetic || caps.no_storage_8bit || caps.no_storage_16bit ||
+        ImplementationConstants::TileWidth != 8 || ImplementationConstants::TileHeight != 8)
+        return;
+    static const uint32_t code[] = {
+#include "../../joey/cull.inc"
+    };
+    Vulkan::ResourceLayout layout = {};
+    layout.sets[0].storage_buffer_mask = 0xff;
+    layout.sets[0].uniform_buffer_mask = 0x300;
+    for (unsigned i = 0; i < 10; ++i) layout.sets[0].array_size[i] = 1;
+    layout.push_constant_size = 12;
+    layout.spec_constant_mask = 0x5e;
+    rg353_bin = device->request_program(code, sizeof(code), &layout);
+    if (rg353_bin)
+    {
+        device->tag_program(rg353_bin, "joey.rg353.cut");
+        LOGI("RG353 cull available\n");
+    }
+}
+
+void Renderer::rg353_cover(const TriangleSetup &t, unsigned n)
+{
+    if (n == 0)
+    {
+        rg353_limit = 31;
+        rg353_count = 0;
+        rg353_tiles = 0;
+        memset(rg353_cut, 0, sizeof(rg353_cut));
+    }
+    if (!rg353_limit || n >= 128) return;
+    const auto &db = stream.depth_blend_state;
+    const auto flags = stream.static_raster_state.flags;
+    // Keep every depth writer and all later draws. A depth test can
+    // depend on earlier color coverage, so stop before such a dependency.
+    if ((db.flags & DEPTH_BLEND_DEPTH_TEST_BIT) ||
+        (flags & (RASTERIZATION_FILL_BIT | RASTERIZATION_COPY_BIT)))
+    {
+        rg353_limit = 0;
+        return;
+    }
+    if (db.flags & DEPTH_BLEND_DEPTH_UPDATE_BIT)
+        rg353_limit = std::min(rg353_limit, n);
+    const unsigned stop = std::min(rg353_limit, n);
+    if (!stop || (flags & (RASTERIZATION_ALPHA_TEST_BIT | RASTERIZATION_AA_BIT |
+        RASTERIZATION_CVG_TIMES_ALPHA_BIT | RASTERIZATION_MULTI_CYCLE_BIT |
+        RASTERIZATION_INTERLACE_FIELD_BIT)) ||
+        (t.flags & (TRIANGLE_SETUP_INTERLACE_FIELD_BIT | TRIANGLE_SETUP_FILL_COPY_RASTER_BIT)))
+        return;
+    if ((db.flags & ~(DEPTH_BLEND_DEPTH_UPDATE_BIT | DEPTH_BLEND_DITHER_ENABLE_BIT)) != DEPTH_BLEND_FORCE_BLEND_BIT)
+        return;
+    const auto &m = db.blend_cycles[0];
+    if (m.blend_1a == BlendMode1A::MemoryColor || m.blend_2a == BlendMode2A::MemoryColor ||
+        m.blend_2b == BlendMode2B::MemoryAlpha)
+        return;
+
+    rg353_blockers[rg353_count++] = {t, stream.scissor_state, stop};
+}
+
+void Renderer::rg353_union()
+{
+    // Stops are nondecreasing in draw order. The first time a tile is
+    // complete in reverse order proves that its entire prefix is hidden.
+    uint64_t covered[4096] = {};
+    for (unsigned k = rg353_count; k > 0; --k)
+    {
+        const auto &block = rg353_blockers[k-1];
+        const auto &t = block.t;
+        const auto &s = block.clip;
+        const int start = (std::max(int(t.yh), int(s.ylo)) + 3) >> 2;
+        const int end = std::min(512, (std::min(int(t.yl), int(s.yhi)) + 3) >> 2);
+        for (int y = start; y < end; ++y)
+        {
+            int64_t dy = y*4 - (int(t.yh) & ~3);
+            int64_t h = t.xh + dy * t.dxhdy;
+            int64_t l = y*4 < t.ym ? t.xm + dy * t.dxmdy : t.xl + int64_t(y*4 - t.ym) * t.dxldy;
+            if (h < -(1ll<<26) || h >= (1ll<<26) || l < -(1ll<<26) || l >= (1ll<<26))
+                continue;
+            if (!(t.flags & TRIANGLE_SETUP_FLIP_BIT)) std::swap(h,l);
+            const int start_x = (std::max(int(s.xlo) << 13, int(h)) + 32767) >> 15;
+            const int end_x = std::min(512, (std::min(int(s.xhi) << 13, int(l)) + 32767) >> 15);
+            for (int x = start_x & ~7; x < end_x; x += 8)
+            {
+                if (start_x >= end_x) break;
+                const int slot = (y >> 3)*64 + (x >> 3);
+                if (rg353_cut[slot]) continue;
+                const unsigned first = unsigned(std::max(0, start_x-x));
+                const unsigned last = unsigned(std::min(8, end_x-x));
+                covered[slot] |= uint64_t((1u << last) - (1u << first)) << (8*(y & 7));
+                if (covered[slot] == ~uint64_t(0))
+                {
+                    rg353_cut[slot] = uint8_t(block.stop);
+                    ++rg353_tiles;
+                }
+            }
+        }
+    }
+}
+
+void Renderer::rg353_init()
+{
+    if (caps.upscaling != 1 || caps.ubershader || !caps.supports_small_integer_arithmetic ||
+        caps.no_storage_8bit || caps.no_storage_16bit)
+        return;
+    if (!rg353_program)
+    {
+        static const uint32_t code[] = {
+#include "../../joey/hybrid.inc"
+        };
+        Vulkan::ResourceLayout layout = {};
+        layout.sets[0].storage_buffer_mask = 0x2ff;
+        layout.sets[1].storage_buffer_mask = 0x1bf7;
+        layout.sets[1].sampled_texel_buffer_mask = 1u << 10;
+        layout.sets[2].uniform_buffer_mask = 1;
+        for (unsigned set = 0; set < 3; set++)
+        {
+            auto &s = layout.sets[set];
+            unsigned mask = s.storage_buffer_mask | s.sampled_texel_buffer_mask | s.uniform_buffer_mask;
+            for (unsigned b = 0; b < 13; b++)
+                if (mask & (1u << b)) s.array_size[b] = 1;
+        }
+        layout.push_constant_size = 24;
+        layout.spec_constant_mask = 0xff;
+        rg353_program = device->request_program(code, sizeof(code), &layout);
+        if (!rg353_program) return;
+        device->tag_program(rg353_program, "joey.rg353.overwrite");
+    }
+}
+
+void Renderer::rg353_bind(Vulkan::CommandBuffer &cmd, unsigned selected, bool force_write_mask)
+{
+    const auto &st = raster_states()[selected];
+    cmd.set_program(rg353_program);
+    cmd.set_specialization_constant_mask(0xff);
+    cmd.set_specialization_constant(0, st.flags | RASTERIZATION_USE_SPECIALIZATION_CONSTANT_BIT);
+    cmd.set_specialization_constant(1, st.combiner[0].rgb);
+    cmd.set_specialization_constant(2, st.combiner[0].alpha);
+    cmd.set_specialization_constant(3, st.combiner[1].rgb);
+    cmd.set_specialization_constant(4, st.combiner[1].alpha);
+    cmd.set_specialization_constant(5, st.dither | (st.texture_size << 8u) | (st.texture_fmt << 16u));
+    cmd.set_specialization_constant(6, joey_max_prims());
+    cmd.set_specialization_constant(7, uint32_t(force_write_mask || !is_host_coherent));
+}
+
+int Renderer::rg353_pick(Vulkan::CommandBuffer &cmd)
+{
+    if (!rg353_program || caps.upscaling != 1 || caps.ubershader || texpack_bank || debug_channel ||
+        !caps.supports_small_integer_arithmetic || caps.no_storage_8bit || caps.no_storage_16bit ||
+        fb.fmt != FBFormat::RGBA5551 || fb.addr == fb.depth_addr || rdram_size != 8388608 ||
+        ImplementationConstants::TileWidth != 8 || ImplementationConstants::TileHeight != 8 ||
+        Limits::MaxWidth != 1024)
+        return -1;
+    const auto *counts = recording_deferred ? recording_deferred->state_tiles : stream.state_tiles;
+    int best = -1;
+    unsigned largest = 255;
+    uint64_t total = 0;
+    for (unsigned i = 0; i < num_raster_states(); i++)
+    {
+        total += counts[i];
+        unsigned flags = raster_states()[i].flags;
+        if ((flags & (RASTERIZATION_FILL_BIT | RASTERIZATION_COPY_BIT | RASTERIZATION_MULTI_CYCLE_BIT)) ||
+            !(flags & RASTERIZATION_TLUT_BIT) || !(flags & RASTERIZATION_BILERP_0_BIT))
+            continue;
+        if (counts[i] > largest)
+        {
+            largest = counts[i];
+            best = int(i);
+        }
+    }
+    if (best != 0 || recording_deferred || rg353_repeated ||
+        !rg353_prefix || rg353_prefix > 1024 || rg353_prefix > num_triangles())
+        return -1;
+    // Experimental gate on conservative tile bounds. The mixed depth
+    // shader still runs on the draws left on the split path.
+    if (uint64_t(largest) * 5 < total * 4)
+    {
+        if (++rg353_rejected == 1)
+            LOGI("RG353 hybrid rejected %u state %d bound %u of %llu\n",
+                 rg353_rejected, best, largest, (unsigned long long)total);
+        return -1;
+    }
+    if (!caps.force_sync)
+    {
+        // Decide before omitting any raster dispatch. A missing pipeline always
+        // leaves this entire pass on the original split path.
+        if (!pipeline_worker) return -1;
+        rg353_bind(cmd, unsigned(best), false);
+        Vulkan::DeferredPipelineCompile compile;
+        cmd.extract_pipeline_state(compile);
+        if (rg353_program->get_pipeline(compile.hash).pipeline == VK_NULL_HANDLE)
+        {
+            if (pending_async_pipelines.insert(compile.hash).second)
+            {
+                LOGI("RG353 hybrid queued; keeping split while compiling\n");
+                pipelines_pushed.fetch_add(1, std::memory_order_relaxed);
+                pipeline_worker->push(std::move(compile));
+            }
+            return -1;
+        }
+    }
+    if (++rg353_passes == 1)
+        LOGI("RG353 hybrid pass %u state %d tiles-bound %u of %llu flags %08x\n",
+             rg353_passes, best, largest, (unsigned long long)total, unsigned(raster_states()[best].flags));
+    return best;
+}
+
+void Renderer::overlay_init()
+{
+    if (caps.upscaling != 1 || caps.ubershader || !caps.supports_small_integer_arithmetic ||
+        caps.no_storage_8bit || caps.no_storage_16bit)
+        return;
+    if (!overlay_program)
+    {
+        static const uint32_t code[] = {
+#include "../../joey/overlay.inc"
+        };
+        Vulkan::ResourceLayout layout = {};
+        layout.sets[0].storage_buffer_mask = 0x2ff;
+        layout.sets[1].storage_buffer_mask = 0x1864;
+        layout.sets[1].sampled_texel_buffer_mask = 1u << 10;
+        layout.sets[2].uniform_buffer_mask = 1;
+        for (unsigned set = 0; set < 3; set++)
+        {
+            auto &s = layout.sets[set];
+            unsigned mask = s.storage_buffer_mask | s.sampled_texel_buffer_mask | s.uniform_buffer_mask;
+            for (unsigned b = 0; b < 13; b++)
+                if (mask & (1u << b)) s.array_size[b] = 1;
+        }
+        layout.push_constant_size = 24;
+        layout.spec_constant_mask = 0xc0;
+        overlay_program = device->request_program(code, sizeof(code), &layout);
+        if (!overlay_program) return;
+        device->tag_program(overlay_program, "joey.rg353.direct");
+        {
+            static const uint32_t mixed[] = {
+#include "../../joey/overmix.inc"
+            };
+            overmix_program = device->request_program(mixed, sizeof(mixed), &layout);
+            if (overmix_program) device->tag_program(overmix_program, "joey.rg353.overmix");
+        }
+    }
+}
+
+void Renderer::overlay_bind(Vulkan::CommandBuffer &cmd, unsigned selected, bool force_write_mask)
+{
+    (void)selected;
+    cmd.set_program(use_overmix ? overmix_program : overlay_program);
+    cmd.set_specialization_constant_mask(0xc0);
+    cmd.set_specialization_constant(6, joey_max_prims());
+    cmd.set_specialization_constant(7, uint32_t(force_write_mask || !is_host_coherent));
+}
+
+int Renderer::overlay_pick(Vulkan::CommandBuffer &cmd)
+{
+    if (!overlay_program || recording_deferred || caps.upscaling != 1 || caps.ubershader || texpack_bank || debug_channel ||
+        !caps.supports_small_integer_arithmetic || caps.no_storage_8bit || caps.no_storage_16bit ||
+        fb.fmt != FBFormat::RGBA5551 || fb.addr == fb.depth_addr || rdram_size != 8388608 ||
+        ImplementationConstants::TileWidth != 8 || ImplementationConstants::TileHeight != 8 ||
+        Limits::MaxWidth != 1024)
+        return -1;
+    const auto *counts = recording_deferred ? recording_deferred->state_tiles : stream.state_tiles;
+    int best = -1;
+    unsigned largest = 255;
+    uint64_t total = 0;
+    for (unsigned i = 0; i < num_raster_states(); i++)
+    {
+        total += counts[i];
+        unsigned flags = raster_states()[i].flags;
+        if ((flags & (RASTERIZATION_FILL_BIT | RASTERIZATION_COPY_BIT | RASTERIZATION_MULTI_CYCLE_BIT)) ||
+            !(flags & RASTERIZATION_BILERP_0_BIT))
+            continue;
+        if ((raster_states()[i].texture_fmt & 0x80000000u) && fused_tiles[i] > largest)
+        {
+            largest = fused_tiles[i];
+            best = int(i);
+        }
+    }
+    if (best < 0 || uint64_t(largest)*4 < total) return -1;
+    use_overmix = overmix_program != nullptr;
+    const auto &cache = stream.depth_blend_state_cache;
+    for (size_t i = 0; use_overmix && i < cache.size(); i++)
+    {
+        const auto &state = cache.data()[i];
+        uint32_t modes[2];
+        static_assert(sizeof(state.blend_cycles) == sizeof(modes), "blend tuple layout");
+        memcpy(modes, &state.blend_cycles, sizeof(modes));
+        bool multi = (state.flags & DEPTH_BLEND_MULTI_CYCLE_BIT) != 0;
+        uint32_t last = modes[multi ? 1 : 0];
+        use_overmix = (!multi || modes[0] == 0x02000300u) &&
+                      (last == 0x00010000u || last == 0x01010000u);
+    }
+
+    if (!caps.force_sync)
+    {
+        // Decide before omitting any raster dispatch. A missing pipeline always
+        // leaves this entire pass on the original split path.
+        if (!pipeline_worker) return -1;
+        overlay_bind(cmd, unsigned(best), false);
+        Vulkan::DeferredPipelineCompile compile;
+        cmd.extract_pipeline_state(compile);
+        if ((use_overmix ? overmix_program : overlay_program)->get_pipeline(compile.hash).pipeline == VK_NULL_HANDLE)
+        {
+            if (pending_async_pipelines.insert(compile.hash).second)
+            {
+                LOGI("RG353 overlay queued; keeping split while compiling\n");
+                pipelines_pushed.fetch_add(1, std::memory_order_relaxed);
+                pipeline_worker->push(std::move(compile));
+            }
+            return -1;
+        }
+    }
+    if (use_overmix && (++overmix_passes == 1))
+        LOGI("RG353 overmix pass %u\n", overmix_passes);
+    if (++overlay_passes == 1)
+        LOGI("RG353 overlay pass %u state %d tiles-bound %u of %llu flags %08x\n",
+             overlay_passes, best, largest, (unsigned long long)total, unsigned(raster_states()[best].flags));
+    return best;
 }
 
 bool Renderer::quad_ready()
@@ -2670,6 +3241,8 @@ bool Renderer::quad_ready()
 void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &tmem, bool upscaling)
 {
 	cmd.begin_region("rasterization");
+    rg353_index = !rg353_program || upscaling ? -1 : rg353_pick(cmd);
+    overlay_index = !overlay_program || upscaling || rg353_index >= 0 ? -1 : overlay_pick(cmd);
 	auto &instance = buffer_instances[buffer_instance];
 
 	// Quad shading: its dispatches are a quarter of each state's count (four tiles a workgroup), made on the GPU from
@@ -2764,7 +3337,8 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 
 	for (size_t i = 0; i < num_raster_states(); i++)
 	{
-		cmd.set_storage_buffer(1, 0, *tile_work_list,
+		if (int(i) == rg353_index || int(i) == overlay_index) continue;
+        cmd.set_storage_buffer(1, 0, *tile_work_list,
 		                       VkDeviceSize(joey_work_base[i]) * sizeof(TileRasterWork),
 		                       VkDeviceSize(joey_work_base[i + 1] - joey_work_base[i]) * sizeof(TileRasterWork));
 		if (quad)
@@ -2781,6 +3355,76 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 		                                   (state.texture_size << 8u) |
 		                                   (state.texture_fmt << 16u));
 		cmd.set_specialization_constant_mask(0xff);
+        bool use_texel = texel_program && !upscaling && !texpack_bank && !debug_channel &&
+            (state.flags & RASTERIZATION_TLUT_BIT) && (state.flags & RASTERIZATION_BILERP_0_BIT) &&
+            !(state.flags & (RASTERIZATION_FILL_BIT | RASTERIZATION_COPY_BIT | RASTERIZATION_MULTI_CYCLE_BIT));
+        if (use_texel)
+        {
+            cmd.set_program(texel_program);
+            if (!caps.force_sync)
+            {
+                Vulkan::DeferredPipelineCompile compile;
+                cmd.extract_pipeline_state(compile);
+                if (texel_program->get_pipeline(compile.hash).pipeline == VK_NULL_HANDLE)
+                {
+                    if (pipeline_worker && pending_async_pipelines.insert(compile.hash).second)
+                    {
+                        LOGI("RG353 texel queued\n");
+                        pipelines_pushed.fetch_add(1, std::memory_order_relaxed);
+                        pipeline_worker->push(std::move(compile));
+                    }
+                    use_texel = false;
+                    cmd.set_program(shader_bank->rasterizer);
+                }
+            }
+            if (use_texel && (++texel_passes == 1))
+                LOGI("RG353 texel pass %u state %u\n", texel_passes, unsigned(i));
+        }
+
+        bool use_lod = lod_program && !upscaling && !texpack_bank && !debug_channel &&
+            (state.flags & (RASTERIZATION_MULTI_CYCLE_BIT | RASTERIZATION_TEX_LOD_ENABLE_BIT |
+                            RASTERIZATION_USES_TEXEL0_BIT | RASTERIZATION_USES_TEXEL1_BIT |
+                            RASTERIZATION_BILERP_0_BIT | RASTERIZATION_BILERP_1_BIT)) ==
+                           (RASTERIZATION_MULTI_CYCLE_BIT | RASTERIZATION_TEX_LOD_ENABLE_BIT |
+                            RASTERIZATION_USES_TEXEL0_BIT | RASTERIZATION_USES_TEXEL1_BIT |
+                            RASTERIZATION_BILERP_0_BIT | RASTERIZATION_BILERP_1_BIT) &&
+            !(state.flags & (RASTERIZATION_FILL_BIT | RASTERIZATION_COPY_BIT |
+                             RASTERIZATION_CONVERT_ONE_BIT | RASTERIZATION_USES_PIPELINED_TEXEL1_BIT));
+
+        if (use_lod && lodGate)
+        {
+            // Only use the extra shader when both selected mip tiles use
+            // direct RGBA16. The normal shader still evaluates the RDP LOD.
+            use_lod = (state.flags & RASTERIZATION_USE_STATIC_TEXTURE_SIZE_FORMAT_BIT) &&
+                      !(state.flags & RASTERIZATION_TLUT_BIT) &&
+                      state.texture_fmt == 0 && state.texture_size == 2;
+            if (!use_lod && (++lodReject == 1))
+                LOGI("RG353 lodgate pass %u flags %08x fmt %u size %u\n",
+                     lodReject, unsigned(state.flags), unsigned(state.texture_fmt), unsigned(state.texture_size));
+        }
+        if (use_lod)
+        {
+            cmd.set_program(lod_program);
+            if (!caps.force_sync)
+            {
+                Vulkan::DeferredPipelineCompile compile;
+                cmd.extract_pipeline_state(compile);
+                if (lod_program->get_pipeline(compile.hash).pipeline == VK_NULL_HANDLE)
+                {
+                    if (pipeline_worker && pending_async_pipelines.insert(compile.hash).second)
+                    {
+                        LOGI("RG353 lod queued\n");
+                        pipelines_pushed.fetch_add(1, std::memory_order_relaxed);
+                        pipeline_worker->push(std::move(compile));
+                    }
+                    use_lod = false;
+                    cmd.set_program(shader_bank->rasterizer);
+                }
+            }
+            if (use_lod && (++lod_passes == 1))
+                LOGI("RG353 lod pass %u state %u\n", lod_passes, unsigned(i));
+        }
+
 
 		if (cbef_general_only && cbef_probe_left && num_raster_states() > 1)
         {
@@ -2834,6 +3478,7 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 		}
 
 		cmd.dispatch_indirect(quad ? *quad_indirect : *indirect_dispatch_buffer, 4 * sizeof(uint32_t) * i);
+        if (use_texel || use_lod) cmd.set_program(shader_bank->rasterizer);
 	}
 
 	if (caps.timestamp >= 2)
@@ -2926,6 +3571,33 @@ void Renderer::submit_tile_binning_combined(Vulkan::CommandBuffer &cmd, bool ups
 	}
 
 	cmd.set_specialization_constant(0, subgroup_size);
+    if (rg353_bin && !upscale && !recording_deferred && rg353_count)
+        rg353_union();
+    if (rg353_bin && rg353_tiles >= 64 && !upscale && !recording_deferred &&
+        !caps.subgroup_tile_binning && !debug_channel && !texpack_bank &&
+        fb.fmt == FBFormat::RGBA5551 && fb.addr != fb.depth_addr)
+    {
+        cmd.set_program(rg353_bin);
+        memcpy(cmd.allocate_constant_data(0, 9, sizeof(rg353_cut)), rg353_cut, sizeof(rg353_cut));
+        bool ready = caps.force_sync;
+        if (!ready && pipeline_worker)
+        {
+            Vulkan::DeferredPipelineCompile compile;
+            cmd.extract_pipeline_state(compile);
+            ready = rg353_bin->get_pipeline(compile.hash).pipeline != VK_NULL_HANDLE;
+            if (!ready && pending_async_pipelines.insert(compile.hash).second)
+            {
+                LOGI("RG353 cull queued; using ordinary binning\n");
+                pipelines_pushed.fetch_add(1, std::memory_order_relaxed);
+                pipeline_worker->push(std::move(compile));
+            }
+        }
+        if (!ready)
+            cmd.set_program(shader_bank->tile_binning_combined);
+        else if (++rg353_hits == 1)
+            LOGI("RG353 cull pass %u regions %u\n", rg353_hits, rg353_tiles);
+    }
+
 	unsigned meta_tiles_x = 8;
 	unsigned meta_tiles_y = subgroup_size / meta_tiles_x;
 	unsigned num_tiles_x = (push.width + ImplementationConstants::TileWidth - 1) / ImplementationConstants::TileWidth;
@@ -3232,7 +3904,23 @@ void Renderer::submit_depth_blend(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &tm
 #endif
 	}
 
-	Vulkan::QueryPoolHandle start_ts, end_ts;
+	if (overlay_index >= 0 && !upscaled && !caps.ubershader)
+    {
+        uint32_t selected = uint32_t(overlay_index);
+        overlay_bind(cmd, selected, force_write_mask);
+        cmd.push_constants(&selected, sizeof(push), sizeof(selected));
+        overlay_index = -1;
+    }
+    else if (rg353_index >= 0 && !upscaled && !caps.ubershader)
+    {
+        static_assert(sizeof(push)==20, "unexpected GlobalState");
+        uint32_t selected = rg353_prefix;
+        rg353_bind(cmd, unsigned(rg353_index), force_write_mask);
+        cmd.push_constants(&selected, sizeof(push), sizeof(selected));
+        rg353_index = -1;
+    }
+
+    Vulkan::QueryPoolHandle start_ts, end_ts;
 	if (caps.timestamp >= 2)
 		start_ts = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
@@ -3593,6 +4281,7 @@ void Renderer::reset_context()
 	stream.static_raster_state_cache.reset();
 	stream.depth_blend_state_cache.reset();
 	stream.tile_info_state_cache.reset();
+	memo_dirty = 255;
 	stream.triangle_setup.reset();
 	joey_box_reset();
 	stream.attribute_setup.reset();
@@ -4825,11 +5514,13 @@ void Renderer::ensure_command_buffer()
 
 void Renderer::set_tile(uint32_t tile, const TileMeta &meta)
 {
+	if (memo_on) memo_dirty |= 1u << (tile & 7);
 	tiles[tile].meta = meta;
 }
 
 void Renderer::set_tile_size(uint32_t tile, uint32_t slo, uint32_t shi, uint32_t tlo, uint32_t thi)
 {
+	if (memo_on) memo_dirty |= 1u << (tile & 7);
 	tiles[tile].size.slo = slo;
 	tiles[tile].size.shi = shi;
 	tiles[tile].size.tlo = tlo;
@@ -5048,7 +5739,8 @@ void Renderer::load_tile(uint32_t tile, const LoadTileInfo &info)
 				load_tile_iteration(tile, tmp_info, line * meta.stride);
 			}
 
-			auto &size = tiles[tile].size;
+			if (memo_on) memo_dirty |= 1u << (tile & 7);
+	auto &size = tiles[tile].size;
 			size.slo = info.slo;
 			size.shi = info.shi;
 			size.tlo = info.tlo;
@@ -5063,6 +5755,7 @@ void Renderer::load_tile(uint32_t tile, const LoadTileInfo &info)
 
 void Renderer::load_tile_iteration(uint32_t tile, const LoadTileInfo &info, uint32_t tmem_offset)
 {
+	if (memo_on) memo_dirty |= 1u << (tile & 7);
 	auto &size = tiles[tile].size;
 	auto &meta = tiles[tile].meta;
 	size.slo = info.slo;

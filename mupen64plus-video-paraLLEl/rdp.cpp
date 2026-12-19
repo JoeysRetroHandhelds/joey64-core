@@ -1,3 +1,4 @@
+#include "joey/rg353p_native.hpp"
 #include "rdp.hpp"
 #include "joey/thread_name.h"
 #include <chrono>
@@ -103,6 +104,7 @@ static unique_ptr<CommandProcessor> frontend;
 static uintptr_t frontend_rdram;
 static size_t frontend_offset;
 static unsigned frontend_rdram_size, active_upscaling;
+static bool rg353p_native_active;
 static bool create_frontend();
 static unique_ptr<Device> device;
 static unique_ptr<Context> context;
@@ -659,6 +661,12 @@ static vector<pair<uint32_t, uint32_t>> drawn;
 // Locked byte ranges with the timeline value of the SyncFull that locked them.
 struct StampedRange { uint32_t start, end; uint64_t stamp; };
 static vector<StampedRange> locked_ranges;
+static size_t marked_first[3], marked_end[3];
+
+static uint64_t stamp_high;
+static unsigned stamp_batches;
+static uint64_t stamp_skipped;
+
 // Per-page stamps (gopher64's idea, its RdramTracker): the timeline value of the newest SyncFull that locked each
 // page. A wait is only for that SyncFull, not the newest one, and unlocks only the pages it covers. Paper Mario at
 // 4x in Boo's Mansion reads an off-screen picture drawn before the frame's second SyncFull: waiting for the newest
@@ -780,7 +788,20 @@ static void add_locked_range(uint32_t start, uint32_t end, uint64_t stamp)
 		}
 	locked_ranges.push_back({ start, end, stamp });
 }
-
+static void append_stamp(size_t first, uint32_t start, uint32_t end, uint64_t stamp)
+{
+	for (size_t i = first; i < locked_ranges.size(); ++i)
+	{
+		auto &r = locked_ranges[i];
+		if (r.stamp == stamp && start <= r.end && end >= r.start)
+		{
+			r.start = min(r.start, start);
+			r.end = max(r.end, end);
+			return;
+		}
+	}
+	locked_ranges.push_back({ start, end, stamp });
+}
 // Does the faulting AArch64 load or store at the PC for [offset, offset + size) through the alias and steps past it.
 // Only LDR/STR (and LDRS*) with an unsigned immediate, a register offset or an unscaled immediate, general registers,
 // no writeback, and an access aligned to its size (so it can't run into the next page). Anything else: false.
@@ -908,6 +929,20 @@ static void set_pages(uint32_t start, uint32_t end, uint8_t kind)
 	ra_cow_drawn(start, end); // before the GPU gets the draw: run-ahead keeps these pages' bytes first
 	if (precise || debug || emulate)
 		add_range(drawn, start, end);
+    // Keep exact byte coverage and the run-ahead copy above. Early
+    // protection can change on faults, so always run its original loop.
+    if (rg353p_native_active && !early && end > start && (kind == 1 || kind == 2))
+    {
+        size_t lo = start >> page_shift, hi = ((end - 1) >> page_shift) + 1;
+        if (lo >= marked_first[kind] && hi <= marked_end[kind])
+        {
+            if (!pending_split && memchr(readback.data() + lo, 1, hi - lo))
+                pending_split = true;
+            return;
+        }
+        marked_first[kind] = lo;
+        marked_end[kind] = hi;
+    }
 	for (size_t p = start >> page_shift; p <= ((end - 1) >> page_shift); p++)
 	{
 		dirty[p] |= kind;
@@ -1174,6 +1209,7 @@ static void *relock_main(void *)
 static void split_now()
 {
 	pending_split = false;
+    marked_end[1] = marked_end[2] = 0;
 	uint64_t v = frontend->signal_timeline();
 	splits++;
 	for (auto &r : drawn)
@@ -1289,13 +1325,39 @@ static void on_sync_full()
 		}
 	}
 	Guard g;
-	for (auto &r : drawn)
-		add_locked_range(r.first, r.second, sync_signal);
-	drawn.clear();
-	for (auto &r : drawn_split)
-		add_locked_range(r.start, r.end, r.stamp);
-	drawn_split.clear();
+    if (!rg353p_native_active)
+    {
+        for (auto &r : drawn)
+            add_locked_range(r.first, r.second, sync_signal);
+        drawn.clear();
+        for (auto &r : drawn_split)
+            add_locked_range(r.start, r.end, r.stamp);
+        drawn_split.clear();
+    }
+    else
+    {
+        // Only equal stamps can merge. Never assume ordering within a
+        // batch (split draws arrive last) or across timeline resets.
+        const size_t base = locked_ranges.size();
+        const uint64_t old_high = stamp_high;
+        auto add = [&](uint32_t lo, uint32_t hi, uint64_t v) {
+            size_t first = v > old_high ? base : 0;
+            stamp_skipped += first;
+            append_stamp(first, lo, hi, v);
+            stamp_high = max(stamp_high, v);
+        };
+        for (auto &r : drawn)
+            add(r.first, r.second, sync_signal);
+        for (auto &r : drawn_split)
+            add(r.start, r.end, r.stamp);
+        if (++stamp_batches == 1)
+            log_cb(RETRO_LOG_INFO, "RG353 stamp batches %u retained %zu skipped %llu\n",
+                   stamp_batches, base, (unsigned long long)stamp_skipped);
+        drawn.clear();
+        drawn_split.clear();
+    }
 	pending_split = false;
+    marked_end[1] = marked_end[2] = 0;
 	protect_runs([](size_t p) { return dirty[p] && (!locked[p] || (locked[p] & 8)); }, PROT_NONE);
 	for (size_t p = 0; p < dirty.size(); p++)
 		if (dirty[p])
@@ -1541,6 +1603,7 @@ static void reset_after_drain()
 	fill(since_split.begin(), since_split.end(), 0);
 	fill(split_stamp.begin(), split_stamp.end(), 0);
 	pending_split = false;
+    marked_end[1] = marked_end[2] = 0;
 	sync_signal = 0;
 }
 
@@ -1599,6 +1662,9 @@ static void init(void *rdram_ptr, size_t size, bool host_imported)
 	debug = dbg && dbg[0] == '1';
 	const char *pre = getenv("N64_RDP_SMART_PRECISE");
 	precise = !(pre && pre[0] == '0');
+    stamp_high = 0;
+    stamp_batches = 0;
+    stamp_skipped = 0;
 	const char *ear = getenv("N64_RDP_SMART_EARLY");
 	early = ear && ear[0] == '1';
 	faults_early = 0;
@@ -1619,6 +1685,7 @@ static void init(void *rdram_ptr, size_t size, bool host_imported)
 	waits_earlier = 0;
 	splits = 0;
 	pending_split = false;
+    marked_end[1] = marked_end[2] = 0;
 	drawn_split.clear();
 	drawn.clear();
 	locked_ranges.clear();
@@ -1780,6 +1847,8 @@ extern "C" int rdram_dma_guard_src; // rdram.c: 1 while parallel-RSP's own DMA c
 namespace AGuard
 {
 static bool enabled;
+static uint32_t prefix_base[2], prefix_limit[2];
+static uint64_t prefix_walk, prefix_skip;
 static vector<uint64_t> stamp;   // per page: 0 clean, else the timeline value covering its last draw
 static vector<uint8_t> open_;    // per page: drawn since the last SyncFull
 static vector<uint32_t> open_list;
@@ -2314,8 +2383,11 @@ static void init()
 	narrow = enabled && !(e && e[0] == '1'); // default since 2026-12-08 (option B); N64_RDP_ASYNC_GUARD=1 = the 0.2.14 page guard
 	stamp.assign(enabled ? pages : 0, 0);
 	open_.assign(enabled ? pages : 0, 0);
+    prefix_walk = prefix_skip = 0;
+
 	mask_.assign(narrow ? pages : 0, 0);
 	open_list.clear();
+    prefix_limit[0] = prefix_limit[1] = 0;
 	waits = waits_total = checks = skipped_total = 0;
 	if (enabled && log_cb)
 		log_cb(RETRO_LOG_INFO, narrow ? "paraLLEl-RDP: async DMA guard on (narrow).\n" : "paraLLEl-RDP: async DMA guard on (whole pages, N64_RDP_ASYNC_GUARD=1).\n");
@@ -2395,6 +2467,7 @@ static void reset_after_drain()
 	std::fill(open_.begin(), open_.end(), 0);
 	std::fill(mask_.begin(), mask_.end(), 0);
 	open_list.clear();
+    prefix_limit[0] = prefix_limit[1] = 0;
 	fwd_pending.clear();
 	release_all(); // everything has landed
 	// The new frontend numbers its draws from 0 again.
@@ -2429,7 +2502,23 @@ static void mark(uint32_t start, uint32_t end, uint32_t mstart, uint32_t mend)
 		return;
 	if (end > 0x800000)
 		end = 0x800000;
-	for (uint32_t p = start >> 12; p <= ((end - 1) >> 12); p++)
+	if (rg353p_native_active && narrow && last_draw.empty() && mstart == start && mend >= end)
+    {
+        const unsigned slot = start == depth_addr;
+        ++prefix_walk;
+        if (prefix_base[slot] == start && end <= prefix_limit[slot])
+        {
+            const bool first_hit = prefix_skip == 0;
+            prefix_skip += ((end-1) >> 12) - (start >> 12) + 1u;
+            if (first_hit)
+                log_cb(RETRO_LOG_INFO, "RG353 openmask pass %llu hits %llu\n",
+                       (unsigned long long)prefix_walk,(unsigned long long)prefix_skip);
+            return;
+        }
+        prefix_base[slot] = start;
+        prefix_limit[slot] = end;
+    }
+    for (uint32_t p = start >> 12; p <= ((end - 1) >> 12); p++)
 	{
 		if (narrow)
 		{
@@ -2529,6 +2618,7 @@ static void track(RDP::Op op, uint32_t w1, uint32_t w2)
 // Stamps the open pages with timeline value v (and, READ=3, their newest draw numbers).
 static void stamp_pages(uint64_t v)
 {
+    prefix_limit[0] = prefix_limit[1] = 0;
 	for (uint32_t p : open_list) { stamp[p] = v; open_[p] = 0; }
 	if (!last_draw.empty())
 	{
@@ -5891,6 +5981,11 @@ static bool create_frontend()
 	RDP::Quirks quirks;
 	quirks.set_native_texture_lod(native_texture_lod);
 	quirks.set_native_resolution_tex_rect(native_tex_rect);
+    // Only switch paths after a successful frontend build. Scale changes drain first.
+    rg353p_native_active = joey_rg353p_native(active_upscaling);
+    Smart::stamp_high = 0;
+    Smart::marked_end[1] = Smart::marked_end[2] = 0;
+    AGuard::prefix_limit[0] = AGuard::prefix_limit[1] = 0;
 	frontend->set_quirks(quirks);
 	return true;
 }
@@ -6725,4 +6820,10 @@ extern "C" __attribute__((visibility("default"))) int joey64_rdp_warmup(PFN_vkGe
 	destroyInstance(instance, nullptr);
 	return result;
 #undef say
+}
+
+std::atomic<bool> joey_rg353p_launch{false};
+extern "C" __attribute__((visibility("default"))) void joey64_rg353p_launch(unsigned enabled)
+{
+    joey_rg353p_launch.store(enabled == 1, std::memory_order_release);
 }

@@ -516,6 +516,56 @@ private:
 	// Joey64 dev N64_RDP_QUAD (queue 825): the upscaled shading pass through joey/rasterizer_quad.inc (textures and
 	// shade once per 2x2 block of upscaled pixels), when quad_ready().
 	bool quad_ready();
+    Vulkan::Program *rg353_program = nullptr;
+    Vulkan::Program *rg353_bin = nullptr;
+    uint8_t rg353_cut[64 * 64] = {};
+    unsigned rg353_limit = 0, rg353_tiles = 0, rg353_hits = 0;
+    void rg353_bin_init();
+    void rg353_cover(const TriangleSetup &t, unsigned n);
+    struct RG353Blocker {
+        TriangleSetup t;
+        ScissorState clip;
+        unsigned stop;
+    };
+    RG353Blocker rg353_blockers[128];
+    unsigned rg353_count = 0;
+    void rg353_union();
+    Vulkan::Program *overlay_program = nullptr;
+    Vulkan::Program *overmix_program = nullptr;
+    bool use_overmix = false;
+    unsigned overmix_passes = 0;
+    unsigned fused_tiles[256] = {};
+    uint8_t memo_tiles[8] = {};
+    unsigned memo_dirty = 255;
+    unsigned memo_draws = 0;
+    uint64_t memo_hits = 0;
+    bool memo_on = false;
+
+    unsigned overlay_passes = 0;
+    int overlay_index = -1;
+    void overlay_init();
+    void overlay_bind(Vulkan::CommandBuffer &cmd, unsigned selected, bool force_write_mask);
+    int overlay_pick(Vulkan::CommandBuffer &cmd);
+    int rg353_index = -1;
+    Vulkan::Program *wide_tmem = nullptr;
+    unsigned wide_passes = 0;
+    unsigned rgba_passes = 0;
+    Vulkan::Program *rgba_tmem = nullptr;
+    Vulkan::Program *texel_program = nullptr;
+    unsigned texel_passes = 0;
+    Vulkan::Program *lod_program = nullptr;
+    unsigned lod_passes = 0;
+    bool lodGate = false;
+    unsigned lodReject = 0;
+    bool rect_enabled = false;
+    unsigned rect_count = 0;
+    unsigned rg353_prefix = 0;
+    bool rg353_repeated = false;
+    unsigned rg353_passes = 0;
+    unsigned rg353_rejected = 0;
+    void rg353_init();
+    void rg353_bind(Vulkan::CommandBuffer &cmd, unsigned selected, bool force_write_mask);
+    int rg353_pick(Vulkan::CommandBuffer &cmd);
 	Vulkan::Program *quad_program = nullptr;
 	Vulkan::Program *quad_count_program = nullptr;
 	Vulkan::BufferHandle quad_indirect;
