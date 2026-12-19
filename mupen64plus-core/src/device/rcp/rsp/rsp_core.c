@@ -497,7 +497,11 @@ void do_SP_Task(struct rsp_core* sp)
     {
         static int keep_halt = -1;
         if (keep_halt < 0) { const char* e = getenv("N64_RSP_HALT_KEEP"); keep_halt = !(e && e[0] == '0'); }
-        if (!keep_halt || schedule)
+        /* Snatcher64 v1.1 (#2926) uses SIG2 while its RSP task is still running.
+         * TASKDONE aliases SIG2. Keep the task's signal until it yields or halts.
+         * Match the current image, since other homebrew shares its cartridge ID. */
+        if ((!keep_halt || schedule) &&
+            !(sp->rsp_task_locked && memcmp(ROM_SETTINGS.MD5, "A6C92F0E7E7D64A98295BCCCF5B39B15", 32) == 0))
             sp->regs[SP_STATUS_REG] &=
                 ~(SP_STATUS_TASKDONE | SP_STATUS_BROKE | SP_STATUS_HALT);
     }
