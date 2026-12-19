@@ -302,6 +302,7 @@ private:
 		unsigned max_shaded_tiles = 0;
 		// Joey64: the same bound split per static raster state (packed tile work list, 2026-12-12).
 		uint32_t state_tiles[Limits::MaxStaticRasterizationStates] = {};
+        uint8_t snap_states[Limits::MaxStaticRasterizationStates] = {};
 		Vulkan::CommandBufferHandle cmd;
 	} stream;
 
@@ -453,6 +454,7 @@ private:
 		// Each raster state's tile bound when the pass was held: its replay sizes the tile work list slices with them
 		// (joey_write_work_bases), not with the stream's, which a later pass has refilled or reset_context zeroed.
 		uint32_t state_tiles[Limits::MaxStaticRasterizationStates] = {};
+        uint8_t snap_states[Limits::MaxStaticRasterizationStates] = {};
 	};
 	std::vector<DeferredUpscaled> deferred_upscaled;
 	std::vector<Vulkan::BufferHandle> deferred_tmem_pool;
@@ -567,6 +569,17 @@ private:
     void rg353_bind(Vulkan::CommandBuffer &cmd, unsigned selected, bool force_write_mask);
     int rg353_pick(Vulkan::CommandBuffer &cmd);
 	Vulkan::Program *quad_program = nullptr;
+    Vulkan::Program *snap_r = nullptr, *snap_d = nullptr, *snap_p = nullptr, *snap_count = nullptr;
+    Vulkan::BufferHandle snap_args;
+    Vulkan::Program *snap_single = nullptr, *plain_single = nullptr;
+    bool adaptive = false, pass_snap = false, pass_single = false;
+    bool warm_demand = false;
+    bool warm_ready[4][5][2] = {};
+    unsigned warm_misses = 0, warm_hits = 0;
+    unsigned pass_count = 0, used_snap = 0, used_single = 0;
+    Vulkan::BufferHandle census[Limits::NumSyncStates];
+    bool snap_checked = false, snap_audit = false;
+    void init_snap();
 	Vulkan::Program *quad_count_program = nullptr;
 	Vulkan::BufferHandle quad_indirect;
 	bool quad_failed = false;

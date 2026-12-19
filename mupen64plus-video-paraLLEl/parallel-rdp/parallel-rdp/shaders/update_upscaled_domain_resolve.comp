@@ -135,6 +135,7 @@ layout(set = 0, binding = 4) readonly buffer RDRAMHiddenUpscaling
 // Joey64 (2026-12-13): upscaled RDRAM is paged.
 #define JOEY_UP_WORD(i) vram_upscaled32.elems[i]
 layout(constant_id = 7) const bool JOEY_UP_FLAT = false;
+#define JOEY_LAYOUT_SAMPLES uint(NUM_SAMPLES)
 #include "joey_upscale_pages.h"
 
 void copy_rdram_8(uint index)

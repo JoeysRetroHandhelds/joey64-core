@@ -1006,7 +1006,8 @@ bool Renderer::init_internal_upscaling_factor(const RendererOptions &options)
 		device->submit(cmd);
 	}
 	joey_up_dirty = false;
-	LOGI("upscaled RDRAM %s: %u of %u slots of 16 KB a sample at the start (%u pages mapped), colour %.1f MB + hidden %.1f MB, "
+	LOGI("Snap interleaved words scale=%u\n",unsigned(caps.upscaling));
+    LOGI("upscaled RDRAM %s: %u of %u slots of 16 KB a sample at the start (%u pages mapped), colour %.1f MB + hidden %.1f MB, "
 	     "up to %u slots (flat %.1f MB, RAM %.0f MB, range %.0f MB%s)\n", joey_up_flat ? "flat" : "paged", joey_up_cap, joey_up_pages + 1,
 	     joey_up_used - 1, double(upscaling_multisampled_rdram->get_create_info().size) / (1024.0 * 1024.0),
 	     double(upscaling_multisampled_hidden_rdram->get_create_info().size) / (1024.0 * 1024.0), joey_up_cap_max,
@@ -1131,14 +1132,11 @@ void Renderer::joey_upscale_flush(Vulkan::CommandBuffer &cmd)
 			const VkDeviceSize plane = VkDeviceSize(old_cap) * JoeyUpPage;
 			const VkDeviceSize hidden_plane = VkDeviceSize(old_cap) * (JoeyUpPage / 2) * joey_up_hidden_entry;
 			const VkDeviceSize hidden_header = (JoeyUpHeader / 2) * joey_up_hidden_entry;
-			for (unsigned i = 0; i < samples; i++)
-			{
-				cmd.copy_buffer(*upscaling_multisampled_rdram, joey_up_color_offset(i, 0),
-				                *old_color, JoeyUpHeader + i * plane, plane);
-				cmd.copy_buffer(*upscaling_multisampled_hidden_rdram, joey_up_hidden_offset(i, 0),
-				                *old_hidden, hidden_header + i * hidden_plane, hidden_plane);
-			}
-			LOGI("upscaled RDRAM pages: %u -> %u slots of 16 KB a sample (%u pages written), colour %.1f MB + hidden %.1f MB\n",
+			cmd.copy_buffer(*upscaling_multisampled_rdram, JoeyUpHeader,
+                            *old_color, JoeyUpHeader, plane * samples);
+            cmd.copy_buffer(*upscaling_multisampled_hidden_rdram, hidden_header,
+                            *old_hidden, hidden_header, hidden_plane * samples);
+            LOGI("upscaled RDRAM pages: %u -> %u slots of 16 KB a sample (%u pages written), colour %.1f MB + hidden %.1f MB\n",
 			     old_cap, joey_up_cap, joey_up_used - 1,
 			     double(upscaling_multisampled_rdram->get_create_info().size) / (1024.0 * 1024.0),
 			     double(upscaling_multisampled_hidden_rdram->get_create_info().size) / (1024.0 * 1024.0));
@@ -2492,6 +2490,9 @@ void Renderer::draw_shaded_primitive(TriangleSetup &setup, const AttributeSetup 
     if (texel_program && (indices.padding[1] || indices.padding[2] || indices.padding[3] || indices.padding[4]))
         raster_state.texture_fmt |= 0x80000000u;
     indices.static_index = stream.static_raster_state_cache.add(raster_state);
+    if (!caps.ubershader && indices.static_index < Limits::MaxStaticRasterizationStates)
+        stream.snap_states[indices.static_index] |= ((setup.flags & TRIANGLE_SETUP_DISABLE_UPSCALING_BIT) ? 1 : 2)
+                                                 | ((stream.depth_blend_state.flags & DEPTH_BLEND_MULTI_CYCLE_BIT) ? 4 : 0);
 	if (!caps.ubershader && indices.static_index < Limits::MaxStaticRasterizationStates)
 		stream.state_tiles[indices.static_index] += joey_tm_last_tiles;
 	if (joey_tilemem_log_on() && indices.static_index < Limits::MaxStaticRasterizationStates)
@@ -3182,6 +3183,65 @@ int Renderer::overlay_pick(Vulkan::CommandBuffer &cmd)
     return best;
 }
 
+void Renderer::init_snap()
+{
+    snap_checked = true;
+    // Indexed counts, adaptive grouping, original blend on single-cycle draws.
+    constexpr const char *mode = "4";
+    if (!mode || *mode < '1' || *mode > '5' || caps.ubershader || texpack_bank ||
+        debug_channel || (caps.upscaling != 2 && caps.upscaling != 4 && caps.upscaling != 8) ||
+        ImplementationConstants::TileWidth != 8 || ImplementationConstants::TileHeight != 8)
+        return;
+    struct Blob { const uint32_t *data; size_t size; };
+#include "snap.inc"
+    unsigned i = caps.no_storage_16bit ? 3 : caps.no_storage_8bit ? 2 : caps.supports_small_integer_arithmetic ? 0 : 1;
+    auto rl = shader_bank->rasterizer->get_shader(Vulkan::ShaderStage::Compute)->get_layout();
+    auto dl = shader_bank->depth_blend->get_shader(Vulkan::ShaderStage::Compute)->get_layout();
+    auto plain_layout = dl;
+    snap_audit = *mode == '2';
+    if (snap_audit) {
+        rl.sets[1].storage_buffer_mask |= 2;
+        rl.sets[1].array_size[1] = 1;
+    } else {
+        dl.sets[1].storage_buffer_mask |= 1;
+        dl.sets[1].array_size[0] = 1;
+        auto b = blend[i * 2 + unsigned(caps.subgroup_depth_blend)];
+        snap_d = device->request_program(b.data,b.size,&dl);
+        if (!snap_d) return;
+    }
+    auto a = snap_audit ? audit[i] : compact[i];
+    snap_r = device->request_program(a.data,a.size,&rl);
+    if (!snap_r) { snap_d = nullptr; return; }
+    if (*mode >= '3') {
+        rl.sets[1].storage_buffer_mask |= 2;
+        rl.sets[1].array_size[1] = 1;
+        // Select a uvec4 in the shader. A 16-byte stride need not be a legal SSBO offset.
+        rl.push_constant_size = sizeof(uint32_t);
+        snap_p = device->request_program(packed[i].data,packed[i].size,&rl);
+        Vulkan::ResourceLayout cl = {};
+        cl.sets[0].storage_buffer_mask = 3;
+        cl.sets[0].array_size[0] = cl.sets[0].array_size[1] = 1;
+        cl.push_constant_size = 8;
+        snap_count = device->request_program(counts[0].data,counts[0].size,&cl);
+        Vulkan::BufferCreateInfo info = {};
+        info.domain = Vulkan::BufferDomain::Device;
+        info.size = 16 * Limits::MaxStaticRasterizationStates;
+        info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+        snap_args = device->create_buffer(info);
+        if (!snap_p || !snap_count || !snap_args) { snap_p = snap_r = snap_d = nullptr; return; }
+    }
+    adaptive = *mode >= '4';
+    const char *opt = getenv("N64_SNAP_WARM");
+    warm_demand = *mode == '5' && opt && opt[0] == '1';
+    if (*mode == '5') {
+        unsigned idx = i * 2 + unsigned(caps.subgroup_depth_blend);
+        auto one = oneblend[idx], plain = plainblend[idx];
+        snap_single = device->request_program(one.data,one.size,&dl);
+        plain_single = device->request_program(plain.data,plain.size,&plain_layout);
+    }
+    LOGI("Snap active mode=%c scale=%u bank=%u subgroup=%u\n",*mode,unsigned(caps.upscaling),i,unsigned(caps.subgroup_depth_blend));
+}
+
 bool Renderer::quad_ready()
 {
 	// N64_RDP_QUAD=<n>: from n x upscaling up (1 means 4); unset or 0 off. Read once.
@@ -3248,6 +3308,107 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 	// Quad shading: its dispatches are a quarter of each state's count (four tiles a workgroup), made on the GPU from
 	// the binning pass's counts, before this pass's own bindings (it uses set 0's first two).
 	const bool quad = upscaling && quad_ready();
+    if (upscaling && !quad && !snap_checked) init_snap();
+
+    const auto *classes = recording_deferred ? recording_deferred->snap_states : stream.snap_states;
+    bool snapped = upscaling && snap_r && !quad && !texpack_bank && !debug_channel;
+    pass_single = false;
+    if (adaptive && snapped) {
+        const auto *tiles = recording_deferred ? recording_deferred->state_tiles : stream.state_tiles;
+        uint64_t total = 0, eligible = 0;
+        bool single = true;
+        for (size_t i = 0; i < num_raster_states(); i++) {
+            total += tiles[i];
+            if ((classes[i] & 3) == 1) eligible += tiles[i];
+            if (!classes[i] || (classes[i] & 4)) single = false;
+        }
+        snapped = eligible >= 256 && eligible * 8 >= total;
+        pass_single = single && snap_single && plain_single;
+        if (warm_demand && (snapped || pass_single)) {
+            // Format, alias, producer and single-cycle choice vary by pass.
+            // Address space, scale, storage bank and readback are fixed
+            // for this Renderer. No speculative framebuffer formats.
+            const unsigned index = unsigned(snapped) * 2 + unsigned(pass_single);
+            const unsigned fmt = unsigned(fb.fmt);
+            const unsigned alias = unsigned(fb.addr == fb.depth_addr);
+            bool ready = false;
+            if (pipeline_worker && !caps.force_sync && fmt < 5) {
+                bool &cached = warm_ready[index][fmt][alias];
+                if (!cached) {
+                    auto prepare = [&](Vulkan::Program *program) {
+                        cmd.set_program(program);
+                        Vulkan::DeferredPipelineCompile compile;
+                        cmd.extract_pipeline_state(compile);
+                        if (program->get_pipeline(compile.hash).pipeline != VK_NULL_HANDLE)
+                            return true;
+                        if (pending_async_pipelines.insert(compile.hash).second) {
+                            pipelines_pushed.fetch_add(1, std::memory_order_relaxed);
+                            LOGI("Snap queued %016llx\n", (unsigned long long)compile.hash);
+                            pipeline_worker->push(std::move(compile));
+                        }
+                        return false;
+                    };
+                    set_depth_blend_constants(cmd,fmt,alias != 0,true,caps.super_sample_readback);
+                    bool all = prepare(pass_single ? (snapped ? snap_single : plain_single) : snap_d);
+                    if (snapped) {
+                        cmd.set_specialization_constant_mask(0);
+                        all &= prepare(snap_count);
+                        cmd.set_specialization_constant_mask(7);
+                        cmd.set_specialization_constant(0,ImplementationConstants::TileWidth);
+                        cmd.set_specialization_constant(1,ImplementationConstants::TileHeight);
+                        cmd.set_specialization_constant(2,Util::trailing_zeroes(caps.upscaling)
+                                                       << RASTERIZATION_UPSCALING_LOG2_BIT_OFFSET);
+                        all &= prepare(snap_r);
+                        all &= prepare(snap_p);
+                    }
+                    cmd.set_specialization_constant_mask(0);
+                    cached = all;
+                    if (all) LOGI("Snap prepared kind %u fmt %u alias %u after %u fallback passes\n",
+                                  index,fmt,alias,warm_misses);
+                }
+                ready = cached;
+            }
+            if (!ready) {
+                ++warm_misses;
+                snapped = pass_single = false;
+            } else ++warm_hits;
+            if ((warm_hits+warm_misses)%300==0)
+                LOGI("Snap demand %u ready %u fallback\n",warm_hits,warm_misses);
+        }
+        used_snap += snapped;
+        used_single += pass_single;
+        if (++pass_count == 300) {
+            LOGI("Snap selection: %u grouped, %u single in 300 upscaled passes\n",used_snap,used_single);
+            pass_count = used_snap = used_single = 0;
+        }
+    }
+    pass_snap = snapped;
+    bool use_pack = false;
+    if (snapped && snap_p) {
+        for (size_t i = 0; i < num_raster_states(); i++) use_pack |= (classes[i] & 3) == 1;
+        if (use_pack) {
+            static bool logged = false;
+            if (!logged) { LOGI("Snap packed dispatch\n"); logged = true; }
+            cmd.set_program(snap_count);
+            cmd.set_storage_buffer(0,0,*indirect_dispatch_buffer);
+            cmd.set_storage_buffer(0,1,*snap_args);
+            const uint32_t args[] = {uint32_t(num_raster_states()),uint32_t(caps.upscaling * caps.upscaling)};
+            cmd.push_constants(args,0,sizeof(args));
+            cmd.dispatch(1,1,1);
+            cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                        VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
+        }
+    }
+    if (snapped && snap_audit) {
+        auto &buf = census[buffer_instance];
+        Vulkan::BufferCreateInfo info = {};
+        info.domain = Vulkan::BufferDomain::Host;
+        info.size = 32;
+        info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        uint32_t zero[8] = {};
+        buf = device->create_buffer(info,zero);
+        cmd.set_storage_buffer(1,1,*buf);
+    }
 	if (quad)
 	{
 		cmd.set_program(quad_count_program);
@@ -3315,7 +3476,8 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 		{ "SMALL_TYPES", caps.supports_small_integer_arithmetic ? 1 : 0 },
 	});
 #else
-	if (quad)
+	if (snapped) cmd.set_program(snap_r);
+    else if (quad)
 		cmd.set_program(quad_program);
 	else
 		cmd.set_program(texpack_bank ? (texpack_image ? texpack_bank->rasterizer_img : texpack_bank->rasterizer) :
@@ -3344,7 +3506,22 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 		if (quad)
 			cmd.set_storage_buffer(1, 1, *indirect_dispatch_buffer, 4 * sizeof(uint32_t) * i, 4 * sizeof(uint32_t));
 
-		auto &state = raster_states()[i];
+		const bool grouped = use_pack && (classes[i] & 3) == 1;
+        if (use_pack) {
+            cmd.set_program(grouped ? snap_p : snap_r);
+            if (grouped) {
+                const uint32_t state_index = uint32_t(i);
+                cmd.set_storage_buffer(1,1,*indirect_dispatch_buffer);
+                cmd.push_constants(&state_index,0,sizeof(state_index));
+                static bool reported = false;
+                if (!reported && i) {
+                    LOGI("Snap indexed count state=%u alignment=%llu\n",state_index,
+                         (unsigned long long)device->get_gpu_properties().limits.minStorageBufferOffsetAlignment);
+                    reported = true;
+                }
+            }
+        }
+        auto &state = raster_states()[i];
 		cmd.set_specialization_constant(2, state.flags | RASTERIZATION_USE_SPECIALIZATION_CONSTANT_BIT | scale_log2_bit);
 		cmd.set_specialization_constant(3, state.combiner[0].rgb);
 		cmd.set_specialization_constant(4, state.combiner[0].alpha);
@@ -3477,7 +3654,7 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
             }
 		}
 
-		cmd.dispatch_indirect(quad ? *quad_indirect : *indirect_dispatch_buffer, 4 * sizeof(uint32_t) * i);
+		cmd.dispatch_indirect(grouped ? *snap_args : quad ? *quad_indirect : *indirect_dispatch_buffer, 4 * sizeof(uint32_t) * i);
         if (use_texel || use_lod) cmd.set_program(shader_bank->rasterizer);
 	}
 
@@ -3900,7 +4077,10 @@ void Renderer::submit_depth_blend(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &tm
 				{ "SUBGROUP", caps.subgroup_depth_blend ? 1 : 0 },
 		});
 #else
-		cmd.set_program(shader_bank->depth_blend);
+		if (upscaled && pass_single)
+            cmd.set_program(pass_snap ? snap_single : plain_single);
+        else
+            cmd.set_program(upscaled && pass_snap && snap_d ? snap_d : shader_bank->depth_blend);
 #endif
 	}
 
@@ -4065,6 +4245,9 @@ void Renderer::submit_render_pass_upscaled(Vulkan::CommandBuffer &cmd, Vulkan::B
 	if (!caps.ubershader)
 	{
 		submit_rasterization(cmd, tmem_override ? *tmem_override : need_tmem_upload ? *tmem_instances : *tmem, true);
+        if (snap_audit && snap_r)
+            cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
 		cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 		            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
 		            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -4318,6 +4501,7 @@ void Renderer::reset_context()
 	}
 	stream.max_shaded_tiles = 0;
 	memset(stream.state_tiles, 0, sizeof(stream.state_tiles));
+    memset(stream.snap_states,0,sizeof(stream.snap_states));
 
 	fb.deduced_height = 0;
 	fb.depth_write_height = 0;
@@ -4367,7 +4551,13 @@ void Renderer::bind_stream_instance()
 		sync.fence.reset();
 	}
 
-	// The upload buffers are host visible, so they always map.
+	if (auto &buf = census[buffer_instance]) {
+        auto *p = static_cast<const uint32_t *>(device->map_host_buffer(*buf,Vulkan::MEMORY_ACCESS_READ_BIT));
+        LOGI("Snap pass %u %u %u %u %u %u %u %u\n",p[0],p[1],p[2],p[3],p[4],p[5],p[6],p[7]);
+        device->unmap_host_buffer(*buf,Vulkan::MEMORY_ACCESS_READ_BIT,0,32);
+        buf.reset();
+    }
+    // The upload buffers are host visible, so they always map.
 	const Vulkan::MemoryAccessFlags w = Vulkan::MEMORY_ACCESS_WRITE_BIT;
 	stream.triangle_setup.bind(device->map_host_buffer(*instance.cpu.triangle_setup.buffer, w));
 	stream.scissor_setup.bind(device->map_host_buffer(*instance.cpu.scissor_setup.buffer, w));
@@ -5102,7 +5292,7 @@ bool Renderer::fill_rectangle_fast(uint32_t xh, uint32_t yh, uint32_t xl, uint32
 		// Part rows: lines the span setup would drop (xh past xl, all over or under the scissor) stay drawn.
 		x0 = std::max(xh, s.xlo) >> 2;
 		x1 = std::min(std::min(xl, s.xhi) >> 2, fb.width - 1);
-		if (part_off || !fill_rect_ready())
+		if ((caps.upscaling > 1 && ((x0 | (x1+1)) & 1u)) || part_off || !fill_rect_ready())
 			why = "not whole rows";
 		else if (xh > xl || std::max(xh, s.xlo) >= s.xhi || xl < s.xlo || x0 > x1)
 			why = "part rows the RDP would skip";
@@ -5221,14 +5411,16 @@ void Renderer::submit_fill_fast(Vulkan::CommandBuffer &cmd, uint32_t y0, uint32_
 			const uint32_t in_page = byte & (JoeyUpPage - 1);
 			// Slot 0 is the scratch page every unmapped page reads; a page left there (the pool full) is not written.
 			if (slot != 0)
-				for (unsigned i = 0; i < samples; i++)
 				{
-					cmd.fill_buffer(*upscaling_multisampled_rdram, word, joey_up_color_offset(i, slot) + in_page, run_end - byte);
-					cmd.fill_buffer(*upscaling_multisampled_hidden_rdram, hidden_word,
-					                joey_up_hidden_offset(i, slot) + VkDeviceSize(in_page / 2) * entry,
-					                VkDeviceSize((run_end - byte) / 2) * entry);
-				}
-			byte = run_end;
+                    // slot zero is reserved on the paged path. Flat CPU slots start at one.
+                    VkDeviceSize first = (VkDeviceSize(joey_up_flat ? slot-1 : slot) * JoeyUpPage + in_page) * samples;
+                    VkDeviceSize bytes = VkDeviceSize(run_end-byte) * samples;
+                    VkDeviceSize header = joey_up_flat ? 0 : JoeyUpHeader;
+                    cmd.fill_buffer(*upscaling_multisampled_rdram, word, header+first, bytes);
+                    cmd.fill_buffer(*upscaling_multisampled_hidden_rdram, hidden_word,
+                                    ((header+first)/2)*entry, (bytes/2)*entry);
+                }
+            byte = run_end;
 		}
 	}
 
@@ -5330,14 +5522,19 @@ void Renderer::submit_fill_rect(Vulkan::CommandBuffer &cmd, uint32_t x0, uint32_
 				if (slot == 0 || px == 0 || n_rows == 0)
 					return;
 				const uint32_t in_run = start - run_base;
-				for (unsigned i = 0; i < samples; i++)
-				{
-					piece(*upscaling_multisampled_rdram, joey_up_color_offset(i, slot), range, in_run, 2, 2, word,
-					      px, n_rows);
-					piece(*upscaling_multisampled_hidden_rdram, joey_up_hidden_offset(i, slot), range / 2 * entry,
-					      in_run / 2 * entry, entry, 0, hidden_word, px, n_rows);
-				}
-			};
+				const VkDeviceSize base = VkDeviceSize(joey_up_flat ? slot-1 : slot) * JoeyUpPage * samples;
+                const VkDeviceSize first = base + (joey_up_flat ? 0 : JoeyUpHeader);
+                // The value repeats in both halves. No halfword swap is needed.
+                piece(*upscaling_multisampled_rdram, first, VkDeviceSize(range)*samples,
+                      in_run*samples, 2*samples, 0, word, px, n_rows);
+                piece(*upscaling_multisampled_hidden_rdram, first/2*entry, VkDeviceSize(range)/2*entry*samples,
+                      in_run/2*entry*samples, entry*samples, 0, hidden_word, px, n_rows);
+                static bool logged_pairs = false;
+                if (!logged_pairs) {
+                    LOGI("Snap interleaved pair fill %u rows %u samples %u\n",px,n_rows,samples);
+                    logged_pairs = true;
+                }
+            };
 			// Rows that start in [a, b): r0 is the first, r1 one past the last.
 			const uint32_t r0 = a <= first_byte ? 0 : (a - first_byte + row_bytes - 1) / row_bytes;
 			uint32_t r1 = (b - first_byte + row_bytes - 1) / row_bytes;
@@ -5401,6 +5598,7 @@ void Renderer::defer_upscaled_pass(bool need_tmem_upload)
 	d.box_x0 = joey_box_x0; d.box_y0 = joey_box_y0; d.box_x1 = joey_box_x1; d.box_y1 = joey_box_y1;
 	d.box_any = joey_box_any;
 	memcpy(d.state_tiles, stream.state_tiles, sizeof(d.state_tiles));
+    memcpy(d.snap_states,stream.snap_states,sizeof(d.snap_states));
 
 	if (!deferred_tmem_pool.empty())
 	{

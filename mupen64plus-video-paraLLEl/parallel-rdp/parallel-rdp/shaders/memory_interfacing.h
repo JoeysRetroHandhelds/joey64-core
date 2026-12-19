@@ -47,6 +47,7 @@ const uint RDRAM_MASK_32 = RDRAM_MASK_8 >> 2u;
 
 // Joey64 (2026-12-13): upscaled RDRAM is paged (joey_upscale_pages.h); native RDRAM (SCALING_LOG2 0) is not.
 #define JOEY_UP_WORD(i) vram32.data[i]
+#define JOEY_LAYOUT_SAMPLES (1u << (2u * uint(SCALING_LOG2)))
 #include "joey_upscale_pages.h"
 uint joey_up(uint e, uint k, uint slice)
 {
