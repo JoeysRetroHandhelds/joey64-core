@@ -6826,6 +6826,48 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 				}
 	}
 
+	// Joey64 (2026-12-19, shader lane S1): the import warm-up also builds the snap programs (init_snap, mode 4), which
+	// every 2x/4x/8x play uses in place of the generic rasterizer and depth blend and which no list had (they are untagged,
+	// so no record can name them). Odin 3 8x F-Zero X after the warm-up still compiled the general snap_r (315 ms),
+	// snap_d (104 ms) and the general snap_p (326 ms) in play, frames of 425 and 330 ms. The constants are the ones the
+	// draws' fallbacks use: snap_r / snap_p as the generic rasterizer (mask 7), snap_d as the upscaled depth blend, every
+	// format, snap_count with none. Same conditions as submit_rasterization's init_snap. Warm-up only, as above.
+	if (joey_known_extended && !native_only && caps.upscaling > 1 && !use_planes && !texpack_bank && !debug_channel &&
+	    !quad_ready())
+	{
+		if (!snap_checked)
+			init_snap();
+		if (snap_r)
+		{
+			if (snap_d)
+				for (uint32_t fmt = uint32_t(FBFormat::I4); fmt <= uint32_t(FBFormat::RGBA8888); fmt++)
+					for (unsigned same_addr = 0; same_addr < 2; same_addr++)
+					{
+						cmd.set_program(snap_d);
+						set_depth_blend_constants(cmd, fmt, same_addr != 0, true, caps.super_sample_readback);
+						add();
+					}
+			if (snap_count)
+			{
+				cmd.set_program(snap_count);
+				cmd.set_specialization_constant_mask(0);
+				add();
+			}
+			Vulkan::Program *general[2] = { snap_r, snap_p };
+			for (auto *program : general)
+			{
+				if (!program)
+					continue;
+				cmd.set_program(program);
+				cmd.set_specialization_constant_mask(7);
+				cmd.set_specialization_constant(0, ImplementationConstants::TileWidth);
+				cmd.set_specialization_constant(1, ImplementationConstants::TileHeight);
+				cmd.set_specialization_constant(2, Util::trailing_zeroes(caps.upscaling) << RASTERIZATION_UPSCALING_LOG2_BIT_OFFSET);
+				add();
+			}
+		}
+	}
+
 	cmd.set_specialization_constant_mask(0);
 	device->submit(cmd_handle);
 
