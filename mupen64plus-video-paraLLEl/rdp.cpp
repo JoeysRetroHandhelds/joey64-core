@@ -6780,16 +6780,6 @@ extern "C" __attribute__((visibility("default"))) int joey64_rdp_warmup(PFN_vkGe
 						proc->set_quirks(quirks);
 						// Joey64 (2026-12-19, launch handoff): the stop ask's save, while builds may still run (the game's
 						// own periodic save reads the cache the same way). The size can grow between the two calls: retried.
-						// Dev test hook (CX-1219-039), read only here: <cache folder>/warm-test.txt with "ckptslow" (the boundary
-						// checkpoint waits 1.5 s first) or "ckptfail" (it fails, so a stop saves the cache itself as before).
-						string warm_test;
-						if (FILE *tf = fopen((string(folder) + "/warm-test.txt").c_str(), "rb"))
-						{
-							char tb[128] = {};
-							warm_test.assign(tb, fread(tb, 1, sizeof(tb) - 1, tf));
-							fclose(tf);
-							log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: warm-up test hook: %s\n", warm_test.c_str());
-						}
 						RDP::joey_warm_checkpoint = [&]() {
 							const auto c0 = std::chrono::steady_clock::now();
 							for (int tries = 0; tries < 5; tries++)
@@ -6826,9 +6816,7 @@ extern "C" __attribute__((visibility("default"))) int joey64_rdp_warmup(PFN_vkGe
 						if (checkpoint && scale > 1 && !RDP::joey_warm_was_stopped())
 						{
 							const auto c0 = std::chrono::steady_clock::now();
-							if (warm_test.find("ckptslow") != string::npos)
-								std::this_thread::sleep_for(std::chrono::milliseconds(1500));
-							size_t size = warm_test.find("ckptfail") != string::npos ? 0 : device->get_pipeline_cache_size();
+							size_t size = device->get_pipeline_cache_size();
 							vector<uint8_t> blob(size);
 							string tmp = path + ".tmp";
 							FILE *f = size && device->get_pipeline_cache_data(blob.data(), size) ? fopen(tmp.c_str(), "wb") : nullptr;
