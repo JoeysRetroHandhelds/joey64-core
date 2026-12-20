@@ -6671,6 +6671,7 @@ void Renderer::set_depth_blend_constants(Vulkan::CommandBuffer &cmd, uint32_t fm
 // run-ahead frame at an upscale queues them on the worker in the background; nothing waits for them. Where the
 // pre-build ran they are built already and nothing is queued. N64_RA_PREWARM=0: off.
 bool joey_known_extended = false;
+int joey_snap_phase = 1;
 
 void Renderer::prewarm_native_draws()
 {
@@ -6832,8 +6833,8 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 	// snap_d (104 ms) and the general snap_p (326 ms) in play, frames of 425 and 330 ms. The constants are the ones the
 	// draws' fallbacks use: snap_r / snap_p as the generic rasterizer (mask 7), snap_d as the upscaled depth blend, every
 	// format, snap_count with none. Same conditions as submit_rasterization's init_snap. Warm-up only, as above.
-	if (joey_known_extended && !native_only && caps.upscaling > 1 && !use_planes && !texpack_bank && !debug_channel &&
-	    !quad_ready())
+	if (joey_known_extended && joey_snap_phase != 0 && !native_only && caps.upscaling > 1 && !use_planes && !texpack_bank &&
+	    !debug_channel && !quad_ready())
 	{
 		if (!snap_checked)
 			init_snap();
@@ -6868,6 +6869,15 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 		}
 	}
 
+	// Joey64 (2026-12-19, S1 checkpoint): phase 2 of the warm-up queues the snap programs alone (rdp.cpp saves the cache
+	// between the phases, so a game start that ends the warm-up during the snap builds keeps everything before them).
+	if (joey_known_extended && joey_snap_phase == 2)
+	{
+		const Vulkan::Program *snaps[4] = { snap_r, snap_p, snap_d, snap_count };
+		list.erase(std::remove_if(list.begin(), list.end(), [&snaps](const Vulkan::DeferredPipelineCompile &c) {
+			return !c.program || (c.program != snaps[0] && c.program != snaps[1] && c.program != snaps[2] && c.program != snaps[3]);
+		}), list.end());
+	}
 	cmd.set_specialization_constant_mask(0);
 	device->submit(cmd_handle);
 

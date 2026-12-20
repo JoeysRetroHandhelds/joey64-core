@@ -6778,8 +6778,34 @@ extern "C" __attribute__((visibility("default"))) int joey64_rdp_warmup(PFN_vkGe
 						quirks.set_native_texture_lod(native_texture_lod);
 						quirks.set_native_resolution_tex_rect(native_tex_rect);
 						proc->set_quirks(quirks);
+						// Joey64 (2026-12-19, S1 checkpoint, CX-1219-029): the snap programs S1 added come after a save of
+						// everything else, so a game start that kills this process during them (the RG477M's 4.3-6.3 s window)
+						// still finds the cache the warm-up had before S1. N64_WARM_SNAP_CHECKPOINT=0: one phase, as S1.
+						static const bool checkpoint = !(getenv("N64_WARM_SNAP_CHECKPOINT") && getenv("N64_WARM_SNAP_CHECKPOINT")[0] == '0');
+						RDP::joey_snap_phase = checkpoint ? 0 : 1;
 						proc->build_pipelines_ahead(records.data(), records.size(), urgent, background);
 						built = proc->wait_all_pipelines(helpers);
+						if (checkpoint && scale > 1)
+						{
+							size_t size = device->get_pipeline_cache_size();
+							vector<uint8_t> blob(size);
+							string tmp = path + ".tmp";
+							FILE *f = size && device->get_pipeline_cache_data(blob.data(), size) ? fopen(tmp.c_str(), "wb") : nullptr;
+							bool ok = f && fwrite(blob.data(), 1, size, f) == size;
+							if (f)
+								ok = close_synced(f) && ok;
+							if (ok && rename(tmp.c_str(), path.c_str()) == 0)
+								log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: warm-up checkpoint before the snap programs: %u pipelines, %u bytes.\n",
+								       built, unsigned(size));
+							else
+								remove(tmp.c_str());
+							unsigned u2 = 0, b2 = 0;
+							RDP::joey_snap_phase = 2;
+							proc->build_pipelines_ahead(nullptr, 0, u2, b2);
+							built = proc->wait_all_pipelines(helpers);
+							urgent += u2; background += b2;
+						}
+						RDP::joey_snap_phase = 1;
 					}
 					else
 						result = -5;

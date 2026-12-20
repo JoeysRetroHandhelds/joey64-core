@@ -35,6 +35,8 @@ namespace RDP
 {
 // Joey64 (rf1-1217): the import warm-up's known pipelines add the super-sampled read-back passes (rdp_renderer.cpp).
 extern bool joey_known_extended;
+// Joey64 (2026-12-19, S1 checkpoint): the warm-up's snap programs: 1 with the rest (as S1), 0 left out, 2 alone.
+extern int joey_snap_phase;
 // Joey64 native-first (N64_RDP_NATIVE_FIRST=1): smart sync allows it (synchronous parallel-RDP with page faults),
 // and a CPU wait on drawn pages asks for the held-back upscaled passes to be recorded before anything else.
 extern std::atomic<bool> native_first_allowed;
