@@ -221,9 +221,14 @@ static int g_om_seen;
  * and squeezed to 3/4 point sampling drops every fourth texel column. g_sq2d: that matrix is current; g_om_restore: the game's own
  * othermode is to go back to the RDP before the next command (the matrix changed). */
 static int g_sq2d, g_om_restore;
+/* Squeezed 2D at native 1x has 3 pixels for 4 texels: point sampling drops columns, so it is drawn bilinear (softer, complete). At
+ * 2x and up every texel keeps a pixel, so point sampling stays as the game set it (crisp). parallel-RDP's upscale, when linked. */
+unsigned joey64_rdp_upscaling(void);
+#pragma weak joey64_rdp_upscaling
+static inline int wide_soften(void) { return !joey64_rdp_upscaling || joey64_rdp_upscaling() < 2; }
 static inline uint32_t om_h_eff(void)
 {
-    return (g_sq2d && ((g_omh >> 12) & 3) == 0 && ((g_omh >> 20) & 3) < 2) ? (g_omh | (2u << 12)) : g_omh;
+    return (g_sq2d && wide_soften() && ((g_omh >> 12) & 3) == 0 && ((g_omh >> 20) & 3) < 2) ? (g_omh | (2u << 12)) : g_omh;
 }
 static struct { unsigned long ortho_sq, ortho_full, rect_sq, rect_copy, rect_full, rect_marked, rect_flip, rect_nocc, rect_relin, ortho_relin; } g_w2;
 static inline int wide2d_on(void) { return g_wide_k > 0 && (g_wide2d_cur || g_wide2d_prev); }
@@ -552,10 +557,10 @@ static int wide_rect(struct f3d_task *f, uint32_t h1, uint32_t h2)
         uint32_t nw0 = (w0 & 0xff000000u) | ((uint32_t)nxh << 12) | (yh & 0xfff), nw1 = (w1 & 0xff000fffu) | ((uint32_t)nxl << 12);
         uint32_t nh2 = ((uint32_t)(uint16_t)nd << 16) | (h2 & 0xffff);
         /* a point-sampled rectangle squeezed to 3/4 drops every fourth texel column (o3p run, the pause menu's text): bilinear for it */
-        int relin = !copy && ((omh >> 12) & 3) != 2;
+        int relin = !copy && ((omh >> 12) & 3) != 2 && wide_soften();
         if (copy) {
             /* 1-cycle, bilinear, no perspective (TLUT kept); render mode XLU_SURF (both cycles), no Z, no alpha compare; combine TEXEL0 */
-            uint32_t h = (omh & ~((3u << 20) | (3u << 12) | (1u << 19))) | (2u << 12);
+            uint32_t h = (omh & ~((3u << 20) | (3u << 12) | (1u << 19))) | (wide_soften() ? (2u << 12) : 0);     /* (point at 2x and up) */
             if (emit8(f, 0xe7000000u, 0) != HLE_OK || emit8(f, h, 0x00504240u) != HLE_OK || emit8(f, 0xfcffffffu, 0xfffcf279u) != HLE_OK)
                 return HLE_DECLINE;
         } else if (relin) {

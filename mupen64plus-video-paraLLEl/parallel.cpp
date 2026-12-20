@@ -269,6 +269,12 @@ void parallel_set_upscaling(unsigned factor, bool super_sampled_read_back)
 	RDP::super_sampled_read_back = super_sampled_read_back;
 }
 
+// Joey64: the upscale in effect, for arMLEt's N64_WIDE 2D (point sampling stays crisp at 2x and up)
+extern "C" unsigned joey64_rdp_upscaling(void)
+{
+	return RDP::upscaling;
+}
+
 void parallel_set_super_sampled_read_back_dither(bool enable)
 {
 	RDP::super_sampled_dither = enable;
