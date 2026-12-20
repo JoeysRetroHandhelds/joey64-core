@@ -3878,8 +3878,19 @@ void Renderer::submit_update_upscaled_domain(Vulkan::CommandBuffer &cmd, Resolve
 	}
 	if (stage == ResolveStage::SSAAResolve)
 	{
-		cmd.set_specialization_constant(5, uint32_t(caps.super_sample_readback_dither));
 		cmd.set_specialization_constant(6, uint32_t(!is_host_coherent));
+		// Joey64 dev N64_RESOLVE_VEC=1: the resolve reads each pixel's samples four words at a time
+		// (update_upscaled_domain_resolve.comp), off by default. Constant 5 is its flags: bit 0 the dither (the bool it
+		// was, so stock pipelines keep their keys), bit 1 this.
+		static const bool resolve_vec = getenv("N64_RESOLVE_VEC") && *getenv("N64_RESOLVE_VEC") == '1';
+		static bool resolve_vec_logged;
+		if (!resolve_vec_logged)
+		{
+			resolve_vec_logged = true;
+			LOGI("N64_RESOLVE_VEC: SSAA resolve reads %s\n", resolve_vec ? "4 samples a load" : "1 sample a load");
+		}
+		const bool vec = resolve_vec && (caps.upscaling * caps.upscaling) % 4 == 0;
+		cmd.set_specialization_constant(5, uint32_t(caps.super_sample_readback_dither) | (uint32_t(vec) << 1u));
 	}
 
 	uint32_t num_workgroups_x, num_workgroups_y;
