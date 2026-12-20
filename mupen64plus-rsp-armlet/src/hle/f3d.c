@@ -215,15 +215,17 @@ static struct { unsigned long n, widened, other_persp, flat; double last_other; 
  * hook marked as done (bit 31 of the second word) are left alone. */
 static int g_wide2d_cur, g_wide2d_prev, g_ortho_pending, g_cc_seen;
 static uint32_t g_cc0, g_cc1;
-static struct { unsigned long ortho_sq, ortho_full, rect_sq, rect_copy, rect_full, rect_marked, rect_flip, rect_nocc; } g_w2;
+static uint32_t g_omh, g_oml;                   /* the othermode the RDP was last given (a raw G_RDPSETOTHERMODE leaves DMEM's copy alone) */
+static int g_om_seen;
+static struct { unsigned long ortho_sq, ortho_full, rect_sq, rect_copy, rect_full, rect_marked, rect_flip, rect_nocc, rect_relin; } g_w2;
 static inline int wide2d_on(void) { return g_wide_k > 0 && (g_wide2d_cur || g_wide2d_prev); }
 static void wide_note(void)
 {
     if (++g_wide.n % 4096 == 0) {
         armlet_log(M64MSG_INFO, "wide: of the last 4096 MP recomputes %lu had a 4:3 perspective and were widened (k %.4f), %lu a perspective of another aspect (last %.4f) left as it is, %lu no perspective (orthographic, left as it is)",
                    g_wide.widened, g_wide_k / 65536.0, g_wide.other_persp, g_wide.last_other, g_wide.flat);
-        armlet_log(M64MSG_INFO, "wide 2D: orthographic draws squeezed %lu, kept full (full width or past an edge) %lu; texture rectangles squeezed %lu (of them copy mode %lu), kept full %lu, marked by a code %lu, flipped (left) %lu, copy mode without a known combiner (left) %lu",
-                   g_w2.ortho_sq, g_w2.ortho_full, g_w2.rect_sq, g_w2.rect_copy, g_w2.rect_full, g_w2.rect_marked, g_w2.rect_flip, g_w2.rect_nocc);
+        armlet_log(M64MSG_INFO, "wide 2D: orthographic draws squeezed %lu, kept full (full width or past an edge) %lu; texture rectangles squeezed %lu (of them copy mode %lu), kept full %lu, marked by a code %lu, flipped (left) %lu, copy mode without a known combiner (left) %lu, point-sampled made bilinear %lu",
+                   g_w2.ortho_sq, g_w2.ortho_full, g_w2.rect_sq, g_w2.rect_copy, g_w2.rect_full, g_w2.rect_marked, g_w2.rect_flip, g_w2.rect_nocc, g_w2.rect_relin);
         g_wide.widened = g_wide.other_persp = g_wide.flat = 0;
         memset(&g_w2, 0, sizeof(g_w2));
     }
@@ -509,7 +511,7 @@ static int wide_rect(struct f3d_task *f, uint32_t h1, uint32_t h2)
     const struct f3d_layout *lay = f->L;
     uint32_t w0 = f->hw0, w1 = f->hw1;
     unsigned xh = (w0 >> 12) & 0xfff, yh = w0 & 0xfff, xl = (w1 >> 12) & 0xfff;
-    uint32_t omh = hle_dm32(t, lay->omh), oml = hle_dm32(t, lay->oml);
+    uint32_t omh = g_om_seen ? g_omh : hle_dm32(t, lay->omh), oml = g_om_seen ? g_oml : hle_dm32(t, lay->oml);
     int copy = ((omh >> 20) & 3) == 2, fill = ((omh >> 20) & 3) == 3;
     int32_t dsdx = (int16_t)(h2 >> 16), c = (int32_t)(f->cw ? f->cw : 320) * 2;    /* the centre in 10.2 */
     f->held = 0;
@@ -531,16 +533,24 @@ static int wide_rect(struct f3d_task *f, uint32_t h1, uint32_t h2)
         if (nd < -32768) nd = -32768;
         uint32_t nw0 = (w0 & 0xff000000u) | ((uint32_t)nxh << 12) | (yh & 0xfff), nw1 = (w1 & 0xff000fffu) | ((uint32_t)nxl << 12);
         uint32_t nh2 = ((uint32_t)(uint16_t)nd << 16) | (h2 & 0xffff);
+        /* a point-sampled rectangle squeezed to 3/4 drops every fourth texel column (o3p run, the pause menu's text): bilinear for it */
+        int relin = !copy && ((omh >> 12) & 3) != 2;
         if (copy) {
             /* 1-cycle, bilinear, no perspective (TLUT kept); render mode XLU_SURF (both cycles), no Z, no alpha compare; combine TEXEL0 */
             uint32_t h = (omh & ~((3u << 20) | (3u << 12) | (1u << 19))) | (2u << 12);
             if (emit8(f, 0xe7000000u, 0) != HLE_OK || emit8(f, h, 0x00504240u) != HLE_OK || emit8(f, 0xfcffffffu, 0xfffcf279u) != HLE_OK)
+                return HLE_DECLINE;
+        } else if (relin) {
+            if (emit8(f, 0xe7000000u, 0) != HLE_OK || emit8(f, (omh & ~(3u << 12)) | (2u << 12), oml) != HLE_OK)
                 return HLE_DECLINE;
         }
         if (emit8(f, nw0, nw1) != HLE_OK || emit8(f, h1, nh2) != HLE_OK)
             return HLE_DECLINE;
         if (copy && (emit8(f, 0xe7000000u, 0) != HLE_OK || emit8(f, omh, oml) != HLE_OK || emit8(f, g_cc0, g_cc1) != HLE_OK))
             return HLE_DECLINE;
+        if (relin && (emit8(f, 0xe7000000u, 0) != HLE_OK || emit8(f, omh, oml) != HLE_OK))
+            return HLE_DECLINE;
+        if (relin) g_w2.rect_relin++;
         g_w2.rect_sq++;
         if (copy) g_w2.rect_copy++;
         return HLE_OK;
@@ -841,7 +851,9 @@ static int f3d_run(struct hle_task *t, const struct hle_ucode *u)
             if (g_wide_k > 0) {
                 if (op == 0xff)
                     f.cw = (w0 & 0xfff) + 1;
-                else if (op == 0xfc) {
+                else if (op == 0xef) {
+                    g_omh = w0; g_oml = w1; g_om_seen = 1;
+                } else if (op == 0xfc) {
                     g_cc0 = w0; g_cc1 = w1; g_cc_seen = 1;
                 } else if ((op == 0xe4 || op == 0xe5) && wide2d_on()) {
                     f.held = 1; f.hw0 = w0; f.hw1 = w1;
@@ -930,6 +942,7 @@ static int f3d_run(struct hle_task *t, const struct hle_ucode *u)
             hle_st32(t, a, (hle_dm32(t, a) & ~m) | w1);
             if (emit8(&f, hle_dm32(t, L->omh), hle_dm32(t, L->oml)) != HLE_OK)
                 return HLE_DECLINE;
+            g_omh = hle_dm32(t, L->omh); g_oml = hle_dm32(t, L->oml); g_om_seen = 1;
             break;
         }
         case K3_TEXTURE:
