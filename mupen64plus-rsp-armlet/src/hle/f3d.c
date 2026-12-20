@@ -217,15 +217,23 @@ static int g_wide2d_cur, g_wide2d_prev, g_ortho_pending, g_cc_seen;
 static uint32_t g_cc0, g_cc1;
 static uint32_t g_omh, g_oml;                   /* the othermode the RDP was last given (a raw G_RDPSETOTHERMODE leaves DMEM's copy alone) */
 static int g_om_seen;
-static struct { unsigned long ortho_sq, ortho_full, rect_sq, rect_copy, rect_full, rect_marked, rect_flip, rect_nocc, rect_relin; } g_w2;
+/* While a squeezed orthographic matrix is in use, point sampling is drawn bilinear: SM64's menu text is textured quads through it,
+ * and squeezed to 3/4 point sampling drops every fourth texel column. g_sq2d: that matrix is current; g_om_restore: the game's own
+ * othermode is to go back to the RDP before the next command (the matrix changed). */
+static int g_sq2d, g_om_restore;
+static inline uint32_t om_h_eff(void)
+{
+    return (g_sq2d && ((g_omh >> 12) & 3) == 0 && ((g_omh >> 20) & 3) < 2) ? (g_omh | (2u << 12)) : g_omh;
+}
+static struct { unsigned long ortho_sq, ortho_full, rect_sq, rect_copy, rect_full, rect_marked, rect_flip, rect_nocc, rect_relin, ortho_relin; } g_w2;
 static inline int wide2d_on(void) { return g_wide_k > 0 && (g_wide2d_cur || g_wide2d_prev); }
 static void wide_note(void)
 {
     if (++g_wide.n % 4096 == 0) {
         armlet_log(M64MSG_INFO, "wide: of the last 4096 MP recomputes %lu had a 4:3 perspective and were widened (k %.4f), %lu a perspective of another aspect (last %.4f) left as it is, %lu no perspective (orthographic, left as it is)",
                    g_wide.widened, g_wide_k / 65536.0, g_wide.other_persp, g_wide.last_other, g_wide.flat);
-        armlet_log(M64MSG_INFO, "wide 2D: orthographic draws squeezed %lu, kept full (full width or past an edge) %lu; texture rectangles squeezed %lu (of them copy mode %lu), kept full %lu, marked by a code %lu, flipped (left) %lu, copy mode without a known combiner (left) %lu, point-sampled made bilinear %lu",
-                   g_w2.ortho_sq, g_w2.ortho_full, g_w2.rect_sq, g_w2.rect_copy, g_w2.rect_full, g_w2.rect_marked, g_w2.rect_flip, g_w2.rect_nocc, g_w2.rect_relin);
+        armlet_log(M64MSG_INFO, "wide 2D: orthographic draws squeezed %lu, kept full (full width or past an edge) %lu; texture rectangles squeezed %lu (of them copy mode %lu), kept full %lu, marked by a code %lu, flipped (left) %lu, copy mode without a known combiner (left) %lu, point-sampled made bilinear %lu; squeezed orthographic draws made bilinear %lu",
+                   g_w2.ortho_sq, g_w2.ortho_full, g_w2.rect_sq, g_w2.rect_copy, g_w2.rect_full, g_w2.rect_marked, g_w2.rect_flip, g_w2.rect_nocc, g_w2.rect_relin, g_w2.ortho_relin);
         g_wide.widened = g_wide.other_persp = g_wide.flat = 0;
         memset(&g_w2, 0, sizeof(g_w2));
     }
@@ -267,6 +275,10 @@ static void mtx_recompute(struct hle_task *t, const struct f3d_layout *lay)
     }
     if (g_wide_k) {
         g_ortho_pending = 0;
+        if (g_sq2d) {
+            g_sq2d = 0;
+            g_om_restore = 1;
+        }
         wide_mvp(&pj, &mp);
         if (!wide_is_perspective(&pj))
             g_ortho_pending = 1;                        /* decided at the next G_VTX (wide2d_on, the batch's place) */
@@ -475,6 +487,12 @@ static int cmd_vtx(struct f3d_task *f, uint32_t w0, uint32_t w1)
                 if (f->ctx_bad)
                     return hle_decline(t, "G_VTX: light state unusual");
                 g_w2.ortho_sq++;
+                g_sq2d = 1;
+                if (g_om_seen && om_h_eff() != g_omh) {
+                    if (emit8(f, 0xe7000000u, 0) != HLE_OK || emit8(f, om_h_eff(), g_oml) != HLE_OK)
+                        return HLE_DECLINE;
+                    g_w2.ortho_relin++;
+                }
             }
         }
     }
@@ -546,6 +564,8 @@ static int wide_rect(struct f3d_task *f, uint32_t h1, uint32_t h2)
         }
         if (emit8(f, nw0, nw1) != HLE_OK || emit8(f, h1, nh2) != HLE_OK)
             return HLE_DECLINE;
+        if (g_om_seen)
+            omh = om_h_eff();
         if (copy && (emit8(f, 0xe7000000u, 0) != HLE_OK || emit8(f, omh, oml) != HLE_OK || emit8(f, g_cc0, g_cc1) != HLE_OK))
             return HLE_DECLINE;
         if (relin && (emit8(f, 0xe7000000u, 0) != HLE_OK || emit8(f, omh, oml) != HLE_OK))
@@ -840,6 +860,11 @@ static int f3d_run(struct hle_task *t, const struct hle_ucode *u)
             return HLE_DECLINE;
         if (f.trace) fprintf(stderr, "F3D cmd %u @%06x: %08x %08x\n", f.ncmds, f.k0 - 8, w0, w1);
         if (g_pr.ops) opn[op]++;
+        if (g_om_restore) {                             /* (N64_WIDE 2D: the game's own othermode back after a squeezed orthographic matrix) */
+            g_om_restore = 0;
+            if (g_om_seen && (emit8(&f, 0xe7000000u, 0) != HLE_OK || emit8(&f, g_omh, g_oml) != HLE_OK))
+                return HLE_DECLINE;
+        }
         if (f.held && (op >= 0xc0 || (f.kind[op] != K3_HALF1 && f.kind[op] != K3_HALF2))) {    /* (a held rectangle whose halves did not follow: as it was) */
             f.held = 0;
             if (emit8(&f, f.hw0, f.hw1) != HLE_OK)
@@ -853,6 +878,7 @@ static int f3d_run(struct hle_task *t, const struct hle_ucode *u)
                     f.cw = (w0 & 0xfff) + 1;
                 else if (op == 0xef) {
                     g_omh = w0; g_oml = w1; g_om_seen = 1;
+                    w0 = om_h_eff();
                 } else if (op == 0xfc) {
                     g_cc0 = w0; g_cc1 = w1; g_cc_seen = 1;
                 } else if ((op == 0xe4 || op == 0xe5) && wide2d_on()) {
@@ -940,9 +966,9 @@ static int f3d_run(struct hle_task *t, const struct hle_ucode *u)
             unsigned a = kd == K3_OML ? L->oml : L->omh;
             uint32_t m = (uint32_t)(((1u << (w0 & 31)) - 1) << ((w0 >> 8) & 31));
             hle_st32(t, a, (hle_dm32(t, a) & ~m) | w1);
-            if (emit8(&f, hle_dm32(t, L->omh), hle_dm32(t, L->oml)) != HLE_OK)
-                return HLE_DECLINE;
             g_omh = hle_dm32(t, L->omh); g_oml = hle_dm32(t, L->oml); g_om_seen = 1;
+            if (emit8(&f, g_wide_k > 0 ? om_h_eff() : g_omh, g_oml) != HLE_OK)
+                return HLE_DECLINE;
             break;
         }
         case K3_TEXTURE:
@@ -1031,6 +1057,11 @@ end:
         f.held = 0;
         emit8(&f, f.hw0, f.hw1);
     }
+    if (g_om_seen && ((g_sq2d && om_h_eff() != g_omh) || g_om_restore)) {
+        emit8(&f, 0xe7000000u, 0);
+        emit8(&f, g_omh, g_oml);
+    }
+    g_sq2d = g_om_restore = 0;
     flush_pending(&f);
     /* the end of the task: the overlay 3 code is loaded and runs: SP_STATUS gets SIG2, BREAK */
     load_overlay(&f, 3);
