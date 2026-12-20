@@ -7190,10 +7190,21 @@ extern "C" __attribute__((visibility("default"))) uint64_t joey64_rdp_warm_progr
 // joey64_rdp_warm_stop(): a game start that won't wait for all of it asks the warm-up to stop early: builds in flight
 // finish, queued ones are skipped (the worker's teardown flag), and rdp.cpp saves what was built (rc 3).
 static std::atomic<bool> joey_warm_stop_asked{false};
+static std::atomic<bool> joey_warm_saved{false};
 static std::atomic<bool> joey_warm_stopped{false};
+// Joey64 (CX-1219-039): set by rdp.cpp once the boundary checkpoint (everything before the snap programs) is on disk.
+std::atomic<bool> joey_warm_ckpt_ready{false};
 extern "C" __attribute__((visibility("default"))) void joey64_rdp_warm_stop()
 {
 	joey_warm_stop_asked.store(true, std::memory_order_release);
+	// In the snap phase the checkpoint is the save: answered at once (bit 63), so the :warm process can end now. The
+	// thread running the warm-up looked at the ask only after setting up the snap builds, 0.7-1 s on the Odin 3's
+	// system driver (cvt/c8t/tr2: 1110-1317 ms waits at the phase boundary, checkpoint writes 3-6 ms).
+	if (joey_warm_ckpt_ready.load(std::memory_order_acquire))
+	{
+		joey_warm_saved.store(true, std::memory_order_release);
+		joey_warm_progress.fetch_or(1ull << 63, std::memory_order_acq_rel);
+	}
 }
 bool joey_warm_stop_was_asked()
 {
@@ -7207,7 +7218,6 @@ bool joey_warm_was_stopped()
 // on the stop ask, so the :warm process can end at once with what was built (the long builds in flight, the general
 // rasterizer variants on Mali, held an ask 3 s and more: the process was then killed and nothing kept, h2m).
 std::function<bool()> joey_warm_checkpoint;
-static std::atomic<bool> joey_warm_saved{false};
 
 // Joey64 (2026-12-17): the warm-up without a game (rdp.cpp joey64_rdp_warmup) builds the known pipelines and a list
 // into the driver's pipeline cache, then waits here for all of them, [helpers] threads taking builds beside the worker.

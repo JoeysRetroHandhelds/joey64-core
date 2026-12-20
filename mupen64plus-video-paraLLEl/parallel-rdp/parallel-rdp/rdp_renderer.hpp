@@ -40,6 +40,7 @@ extern bool joey_known_extended;
 extern int joey_snap_phase;
 extern std::atomic<unsigned> joey_warm_more;
 bool joey_warm_stop_was_asked();
+extern std::atomic<bool> joey_warm_ckpt_ready;
 // Joey64 (2026-12-19): the import warm-up was stopped early by joey64_rdp_warm_stop (rdp_renderer.cpp).
 bool joey_warm_was_stopped();
 extern std::function<bool()> joey_warm_checkpoint;
