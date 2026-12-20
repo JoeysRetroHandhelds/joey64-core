@@ -7169,6 +7169,32 @@ static std::chrono::milliseconds ahead_wait_limit()
 	return std::chrono::milliseconds(ms > 0 ? ms : 0);
 }
 
+// Joey64 (2026-12-19, launch handoff): the warm-up's progress, built (bits 0-31) and queued (32-63), for the :warm
+// process to publish so a game start can wait for it on Preparing graphics instead of killing it. 0 until it waits.
+static std::atomic<uint64_t> joey_warm_progress{0};
+extern "C" __attribute__((visibility("default"))) uint64_t joey64_rdp_warm_progress()
+{
+	return joey_warm_progress.load(std::memory_order_relaxed);
+}
+
+// joey64_rdp_warm_stop(): a game start that won't wait for all of it asks the warm-up to stop early: builds in flight
+// finish, queued ones are skipped (the worker's teardown flag), and rdp.cpp saves what was built (rc 3).
+static std::atomic<bool> joey_warm_stop_asked{false};
+static std::atomic<bool> joey_warm_stopped{false};
+extern "C" __attribute__((visibility("default"))) void joey64_rdp_warm_stop()
+{
+	joey_warm_stop_asked.store(true, std::memory_order_release);
+}
+bool joey_warm_was_stopped()
+{
+	return joey_warm_stopped.load(std::memory_order_acquire);
+}
+// Set by rdp.cpp's warm-up: saves the driver's pipeline cache as it is now (builds still in flight are left out). Called
+// on the stop ask, so the :warm process can end at once with what was built (the long builds in flight, the general
+// rasterizer variants on Mali, held an ask 3 s and more: the process was then killed and nothing kept, h2m).
+std::function<bool()> joey_warm_checkpoint;
+static std::atomic<bool> joey_warm_saved{false};
+
 // Joey64 (2026-12-17): the warm-up without a game (rdp.cpp joey64_rdp_warmup) builds the known pipelines and a list
 // into the driver's pipeline cache, then waits here for all of them, [helpers] threads taking builds beside the worker.
 unsigned Renderer::wait_all_pipelines(unsigned helpers)
@@ -7184,9 +7210,34 @@ unsigned Renderer::wait_all_pipelines(unsigned helpers)
 				return !helping.load(std::memory_order_acquire) || pipeline_worker_stop.load(std::memory_order_acquire);
 			});
 		});
-	pipeline_worker->wait([this]() {
+	auto all_done = [this]() {
 		return pipelines_done.load(std::memory_order_acquire) >= pipelines_pushed.load(std::memory_order_acquire);
-	});
+	};
+	auto publish = [this]() {
+		// bit 63: the stop ask's checkpoint is saved (the process may end now)
+		joey_warm_progress.store(uint64_t(pipelines_done.load(std::memory_order_acquire)) |
+		                         (uint64_t(pipelines_pushed.load(std::memory_order_acquire) & 0x7fffffffu) << 32) |
+		                         (joey_warm_saved.load(std::memory_order_acquire) ? (1ull << 63) : 0ull), std::memory_order_relaxed);
+	};
+	auto stop_if_asked = [this]() {
+		if (joey_warm_stop_asked.load(std::memory_order_acquire) && !joey_warm_stopped.load(std::memory_order_relaxed))
+		{
+			joey_warm_stopped.store(true, std::memory_order_release);
+			pipeline_worker_stop.store(true, std::memory_order_release);
+			LOGI("paraLLEl-RDP: warm-up asked to stop at %u of %u: the rest are skipped, the cache saved as it is.\n",
+			     pipelines_done.load(std::memory_order_acquire), pipelines_pushed.load(std::memory_order_acquire));
+			if (joey_warm_checkpoint && joey_warm_checkpoint())
+				joey_warm_saved.store(true, std::memory_order_release);
+		}
+	};
+	publish();
+	stop_if_asked();
+	while (!pipeline_worker->wait_for(std::chrono::milliseconds(25), all_done))
+	{
+		publish();
+		stop_if_asked();
+	}
+	publish();
 	helping.store(false, std::memory_order_release);
 	for (auto &t : threads)
 		t.join();

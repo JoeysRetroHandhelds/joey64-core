@@ -6778,6 +6778,30 @@ extern "C" __attribute__((visibility("default"))) int joey64_rdp_warmup(PFN_vkGe
 						quirks.set_native_texture_lod(native_texture_lod);
 						quirks.set_native_resolution_tex_rect(native_tex_rect);
 						proc->set_quirks(quirks);
+						// Joey64 (2026-12-19, launch handoff): the stop ask's save, while builds may still run (the game's
+						// own periodic save reads the cache the same way). The size can grow between the two calls: retried.
+						RDP::joey_warm_checkpoint = [&]() {
+							for (int tries = 0; tries < 5; tries++)
+							{
+								size_t size = device->get_pipeline_cache_size();
+								vector<uint8_t> blob(size);
+								if (!size || !device->get_pipeline_cache_data(blob.data(), size))
+									continue;
+								string tmp = path + ".tmp";
+								FILE *f = fopen(tmp.c_str(), "wb");
+								bool ok = f && fwrite(blob.data(), 1, size, f) == size;
+								if (f)
+									ok = close_synced(f) && ok;
+								if (ok && rename(tmp.c_str(), path.c_str()) == 0)
+								{
+									say("uuid=%s checkpoint=%u", hex, unsigned(size));
+									log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: warm-up stopped early: cache saved, %u bytes.\n", unsigned(size));
+									return true;
+								}
+								remove(tmp.c_str());
+							}
+							return false;
+						};
 						// Joey64 (2026-12-19, S1 checkpoint, CX-1219-029): the snap programs S1 added come after a save of
 						// everything else, so a game start that kills this process during them (the RG477M's 4.3-6.3 s window)
 						// still finds the cache the warm-up had before S1. N64_WARM_SNAP_CHECKPOINT=0: one phase, as S1.
@@ -6785,7 +6809,9 @@ extern "C" __attribute__((visibility("default"))) int joey64_rdp_warmup(PFN_vkGe
 						RDP::joey_snap_phase = checkpoint ? 0 : 1;
 						proc->build_pipelines_ahead(records.data(), records.size(), urgent, background);
 						built = proc->wait_all_pipelines(helpers);
-						if (checkpoint && scale > 1)
+						// Combined with the launch handoff: a warm-up stopped in phase 1 (its stop ask saved what was built) doesn't
+						// go on to the snap programs.
+						if (checkpoint && scale > 1 && !RDP::joey_warm_was_stopped())
 						{
 							size_t size = device->get_pipeline_cache_size();
 							vector<uint8_t> blob(size);
@@ -6806,6 +6832,7 @@ extern "C" __attribute__((visibility("default"))) int joey64_rdp_warmup(PFN_vkGe
 							urgent += u2; background += b2;
 						}
 						RDP::joey_snap_phase = 1;
+						RDP::joey_warm_checkpoint = nullptr;
 					}
 					else
 						result = -5;
@@ -6830,9 +6857,13 @@ extern "C" __attribute__((visibility("default"))) int joey64_rdp_warmup(PFN_vkGe
 					remove(tmp.c_str());
 					result = -7;
 				}
+				// Joey64 (2026-12-19, launch handoff): stopped early for a game start, what was built is saved: rc 3, so the
+				// app doesn't count the run as done and the next library kick builds the rest.
+				if (result == 0 && RDP::joey_warm_was_stopped())
+					result = 3;
 				double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-				say("uuid=%s built=%u list=%u queued=%u bytes=%u ms=%.0f", hex, built, unsigned(records.size()),
-				    urgent + background, unsigned(size), ms);
+				say("uuid=%s built=%u list=%u queued=%u bytes=%u ms=%.0f%s", hex, built, unsigned(records.size()),
+				    urgent + background, unsigned(size), ms, result == 3 ? " stopped" : "");
 				log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: warm-up %s: %u pipelines (%u listed), %u bytes, %.0f ms.\n", hex, built,
 				       unsigned(records.size()), unsigned(size), ms);
 			}
