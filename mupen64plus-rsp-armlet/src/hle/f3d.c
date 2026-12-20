@@ -254,9 +254,24 @@ void wide_mvp(const struct f3d_mtx *pj, struct f3d_mtx *mp)
     }
     if (!g_wide_k)
         return;
+    /* N64_WIDE_ASPECT=lo:hi (dev, the 23-game panel; later per verified title): the perspective aspects taken as the game's 4:3 picture.
+     * Games build theirs from their own viewport (Banjo-Kazooie 1.352, DK64 1.365, Cruis'n USA 1.279, GoldenEye 1.455): shown on a 4:3
+     * screen any of them is squeezed by the same k. Unset: 4:3 within WIDE_RATIO_TOL. A widescreen code's projection (1.77-1.80) is
+     * above any sane hi, so the code is never stacked on. */
+    static double lo = -1, hi;
+    if (lo < 0) {
+        const char *e = getenv("N64_WIDE_ASPECT");
+        double l = 0, h = 0;
+        if (e && sscanf(e, "%lf:%lf", &l, &h) == 2 && l >= 1.0 && h > l && h <= 1.6) {
+            lo = l; hi = h;
+            armlet_log(M64MSG_INFO, "wide: N64_WIDE_ASPECT: perspectives of aspect %.4f to %.4f are widened", lo, hi);
+        } else {
+            lo = 4.0 / 3.0 * (1 - WIDE_RATIO_TOL); hi = 4.0 / 3.0 * (1 + WIDE_RATIO_TOL);
+        }
+    }
     if (!wide_persp_aspect(pj, &a))
         g_wide.flat++;
-    else if (fabs(a - 4.0 / 3.0) <= WIDE_RATIO_TOL * 4.0 / 3.0) {
+    else if (a >= lo && a <= hi) {
         wide_squeeze_x(mp, g_wide_k);
         g_wide.widened++;
         g_wide2d_cur = 1;
