@@ -6827,7 +6827,11 @@ extern "C" __attribute__((visibility("default"))) int joey64_rdp_warmup(PFN_vkGe
 								remove(tmp.c_str());
 							unsigned u2 = 0, b2 = 0;
 							RDP::joey_snap_phase = 2;
-							proc->build_pipelines_ahead(nullptr, 0, u2, b2);
+							// A stop asked during the save above: no snap builds, the wait only takes the stop (saved, rc 3).
+							if (!RDP::joey_warm_stop_was_asked())
+								proc->build_pipelines_ahead(nullptr, 0, u2, b2);
+							else
+								RDP::joey_warm_more.store(0);
 							built = proc->wait_all_pipelines(helpers);
 							urgent += u2; background += b2;
 						}

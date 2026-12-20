@@ -6672,6 +6672,8 @@ void Renderer::set_depth_blend_constants(Vulkan::CommandBuffer &cmd, uint32_t fm
 // pre-build ran they are built already and nothing is queued. N64_RA_PREWARM=0: off.
 bool joey_known_extended = false;
 int joey_snap_phase = 1;
+// Joey64 (2026-12-19, combined validation): builds the warm-up will queue in a later phase, counted into its progress.
+std::atomic<unsigned> joey_warm_more{0};
 
 void Renderer::prewarm_native_draws()
 {
@@ -6833,7 +6835,7 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 	// snap_d (104 ms) and the general snap_p (326 ms) in play, frames of 425 and 330 ms. The constants are the ones the
 	// draws' fallbacks use: snap_r / snap_p as the generic rasterizer (mask 7), snap_d as the upscaled depth blend, every
 	// format, snap_count with none. Same conditions as submit_rasterization's init_snap. Warm-up only, as above.
-	if (joey_known_extended && joey_snap_phase != 0 && !native_only && caps.upscaling > 1 && !use_planes && !texpack_bank &&
+	if (joey_known_extended && !native_only && caps.upscaling > 1 && !use_planes && !texpack_bank &&
 	    !debug_channel && !quad_ready())
 	{
 		if (!snap_checked)
@@ -6871,12 +6873,20 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 
 	// Joey64 (2026-12-19, S1 checkpoint): phase 2 of the warm-up queues the snap programs alone (rdp.cpp saves the cache
 	// between the phases, so a game start that ends the warm-up during the snap builds keeps everything before them).
-	if (joey_known_extended && joey_snap_phase == 2)
+	// Phase 0 leaves them out and counts them (joey_warm_more), so the published progress doesn't read as all built at the
+	// end of phase 0 (a game start judged the warm-up done there and waited out its whole limit, cvm intr3.5).
+	if (joey_known_extended && joey_snap_phase != 1)
 	{
 		const Vulkan::Program *snaps[4] = { snap_r, snap_p, snap_d, snap_count };
-		list.erase(std::remove_if(list.begin(), list.end(), [&snaps](const Vulkan::DeferredPipelineCompile &c) {
-			return !c.program || (c.program != snaps[0] && c.program != snaps[1] && c.program != snaps[2] && c.program != snaps[3]);
-		}), list.end());
+		auto is_snap = [&snaps](const Vulkan::DeferredPipelineCompile &c) {
+			return c.program && (c.program == snaps[0] || c.program == snaps[1] || c.program == snaps[2] || c.program == snaps[3]);
+		};
+		const size_t before = list.size();
+		if (joey_snap_phase == 2)
+			list.erase(std::remove_if(list.begin(), list.end(), [&is_snap](const Vulkan::DeferredPipelineCompile &c) { return !is_snap(c); }), list.end());
+		else
+			list.erase(std::remove_if(list.begin(), list.end(), is_snap), list.end());
+		joey_warm_more.store(joey_snap_phase == 0 ? unsigned(before - list.size()) : 0u, std::memory_order_relaxed);
 	}
 	cmd.set_specialization_constant_mask(0);
 	device->submit(cmd_handle);
@@ -7185,6 +7195,10 @@ extern "C" __attribute__((visibility("default"))) void joey64_rdp_warm_stop()
 {
 	joey_warm_stop_asked.store(true, std::memory_order_release);
 }
+bool joey_warm_stop_was_asked()
+{
+	return joey_warm_stop_asked.load(std::memory_order_acquire);
+}
 bool joey_warm_was_stopped()
 {
 	return joey_warm_stopped.load(std::memory_order_acquire);
@@ -7216,7 +7230,7 @@ unsigned Renderer::wait_all_pipelines(unsigned helpers)
 	auto publish = [this]() {
 		// bit 63: the stop ask's checkpoint is saved (the process may end now)
 		joey_warm_progress.store(uint64_t(pipelines_done.load(std::memory_order_acquire)) |
-		                         (uint64_t(pipelines_pushed.load(std::memory_order_acquire) & 0x7fffffffu) << 32) |
+		                         (uint64_t((pipelines_pushed.load(std::memory_order_acquire) + joey_warm_more.load(std::memory_order_relaxed)) & 0x7fffffffu) << 32) |
 		                         (joey_warm_saved.load(std::memory_order_acquire) ? (1ull << 63) : 0ull), std::memory_order_relaxed);
 	};
 	auto stop_if_asked = [this]() {
