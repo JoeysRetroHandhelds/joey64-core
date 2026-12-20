@@ -3890,6 +3890,12 @@ void Renderer::submit_update_upscaled_domain(Vulkan::CommandBuffer &cmd, Resolve
 			LOGI("N64_RESOLVE_VEC: SSAA resolve reads %s\n", resolve_vec ? "4 samples a load" : "1 sample a load");
 		}
 		const bool vec = resolve_vec && (caps.upscaling * caps.upscaling) % 4 == 0;
+		static bool vec_used_logged;
+		if (vec && !vec_used_logged)
+		{
+			vec_used_logged = true;
+			LOGI("N64_RESOLVE_VEC: first vec resolve at %ux (%u samples)\n", caps.upscaling, caps.upscaling * caps.upscaling);
+		}
 		cmd.set_specialization_constant(5, uint32_t(caps.super_sample_readback_dither) | (uint32_t(vec) << 1u));
 	}
 
