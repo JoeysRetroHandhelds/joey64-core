@@ -24,6 +24,7 @@
 #include "probe.h"
 #include "prsp_native.h"
 #include "wide.h"
+#include "wide2d.h"
 
 #ifdef ARMLET_NATIVE
 
@@ -179,6 +180,16 @@ void f3_overlay_load(struct f3 *f, int which)
     f->ov = which;
 }
 
+/* N64_WIDE 2D (wide2d.h): the emitter, a command into the output buffer and the build's flush entry */
+static int w2e2(void *c, uint32_t w0, uint32_t w1)
+{
+    struct f3 *f = (struct f3 *)c;
+    hle_st32(f->t, f->s7, w0);
+    hle_st32(f->t, f->s7 + 4, w1);
+    f->s7 += 8;
+    return after_emit(f) != HLE_OK;
+}
+
 /* ---- the commands ------------------------------------------------------------------------------------------------------------------------------------------------------------- */
 static void do_mtx_mul_mvp(struct f3 *f, uint32_t w0)
 {
@@ -187,6 +198,7 @@ static void do_mtx_mul_mvp(struct f3 *f, uint32_t w0)
     f2_ld_mtx(f->t, F2_P, &p);
     fx2_mtx_mul(&mv, &p, &r);
     wide_mvp_any(&p, &r);                               /* (N64_WIDE, off by default: wide.h) */
+    wide2d_recompute(&p);
     f2_st_mtx(f->t, F2_MVP, &r);
     hle_st8(f->t, F2_MVP_VALID, MUT(216, (uint8_t)w0, 0));
 }
@@ -324,6 +336,23 @@ static int cmd_vtx(struct f3 *f)
     } else
         for (i = 0; i < n + (n & 1); i++)
             f2_ld_vin(t, s4 + 16 * i, &in[i]);
+    if (g_ortho_pending) {                              /* (N64_WIDE 2D: the first batch through an orthographic projection) */
+        struct fx2_mtx mp;
+        double v[34][3];
+        f2_ld_mtx(t, F2_MVP, &mp);
+        for (i = 0; i < n; i++) { v[i][0] = in[i].x; v[i][1] = in[i].y; v[i][2] = in[i].z; }
+        if (wide2d_batch(&mp, v, n)) {
+            _Static_assert(sizeof(mp) == sizeof(struct f3d_mtx), "matrix layout");
+            wide_squeeze_x((struct f3d_mtx *)(void *)&mp, g_wide_k);
+            f2_st_mtx(t, F2_MVP, &mp);
+            f2_ld_vctx(t, &c);
+            c.gen204 = f->b->gen204;
+            if (lit)
+                f2_ld_lights(t, hle_dm8(t, F2_LIGHTS_SIZE) / F2_LIGHT_STRIDE, &c.L);
+            if (wide2d_after_squeeze(f, w2e2))
+                return HLE_DECLINE;
+        }
+    }
     fx2_vtx_xform(&c, in, n, out);
     if (t->gate || t->cmds) {                           /* (the latch policy's data situations) */
         uint32_t fo = 0;
@@ -839,6 +868,8 @@ static int run_loop(struct f3 *f, int *handover)
         kd = f->kind[w0 >> 24];
         if (hle_cmd(t, w0 >> 24))                       /* (the latch policy's command-kind gate; the count of a replay under validation) */
             return HLE_DECLINE;
+        if (wide2d_before_cmd(f, w2e2))                 /* (N64_WIDE 2D: the game's othermode back after a squeezed orthographic matrix) */
+            return HLE_DECLINE;
         t_cmd = g_prof ? ticks() : 0;
         if (f->trace)
             fprintf(stderr, "CMD %5u k0=%08x op=%02x kind=%u w0=%08x w1=%08x out=%u entry=%04x\n", f->ncmd++, f->k0 + f->k1, w0 >> 24, kd, w0, w1, f->total + (f->s7 - (f->s6 - OUT_BYTES)), hle_dm16(t, JUMP_TABLE + 2 * (int)(int8_t)(w0 >> 24)));
@@ -913,6 +944,10 @@ static int run_loop(struct f3 *f, int *handover)
             hle_st32(t, 0xd8, w1);
             break;
         case K_HALF2:
+            if (g_wide_k > 0 && wide2d_on()) {          /* (N64_WIDE 2D: the rectangle squeezed, wide2d.h) */
+                rc = wide2d_rect(f, w2e2, hle_dm32(t, 0xd0), hle_dm32(t, 0xd4), hle_dm32(t, 0xd8), w1, hle_dm32(t, 0xc8), hle_dm32(t, 0xcc)) ? HLE_DECLINE : HLE_OK;
+                break;
+            }
             hle_st32(t, f->s7, hle_dm32(t, 0xd0));
             hle_st32(t, f->s7 + 4, hle_dm32(t, 0xd4));
             hle_st32(t, f->s7 + 8, hle_dm32(t, 0xd8));
@@ -946,6 +981,7 @@ static int run_loop(struct f3 *f, int *handover)
             hle_st32(t, a, (hle_dm32(t, a) & ~mask) | w1);
             e0 = hle_dm32(t, 0xc8);
             e1 = hle_dm32(t, 0xcc);
+            e0 = wide2d_om(e0, e1);                     /* (N64_WIDE 2D: tracked; point sampling drawn bilinear under a squeezed matrix at 1x) */
             hle_st32(t, f->s7, e0);
             hle_st32(t, f->s7 + 4, e1);
             f->s7 += 8;
@@ -968,6 +1004,8 @@ static int run_loop(struct f3 *f, int *handover)
             }
             if (kd != K_SYNC)
                 hle_st32(t, f->s7 + MUT(1, 4, 0), w1);
+            if (kd != K_SYNC)
+                w0 = wide2d_rdp(w0, w1);                /* (N64_WIDE 2D: the colour image, combiner and othermode tracked) */
 
             hle_st32(t, f->s7, w0);
             f->s7 += 8;
@@ -1221,6 +1259,7 @@ static int f3dex2_run(struct hle_task *t, const struct hle_ucode *u)
         return hle_rsp_run(t, &c);
     }
     memset(&f, 0, sizeof(f));
+    wide2d_task_begin();
     f.t = t;
     f.k0 = c.r[HLE_REG_K0];
     f.k1 = c.r[HLE_REG_K1];

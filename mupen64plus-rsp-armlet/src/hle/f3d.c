@@ -21,6 +21,7 @@
 #include "f3d_dmem.h"
 #include "f3d_bld.h"
 #include "wide.h"
+#include "wide2d.h"
 #include "armlet.h"
 
 /* test builds only (scripts/build.sh native --tools --hmut=N, tools/hle/mutcheck_fuzz.sh): a deliberate error N, to show that the tests catch it (docs/testing.md) */
@@ -202,7 +203,7 @@ static void load_overlay(struct f3d_task *f, int k)             /* the descripto
 
 /* ---- the commands ------------------------------------------------------------------------------------------------------------------------------------------------------------------ */
 /* Joey64 dev N64_WIDE (wide.h): 0 = off (the microcode's MP exactly), else the 0.16 squeeze of clip X for a 4:3 perspective projection. Read once. Counts logged every 4096 recomputes. */
-static int32_t g_wide_k = -1;
+int32_t g_wide_k = -1;                          /* (with the 2D state below: shared with F3DEX / F3DEX2 through wide2d.h) */
 static struct { unsigned long n, widened, other_persp, flat; double last_other; } g_wide;
 /* The 2D proportion correction (CX-1220-037, wide-proportions-1220): with the 3D widened, the frontend shows the frame at 16:9, so 2D
  * the game draws for a 4:3 frame comes out 1.33x wide. It is squeezed about the frame's centre by the same k, which keeps the game's own
@@ -213,25 +214,22 @@ static struct { unsigned long n, widened, other_persp, flat; double last_other; 
  * times k. Texture rectangles: x about the centre, the step times 1/k; copy mode (which cannot scale) goes through 1-cycle with TEXEL0 and
  * a translucent blend, then the game's mode and combiner are put back; rectangles 90% of the frame wide or more keep it, and ones a code's
  * hook marked as done (bit 31 of the second word) are left alone. */
-static int g_wide2d_cur, g_wide2d_prev, g_ortho_pending, g_cc_seen;
-static uint32_t g_cc0, g_cc1;
-static uint32_t g_omh, g_oml;                   /* the othermode the RDP was last given (a raw G_RDPSETOTHERMODE leaves DMEM's copy alone) */
-static int g_om_seen;
+int g_wide2d_cur, g_wide2d_prev, g_ortho_pending, g_cc_seen;
+uint32_t g_cc0, g_cc1;
+uint32_t g_omh, g_oml;                          /* the othermode the RDP was last given (a raw G_RDPSETOTHERMODE leaves DMEM's copy alone) */
+int g_om_seen;
+/* No stacking (CX-1220-069): a perspective made for a widescreen picture (aspect 1.70-1.85: a widescreen cheat's projection, or a game's
+ * own 16:9 option) means the picture is already wide: N64_WIDE stands down for the rest of the run, 3D and 2D, so a code's picture is
+ * the code's alone (Paper Mario's code widens its world but leaves its 4:3 menu perspectives, which N64_WIDE then squeezed). The
+ * frames before the code's first projection (SM64: the first ~60 after a state load) are N64_WIDE's alone. */
+int g_wide_down;
 /* While a squeezed orthographic matrix is in use, point sampling is drawn bilinear: SM64's menu text is textured quads through it,
  * and squeezed to 3/4 point sampling drops every fourth texel column. g_sq2d: that matrix is current; g_om_restore: the game's own
  * othermode is to go back to the RDP before the next command (the matrix changed). */
-static int g_sq2d, g_om_restore;
+int g_sq2d, g_om_restore;
 /* Squeezed 2D at native 1x has 3 pixels for 4 texels: point sampling drops columns, so it is drawn bilinear (softer, complete). At
- * 2x and up every texel keeps a pixel, so point sampling stays as the game set it (crisp). parallel-RDP's upscale, when linked. */
-unsigned joey64_rdp_upscaling(void);
-#pragma weak joey64_rdp_upscaling
-static inline int wide_soften(void) { return !joey64_rdp_upscaling || joey64_rdp_upscaling() < 2; }
-static inline uint32_t om_h_eff(void)
-{
-    return (g_sq2d && wide_soften() && ((g_omh >> 12) & 3) == 0 && ((g_omh >> 20) & 3) < 2) ? (g_omh | (2u << 12)) : g_omh;
-}
-static struct { unsigned long ortho_sq, ortho_full, rect_sq, rect_copy, rect_full, rect_marked, rect_flip, rect_nocc, rect_relin, ortho_relin; } g_w2;
-static inline int wide2d_on(void) { return g_wide_k > 0 && (g_wide2d_cur || g_wide2d_prev); }
+ * 2x and up every texel keeps a pixel, so point sampling stays as the game set it (crisp): wide_soften, om_h_eff, wide2d_on in wide2d.h. */
+struct wide2d_counts g_w2;
 static void wide_note(void)
 {
     if (++g_wide.n % 4096 == 0) {
@@ -269,9 +267,15 @@ void wide_mvp(const struct f3d_mtx *pj, struct f3d_mtx *mp)
             lo = 4.0 / 3.0 * (1 - WIDE_RATIO_TOL); hi = 4.0 / 3.0 * (1 + WIDE_RATIO_TOL);
         }
     }
+    if (g_wide_down)
+        return;
     if (!wide_persp_aspect(pj, &a))
         g_wide.flat++;
-    else if (a >= lo && a <= hi) {
+    else if (a >= 1.70 && a <= 1.85) {
+        g_wide_down = 1;
+        armlet_log(M64MSG_INFO, "wide: a widescreen projection (aspect %.4f): the picture is already wide (a code or the game's own option), N64_WIDE stands down for this run", a);
+        return;
+    } else if (a >= lo && a <= hi) {
         wide_squeeze_x(mp, g_wide_k);
         g_wide.widened++;
         g_wide2d_cur = 1;

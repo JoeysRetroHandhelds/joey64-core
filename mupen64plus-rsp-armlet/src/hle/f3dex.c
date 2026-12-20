@@ -24,6 +24,7 @@
 #include "f3dex_fx.h"
 #include "f3dex_dmem.h"
 #include "wide.h"
+#include "wide2d.h"
 #include "f3dex_bld.h"
 
 /* test builds only (scripts/build.sh native --tools --hmut=N, tools/hle/mutcheck_fuzz.sh): a deliberate error N, to show that the tests catch it (docs/testing.md) */
@@ -346,6 +347,12 @@ static int emit8(struct f3dex_task *f, uint32_t w0, uint32_t w1)
     }
 }
 
+/* N64_WIDE 2D (wide2d.h): the emitter, and a G_TEXRECT held until its RDPHALF_2 */
+static int w2e(void *c, uint32_t w0, uint32_t w1) { return emit8((struct f3dex_task *)c, w0, w1) != HLE_OK; }
+static int w2_held;
+static uint32_t w2_hw0, w2_hw1;
+#define W2_SQUEEZE(mp) do { _Static_assert(sizeof(*(mp)) == sizeof(struct f3d_mtx), "matrix layout"); wide_squeeze_x((struct f3d_mtx *)(void *)(mp), g_wide_k); } while (0)
+
 /* ---- overlays ------------------------------------------------------------------------------------------------------------------------------------------------------------------- */
 static void load_overlay(struct f3dex_task *f, int k)           /* the DMA table entry at DMEM 8 + 8k: dram word, length-1 halfword, memory address halfword */
 {
@@ -386,6 +393,7 @@ static void mvp_recompute(const struct f3dex_task *f)
     f3dex_load_mtx(&pj, f->t->dmem, f->L->proj, 0);
     fx_mtx_mul(&mv, &pj, &mp);
     wide_mvp_any(&pj, &mp);                             /* (N64_WIDE, off by default: wide.h) */
+    wide2d_recompute(&pj);
     f3dex_store_mtx(&mp, f->t->dmem, f->L->mvp);
 }
 
@@ -535,6 +543,20 @@ static int cmd_vtx(struct f3dex_task *f, uint32_t w0, uint32_t w1)
         return hle_decline(t, "G_VTX: light state unusual");
     for (i = 0; i < cnt; i++)
         f3dex_load_vin(&in[i], s.img, s.base + 16 * i, s.ram);
+    if (g_ortho_pending && !f->b->l3brk) {              /* (N64_WIDE 2D: the first batch through an orthographic projection) */
+        struct f3dex_mtx mp;
+        double v[32][3];
+        f3dex_load_mtx(&mp, t->dmem, f->L->mvp, 0);
+        for (i = 0; i < cnt; i++) { v[i][0] = in[i].x; v[i][1] = in[i].y; v[i][2] = in[i].z; }
+        if (wide2d_batch(&mp, v, cnt)) {
+            W2_SQUEEZE(&mp);
+            f3dex_store_mtx(&mp, t->dmem, f->L->mvp);
+            if (f3dex_load_vctx(&ctx, t->dmem, f->fx))
+                return hle_decline(t, "G_VTX: light state unusual");
+            if (wide2d_after_squeeze(f, w2e))
+                return HLE_DECLINE;
+        }
+    }
     if (fx_vtx(&ctx, in, cnt, out))
         return hle_decline(t, "G_VTX: state outside what the native code supports");
     if (t->gate || t->cmds) {                           /* (the latch policy's data situations) */
@@ -1067,6 +1089,8 @@ static int f3dex_run(struct hle_task *t, const struct hle_ucode *u)
     f.fx = &b->fx;
     f.exact = exact;
     { static int tr = -1; if (tr < 0) tr = getenv("F3DEX_TRACE") != NULL; f.trace = tr; }
+    wide2d_task_begin();
+    w2_held = 0;
     t->fam = &f;
     if (hle_dm32(t, 0xfc4) & 1)
         return hle_decline(t, "yielded task");
@@ -1110,6 +1134,13 @@ static int f3dex_run(struct hle_task *t, const struct hle_ucode *u)
         if (hle_cmd(t, op))                             /* (the latch policy's command-kind gate; the count of a replay under validation) */
             return HLE_DECLINE;
         if (f.trace) fprintf(stderr, "F3DEX cmd %u: %08x %08x\n", f.ncmds, w0, w1);
+        if (wide2d_before_cmd(&f, w2e))                 /* (N64_WIDE 2D: the game's othermode back after a squeezed orthographic matrix) */
+            return HLE_DECLINE;
+        if (w2_held && (op >= 0xc0 || (f.kind[op] != K1_HALF1 && f.kind[op] != K1_HALF2))) {      /* (a held rectangle whose halves did not follow: as it was) */
+            w2_held = 0;
+            if (emit8(&f, w2_hw0, w2_hw1) != HLE_OK)
+                return HLE_DECLINE;
+        }
         if (f.s2) {                                     /* S2DEX 1.x (hle_s2dex1.h) */
             rc = s2_cmd(&f, &c, op, w0, w1);
             if (rc == S2R_END)
@@ -1131,7 +1162,9 @@ static int f3dex_run(struct hle_task *t, const struct hle_ucode *u)
                 hle_st16(t, 0x148, (uint16_t)((w1 >> 12) & 0xfff));
                 hle_st16(t, 0x14a, (uint16_t)(w1 & 0xfff));
             }
-            if (emit8(&f, w0, w1) != HLE_OK)
+            if (g_wide_k > 0 && (op == 0xe4 || op == 0xe5) && wide2d_on()) {     /* (N64_WIDE 2D: held for its halves) */
+                w2_held = 1; w2_hw0 = w0; w2_hw1 = w1;
+            } else if (emit8(&f, wide2d_rdp(w0, w1), w1) != HLE_OK)
                 return HLE_DECLINE;
         } else if (op >= 0x40 && op < 0x80) {
             /* class 1: a no-op without a DMA */
@@ -1177,6 +1210,12 @@ static int f3dex_run(struct hle_task *t, const struct hle_ucode *u)
                 hle_st32(t, L->half1, w1);
                 break;
             case K1_HALF2:
+                if (w2_held) {
+                    w2_held = 0;
+                    if (wide2d_rect(&f, w2e, w2_hw0, w2_hw1, hle_dm32(t, L->half1), w1, hle_dm32(t, L->omh), hle_dm32(t, L->oml)))
+                        return HLE_DECLINE;
+                    break;
+                }
                 if (emit8(&f, hle_dm32(t, L->half1), w1) != HLE_OK)
                     return HLE_DECLINE;
                 break;
@@ -1255,7 +1294,7 @@ static int f3dex_run(struct hle_task *t, const struct hle_ucode *u)
                 unsigned a = kd == K1_OML ? L->oml : L->omh;
                 uint32_t m = (uint32_t)(((1u << (w0 & 31)) - 1) << ((w0 >> 8) & 31));
                 hle_st32(t, a, (hle_dm32(t, a) & ~m) | w1);
-                if (emit8(&f, hle_dm32(t, L->omh), hle_dm32(t, L->oml)) != HLE_OK)
+                if (emit8(&f, wide2d_om(hle_dm32(t, L->omh), hle_dm32(t, L->oml)), hle_dm32(t, L->oml)) != HLE_OK)
                     return HLE_DECLINE;
                 break;
             }
@@ -1342,6 +1381,11 @@ static int f3dex_run(struct hle_task *t, const struct hle_ucode *u)
     }
 
 end:
+    if (w2_held) {                                      /* (N64_WIDE 2D) */
+        w2_held = 0;
+        emit8(&f, w2_hw0, w2_hw1);
+    }
+    wide2d_task_end(&f, w2e);
     if (!f.exact)
         sync_out(&f);
     /* the end of the task: the overlay 3 code is loaded and runs: SP_STATUS gets SIG2, BREAK (L3DEX: the same code in the text, no overlay) */

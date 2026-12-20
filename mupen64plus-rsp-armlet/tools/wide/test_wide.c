@@ -5,6 +5,16 @@
 #include <string.h>
 #include <math.h>
 #include "wide.h"
+#include "wide2d.h"
+
+/* wide2d.h's state (f3d.c's in the core) */
+int32_t g_wide_k = 49152;
+int g_wide2d_cur, g_wide2d_prev, g_ortho_pending, g_cc_seen, g_om_seen, g_sq2d, g_om_restore, g_wide_down;
+uint32_t g_cc0, g_cc1, g_omh, g_oml;
+struct wide2d_counts g_w2;
+static uint32_t cap[32][2];
+static int ncap;
+static int capture(void *c, uint32_t w0, uint32_t w1) { (void)c; cap[ncap][0] = w0; cap[ncap][1] = w1; ncap++; return 0; }
 
 const uint16_t rsp_reciprocal_rom[1024];   /* (f3d_vtx_fx.c links it; the matrix multiply does not read it) */
 
@@ -132,6 +142,64 @@ int main(void)
         float fr[4][4] = { { 1.2f, 0, 0, 0 }, { 0, 1.6f, 0, 0 }, { 0.3f, 0, -1.01f, -1 }, { 0, 0, -20.f, 0 } };
         f2l(fr, &q);
         CHECK(!wide_is_perspective(&q), "off-centre frustum seen as a plain perspective");
+    }
+    {   /* wide2d.h (CX-1220-069): the shared F3DEX / F3DEX2 2D rules */
+        struct f3d_mtx o;
+        double hud[4][3] = { { 20, 20, 0 }, { 100, 20, 0 }, { 20, 40, 0 }, { 100, 40, 0 } };
+        double full[4][3] = { { 0, 0, 0 }, { 320, 0, 0 }, { 0, 240, 0 }, { 320, 240, 0 } };
+        double past[2][3] = { { -40, 0, 0 }, { 100, 0, 0 } };
+        ortho(&o, 0, 320, 0, 240, -10, 10, 1);
+        g_wide2d_cur = 1;
+        g_ortho_pending = 0;
+        CHECK(!wide2d_batch(&o, hud, 4), "batch decided without a pending orthographic recompute");
+        wide2d_recompute(&o);
+        CHECK(g_ortho_pending, "orthographic recompute not pending");
+        CHECK(wide2d_batch(&o, hud, 4) && g_sq2d, "a HUD batch not squeezed");
+        CHECK(!g_ortho_pending, "pending after the batch");
+        wide2d_recompute(&o);
+        CHECK(!g_sq2d && g_om_restore, "a new recompute did not end the squeezed state");
+        g_om_restore = 0;
+        CHECK(!wide2d_batch(&o, full, 4) && !g_sq2d, "a full-screen batch squeezed");
+        wide2d_recompute(&o);
+        CHECK(!wide2d_batch(&o, past, 2), "a batch past the edge squeezed");
+        g_wide2d_cur = g_wide2d_prev = 0;
+        wide2d_recompute(&o);
+        CHECK(!wide2d_batch(&o, hud, 4), "squeezed with nothing widened");
+        g_wide2d_cur = 1;
+        g_wide_down = 1;
+        wide2d_recompute(&o);
+        CHECK(!wide2d_batch(&o, hud, 4) && !wide2d_on(), "squeezed after standing down (a widescreen code)");
+        g_wide_down = 0;
+        persp(&o, 45, 4.0f / 3, 100, 12800, 1);
+        wide2d_recompute(&o);
+        CHECK(!g_ortho_pending, "a perspective left pending");
+        /* rectangles: 1-cycle bilinear, x 20 .. 60 at 320 wide -> about the centre by 0.75, the step 1/0.75 */
+        g_om_seen = 1; g_omh = 0xef000000u | (0u << 20) | (2u << 12); g_oml = 0x00504240u; g_sq2d = 0;
+        ncap = 0;
+        CHECK(!wide2d_rect(0, capture, 0xe4000000u | (240u << 12) | 80u, (80u << 12) | 40u, 0, (1024u << 16) | 1024u, 0, 0), "rect emit failed");
+        CHECK(ncap == 2, "bilinear rect: %d commands", ncap);
+        CHECK(((cap[0][1] >> 12) & 0xfff) == 220 && ((cap[0][0] >> 12) & 0xfff) == 340, "rect x %u .. %u (want 220 .. 340)", (cap[0][1] >> 12) & 0xfff, (cap[0][0] >> 12) & 0xfff);
+        CHECK((cap[1][1] >> 16) == 1365, "rect step %u (want 1365)", cap[1][1] >> 16);
+        /* point-sampled at 1x: drawn bilinear, the mode put back */
+        g_omh = 0xef000000u; ncap = 0;
+        wide2d_rect(0, capture, 0xe4000000u | (240u << 12) | 80u, (80u << 12) | 40u, 0, (1024u << 16) | 1024u, 0, 0);
+        CHECK(ncap == 6 && ((cap[1][0] >> 12) & 3) == 2 && cap[5][0] == g_omh, "point rect: %d commands", ncap);
+        /* copy mode: through 1-cycle and back, combiner restored */
+        g_omh = 0xef000000u | (2u << 20); g_cc_seen = 1; g_cc0 = 0xfc121824u; g_cc1 = 0xff33ffffu; ncap = 0;
+        wide2d_rect(0, capture, 0xe4000000u | (240u << 12) | 80u, (80u << 12) | 40u, 0, (4096u << 16) | 1024u, 0, 0);
+        CHECK(ncap == 8 && cap[7][0] == g_cc0 && cap[7][1] == g_cc1 && (cap[4][1] >> 16) == 1365, "copy rect: %d commands, step %u", ncap, cap[4][1] >> 16);
+        /* left as they are: flipped, marked, nearly full width */
+        g_omh = 0xef000000u | (2u << 12); ncap = 0;
+        wide2d_rect(0, capture, 0xe5000000u | (240u << 12) | 80u, (80u << 12) | 40u, 1, 2, 0, 0);
+        wide2d_rect(0, capture, 0xe4000000u | (240u << 12) | 80u, 0x80000000u | (80u << 12) | 40u, 1, 2, 0, 0);
+        wide2d_rect(0, capture, 0xe4000000u | (1280u << 12) | 80u, (4u << 12) | 40u, 1, 2, 0, 0);
+        CHECK(ncap == 6 && cap[0][0] >> 24 == 0xe5 && ((cap[2][1] >> 12) & 0xfff) == 80 && ((cap[4][1] >> 12) & 0xfff) == 4, "kept rects: %d commands", ncap);
+        /* othermode tracking: point sampling shown bilinear only while squeezed */
+        g_sq2d = 1;
+        CHECK(((wide2d_om(0xef000000u, 0) >> 12) & 3) == 2, "point sampling under a squeezed matrix not bilinear");
+        g_sq2d = 0;
+        CHECK(((wide2d_om(0xef000000u, 0) >> 12) & 3) == 0, "point sampling changed without a squeeze");
+        CHECK(wide2d_rdp(0xff100000u | 639u, 0) && w2_cw == 640, "colour image width not tracked");
     }
     printf(fails ? "%d FAILED\n" : "all passed\n", fails);
     return fails != 0;
