@@ -229,6 +229,29 @@ static void wide_note(void)
     }
 }
 
+void wide_mvp(const struct f3d_mtx *pj, struct f3d_mtx *mp)
+{
+    double a;
+    if (g_wide_k < 0) {
+        g_wide_k = wide_parse_env(getenv("N64_WIDE"));
+        if (g_wide_k)
+            armlet_log(M64MSG_INFO, "wide: N64_WIDE on, a 4:3 perspective's clip X times %.4f (dev prototype)", g_wide_k / 65536.0);
+    }
+    if (!g_wide_k)
+        return;
+    if (!wide_persp_aspect(pj, &a))
+        g_wide.flat++;
+    else if (fabs(a - 4.0 / 3.0) <= WIDE_RATIO_TOL * 4.0 / 3.0) {
+        wide_squeeze_x(mp, g_wide_k);
+        g_wide.widened++;
+        g_wide2d_cur = 1;
+    } else {
+        g_wide.other_persp++;
+        g_wide.last_other = a;
+    }
+    wide_note();
+}
+
 static void mtx_recompute(struct hle_task *t, const struct f3d_layout *lay)
 {
     struct f3d_mtx mv, pj, mp;
@@ -242,18 +265,9 @@ static void mtx_recompute(struct hle_task *t, const struct f3d_layout *lay)
     }
     if (g_wide_k) {
         g_ortho_pending = 0;
-        if (wide_matches(&pj, 4.0 / 3.0)) {
-            wide_squeeze_x(&mp, g_wide_k);
-            g_wide.widened++;
-            g_wide2d_cur = 1;
-        } else if (wide_is_perspective(&pj)) {
-            g_wide.other_persp++;
-            g_wide.last_other = wide_aspect(&pj);
-        } else {
-            g_wide.flat++;
+        wide_mvp(&pj, &mp);
+        if (!wide_is_perspective(&pj))
             g_ortho_pending = 1;                        /* decided at the next G_VTX (wide2d_on, the batch's place) */
-        }
-        wide_note();
     }
     f3d_store_mtx(&mp, t->dmem, lay->mp);
 }

@@ -23,6 +23,7 @@
 #include "latch.h"
 #include "probe.h"
 #include "prsp_native.h"
+#include "wide.h"
 
 #ifdef ARMLET_NATIVE
 
@@ -185,6 +186,7 @@ static void do_mtx_mul_mvp(struct f3 *f, uint32_t w0)
     f2_ld_mtx(f->t, F2_MV, &mv);
     f2_ld_mtx(f->t, F2_P, &p);
     fx2_mtx_mul(&mv, &p, &r);
+    wide_mvp_any(&p, &r);                               /* (N64_WIDE, off by default: wide.h) */
     f2_st_mtx(f->t, F2_MVP, &r);
     hle_st8(f->t, F2_MVP_VALID, MUT(216, (uint8_t)w0, 0));
 }

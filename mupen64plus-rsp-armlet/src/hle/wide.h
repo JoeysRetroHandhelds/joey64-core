@@ -6,8 +6,11 @@
  * multiplies it into the combined matrix (MP = MV x P) that every G_VTX uses. Squeezing column 0 of MP (the clip X output, row-vector convention) by k = 4/3 / target is exactly
  * P' = P x diag(k, 1, 1, 1): the frustum widens, the RSP's own clipping and culling work on the widened frustum, Y, Z and W are untouched.
  *
- * Only a projection of the plain guPerspective shape whose aspect is 4:3 is widened: row/column zeros exact, column 3 = (0, 0, -s, 0), and P[1][1] / P[0][0] within RATIO_TOL of 4/3.
- * So a widescreen code (which makes the game call guPerspective at 16:9) never stacks with it, and orthographic draws (HUD, skybox, fades: column 3 = (0, 0, 0, s)) are left alone.
+ * A projection is taken for a perspective when its W column depends on position (rows 0-2 of column 3 not zero) and columns 0, 1 and 3 are
+ * orthogonal in rows 0-2; its aspect is |column 1| / |column 0| there. That is guPerspective's shape (column 3 = (0, 0, -s, 0)) and also a
+ * perspective with a view matrix multiplied onto the projection stack (rotation, translation, uniform scale: many games load lookAt there),
+ * since a rigid view keeps the columns' lengths and angles. Only an aspect within RATIO_TOL of 4:3 is widened, so a widescreen code (which
+ * makes the game call guPerspective at 16:9) never stacks with it, and orthographic draws (HUD, skybox, fades: no W dependence) are left alone.
  *
  * Pure functions on struct f3d_mtx (no DMEM), unit-tested on the PC (tools/wide/test_wide.c).
  *
@@ -35,34 +38,50 @@ static inline void wide_mtx_set(struct f3d_mtx *m, int r, int c, int32_t v)
     m->f[r][c] = (uint16_t)((uint32_t)v & 0xffff);
 }
 
-/* 1 when p is a perspective projection of guPerspective's shape (any scale, either sign of the W row), with no off-axis terms */
-static inline int wide_is_perspective(const struct f3d_mtx *p)
+#define WIDE_ORTHO_TOL 0.01             /* the normalized dot products of columns 0, 1, 3 (rows 0-2) a perspective may have */
+
+/* 1 when p is a perspective (see the top), its aspect in *aspect */
+static inline int wide_persp_aspect(const struct f3d_mtx *p, double *aspect)
 {
-    int32_t m00 = wide_mtx_get(p, 0, 0), m11 = wide_mtx_get(p, 1, 1), m23 = wide_mtx_get(p, 2, 3);
-    if (m00 == 0 || m11 == 0 || m23 == 0)
-        return 0;
-    if (wide_mtx_get(p, 0, 1) || wide_mtx_get(p, 0, 2) || wide_mtx_get(p, 0, 3))
-        return 0;
-    if (wide_mtx_get(p, 1, 0) || wide_mtx_get(p, 1, 2) || wide_mtx_get(p, 1, 3))
-        return 0;
-    if (wide_mtx_get(p, 3, 3) || wide_mtx_get(p, 3, 0) || wide_mtx_get(p, 3, 1))
-        return 0;
+    double c[3][3], n[3];
+    static const int col[3] = { 0, 1, 3 };
+    for (int k = 0; k < 3; k++) {
+        n[k] = 0;
+        for (int r = 0; r < 3; r++) {
+            c[k][r] = wide_mtx_get(p, r, col[k]) / 65536.0;
+            n[k] += c[k][r] * c[k][r];
+        }
+        n[k] = sqrt(n[k]);
+        if (!(n[k] > 1e-6))
+            return 0;
+    }
+    for (int a = 0; a < 3; a++)
+        for (int b = a + 1; b < 3; b++) {
+            double d = c[a][0] * c[b][0] + c[a][1] * c[b][1] + c[a][2] * c[b][2];
+            if (fabs(d) > WIDE_ORTHO_TOL * n[a] * n[b])
+                return 0;
+        }
+    if (aspect)
+        *aspect = n[1] / n[0];
     return 1;
 }
 
-/* the aspect a perspective p was made for: P[1][1] / P[0][0] (> 0 for a normal projection) */
+static inline int wide_is_perspective(const struct f3d_mtx *p) { return wide_persp_aspect(p, 0); }
+
+/* the aspect a perspective p was made for: |column 1| / |column 0| (rows 0-2) */
 static inline double wide_aspect(const struct f3d_mtx *p)
 {
-    return (double)wide_mtx_get(p, 1, 1) / (double)wide_mtx_get(p, 0, 0);
+    double a = 0;
+    wide_persp_aspect(p, &a);
+    return a;
 }
 
 /* 1 when p is a perspective made for `native` (4:3) */
 static inline int wide_matches(const struct f3d_mtx *p, double native)
 {
     double a;
-    if (!wide_is_perspective(p))
+    if (!wide_persp_aspect(p, &a))
         return 0;
-    a = wide_aspect(p);
     return fabs(a - native) <= WIDE_RATIO_TOL * native;
 }
 
@@ -101,5 +120,13 @@ static inline int32_t wide_parse_env(const char *e)
         return 0;
     return wide_factor_q16(4.0 / 3.0, w / h);
 }
+
+/* N64_WIDE across the microcodes (f3d.c holds the state and the counters): given the projection pj, squeeze the product mp when pj is a
+ * 4:3 perspective. The F3DEX / F3DEX2 matrices have f3d_mtx's layout (wide_mvp_any). */
+void wide_mvp(const struct f3d_mtx *pj, struct f3d_mtx *mp);
+#define wide_mvp_any(pj, mp) do { \
+        _Static_assert(sizeof(*(pj)) == sizeof(struct f3d_mtx) && sizeof(*(mp)) == sizeof(struct f3d_mtx), "matrix layout"); \
+        wide_mvp((const struct f3d_mtx *)(const void *)(pj), (struct f3d_mtx *)(void *)(mp)); \
+    } while (0)
 
 #endif

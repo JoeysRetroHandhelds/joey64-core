@@ -114,6 +114,25 @@ int main(void)
             for (int c = 1; c < 4; c++)
                 CHECK(wide_mtx_get(&mp, r, c) == wide_mtx_get(&mp2, r, c), "column %d changed", c);
     }
+    /* a view (lookAt: rotation + translation, uniform scale) multiplied onto the projection stack keeps the aspect: matched at 4:3, not at 16:9 */
+    {
+        float yaw = 0.7f, pitch = -0.3f, cy = cosf(yaw), sy = sinf(yaw), cp = cosf(pitch), sp = sinf(pitch), sc = 0.5f;
+        float mf[4][4] = { { cy * sc, sy * sp * sc, -sy * cp * sc, 0 }, { 0, cp * sc, sp * sc, 0 }, { sy * sc, -cy * sp * sc, cy * cp * sc, 0 }, { -300.f * sc, 120.f * sc, -2000.f * sc, 1 } };
+        struct f3d_mtx v, vp;
+        f2l(mf, &v);
+        f3d_mtx_mul_scalar(&v, &p, &vp);
+        CHECK(wide_matches(&vp, 4.0 / 3.0), "lookAt x 4:3 perspective not matched (aspect %.5f)", wide_aspect(&vp));
+        persp(&q, 45, 1.7773438f, 100, 12800, 1);
+        f3d_mtx_mul_scalar(&v, &q, &vp);
+        CHECK(wide_is_perspective(&vp) && !wide_matches(&vp, 4.0 / 3.0), "lookAt x 16:9 matched (aspect %.5f)", wide_aspect(&vp));
+        ortho(&q, 0, 320, 0, 240, -10, 10, 1);
+        f3d_mtx_mul_scalar(&v, &q, &vp);
+        CHECK(!wide_is_perspective(&vp), "lookAt x ortho seen as perspective");
+        /* an off-centre frustum (guFrustum, l != -r) is left alone */
+        float fr[4][4] = { { 1.2f, 0, 0, 0 }, { 0, 1.6f, 0, 0 }, { 0.3f, 0, -1.01f, -1 }, { 0, 0, -20.f, 0 } };
+        f2l(fr, &q);
+        CHECK(!wide_is_perspective(&q), "off-centre frustum seen as a plain perspective");
+    }
     printf(fails ? "%d FAILED\n" : "all passed\n", fails);
     return fails != 0;
 }

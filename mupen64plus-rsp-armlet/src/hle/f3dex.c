@@ -23,6 +23,7 @@
 #include "probe.h"
 #include "f3dex_fx.h"
 #include "f3dex_dmem.h"
+#include "wide.h"
 #include "f3dex_bld.h"
 
 /* test builds only (scripts/build.sh native --tools --hmut=N, tools/hle/mutcheck_fuzz.sh): a deliberate error N, to show that the tests catch it (docs/testing.md) */
@@ -384,6 +385,7 @@ static void mvp_recompute(const struct f3dex_task *f)
     f3dex_load_mtx(&mv, f->t->dmem, f->L->mv, 0);
     f3dex_load_mtx(&pj, f->t->dmem, f->L->proj, 0);
     fx_mtx_mul(&mv, &pj, &mp);
+    wide_mvp_any(&pj, &mp);                             /* (N64_WIDE, off by default: wide.h) */
     f3dex_store_mtx(&mp, f->t->dmem, f->L->mvp);
 }
 
