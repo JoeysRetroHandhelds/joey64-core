@@ -20,6 +20,8 @@
 #include "f3d_fx.h"
 #include "f3d_dmem.h"
 #include "f3d_bld.h"
+#include "wide.h"
+#include "armlet.h"
 
 /* test builds only (scripts/build.sh native --tools --hmut=N, tools/hle/mutcheck_fuzz.sh): a deliberate error N, to show that the tests catch it (docs/testing.md) */
 #ifdef ARMLET_HLE_MUTATE
@@ -196,12 +198,41 @@ static void load_overlay(struct f3d_task *f, int k)             /* the descripto
 }
 
 /* ---- the commands ------------------------------------------------------------------------------------------------------------------------------------------------------------------ */
+/* Joey64 dev N64_WIDE (wide.h): 0 = off (the microcode's MP exactly), else the 0.16 squeeze of clip X for a 4:3 perspective projection. Read once. Counts logged every 4096 recomputes. */
+static int32_t g_wide_k = -1;
+static struct { unsigned long n, widened, other_persp, flat; double last_other; } g_wide;
+static void wide_note(void)
+{
+    if (++g_wide.n % 4096 == 0) {
+        armlet_log(M64MSG_INFO, "wide: of the last 4096 MP recomputes %lu had a 4:3 perspective and were widened (k %.4f), %lu a perspective of another aspect (last %.4f) left as it is, %lu no perspective (orthographic, left as it is)",
+                   g_wide.widened, g_wide_k / 65536.0, g_wide.other_persp, g_wide.last_other, g_wide.flat);
+        g_wide.widened = g_wide.other_persp = g_wide.flat = 0;
+    }
+}
+
 static void mtx_recompute(struct hle_task *t, const struct f3d_layout *lay)
 {
     struct f3d_mtx mv, pj, mp;
     f3d_load_mtx(&mv, t->dmem, lay->mv, 0);
     f3d_load_mtx(&pj, t->dmem, lay->mv + 0x40, 0);
     f3d_mtx_mul(&mv, &pj, &mp);
+    if (g_wide_k < 0) {
+        g_wide_k = wide_parse_env(getenv("N64_WIDE"));
+        if (g_wide_k)
+            armlet_log(M64MSG_INFO, "wide: N64_WIDE=%s: a 4:3 perspective projection's clip X is squeezed by %.4f on the native F3D path (dev prototype)", getenv("N64_WIDE"), g_wide_k / 65536.0);
+    }
+    if (g_wide_k) {
+        if (wide_matches(&pj, 4.0 / 3.0)) {
+            wide_squeeze_x(&mp, g_wide_k);
+            g_wide.widened++;
+        } else if (wide_is_perspective(&pj)) {
+            g_wide.other_persp++;
+            g_wide.last_other = wide_aspect(&pj);
+        } else {
+            g_wide.flat++;
+        }
+        wide_note();
+    }
     f3d_store_mtx(&mp, t->dmem, lay->mp);
 }
 
