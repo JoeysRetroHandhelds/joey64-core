@@ -76,6 +76,9 @@ struct f3d_task {
     struct f3d_vtx vb[32];              /* the vertex records G_VTX made (DMEM has them too), valid per slot in vb_ok */
     const char *bad;                    /* a reason to decline found where the function could not return one (checked at the head of the loop) */
     uint32_t vb_ok;
+    int held;                           /* N64_WIDE 2D: a G_TEXRECT held until its RDPHALF_2 says the steps (hw0 hw1) */
+    uint32_t hw0, hw1;
+    unsigned cw;                        /* N64_WIDE 2D: the colour image's width (G_SETCIMG), the frame centre for the squeeze */
     uint32_t phantom;                   /* slots the microcode's pair store overwrote with the flags of a vertex it computed from stale input (the partner of an odd count): their flags are not the record's */
 };
 
@@ -201,12 +204,28 @@ static void load_overlay(struct f3d_task *f, int k)             /* the descripto
 /* Joey64 dev N64_WIDE (wide.h): 0 = off (the microcode's MP exactly), else the 0.16 squeeze of clip X for a 4:3 perspective projection. Read once. Counts logged every 4096 recomputes. */
 static int32_t g_wide_k = -1;
 static struct { unsigned long n, widened, other_persp, flat; double last_other; } g_wide;
+/* The 2D proportion correction (CX-1220-037, wide-proportions-1220): with the 3D widened, the frontend shows the frame at 16:9, so 2D
+ * the game draws for a 4:3 frame comes out 1.33x wide. It is squeezed about the frame's centre by the same k, which keeps the game's own
+ * layout (every element where it is against the 4:3 picture, alignment between elements kept) and the shapes. Only while this task or the
+ * one before widened a 4:3 perspective: with a widescreen code the game's projection is already 16:9, nothing is widened and no 2D is
+ * touched (no double correction). Orthographic draws: decided at the first G_VTX after the projection changes, from that batch's place:
+ * one that reaches both sides (full-screen fades and shading) or past an edge (backgrounds, the skybox) keeps the whole frame; else clip X
+ * times k. Texture rectangles: x about the centre, the step times 1/k; copy mode (which cannot scale) goes through 1-cycle with TEXEL0 and
+ * a translucent blend, then the game's mode and combiner are put back; rectangles 90% of the frame wide or more keep it, and ones a code's
+ * hook marked as done (bit 31 of the second word) are left alone. */
+static int g_wide2d_cur, g_wide2d_prev, g_ortho_pending, g_cc_seen;
+static uint32_t g_cc0, g_cc1;
+static struct { unsigned long ortho_sq, ortho_full, rect_sq, rect_copy, rect_full, rect_marked, rect_flip, rect_nocc; } g_w2;
+static inline int wide2d_on(void) { return g_wide_k > 0 && (g_wide2d_cur || g_wide2d_prev); }
 static void wide_note(void)
 {
     if (++g_wide.n % 4096 == 0) {
         armlet_log(M64MSG_INFO, "wide: of the last 4096 MP recomputes %lu had a 4:3 perspective and were widened (k %.4f), %lu a perspective of another aspect (last %.4f) left as it is, %lu no perspective (orthographic, left as it is)",
                    g_wide.widened, g_wide_k / 65536.0, g_wide.other_persp, g_wide.last_other, g_wide.flat);
+        armlet_log(M64MSG_INFO, "wide 2D: orthographic draws squeezed %lu, kept full (full width or past an edge) %lu; texture rectangles squeezed %lu (of them copy mode %lu), kept full %lu, marked by a code %lu, flipped (left) %lu, copy mode without a known combiner (left) %lu",
+                   g_w2.ortho_sq, g_w2.ortho_full, g_w2.rect_sq, g_w2.rect_copy, g_w2.rect_full, g_w2.rect_marked, g_w2.rect_flip, g_w2.rect_nocc);
         g_wide.widened = g_wide.other_persp = g_wide.flat = 0;
+        memset(&g_w2, 0, sizeof(g_w2));
     }
 }
 
@@ -222,14 +241,17 @@ static void mtx_recompute(struct hle_task *t, const struct f3d_layout *lay)
             armlet_log(M64MSG_INFO, "wide: N64_WIDE=%s: a 4:3 perspective projection's clip X is squeezed by %.4f on the native F3D path (dev prototype)", getenv("N64_WIDE"), g_wide_k / 65536.0);
     }
     if (g_wide_k) {
+        g_ortho_pending = 0;
         if (wide_matches(&pj, 4.0 / 3.0)) {
             wide_squeeze_x(&mp, g_wide_k);
             g_wide.widened++;
+            g_wide2d_cur = 1;
         } else if (wide_is_perspective(&pj)) {
             g_wide.other_persp++;
             g_wide.last_other = wide_aspect(&pj);
         } else {
             g_wide.flat++;
+            g_ortho_pending = 1;                        /* decided at the next G_VTX (wide2d_on, the batch's place) */
         }
         wide_note();
     }
@@ -409,6 +431,37 @@ static int cmd_vtx(struct f3d_task *f, uint32_t w0, uint32_t w1)
             f3d_load_vin12(&in[i], s.img, s.base + MUT(497, off, 0) + 12 * i, s.ram, t->dmem, f->b->pal);
         else
             f3d_load_vin(&in[i], s.img, s.base + 16 * i, s.ram);
+    if (g_ortho_pending) {
+        g_ortho_pending = 0;
+        if (wide2d_on()) {
+            struct f3d_mtx mp;
+            double mn = 1e30, mx = -1e30;
+            int past = 0;
+            f3d_load_mtx(&mp, t->dmem, lay->mp, 0);
+            for (i = 0; i < n; i++) {
+                double v[4] = { in[i].x, in[i].y, in[i].z, 1.0 }, cx = 0, cw = 0;
+                for (int r = 0; r < 4; r++) {
+                    cx += v[r] * wide_mtx_get(&mp, r, 0) / 65536.0;
+                    cw += v[r] * wide_mtx_get(&mp, r, 3) / 65536.0;
+                }
+                if (cw <= 0) { past = 1; continue; }
+                cx /= cw;
+                if (cx < mn) mn = cx;
+                if (cx > mx) mx = cx;
+                if (cx < -1.001 || cx > 1.001) past = 1;
+            }
+            if (past || (mn < -0.9 && mx > 0.9))
+                g_w2.ortho_full++;
+            else {
+                wide_squeeze_x(&mp, g_wide_k);
+                f3d_store_mtx(&mp, t->dmem, lay->mp);
+                f->ctx_bad = f3d_load_vctx(&f->ctx, t->dmem, lay);
+                if (f->ctx_bad)
+                    return hle_decline(t, "G_VTX: light state unusual");
+                g_w2.ortho_sq++;
+            }
+        }
+    }
     if (f3d_vtx_xform(ctxp, in, n, out))
         return hle_decline(t, "G_VTX: state outside what the native code supports");
     if (t->gate || t->cmds) {                           /* (the latch policy's data situations) */
@@ -432,6 +485,55 @@ static int cmd_vtx(struct f3d_task *f, uint32_t w0, uint32_t w1)
         if (i & 1)
             hle_st16(t, a + 38, out[i - 1].flags);           /* the pair's word store: the first vertex's flags land in the second one's padding */
     }
+    return HLE_OK;
+}
+
+/* N64_WIDE 2D: the held G_TEXRECT (f->hw0 hw1) with its RDPHALF_1 / _2 words (h1: s t, h2: dsdx dtdy), squeezed about the frame centre */
+static int wide_rect(struct f3d_task *f, uint32_t h1, uint32_t h2)
+{
+    struct hle_task *t = f->t;
+    const struct f3d_layout *lay = f->L;
+    uint32_t w0 = f->hw0, w1 = f->hw1;
+    unsigned xh = (w0 >> 12) & 0xfff, yh = w0 & 0xfff, xl = (w1 >> 12) & 0xfff;
+    uint32_t omh = hle_dm32(t, lay->omh), oml = hle_dm32(t, lay->oml);
+    int copy = ((omh >> 20) & 3) == 2, fill = ((omh >> 20) & 3) == 3;
+    int32_t dsdx = (int16_t)(h2 >> 16), c = (int32_t)(f->cw ? f->cw : 320) * 2;    /* the centre in 10.2 */
+    f->held = 0;
+    if ((w0 >> 24) == 0xe5) { g_w2.rect_flip++; goto as_is; }
+    if (w1 & 0x80000000u) { g_w2.rect_marked++; goto as_is; }
+    if (fill || (int)(xh - xl) >= (int)(f->cw ? f->cw : 320) * 4 * 9 / 10) { g_w2.rect_full++; goto as_is; }
+    if (copy && !g_cc_seen) { g_w2.rect_nocc++; goto as_is; }
+    if (copy) {
+        xh += 4;                                        /* copy mode's lower-right edge is inclusive, 1-cycle's is not */
+        yh += 4;
+        dsdx /= 4;                                      /* copy mode's 4.0 = one texel a pixel = 1-cycle's 1.0 */
+    }
+    {
+        int64_t nxl = c + ((int64_t)((int32_t)xl - c) * g_wide_k >> 16), nxh = c + ((int64_t)((int32_t)xh - c) * g_wide_k >> 16);
+        int64_t nd = ((int64_t)dsdx << 16) / g_wide_k;
+        if (nxl < 0) nxl = 0;
+        if (nxh > 0xfff) nxh = 0xfff;
+        if (nd > 32767) nd = 32767;
+        if (nd < -32768) nd = -32768;
+        uint32_t nw0 = (w0 & 0xff000000u) | ((uint32_t)nxh << 12) | (yh & 0xfff), nw1 = (w1 & 0xff000fffu) | ((uint32_t)nxl << 12);
+        uint32_t nh2 = ((uint32_t)(uint16_t)nd << 16) | (h2 & 0xffff);
+        if (copy) {
+            /* 1-cycle, bilinear, no perspective (TLUT kept); render mode XLU_SURF (both cycles), no Z, no alpha compare; combine TEXEL0 */
+            uint32_t h = (omh & ~((3u << 20) | (3u << 12) | (1u << 19))) | (2u << 12);
+            if (emit8(f, 0xe7000000u, 0) != HLE_OK || emit8(f, h, 0x00504240u) != HLE_OK || emit8(f, 0xfcffffffu, 0xfffcf279u) != HLE_OK)
+                return HLE_DECLINE;
+        }
+        if (emit8(f, nw0, nw1) != HLE_OK || emit8(f, h1, nh2) != HLE_OK)
+            return HLE_DECLINE;
+        if (copy && (emit8(f, 0xe7000000u, 0) != HLE_OK || emit8(f, omh, oml) != HLE_OK || emit8(f, g_cc0, g_cc1) != HLE_OK))
+            return HLE_DECLINE;
+        g_w2.rect_sq++;
+        if (copy) g_w2.rect_copy++;
+        return HLE_OK;
+    }
+as_is:
+    if (emit8(f, w0, w1) != HLE_OK || emit8(f, h1, h2) != HLE_OK)
+        return HLE_DECLINE;
     return HLE_OK;
 }
 
@@ -655,6 +757,10 @@ static int f3d_run(struct hle_task *t, const struct hle_ucode *u)
 
     memset(&f, 0, sizeof(f));
     f.t = t;
+    f.cw = 320;
+    g_wide2d_prev = g_wide2d_cur;                       /* N64_WIDE 2D: this task's and the last one's widening */
+    g_wide2d_cur = 0;
+    g_ortho_pending = 0;
     f.b = b;
     f.L = L;
     { static int tr = -1; if (tr < 0) tr = getenv("F3D_TRACE") != NULL; f.trace = tr; }
@@ -710,9 +816,24 @@ static int f3d_run(struct hle_task *t, const struct hle_ucode *u)
             return HLE_DECLINE;
         if (f.trace) fprintf(stderr, "F3D cmd %u @%06x: %08x %08x\n", f.ncmds, f.k0 - 8, w0, w1);
         if (g_pr.ops) opn[op]++;
+        if (f.held && (op >= 0xc0 || (f.kind[op] != K3_HALF1 && f.kind[op] != K3_HALF2))) {    /* (a held rectangle whose halves did not follow: as it was) */
+            f.held = 0;
+            if (emit8(&f, f.hw0, f.hw1) != HLE_OK)
+                return HLE_DECLINE;
+        }
         if (op >= 0xc0) {                               /* the RDP commands: copied, the segment address of the image commands resolved */
             if (op >= 0xfd)
                 w1 = seg(&f, w1);
+            if (g_wide_k > 0) {
+                if (op == 0xff)
+                    f.cw = (w0 & 0xfff) + 1;
+                else if (op == 0xfc) {
+                    g_cc0 = w0; g_cc1 = w1; g_cc_seen = 1;
+                } else if ((op == 0xe4 || op == 0xe5) && wide2d_on()) {
+                    f.held = 1; f.hw0 = w0; f.hw1 = w1;
+                    goto next;
+                }
+            }
             if (emit8(&f, w0, w1) != HLE_OK)
                 return HLE_DECLINE;
             goto next;
@@ -773,6 +894,11 @@ static int f3d_run(struct hle_task *t, const struct hle_ucode *u)
                 return HLE_DECLINE;
             break;
         case K3_HALF2:
+            if (f.held) {
+                if (wide_rect(&f, hle_dm32(t, L->half1), w1) != HLE_OK)
+                    return HLE_DECLINE;
+                break;
+            }
             if (emit8(&f, hle_dm32(t, L->half1), w1) != HLE_OK)
                 return HLE_DECLINE;
             break;
@@ -874,6 +1000,10 @@ end:
     }
     if (g_pr.on && ++g_pr.runs % 500 == 0)
         pr_dump();
+    if (f.held) {
+        f.held = 0;
+        emit8(&f, f.hw0, f.hw1);
+    }
     flush_pending(&f);
     /* the end of the task: the overlay 3 code is loaded and runs: SP_STATUS gets SIG2, BREAK */
     load_overlay(&f, 3);
