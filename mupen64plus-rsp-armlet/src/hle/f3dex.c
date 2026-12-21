@@ -386,13 +386,15 @@ static struct src fetch(struct f3dex_task *f, uint32_t dram, uint32_t lenreg)
 static inline unsigned dma_bytes(uint32_t w0) { return ((w0 & 0x3ff) | 7) + 1; }
 
 /* ---- matrices (mtx.md) -------------------------------------------------------------------------------------------------------------------------------------------------------- */
+static int wide_forced;                                 /* N64_WIDE: the game put the combined matrix there itself (gSPForceMatrix) */
 static void mvp_recompute(const struct f3dex_task *f)
 {
     struct f3dex_mtx mv, pj, mp;
     f3dex_load_mtx(&mv, f->t->dmem, f->L->mv, 0);
     f3dex_load_mtx(&pj, f->t->dmem, f->L->proj, 0);
     fx_mtx_mul(&mv, &pj, &mp);
-    wide_mvp_any(&pj, &mp);                             /* (N64_WIDE, off by default: wide.h) */
+    wide_forced = 0;
+    wide_mvp_any(&pj, &mp, (int16_t)hle_dm16(f->t, f->L->viewport), (int16_t)hle_dm16(f->t, f->L->viewport + 2));     /* (N64_WIDE, off by default: wide.h) */
     wide2d_recompute(&pj);
     f3dex_store_mtx(&mp, f->t->dmem, f->L->mvp);
 }
@@ -454,10 +456,15 @@ static int cmd_movemem(struct f3dex_task *f, uint32_t w0, uint32_t w1)
     n = 16 - (dest & 15);                               /* LQV + SQV: up to the next 16-byte boundary */
     if (n > dma_bytes(w0))
         return hle_decline(t, "G_MOVEMEM length shorter than the bytes stored");
+    uint32_t vp = hle_dm32(t, f->L->viewport);
     for (i = 0; i < n; i++) {
         unsigned a = s.base + i;
         hle_st8(t, dest + i, s.ram ? ((const uint8_t *)s.img)[(a & 0x7fffff) ^ 3] : hle_dm8(t, a));
     }
+    if (dest >= f->L->mvp && dest < f->L->mvp + 64u)
+        wide_forced = 1;
+    if (g_wide_k > 0 && !wide_forced && dest == f->L->viewport && hle_dm32(t, dest) != vp)
+        mvp_recompute(f);                               /* (N64_WIDE: the camera is judged against its viewport) */
     return HLE_OK;
 }
 

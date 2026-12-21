@@ -143,6 +143,27 @@ int main(void)
         f2l(fr, &q);
         CHECK(!wide_is_perspective(&q), "off-centre frustum seen as a plain perspective");
     }
+    {   /* wide_classify: cameras and viewports as measured in save states (aspect, width, height) */
+        static const struct { const char *what; double a, w, h; enum wide_kind k; } c[] = {
+            { "Super Mario 64", 1.3333, 320, 240, WIDE_NORMAL }, { "Super Mario 64, code", 1.7734, 320, 240, WIDE_ALREADY },
+            { "Banjo-Kazooie", 1.3519, 292, 216, WIDE_NORMAL }, { "Banjo-Kazooie, code", 1.7971, 292, 216, WIDE_ALREADY },
+            { "Super Smash Bros.", 1.3636, 300, 220, WIDE_NORMAL }, { "Super Smash Bros., 4:3 stage", 1.3333, 300, 220, WIDE_NORMAL },
+            { "Donkey Kong 64", 1.3653, 299, 219, WIDE_NORMAL }, { "GoldenEye 007", 1.4545, 320, 220, WIDE_NORMAL },
+            { "GoldenEye 007, code", 1.7734, 320, 220, WIDE_ALREADY }, { "GoldenEye 007, letterbox", 1.7778, 320, 180, WIDE_NORMAL },
+            { "Cruis'n USA", 1.2788, 320, 240, WIDE_NORMAL }, { "Paper Mario", 1.48, 296, 200, WIDE_NORMAL },
+            { "Paper Mario, code", 1.7792, 320, 240, WIDE_ALREADY }, { "Mario Tennis", 1.3393, 384, 224, WIDE_NORMAL },
+            { "Mario Tennis, close-up", 1.7143, 384, 224, WIDE_NORMAL }, { "Mario Kart 64, 2 players", 2.6667, 320, 120, WIDE_NORMAL },
+            { "Mario Kart 64, 4 players", 1.3333, 160, 120, WIDE_NORMAL }, { "Mario Kart 64, code", 1.7778, 320, 240, WIDE_ALREADY },
+            { "Mario Kart 64, 2 players, code", 3.5555, 320, 120, WIDE_ALREADY }, { "Turok 3, 2 players", 2.5936, 284, 109.5, WIDE_NORMAL },
+            { "FIFA 98, 512 wide", 1.3333, 512, 240, WIDE_NORMAL }, { "World Cup 98", 2.1333, 512, 240, WIDE_NORMAL },
+            { "Hexen (its own camera)", 1.6296, 320, 240, WIDE_OTHER }, { "no viewport yet", 1.48, 0, 0, WIDE_OTHER },
+        };
+        for (unsigned i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+            enum wide_kind k2 = wide_classify(c[i].a, (int)(c[i].w * 2), (int)(c[i].h * 2));
+            CHECK(k2 == c[i].k, "%s: %d, expected %d", c[i].what, k2, c[i].k);
+            CHECK(wide_classify(c[i].a, (int)(c[i].w * 2), -(int)(c[i].h * 2)) == c[i].k, "%s: a negative scale", c[i].what);
+        }
+    }
     {   /* wide2d.h (CX-1220-069): the shared F3DEX / F3DEX2 2D rules */
         struct f3d_mtx o;
         double hud[4][3] = { { 20, 20, 0 }, { 100, 20, 0 }, { 20, 40, 0 }, { 100, 40, 0 } };

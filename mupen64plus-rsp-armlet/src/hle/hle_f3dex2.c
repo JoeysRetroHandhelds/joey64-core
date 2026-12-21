@@ -191,13 +191,15 @@ static int w2e2(void *c, uint32_t w0, uint32_t w1)
 }
 
 /* ---- the commands ------------------------------------------------------------------------------------------------------------------------------------------------------------- */
+static int g_wide_mvp;                                  /* N64_WIDE: MVP is the product made here (not one the game put there) */
 static void do_mtx_mul_mvp(struct f3 *f, uint32_t w0)
 {
     struct fx2_mtx mv, p, r;
     f2_ld_mtx(f->t, F2_MV, &mv);
     f2_ld_mtx(f->t, F2_P, &p);
     fx2_mtx_mul(&mv, &p, &r);
-    wide_mvp_any(&p, &r);                               /* (N64_WIDE, off by default: wide.h) */
+    wide_mvp_any(&p, &r, (int16_t)hle_dm16(f->t, F2_VIEWPORT_SCALE), (int16_t)hle_dm16(f->t, F2_VIEWPORT_SCALE + 2));  /* (N64_WIDE, off by default: wide.h) */
+    g_wide_mvp = g_wide_k > 0;
     wide2d_recompute(&p);
     f2_st_mtx(f->t, F2_MVP, &r);
     hle_st8(f->t, F2_MVP_VALID, MUT(216, (uint8_t)w0, 0));
@@ -971,7 +973,12 @@ static int run_loop(struct f3 *f, int *handover)
             dst = hle_dm16(t, f2L->movemem_tab + (w0 & 0xfe)) + (w0 >> 5);
             if (MUT(219, f3_store_unmodelled(f, dst, (w0 >> 16) & 0xff), 0))
                 return hle_decline(t, "G_MOVEMEM into the microcode's own buffers");
+            uint32_t vp = hle_dm32(t, F2_VIEWPORT_SCALE);
             f3_dma_rd(f, dst, seg_addr(t, w1), (w0 >> 16) & 0xff);
+            if (g_wide_k > 0 && g_wide_mvp && dst != F2_MVP && hle_dm32(t, F2_VIEWPORT_SCALE) != vp)
+                hle_st8(t, F2_MVP_VALID, 0);            /* (the camera is judged against its viewport: the next G_VTX makes MVP again) */
+            if (dst >= F2_MVP && dst < F2_MVP + 64)
+                g_wide_mvp = 0;
             break;
         }
         case K_OMH:

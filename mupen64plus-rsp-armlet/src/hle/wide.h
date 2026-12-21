@@ -9,8 +9,8 @@
  * A projection is taken for a perspective when its W column depends on position (rows 0-2 of column 3 not zero) and columns 0, 1 and 3 are
  * orthogonal in rows 0-2; its aspect is |column 1| / |column 0| there. That is guPerspective's shape (column 3 = (0, 0, -s, 0)) and also a
  * perspective with a view matrix multiplied onto the projection stack (rotation, translation, uniform scale: many games load lookAt there),
- * since a rigid view keeps the columns' lengths and angles. Only an aspect within RATIO_TOL of 4:3 is widened, so a widescreen code (which
- * makes the game call guPerspective at 16:9) never stacks with it, and orthographic draws (HUD, skybox, fades: no W dependence) are left alone.
+ * since a rigid view keeps the columns' lengths and angles. Only a camera that fits its viewport is widened (wide_classify), so a widescreen
+ * code (which makes the game call guPerspective at 16:9) never stacks with it, and orthographic draws (HUD, skybox, fades: no W dependence) are left alone.
  *
  * Pure functions on struct f3d_mtx (no DMEM), unit-tested on the PC (tools/wide/test_wide.c).
  *
@@ -85,6 +85,34 @@ static inline int wide_matches(const struct f3d_mtx *p, double native)
     return fabs(a - native) <= WIDE_RATIO_TOL * native;
 }
 
+/* What a perspective of aspect a is in a viewport of half extents sx, sy (the microcode's scale words; 0 = not set yet). Games make their
+ * camera from their own viewport (Banjo-Kazooie 1.352 in 292x216, Super Smash Bros. 1.364 in 300x220, GoldenEye 1.455 in 320x220, half
+ * a split screen 2.667 in 320x120), so the camera is compared with that viewport, d = a / (sx / sy):
+ *  - d near 1: made for this viewport, the game's own 4:3 picture: WIDE_NORMAL;
+ *  - d near 16:9 / 4:3: a widescreen camera drawn in a 4:3 viewport (a widescreen code, or the game's own option): WIDE_ALREADY;
+ *    also an aspect of 1.70-1.85 from d 1.15 up: codes put 16:9 whatever the viewport (GoldenEye 1.773 in 320x220 is d 1.22);
+ *  - an aspect of 4:3 is WIDE_NORMAL whatever the viewport (512x240, 640x240, 384x224: the pixels are not square there).
+ * Dolphin compares projection and viewport the same way (VideoCommon/VertexManagerBase.cpp). Anything else: WIDE_OTHER, left alone. */
+enum wide_kind { WIDE_OTHER, WIDE_NORMAL, WIDE_ALREADY };
+#define WIDE_VP_LO 0.93
+#define WIDE_VP_HI 1.10
+static inline enum wide_kind wide_classify(double a, int sx, int sy)
+{
+    double d;
+    if (sx < 0) sx = -sx;
+    if (sy < 0) sy = -sy;
+    if (fabs(a - 4.0 / 3.0) <= WIDE_RATIO_TOL * 4.0 / 3.0)
+        return WIDE_NORMAL;
+    if (!sx || !sy)
+        return WIDE_OTHER;
+    d = a * sy / sx;
+    if ((d >= 1.30 && d <= 1.37) || (a >= 1.70 && a <= 1.85 && d >= 1.15))
+        return WIDE_ALREADY;
+    if (d >= WIDE_VP_LO && d <= WIDE_VP_HI)
+        return WIDE_NORMAL;
+    return WIDE_OTHER;
+}
+
 /* the squeeze for a target aspect, in 0.16 (16:9 from 4:3: 0.75 = 49152) */
 static inline int32_t wide_factor_q16(double native, double target)
 {
@@ -121,12 +149,13 @@ static inline int32_t wide_parse_env(const char *e)
     return wide_factor_q16(4.0 / 3.0, w / h);
 }
 
-/* N64_WIDE across the microcodes (f3d.c holds the state and the counters): given the projection pj, squeeze the product mp when pj is a
- * 4:3 perspective. The F3DEX / F3DEX2 matrices have f3d_mtx's layout (wide_mvp_any). */
-void wide_mvp(const struct f3d_mtx *pj, struct f3d_mtx *mp);
-#define wide_mvp_any(pj, mp) do { \
+/* N64_WIDE across the microcodes (f3d.c holds the state and the counters): given the projection pj and the viewport's scale words, squeeze
+ * the product mp when pj is the game's own camera (wide_classify). The F3DEX / F3DEX2 matrices have f3d_mtx's layout (wide_mvp_any). A
+ * viewport loaded after the matrix makes the caller recompute the product. */
+void wide_mvp(const struct f3d_mtx *pj, struct f3d_mtx *mp, int sx, int sy);
+#define wide_mvp_any(pj, mp, sx, sy) do { \
         _Static_assert(sizeof(*(pj)) == sizeof(struct f3d_mtx) && sizeof(*(mp)) == sizeof(struct f3d_mtx), "matrix layout"); \
-        wide_mvp((const struct f3d_mtx *)(const void *)(pj), (struct f3d_mtx *)(void *)(mp)); \
+        wide_mvp((const struct f3d_mtx *)(const void *)(pj), (struct f3d_mtx *)(void *)(mp), (sx), (sy)); \
     } while (0)
 
 #endif

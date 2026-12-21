@@ -218,8 +218,8 @@ int g_wide2d_cur, g_wide2d_prev, g_ortho_pending, g_cc_seen;
 uint32_t g_cc0, g_cc1;
 uint32_t g_omh, g_oml;                          /* the othermode the RDP was last given (a raw G_RDPSETOTHERMODE leaves DMEM's copy alone) */
 int g_om_seen;
-/* No stacking (CX-1220-069): a perspective made for a widescreen picture (aspect 1.70-1.85: a widescreen cheat's projection, or a game's
- * own 16:9 option) means the picture is already wide: N64_WIDE stands down for the rest of the run, 3D and 2D, so a code's picture is
+/* No stacking (CX-1220-069): a perspective made for a widescreen picture (WIDE_ALREADY: a widescreen cheat's projection, or a game's
+ * own 16:9 option; a game's 1.71 camera in a 240x140 box is not one) means the picture is already wide: N64_WIDE stands down for the rest of the run, 3D and 2D, so a code's picture is
  * the code's alone (Paper Mario's code widens its world but leaves its 4:3 menu perspectives, which N64_WIDE then squeezed). The
  * frames before the code's first projection (SM64: the first ~60 after a state load) are N64_WIDE's alone. */
 int g_wide_down;
@@ -233,7 +233,7 @@ struct wide2d_counts g_w2;
 static void wide_note(void)
 {
     if (++g_wide.n % 4096 == 0) {
-        armlet_log(M64MSG_INFO, "wide: of the last 4096 MP recomputes %lu had a 4:3 perspective and were widened (k %.4f), %lu a perspective of another aspect (last %.4f) left as it is, %lu no perspective (orthographic, left as it is)",
+        armlet_log(M64MSG_INFO, "wide: of the last 4096 MP recomputes %lu had the game's own perspective and were widened (k %.4f), %lu a perspective of another aspect (last %.4f) left as it is, %lu no perspective (orthographic, left as it is)",
                    g_wide.widened, g_wide_k / 65536.0, g_wide.other_persp, g_wide.last_other, g_wide.flat);
         armlet_log(M64MSG_INFO, "wide 2D: orthographic draws squeezed %lu, kept full (full width or past an edge) %lu; texture rectangles squeezed %lu (of them copy mode %lu), kept full %lu, marked by a code %lu, flipped (left) %lu, copy mode without a known combiner (left) %lu, point-sampled made bilinear %lu; squeezed orthographic draws made bilinear %lu",
                    g_w2.ortho_sq, g_w2.ortho_full, g_w2.rect_sq, g_w2.rect_copy, g_w2.rect_full, g_w2.rect_marked, g_w2.rect_flip, g_w2.rect_nocc, g_w2.rect_relin, g_w2.ortho_relin);
@@ -242,7 +242,7 @@ static void wide_note(void)
     }
 }
 
-void wide_mvp(const struct f3d_mtx *pj, struct f3d_mtx *mp)
+void wide_mvp(const struct f3d_mtx *pj, struct f3d_mtx *mp, int sx, int sy)
 {
     double a;
     if (g_wide_k < 0) {
@@ -254,9 +254,9 @@ void wide_mvp(const struct f3d_mtx *pj, struct f3d_mtx *mp)
         return;
     /* N64_WIDE_ASPECT=lo:hi (dev, the 23-game panel; later per verified title): the perspective aspects taken as the game's 4:3 picture.
      * Games build theirs from their own viewport (Banjo-Kazooie 1.352, DK64 1.365, Cruis'n USA 1.279, GoldenEye 1.455): shown on a 4:3
-     * screen any of them is squeezed by the same k. Unset: 4:3 within WIDE_RATIO_TOL. A widescreen code's projection (1.77-1.80) is
+     * screen any of them is squeezed by the same k. Unset: wide_classify, the camera against its viewport. A widescreen code's projection (1.77-1.80) is
      * above any sane hi, so the code is never stacked on. */
-    static double lo = -1, hi;
+    static double lo = -1, hi;                          /* hi 0: the viewport test */
     if (lo < 0) {
         const char *e = getenv("N64_WIDE_ASPECT");
         double l = 0, h = 0;
@@ -264,18 +264,25 @@ void wide_mvp(const struct f3d_mtx *pj, struct f3d_mtx *mp)
             lo = l; hi = h;
             armlet_log(M64MSG_INFO, "wide: N64_WIDE_ASPECT: perspectives of aspect %.4f to %.4f are widened", lo, hi);
         } else {
-            lo = 4.0 / 3.0 * (1 - WIDE_RATIO_TOL); hi = 4.0 / 3.0 * (1 + WIDE_RATIO_TOL);
+            lo = 0; hi = 0;
         }
     }
     if (g_wide_down)
         return;
-    if (!wide_persp_aspect(pj, &a))
+    enum wide_kind kind = WIDE_OTHER;
+    int persp = wide_persp_aspect(pj, &a);
+    if (persp) {
+        kind = wide_classify(a, sx, sy);
+        if (hi > 0 && kind != WIDE_ALREADY)
+            kind = a >= lo && a <= hi ? WIDE_NORMAL : WIDE_OTHER;
+    }
+    if (!persp)
         g_wide.flat++;
-    else if (a >= 1.70 && a <= 1.85) {
+    else if (kind == WIDE_ALREADY) {
         g_wide_down = 1;
-        armlet_log(M64MSG_INFO, "wide: a widescreen projection (aspect %.4f): the picture is already wide (a code or the game's own option), N64_WIDE stands down for this run", a);
+        armlet_log(M64MSG_INFO, "wide: a widescreen projection (aspect %.4f in a viewport of %.4f): the picture is already wide (a code or the game's own option), N64_WIDE stands down for this run", a, sy ? fabs((double)sx / sy) : 0.0);
         return;
-    } else if (a >= lo && a <= hi) {
+    } else if (kind == WIDE_NORMAL) {
         wide_squeeze_x(mp, g_wide_k);
         g_wide.widened++;
         g_wide2d_cur = 1;
@@ -286,12 +293,14 @@ void wide_mvp(const struct f3d_mtx *pj, struct f3d_mtx *mp)
     wide_note();
 }
 
+static int wide_forced;                                 /* N64_WIDE: the game put the combined matrix there itself (gSPForceMatrix) */
 static void mtx_recompute(struct hle_task *t, const struct f3d_layout *lay)
 {
     struct f3d_mtx mv, pj, mp;
     f3d_load_mtx(&mv, t->dmem, lay->mv, 0);
     f3d_load_mtx(&pj, t->dmem, lay->mv + 0x40, 0);
     f3d_mtx_mul(&mv, &pj, &mp);
+    wide_forced = 0;
     if (g_wide_k < 0) {
         g_wide_k = wide_parse_env(getenv("N64_WIDE"));
         if (g_wide_k)
@@ -303,7 +312,7 @@ static void mtx_recompute(struct hle_task *t, const struct f3d_layout *lay)
             g_sq2d = 0;
             g_om_restore = 1;
         }
-        wide_mvp(&pj, &mp);
+        wide_mvp(&pj, &mp, (int16_t)hle_dm16(t, lay->viewport), (int16_t)hle_dm16(t, lay->viewport + 2));
         if (!wide_is_perspective(&pj))
             g_ortho_pending = 1;                        /* decided at the next G_VTX (wide2d_on, the batch's place) */
     }
@@ -395,10 +404,15 @@ static int cmd_movemem(struct f3d_task *f, uint32_t w0, uint32_t w1)
     n = 16 - (dest & 15);                               /* LQV + SQV: only up to the next 16-byte boundary */
     if (n > (((w0 & 0x1ff) + 1 + 7) & ~7u))
         return hle_decline(t, "G_MOVEMEM length shorter than the bytes stored");
+    uint32_t vp = hle_dm32(t, f->L->viewport);
     for (i = 0; i < n; i++) {
         unsigned a = s.base + i;
         hle_st8(t, dest + i, s.ram ? ((const uint8_t *)s.img)[(a & 0x7fffff) ^ 3] : hle_dm8(t, a));
     }
+    if (dest >= f->L->mp && dest < f->L->mp + 64u)
+        wide_forced = 1;
+    if (g_wide_k > 0 && !wide_forced && dest == f->L->viewport && hle_dm32(t, dest) != vp)
+        mtx_recompute(t, f->L);                         /* (N64_WIDE: the camera is judged against its viewport) */
     return HLE_OK;
 }
 
