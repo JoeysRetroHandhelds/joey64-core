@@ -6509,6 +6509,10 @@ void Renderer::PipelineExecutor::perform_work(const Vulkan::DeferredPipelineComp
 		compile_thread_idle("the pipeline worker");
 	auto start_ts = device->write_calibrated_timestamp();
 	const auto joey_t0 = std::chrono::steady_clock::now();
+	// Joey64 (shader-prep 1221, idea 2): the scan-out's graphics pipelines come through here too (warm-up).
+	if (!compile.program->get_shader(Vulkan::ShaderStage::Compute))
+		Vulkan::CommandBuffer::build_graphics_pipeline(device, compile, Vulkan::CommandBuffer::CompileMode::AsyncThread);
+	else
 	Vulkan::CommandBuffer::build_compute_pipeline(device, compile, Vulkan::CommandBuffer::CompileMode::AsyncThread);
 	joey_note_worker_build(std::chrono::steady_clock::now() - joey_t0);
 	auto end_ts = device->write_calibrated_timestamp();
@@ -6816,15 +6820,22 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 	// above had: a cold Duo 4x start after the warm-up still compiled three compute pipelines in play, one for 230 ms.
 	// The same constants as submit_update_upscaled_domain / submit_clear_super_sample_write_mask; only for the warm-up
 	// (joey_known_extended), so a game's own load builds what it did before.
-	if (joey_known_extended && !native_only && caps.upscaling > 1 && caps.super_sample_readback)
+	// Joey64 (shader-prep 1221, idea 2): the pre/post passes run in every upscaled render pass, read back or not, so they
+	// are listed whenever upscaled; the clear and the SSAA resolve only with read back. N64_KNOWN_FULL=1: also at a game's
+	// own load, not only in the warm-up (as parallel-n64).
+	static const bool known_full = [] { const char *e = getenv("N64_KNOWN_FULL"); return e && e[0] == '1'; }();
+	if ((joey_known_extended || known_full) && !native_only && caps.upscaling > 1)
 	{
-		cmd.set_program(shader_bank->clear_super_sampled_write_mask);
-		cmd.set_specialization_constant_mask(1);
-		cmd.set_specialization_constant(0, ImplementationConstants::DefaultWorkgroupSize);
-		add();
+		if (caps.super_sample_readback)
+		{
+			cmd.set_program(shader_bank->clear_super_sampled_write_mask);
+			cmd.set_specialization_constant_mask(1);
+			cmd.set_specialization_constant(0, ImplementationConstants::DefaultWorkgroupSize);
+			add();
+		}
 		Vulkan::Program *stages[3] = { shader_bank->update_upscaled_domain_pre, shader_bank->update_upscaled_domain_post,
 		                               shader_bank->update_upscaled_domain_resolve };
-		for (unsigned stage = 0; stage < 3; stage++)
+		for (unsigned stage = 0; stage < (caps.super_sample_readback ? 3u : 2u); stage++)
 			for (unsigned pixel_size_log2 = 0; pixel_size_log2 <= 2; pixel_size_log2++)
 				for (unsigned same_addr = 0; same_addr < 2; same_addr++)
 				{
@@ -6842,11 +6853,25 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 					}
 					if (stage == 2)
 					{
-						cmd.set_specialization_constant(5, uint32_t(caps.super_sample_readback_dither));
+						// As submit_update_upscaled_domain: bit 1 the four-sample read (N64_RESOLVE_VEC, on by default since
+						// cd36fb8d; without it the warm-up built a resolve play never binds).
+						const char *resolve_vec_env = getenv("N64_RESOLVE_VEC");
+						const bool vec = !sample_major() && !(resolve_vec_env && *resolve_vec_env == '0') &&
+						                 (caps.upscaling * caps.upscaling) % 4 == 0;
+						cmd.set_specialization_constant(5, uint32_t(caps.super_sample_readback_dither) | (uint32_t(vec) << 1u));
 						cmd.set_specialization_constant(6, uint32_t(!is_host_coherent));
 					}
 					add();
 				}
+	}
+
+	// Joey64 (shader-prep 1221, idea 2): the fill fast path's part-row program (no constants, one pipeline), compiled by
+	// the first part-row fill otherwise. Warm-up (or N64_KNOWN_FULL) only.
+	if ((joey_known_extended || known_full) && !native_only && fill_rect_ready())
+	{
+		cmd.set_program(fill_rect_program);
+		cmd.set_specialization_constant_mask(0);
+		add();
 	}
 
 	// Joey64 (2026-12-19, shader lane S1): the import warm-up also builds the snap programs (init_snap, mode 4), which
@@ -6910,6 +6935,20 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 	}
 	cmd.set_specialization_constant_mask(0);
 	device->submit(cmd_handle);
+
+	if (!native_only && !joey_extra_known.empty())
+	{
+		unsigned added = 0;
+		for (auto &compile : joey_extra_known)
+			if (compile.program && compile.program->get_pipeline(compile.hash).pipeline == VK_NULL_HANDLE &&
+			    seen.insert(compile.hash).second)
+			{
+				list.push_back(std::move(compile));
+				added++;
+			}
+		LOGI("paraLLEl-RDP: known: %u scan-out pipelines added.\n", added);
+		joey_extra_known.clear();
+	}
 
 	// Joey64 (2026-12-07, low-end cold freeze): the general rasterizer first. It is by far the slowest to compile (RG353P
 	// Mali-G52 6.1 s, Pocket Block 2.4 s, the rest 10-500 ms) and the game's first draws need it, so the worker starts it

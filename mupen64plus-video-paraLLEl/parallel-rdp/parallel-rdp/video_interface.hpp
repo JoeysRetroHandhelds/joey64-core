@@ -105,6 +105,8 @@ public:
 
 	Vulkan::ImageHandle scanout(VkImageLayout target_layout, const ScanoutOptions &options = {}, unsigned scale_factor = 1);
 	void scanout_memory_range(unsigned &offset, unsigned &length) const;
+	// Joey64 (shader-prep 1221, idea 2): every pipeline the scan-out can bind at this scale, for the import warm-up.
+	void known_pipelines(std::vector<Vulkan::DeferredPipelineCompile> &list, unsigned scaling_factor) const;
 	void set_shader_bank(const ShaderBank *bank);
 	// Called after each Device::next_frame_context().
 	void begin_frame_context();

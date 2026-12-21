@@ -618,6 +618,11 @@ private:
 	// from the renderer's own options, built at load even on a first run. Each draw sets its specialisation
 	// constants through the same setter, so the two cannot differ.
 	std::vector<Vulkan::DeferredPipelineCompile> known_pipelines(bool native_only = false);
+public:
+	// Joey64 (shader-prep 1221, idea 2): more known pipelines from outside the renderer (the scan-out's), taken by the
+	// next known_pipelines() that is not native_only.
+	std::vector<Vulkan::DeferredPipelineCompile> joey_extra_known;
+private:
 	bool native_draws_prewarmed = false;
 public:
 	void prewarm_native_draws();

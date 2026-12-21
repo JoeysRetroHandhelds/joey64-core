@@ -212,6 +212,8 @@ void CommandProcessor::begin_frame_context()
 	vi.begin_frame_context();
 }
 
+extern bool joey_known_extended;
+
 void CommandProcessor::build_pipelines_ahead(const Vulkan::PipelineRecord *records, size_t count,
                                              unsigned &num_urgent, unsigned &num_background)
 {
@@ -219,6 +221,11 @@ void CommandProcessor::build_pipelines_ahead(const Vulkan::PipelineRecord *recor
 	num_background = 0;
 	if (!is_supported)
 		return;
+	// Joey64 (shader-prep 1221, idea 2): the import warm-up also builds the scan-out's pipelines (graphics, never
+	// recorded); the renderer adds them to its known set.
+	static const bool known_full = [] { const char *e = getenv("N64_KNOWN_FULL"); return e && e[0] == '1'; }();
+	if (joey_known_extended || known_full)
+		vi.known_pipelines(renderer.joey_extra_known, renderer.get_scaling_factor());
 	renderer.build_pipelines_ahead(records, count, num_urgent, num_background);
 	renderer.wait_pipelines_ahead();
 }
