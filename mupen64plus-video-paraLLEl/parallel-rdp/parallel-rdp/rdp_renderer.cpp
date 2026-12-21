@@ -3882,7 +3882,8 @@ void Renderer::submit_update_upscaled_domain(Vulkan::CommandBuffer &cmd, Resolve
 		// Joey64 dev N64_RESOLVE_VEC=1: the resolve reads each pixel's samples four words at a time
 		// (update_upscaled_domain_resolve.comp), off by default. Constant 5 is its flags: bit 0 the dither (the bool it
 		// was, so stock pipelines keep their keys), bit 1 this.
-		static const bool resolve_vec = getenv("N64_RESOLVE_VEC") && *getenv("N64_RESOLVE_VEC") == '1';
+		// Sample-major puts successive samples in separate planes. Only interleaved samples are adjacent.
+		const bool resolve_vec = !sample_major() && getenv("N64_RESOLVE_VEC") && *getenv("N64_RESOLVE_VEC") == '1';
 		static bool resolve_vec_logged;
 		if (!resolve_vec_logged)
 		{
