@@ -3257,6 +3257,11 @@ void Renderer::init_snap()
         snap_single = device->request_program(one.data,one.size,&dl);
         plain_single = device->request_program(plain.data,plain.size,&plain_layout);
     }
+    // Joey64 (shader-prep 1221): names for the pipeline lists, so a list can carry the snap variants.
+    device->tag_program(snap_r, "joey.snap_r");
+    if (snap_p) device->tag_program(snap_p, "joey.snap_p");
+    if (snap_d) device->tag_program(snap_d, "joey.snap_d");
+    if (snap_count) device->tag_program(snap_count, "joey.snap_count");
     LOGI("Snap active mode=%c scale=%u bank=%u subgroup=%u\n",*mode,unsigned(caps.upscaling),i,unsigned(caps.subgroup_depth_blend));
 }
 
@@ -6893,7 +6898,11 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 	// snap_d (104 ms) and the general snap_p (326 ms) in play, frames of 425 and 330 ms. The constants are the ones the
 	// draws' fallbacks use: snap_r / snap_p as the generic rasterizer (mask 7), snap_d as the upscaled depth blend, every
 	// format, snap_count with none. Same conditions as submit_rasterization's init_snap. Warm-up only, as above.
-	if (joey_known_extended && !native_only && caps.upscaling > 1 && !use_planes && !texpack_bank &&
+	// Joey64 (shader-prep 1221, idea 2): a game start builds them too (N64_SNAP_KNOWN=0: warm-up only, as before). Cold
+	// starts at 2x on the 735/740/830 compiled the general snap_r / snap_p in play (9e72ea31, fef10d59: 270-410 ms each)
+	// even with no-limit pre-build, because the programs did not exist when the known list was made.
+	static const bool snap_in_game = [] { const char *e = getenv("N64_SNAP_KNOWN"); return !(e && e[0] == '0'); }();
+	if ((joey_known_extended || snap_in_game) && !native_only && caps.upscaling > 1 && !use_planes && !texpack_bank &&
 	    !debug_channel && !quad_ready())
 	{
 		if (!snap_checked)
@@ -6948,6 +6957,15 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 	}
 	cmd.set_specialization_constant_mask(0);
 	device->submit(cmd_handle);
+
+	// The draws' generic rasterizers first (the stand-ins every first draw needs, 270-410 ms each cold), so a no-wait
+	// build at load has them before the first draw. N64_KNOWN_GENERAL_FIRST=0: list order as before.
+	static const bool general_first = [] { const char *e = getenv("N64_KNOWN_GENERAL_FIRST"); return !(e && e[0] == '0'); }();
+	if (general_first)
+		std::stable_partition(list.begin(), list.end(), [this](const Vulkan::DeferredPipelineCompile &c) {
+			const bool raster = c.program && (c.program == shader_bank->rasterizer || c.program == snap_r || c.program == snap_p);
+			return raster && c.potential_static_state.spec_constant_mask == 7;
+		});
 
 	if (!native_only && !joey_extra_known.empty())
 	{
