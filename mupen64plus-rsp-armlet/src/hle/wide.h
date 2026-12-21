@@ -91,11 +91,13 @@ static inline int wide_matches(const struct f3d_mtx *p, double native)
  *  - d near 1: made for this viewport, the game's own 4:3 picture: WIDE_NORMAL;
  *  - d near 16:9 / 4:3: a widescreen camera drawn in a 4:3 viewport (a widescreen code, or the game's own option): WIDE_ALREADY;
  *    also an aspect of 1.70-1.85 from d 1.15 up: codes put 16:9 whatever the viewport (GoldenEye 1.773 in 320x220 is d 1.22);
+ *  - d up to 1.29 (and not such a 16:9): a camera a little wider than its viewport, the game's own too (PAL builds that keep the NTSC
+ *    picture's shape in more lines: Mario Kart 64 1.6 in 320x240, Pilotwings 64 1.694 in 310x224; Hexen 1.63 in 320x240): WIDE_NORMAL;
  *  - an aspect of 4:3 is WIDE_NORMAL whatever the viewport (512x240, 640x240, 384x224: the pixels are not square there).
  * Dolphin compares projection and viewport the same way (VideoCommon/VertexManagerBase.cpp). Anything else: WIDE_OTHER, left alone. */
 enum wide_kind { WIDE_OTHER, WIDE_NORMAL, WIDE_ALREADY };
 #define WIDE_VP_LO 0.93
-#define WIDE_VP_HI 1.10
+#define WIDE_VP_HI 1.29
 static inline enum wide_kind wide_classify(double a, int sx, int sy)
 {
     double d;

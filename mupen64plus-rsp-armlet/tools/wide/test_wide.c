@@ -400,7 +400,9 @@ int main(void)
             { "Mario Kart 64, 4 players", 1.3333, 160, 120, WIDE_NORMAL }, { "Mario Kart 64, code", 1.7778, 320, 240, WIDE_ALREADY },
             { "Mario Kart 64, 2 players, code", 3.5555, 320, 120, WIDE_ALREADY }, { "Turok 3, 2 players", 2.5936, 284, 109.5, WIDE_NORMAL },
             { "FIFA 98, 512 wide", 1.3333, 512, 240, WIDE_NORMAL }, { "World Cup 98", 2.1333, 512, 240, WIDE_NORMAL },
-            { "Hexen (its own camera)", 1.6296, 320, 240, WIDE_OTHER }, { "no viewport yet", 1.48, 0, 0, WIDE_OTHER },
+            { "Hexen", 1.6296, 320, 240, WIDE_NORMAL }, { "Mario Kart 64 PAL", 1.6, 320, 240, WIDE_NORMAL }, { "Mario Kart 64 PAL, 2 players", 3.2, 320, 120, WIDE_NORMAL }, { "Pilotwings 64 PAL", 1.694, 310, 224, WIDE_NORMAL },
+            { "Mortal Kombat 4 PAL", 1.5, 352, 300, WIDE_NORMAL }, { "Body Harvest PAL", 1.69, 320, 240, WIDE_NORMAL }, { "GoldenEye, its own 16:9", 1.773, 320, 220, WIDE_ALREADY },
+            { "a 16:9 code in 320x240", 1.7778, 320, 240, WIDE_ALREADY }, { "a 16:9 code, Banjo", 1.803, 292, 216, WIDE_ALREADY }, { "much wider", 2.0, 320, 240, WIDE_OTHER }, { "no viewport yet", 1.48, 0, 0, WIDE_OTHER },
         };
         for (unsigned i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
             enum wide_kind k2 = wide_classify(c[i].a, (int)(c[i].w * 2), (int)(c[i].h * 2));
