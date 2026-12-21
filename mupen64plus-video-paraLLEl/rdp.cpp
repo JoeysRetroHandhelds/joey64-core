@@ -130,6 +130,7 @@ static const uint64_t EARLY_CONTEXT_WORDS = 1u << 20;
 // 600 frames as before.
 static unsigned cache_check_interval = 600;
 static size_t pipelines_at_last_save;
+static size_t pipelines_at_list_save; // the lists' own saves (N64_RDP_LIST_EVERY)
 // The periodic save runs on its own thread (Joey64, 2026-11-08): on the Flip's Mali the cache is 18-20 MB in Goemon
 // and grows ~160 KB every 10 s, and reading it out of the driver and writing it stalled the emulation thread
 // ~120 ms each time (one dropped burst every 600 frames). Vulkan pipeline caches are internally synchronized
@@ -504,6 +505,7 @@ static void load_pipeline_cache()
 	early_frame_contexts = 0;
 	cache_check_interval = 600;
 	pipelines_at_last_save = 0;
+	pipelines_at_list_save = 0;
 	log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: pipeline cache %u bytes from %s.\n",
 	       unsigned(data.size()), pipeline_cache_path.c_str());
 	load_pipeline_list();
@@ -6236,6 +6238,23 @@ void complete_frame()
 			frames_since_cache_check = 1;
 		}
 		size_t built = device->get_pipelines_built();
+		// Joey64 (2026-12-21): the pipeline lists (a few KB) are written within 2 s of a new pipeline, apart from the
+		// cache file's doubling gap: a play killed between cache saves (force-stop, Android ending the process, a crash)
+		// lost every pipeline built since the last one, up to 32 s of them, from the list the next start pre-builds and
+		// the per-game lists are recorded from (the lab's 45 s plays saved at 30 s and lost the rest).
+		// N64_RDP_LIST_EVERY=0 saves the lists with the cache only, as before.
+		static const bool list_every = !(getenv("N64_RDP_LIST_EVERY") && *getenv("N64_RDP_LIST_EVERY") == '0');
+		static auto last_list_save = std::chrono::steady_clock::now();
+		if (list_every && built != pipelines_at_list_save)
+		{
+			auto now = std::chrono::steady_clock::now();
+			if (now - last_list_save >= std::chrono::milliseconds(2000))
+			{
+				save_pipeline_list();
+				pipelines_at_list_save = built;
+				last_list_save = now;
+			}
+		}
 		if (built != pipelines_at_last_save)
 		{
 			auto now = std::chrono::steady_clock::now();
