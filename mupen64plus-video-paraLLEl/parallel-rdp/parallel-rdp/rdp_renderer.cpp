@@ -6995,7 +6995,7 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 	}
 
 	// Joey64 (shader-prep 1221): where the snap programs draw (2x and up), a game start builds what its first frames bind
-	// first: the general snap rasterizers, the 16-bit depth blend, the count, then the scan-out pipelines, then the rest.
+	// first: the general rasterizers (snap and plain: Yoshi's Story waited 700 ms for the plain one), the 16-bit depth blend, the count, then the scan-out pipelines, then the rest.
 	// The list took 3-6 s on one thread (735/740/830/722 at 2x) against a 1 s wait, and the snap depth blend and scan-out
 	// sat at its end: 46-125 ms and 7-31 ms compiles in play. Order only. N64_KNOWN_FIRST_USE=0: the order above.
 	static const bool first_use = [] { const char *e = getenv("N64_KNOWN_FIRST_USE"); return !(e && e[0] == '0'); }();
@@ -7003,7 +7003,7 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 	{
 		auto rank = [this](const Vulkan::DeferredPipelineCompile &c) -> unsigned {
 			const bool general = c.potential_static_state.spec_constant_mask == 7;
-			if (c.program && ((c.program == snap_r && general) || (c.program == snap_p && general)))
+			if (c.program && general && (c.program == snap_r || c.program == snap_p || c.program == shader_bank->rasterizer))
 				return 0;
 			if (c.program && c.program == snap_d)
 				return c.potential_static_state.spec_constants[1] == uint32_t(FBFormat::RGBA5551) ? 1 : 4;
@@ -7180,6 +7180,33 @@ void Renderer::build_pipelines_ahead(const Vulkan::PipelineRecord *records, size
 	if (!known.empty())
 		LOGI("paraLLEl-RDP: %u known pipelines to build at load.\n", unsigned(known.size()));
 
+	// Joey64 (shader-prep 1221): this game's own list names what it binds, but its records were queued after every known
+	// pipeline, most of which one game never uses. The general rasterizers first, then the known pipelines the list names,
+	// then the list's other pipelines without a fallback, then the rest of the known ones. Order only; a first ever start
+	// has no list and keeps known_pipelines' order. N64_KNOWN_LIST_FIRST=0: the known pipelines, then the list.
+	static const bool list_first = [] { const char *e = getenv("N64_KNOWN_LIST_FIRST"); return !(e && e[0] == '0'); }();
+	size_t known_front = known.size();
+	if (list_first && count && !known.empty())
+	{
+		std::unordered_set<Util::Hash> named;
+		for (size_t i = 0; i < count; i++)
+		{
+			Vulkan::DeferredPipelineCompile compile;
+			if (device->resolve_pipeline_record(records[i], compile))
+				named.insert(compile.hash);
+		}
+		auto mid = std::stable_partition(known.begin(), known.end(), [this](const Vulkan::DeferredPipelineCompile &c) {
+			return c.program && c.potential_static_state.spec_constant_mask == 7 &&
+			       (c.program == shader_bank->rasterizer || c.program == snap_r || c.program == snap_p);
+		});
+		auto end = std::stable_partition(mid, known.end(), [&named](const Vulkan::DeferredPipelineCompile &c) {
+			return named.count(c.hash) != 0;
+		});
+		known_front = size_t(end - known.begin());
+		LOGI("paraLLEl-RDP: known: %u general and %u named by this game's list first, of %u.\n",
+		     unsigned(mid - known.begin()), unsigned(end - mid), unsigned(known.size()));
+	}
+
 	// EXPERIMENT: N64_RDP_PREBUILD_THREADS=<n> (n >= 2) builds the list on n threads of its own instead of on
 	// the worker; the worker keeps taking the draws' own requests and skips whatever is built already.
 	std::shared_ptr<PrebuildJob> job;
@@ -7200,8 +7227,8 @@ void Renderer::build_pipelines_ahead(const Vulkan::PipelineRecord *records, size
 			LOGI("paraLLEl-RDP: known pipelines:%s\n", names.c_str());
 	}
 
-	for (auto &compile : known)
-	{
+	std::unordered_set<Util::Hash> queued;
+	auto push_urgent = [&](Vulkan::DeferredPipelineCompile &compile) {
 		if (job)
 		{
 			job->list.push_back(std::move(compile));
@@ -7213,10 +7240,18 @@ void Renderer::build_pipelines_ahead(const Vulkan::PipelineRecord *records, size
 			pipeline_worker->push(std::move(compile));
 		}
 		num_urgent++;
-	}
-	pipelines_known_target = pipelines_pushed.load(std::memory_order_relaxed);
-	if (job)
-		job->num_known = job->num_urgent;
+	};
+	for (auto &compile : known)
+		queued.insert(compile.hash);
+	for (size_t i = 0; i < known_front; i++)
+		push_urgent(known[i]);
+	// The known pipelines end here unless some of them go behind the list's (known_front).
+	auto known_end = [&]() {
+		pipelines_known_target = pipelines_pushed.load(std::memory_order_relaxed);
+		if (job)
+			job->num_known = job->num_urgent;
+	};
+	known_end();
 
 	for (size_t i = 0; i < count; i++)
 	{
@@ -7224,7 +7259,8 @@ void Renderer::build_pipelines_ahead(const Vulkan::PipelineRecord *records, size
 		// Skip what this run no longer has, or has built already.
 		if (!device->resolve_pipeline_record(records[i], compile) ||
 		    program_unused_this_run(compile.program) ||
-		    compile.program->get_pipeline(compile.hash).pipeline != VK_NULL_HANDLE)
+		    compile.program->get_pipeline(compile.hash).pipeline != VK_NULL_HANDLE ||
+		    queued.count(compile.hash) != 0)
 			continue;
 
 		// The rasterizer's specialised variants: a draw that misses one runs on the
@@ -7237,18 +7273,15 @@ void Renderer::build_pipelines_ahead(const Vulkan::PipelineRecord *records, size
 #endif
 		if (has_fallback)
 			background.push_back(std::move(compile));
-		else if (job)
-		{
-			job->list.push_back(std::move(compile));
-			job->num_urgent++;
-			num_urgent++;
-		}
 		else
-		{
-			pipelines_pushed.fetch_add(1, std::memory_order_relaxed);
-			pipeline_worker->push(std::move(compile));
-			num_urgent++;
-		}
+			push_urgent(compile);
+	}
+
+	if (known_front < known.size())
+	{
+		for (size_t i = known_front; i < known.size(); i++)
+			push_urgent(known[i]);
+		known_end();
 	}
 
 	if (job)
