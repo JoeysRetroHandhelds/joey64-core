@@ -106,6 +106,7 @@ struct slot {
     const struct hle_ucode *uc;
     uint8_t *rdram;             /* 8 MiB, only the marked blocks meaningful */
     uint8_t *mark;              /* NBLK / 8 bits */
+    uint8_t *tmark;             /* the same for tex: a texture loaded again is listed once */
     uint32_t *blocks, nblocks;  /* every block copied (for re-poisoning) */
     uint32_t *tex, ntex;        /* the texture blocks for the second RDP */
     struct rec r;
@@ -371,10 +372,11 @@ static int slot_init(struct slot *s)
     s->rdram = (uint8_t *)m;
     memset(s->rdram, 0xa5, RD_SIZE);            /* the poison an unmarked read finds (N64_INTERP_IDENT) */
     s->mark = (uint8_t *)calloc(NBLK / 8, 1);
+    s->tmark = (uint8_t *)calloc(NBLK / 8, 1);
     s->blocks = (uint32_t *)malloc(NBLK * sizeof(uint32_t));
     s->tex = (uint32_t *)malloc(NBLK * sizeof(uint32_t));
     s->r.u = (struct unit *)malloc(MAXU * sizeof(struct unit));
-    return s->mark && s->blocks && s->tex && s->r.u;
+    return s->mark && s->tmark && s->blocks && s->tex && s->r.u;
 }
 
 static void *worker(void *arg);
@@ -477,8 +479,10 @@ static void tex_mark(uint32_t addr, uint32_t len)
             mark_blk(s, b);
             memcpy(s->rdram + b * BLK, g_live + b * BLK, BLK);
         }
-        if (s->ntex < NBLK)
+        if (!(s->tmark[b >> 3] & (1u << (b & 7)))) {
+            s->tmark[b >> 3] |= (uint8_t)(1u << (b & 7));
             s->tex[s->ntex++] = b;
+        }
     }
 }
 
@@ -512,6 +516,8 @@ void itp_task_begin(int fresh_gfx, uint32_t sp_pc)
         if (g_ident)
             memset(s->rdram + b * BLK, 0xa5, BLK);
     }
+    for (i = 0; i < (int)s->ntex; i++)
+        s->tmark[s->tex[i] >> 3] = 0;
     s->nblocks = s->ntex = 0;
     s->r.n = s->r.overflow = s->r.ncimg = 0;
     s->r.nproj = 0;
