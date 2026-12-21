@@ -3879,11 +3879,13 @@ void Renderer::submit_update_upscaled_domain(Vulkan::CommandBuffer &cmd, Resolve
 	if (stage == ResolveStage::SSAAResolve)
 	{
 		cmd.set_specialization_constant(6, uint32_t(!is_host_coherent));
-		// Joey64 dev N64_RESOLVE_VEC=1: the resolve reads each pixel's samples four words at a time
-		// (update_upscaled_domain_resolve.comp), off by default. Constant 5 is its flags: bit 0 the dither (the bool it
-		// was, so stock pipelines keep their keys), bit 1 this.
-		// Sample-major puts successive samples in separate planes. Only interleaved samples are adjacent.
-		const bool resolve_vec = !sample_major() && getenv("N64_RESOLVE_VEC") && *getenv("N64_RESOLVE_VEC") == '1';
+		// Joey64: the resolve reads each pixel's samples four words at a time (update_upscaled_domain_resolve.comp),
+		// on by default; N64_RESOLVE_VEC=0 turns it off. Constant 5 is its flags: bit 0 the dither (the bool it was, so
+		// stock pipelines keep their keys), bit 1 this.
+		// Sample-major puts successive samples in separate planes. Only interleaved samples are adjacent, so the
+		// sample-major layout (SM8250) keeps the scalar read.
+		const char *resolve_vec_env = getenv("N64_RESOLVE_VEC");
+		const bool resolve_vec = !sample_major() && !(resolve_vec_env && *resolve_vec_env == '0');
 		static bool resolve_vec_logged;
 		if (!resolve_vec_logged)
 		{
