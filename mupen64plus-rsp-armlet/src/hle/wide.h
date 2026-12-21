@@ -12,6 +12,9 @@
  * since a rigid view keeps the columns' lengths and angles. Only a camera that fits its viewport is widened (wide_classify), so a widescreen
  * code (which makes the game call guPerspective at 16:9) never stacks with it, and orthographic draws (HUD, skybox, fades: no W dependence) are left alone.
  *
+ * A frustum whose centre is moved up or down (F-Zero X: column 1 = Y + s x column 3) is one too, its aspect taken from the part of column 1 that
+ * is at right angles to column 3: the squeeze doesn't touch Y. One moved sideways is left alone.
+ *
  * Pure functions on struct f3d_mtx (no DMEM), unit-tested on the PC (tools/wide/test_wide.c).
  *
  * Copyright (C) 2026 Joey64 contributors
@@ -39,11 +42,12 @@ static inline void wide_mtx_set(struct f3d_mtx *m, int r, int c, int32_t v)
 }
 
 #define WIDE_ORTHO_TOL 0.01             /* the normalized dot products of columns 0, 1, 3 (rows 0-2) a perspective may have */
+#define WIDE_SHIFT_MAX 0.9              /* column 1 against column 3: how far a camera's centre may sit above or below the picture's (F-Zero X 0.35-0.56) */
 
 /* 1 when p is a perspective (see the top), its aspect in *aspect */
 static inline int wide_persp_aspect(const struct f3d_mtx *p, double *aspect)
 {
-    double c[3][3], n[3];
+    double c[3][3], n[3], shift = 0;
     static const int col[3] = { 0, 1, 3 };
     for (int k = 0; k < 3; k++) {
         n[k] = 0;
@@ -58,11 +62,15 @@ static inline int wide_persp_aspect(const struct f3d_mtx *p, double *aspect)
     for (int a = 0; a < 3; a++)
         for (int b = a + 1; b < 3; b++) {
             double d = c[a][0] * c[b][0] + c[a][1] * c[b][1] + c[a][2] * c[b][2];
-            if (fabs(d) > WIDE_ORTHO_TOL * n[a] * n[b])
+            if (a == 1 && b == 2) {
+                shift = d / (n[1] * n[2]);              /* the picture's centre moved up or down */
+                if (fabs(shift) > WIDE_SHIFT_MAX)
+                    return 0;
+            } else if (fabs(d) > WIDE_ORTHO_TOL * n[a] * n[b])
                 return 0;
         }
     if (aspect)
-        *aspect = n[1] / n[0];
+        *aspect = n[1] * (fabs(shift) > WIDE_ORTHO_TOL ? sqrt(1 - shift * shift) : 1) / n[0];
     return 1;
 }
 

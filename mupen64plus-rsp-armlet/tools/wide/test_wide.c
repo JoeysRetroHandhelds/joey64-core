@@ -386,6 +386,24 @@ int main(void)
         float fr[4][4] = { { 1.2f, 0, 0, 0 }, { 0, 1.6f, 0, 0 }, { 0.3f, 0, -1.01f, -1 }, { 0, 0, -20.f, 0 } };
         f2l(fr, &q);
         CHECK(!wide_is_perspective(&q), "off-centre frustum seen as a plain perspective");
+        /* one moved up or down is a camera, and its aspect doesn't change with the shift: alone, with a view, and F-Zero X's own matrices */
+        for (int up = -3; up <= 3; up++) {
+            float fu[4][4] = { { 1.2f, 0, 0, 0 }, { 0, 1.6f, 0, 0 }, { 0, 0.35f * up, -1.01f, -1 }, { 0, 0, -20.f, 0 } };
+            double asp = 0;
+            f2l(fu, &q);
+            CHECK(wide_persp_aspect(&q, &asp) && fabs(asp - 4.0 / 3.0) < 1e-3, "frustum moved up %d: aspect %.5f", up, asp);
+            f3d_mtx_mul_scalar(&v, &q, &vp);
+            CHECK(wide_persp_aspect(&vp, &asp) && fabs(asp - 4.0 / 3.0) < 2e-3, "lookAt x frustum moved up %d: aspect %.5f", up, asp);
+        }
+        {
+            float fz[2][4][4] = { { { -0.5535f, 0.4884f, 0.7234f, 0.7206f }, { 0, 1.7702f, -0.6075f, -0.6052f }, { 1.1783f, 0.2294f, 0.3398f, 0.3385f }, { -4521.5f, 2552.3f, 4778.5f, 4791.8f } },
+                                  { { 0.0108f, -1.06f, 0.8371f, 0.8338f }, { -0.7132f, -0.005f, 0.0267f, 0.0266f }, { 0.018f, 0.4394f, 0.5536f, 0.5514f }, { 55.95f, 11143.4f, 1398.1f, 1424.6f } } };
+            for (int z = 0; z < 2; z++) {
+                double asp = 0;
+                f2l(fz[z], &q);
+                CHECK(wide_persp_aspect(&q, &asp) && wide_classify(asp, 640, 480) == WIDE_NORMAL && fabs(asp - 4.0 / 3.0) < 2e-3, "F-Zero X, race %d: aspect %.5f", z, asp);
+            }
+        }
     }
     {   /* wide_classify: cameras and viewports as measured in save states (aspect, width, height) */
         static const struct { const char *what; double a, w, h; enum wide_kind k; } c[] = {

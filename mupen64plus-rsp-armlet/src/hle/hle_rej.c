@@ -44,7 +44,7 @@ static int rej_vtx(struct f3 *f)
 {
     struct hle_task *t = f->t;
     uint32_t w0 = f->w0, w1 = f->w1, va = seg_addr(t, w1);
-    unsigned n = (w0 >> 12) & 0xff, i;
+    unsigned n = (w0 >> 12) & 0xff, i, stale;
     const char *why;
     struct fx2_vin in[REJ_NSLOTS];
 
@@ -52,9 +52,12 @@ static int rej_vtx(struct f3 *f)
         return hle_decline(t, "geometry mode bits the build does not define");
     if (MUT(392, ((w0 & 0xfff) > 2 * REJ_NSLOTS || (w0 & 1) || (w0 & 0xfff) < 2 * n || (w0 & 0xf00000)), 0))
         return hle_decline(t, "G_VTX with an unusual end index");
+    stale = !hle_dm8(t, F2_MVP_VALID);
     why = rej_vtx_pre(t, w0);
     if (why)
         return hle_decline(t, why);
+    if (stale && g_wide_k > 0)
+        hle_st8(t, F2_MVP_VALID, 0);                    /* (f3_wide_vtx makes it) */
     if (f->trace)
         fprintf(stderr, "  VTX n=%u geom=%04x lights=%u/%u mvpvalid=%02x\n", n, hle_dm16(t, F2_GEOM), hle_dm8(t, F2_LIGHTS_SIZE), hle_dm8(t, F2_LIGHTS_VALID), hle_dm8(t, F2_MVP_VALID));
     if (f->lean) {
@@ -68,6 +71,8 @@ static int rej_vtx(struct f3 *f)
         for (i = 0; i < n; i++)
             f2_ld_vin(t, dst + 16 * i, &in[i]);
     }
+    if (g_wide_k > 0 && f3_wide_vtx(f, in, n) != HLE_OK)
+        return HLE_DECLINE;
     rej_vtx_run(t, w0, in);
     return HLE_OK;
 }

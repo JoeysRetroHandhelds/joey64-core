@@ -112,6 +112,8 @@ enum { F3DEX2_N_DEAD_OUT = 21 };
 #define F3DEX2_DEAD .ring_off = 0xfe8, .dead = f3dex2_dead_out, .n_dead = F3DEX2_N_DEAD_OUT
 
 int f3_flush(struct f3 *f);
+extern int32_t g_wide_k;                                /* N64_WIDE's squeeze, 0 = off (f3d.c) */
+int f3_wide_vtx(struct f3 *f, const struct fx2_vin *in, unsigned n);    /* N64_WIDE: MVP for a dialect's G_VTX that reads it from DMEM */
 int f3_flush_xbus(struct f3 *f);                    /* hle_rej.c: the room check and DPC_END of the XBUS builds' flush routine (f2L->xbus) */
 void f3_dma_rd(struct f3 *f, unsigned mem, uint32_t dram, uint32_t len);
 int f3_store_unmodelled(const struct f3 *f, unsigned a, unsigned len);   /* a store of [a, a + len] the lean mode cannot model (display list buffer, jump table, overlay descriptors, FIFO pointer ..., or IMEM) */

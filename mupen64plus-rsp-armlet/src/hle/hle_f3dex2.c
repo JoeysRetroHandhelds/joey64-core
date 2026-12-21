@@ -213,6 +213,38 @@ static void do_mtx_mul_mvp(struct f3 *f, uint32_t w0)
     hle_st8(f->t, F2_MVP_VALID, MUT(216, (uint8_t)w0, 0));
 }
 
+/* N64_WIDE 2D: the first G_VTX batch through an orthographic projection (g_ortho_pending). 1: MVP in DMEM was squeezed, 0: left alone, -1: the task declines */
+static int wide_ortho_batch(struct f3 *f, const struct fx2_vin *in, unsigned n)
+{
+    struct hle_task *t = f->t;
+    struct fx2_mtx mp, mv, pj;
+    double v[64][3];
+    unsigned i;
+    struct wide2d_src src = w2_src2(f);
+    if (n > 64)
+        n = 64;
+    f2_ld_mtx(t, F2_MVP, &mp);
+    for (i = 0; i < n; i++) { v[i][0] = in[i].x; v[i][1] = in[i].y; v[i][2] = in[i].z; }
+    f2_ld_mtx(t, F2_MV, &mv);
+    f2_ld_mtx(t, F2_P, &pj);
+    src.pc -= 8;
+    src.mv = (const struct f3d_mtx *)(const void *)&mv; src.pj = (const struct f3d_mtx *)(const void *)&pj;
+    if (!wide2d_batch(&mp, v, n, &src))
+        return 0;
+    _Static_assert(sizeof(mp) == sizeof(struct f3d_mtx), "matrix layout");
+    wide_squeeze_x((struct f3d_mtx *)(void *)&mp, g_wide_k);
+    f2_st_mtx(t, F2_MVP, &mp);
+    return wide2d_after_squeeze(f, w2e2) ? -1 : 1;
+}
+
+/* the same for the G_VTX of the Rej builds (hle_rej.c), which read MVP from DMEM: made here when it is stale. Called with N64_WIDE on only. */
+int f3_wide_vtx(struct f3 *f, const struct fx2_vin *in, unsigned n)
+{
+    if (!hle_dm8(f->t, F2_MVP_VALID))
+        do_mtx_mul_mvp(f, f->w0);
+    return g_ortho_pending && wide_ortho_batch(f, in, n) < 0 ? HLE_DECLINE : HLE_OK;
+}
+
 static inline unsigned first_slot(unsigned first, unsigned i) { return (first + F2_VSTRIDE * i - 0x420) / F2_VSTRIDE; }
 
 /* the geometry mode bits the build gives a meaning to (the point-light builds: also 0x80, which the triangle code ORs into a command byte that has it already) */
@@ -347,26 +379,14 @@ static int cmd_vtx(struct f3 *f)
         for (i = 0; i < n + (n & 1); i++)
             f2_ld_vin(t, s4 + 16 * i, &in[i]);
     if (g_ortho_pending) {                              /* (N64_WIDE 2D: the first batch through an orthographic projection) */
-        struct fx2_mtx mp;
-        double v[34][3];
-        f2_ld_mtx(t, F2_MVP, &mp);
-        for (i = 0; i < n; i++) { v[i][0] = in[i].x; v[i][1] = in[i].y; v[i][2] = in[i].z; }
-        struct fx2_mtx mv, pj;
-        struct wide2d_src src = w2_src2(f);
-        f2_ld_mtx(t, F2_MV, &mv);
-        f2_ld_mtx(t, F2_P, &pj);
-        src.pc -= 8;
-        src.mv = (const struct f3d_mtx *)(const void *)&mv; src.pj = (const struct f3d_mtx *)(const void *)&pj;
-        if (wide2d_batch(&mp, v, n, &src)) {
-            _Static_assert(sizeof(mp) == sizeof(struct f3d_mtx), "matrix layout");
-            wide_squeeze_x((struct f3d_mtx *)(void *)&mp, g_wide_k);
-            f2_st_mtx(t, F2_MVP, &mp);
+        int sq = wide_ortho_batch(f, in, n);
+        if (sq < 0)
+            return HLE_DECLINE;
+        if (sq) {
             f2_ld_vctx(t, &c);
             c.gen204 = f->b->gen204;
             if (lit)
                 f2_ld_lights(t, hle_dm8(t, F2_LIGHTS_SIZE) / F2_LIGHT_STRIDE, &c.L);
-            if (wide2d_after_squeeze(f, w2e2))
-                return HLE_DECLINE;
         }
     }
     fx2_vtx_xform(&c, in, n, out);
