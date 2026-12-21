@@ -77,6 +77,7 @@ struct unit {
     uint32_t k0, vsrc, tris, nv;
     uint64_t state, mvw;        /* render state hash at the first triangle; the exactly-loaded modelview's words hash (0: composed) */
     uint32_t cimg;              /* the colour image drawn into */
+    double hw;                  /* the modelview's own w, 1 in most games; taken out for the match, put back in the replay */
     double mv[16], pj[16];
     /* worker */
     double model[16], world[3], eye_z, scr[2], det;
@@ -150,7 +151,7 @@ static unsigned w_cur_n, w_k, w_diverged, w_first_miss, w_next_gap;
 /* statistics (worker and emulation thread; read for the log only) */
 static _Atomic uint64_t s_tasks, s_dropped_busy, s_no_slot, s_jobs, s_no_prev, s_cut, s_no_cam, s_diverged, s_declined, s_submitted,
     s_gpu_fail, s_exact, s_mismatch, s_matched, s_unmatched, s_snapped, s_static, s_units, s_copy_bytes, s_job_ns, s_job_max_ns,
-    s_wait_ns, s_resets;
+    s_wait_ns, s_resets, s_own_w;
 
 static uint64_t now_ns(void)
 {
@@ -573,6 +574,7 @@ void itp_rec_vtx(uint32_t cmd_addr, uint32_t vsrc, unsigned nv, const double mv[
     u->state = 0;
     u->mvw = r_mvw;
     u->cimg = r_cimg;
+    u->hw = 1;
     memcpy(u->mv, mv, sizeof(u->mv));
     memcpy(u->pj, pj, sizeof(u->pj));
     r_cur = u;
@@ -974,6 +976,19 @@ static double pair_cost(const struct unit *a, const struct unit *b)
     return sqrt(d) / za;
 }
 
+/* A modelview can carry its scale in w (SM64 hacks with worlds past 32768 units: m[15] = 0.375, the rows and the translation scaled alike).
+ * The same place with w = 1 is the matrix over m[15]: everything below works on that, itp_shadow_vtx multiplies it back. */
+static void unit_w(struct unit *u)
+{
+    const double w = u->mv[15];
+    if (w == 1 || fabs(w) < 1e-4 || fabs(u->mv[3]) + fabs(u->mv[7]) + fabs(u->mv[11]) > 1e-6)
+        return;
+    u->hw = w;
+    for (int i = 0; i < 16; i++)
+        u->mv[i] /= w;
+    atomic_fetch_add(&s_own_w, 1);
+}
+
 static int find_camera(struct unit *u, unsigned n, uint64_t *cam, double *view)
 {
     if (lens_on()) {
@@ -1171,6 +1186,8 @@ static int plan(struct slot *s)
     uint64_t cam;
     uint32_t fmt = s->r.ncimg ? s->r.cimg_fmt[0] & 0xffffff : 0;
     int have_cam, cut;
+    for (i = 0; i < n; i++)
+        unit_w(&c[i]);
     for (i = 0; i < n; i++)
         c[i].ortho = fabs(c[i].pj[15]) > 0.5 && fabs(c[i].pj[11]) < 1e-6 && fabs(c[i].pj[3]) + fabs(c[i].pj[7]) < 1e-6;
     have_cam = find_camera(c, n, &cam, view);
@@ -1508,9 +1525,15 @@ int itp_shadow_vtx(uint32_t cmd_addr, double mv[16], double pj[16])
         memcpy(pj, u->pj, sizeof(u->pj));
         if (++held_quads % 500 == 1)
             armlet_log(ITP_INFO, "interp: held quads=%u", held_quads);
+        if (u->hw != 1)
+            for (unsigned i = 0; i < 16; i++)
+                mv[i] *= u->hw;
         return 1;
     }
     memcpy(mv, u->sub, 16 * sizeof(double));
+    if (u->hw != 1)
+        for (unsigned i = 0; i < 16; i++)
+            mv[i] *= u->hw;
     memcpy(pj, mid ? probe_pj : u->pj, sizeof(u->pj));
     if (!mid && cur_npj && !u->ortho && pj_of[w_k - 1] >= 0)
         memcpy(pj, sub_pj[pj_of[w_k - 1]], sizeof(u->pj));
@@ -1538,6 +1561,8 @@ static void log_stats(void)
              atomic_load(&s_job_ns) / 1e6 / (double)(jobs ? jobs : 1), atomic_load(&s_job_max_ns) / 1e6,
              atomic_load(&s_wait_ns) / 1e6 / (double)(jobs ? jobs : 1));
     armlet_log(ITP_INFO, "%s", line);
+    if (atomic_load(&s_own_w))
+        armlet_log(ITP_INFO, "interp: draws whose modelview has its own w: %llu", (unsigned long long)atomic_load(&s_own_w));
     if (g_ident)
         armlet_log(ITP_INFO, "interp: identity check: %llu exact, %llu mismatched", (unsigned long long)atomic_load(&s_exact),
                    (unsigned long long)atomic_load(&s_mismatch));
