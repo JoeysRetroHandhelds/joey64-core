@@ -22,6 +22,8 @@
 #include "f3d_fx.h"
 #include "hle.h"
 #include "hle_internal.h"
+#include "wide.h"
+#include "wide2d.h"
 
 #ifdef ARMLET_NATIVE
 
@@ -259,6 +261,30 @@ static int fetch_data(struct rare *f, uint32_t addr)
 }
 
 /* ---- the commands --------------------------------------------------------------------------------------------------------------------------------------------------------------- */
+/* N64_WIDE (wide.h, off by default). These builds are given one combined matrix (model x view x projection), and its columns still show the
+ * camera: |column 1| / |column 0| is the aspect as long as the model is scaled evenly. So the squeeze is made on the matrix the vertices are
+ * transformed with, never in DMEM. Sprites that face the camera are offsets added to a vertex already transformed (and squeezed), through a
+ * matrix without a W column: the same aspect there, the same squeeze. */
+static void wide_rare(struct f3d_vctx *c)
+{
+    if (c->has_off && g_wide_k > 0 && wide2d_on()) {
+        double n[2] = { 0, 0 }, w = 0;
+        for (int r = 0; r < 3; r++) {
+            double x = wide_mtx_get(&c->mp, r, 0) / 65536.0, y = wide_mtx_get(&c->mp, r, 1) / 65536.0;
+            n[0] += x * x; n[1] += y * y;
+            w += fabs(wide_mtx_get(&c->mp, r, 3) / 65536.0);
+        }
+        if (w < 1e-4 && n[0] > 1e-9 && wide_classify(sqrt(n[1] / n[0]), c->vscale[0], c->vscale[1]) == WIDE_NORMAL) {
+            wide_squeeze_x(&c->mp, g_wide_k);
+            return;
+        }
+    }
+    wide_mvp(&c->mp, &c->mp, c->vscale[0], c->vscale[1]);
+}
+static int w2r(void *c, uint32_t w0, uint32_t w1) { return emit8((struct rare *)c, w0, w1) != HLE_OK; }
+static int w2_held;
+static uint32_t w2_hw0, w2_hw1;
+
 /* the vertex state the transform reads, from DMEM */
 static void load_vctx(struct rare *f, struct f3d_vctx *c, int with_offset)
 {
@@ -290,6 +316,8 @@ static void load_vctx(struct rare *f, struct f3d_vctx *c, int with_offset)
             c->off_f[k] = hle_dm16(t, f->b->vtx + 8 + 2 * k);
         }
     }
+    if (with_offset && g_wide_k)
+        wide_rare(c);
 }
 
 static int slot_of(const struct rare *f, unsigned addr)       /* the vertex slot at a DMEM address, or -1 */
@@ -421,6 +449,14 @@ static int cmd_vtx(struct rare *f)
         in[i].s = in[i].t = 0;
         for (k = 0; k < 4; k++)
             in[i].c[k] = (uint8_t)bb8(&f->buf, o + 6 + k);
+    }
+    if (g_wide_k > 0 && !c.has_off && !wide_is_perspective(&c.mp)) {      /* (N64_WIDE 2D: a flat batch, by its own place) */
+        double v[32][3];
+        for (i = 0; i < n; i++) { v[i][0] = in[i].x; v[i][1] = in[i].y; v[i][2] = in[i].z; }
+        g_ortho_pending = 1;
+        if (wide2d_batch(&c.mp, v, n))
+            wide_squeeze_x(&c.mp, g_wide_k);
+        g_sq2d = 0;                                     /* (its sampling stays the game's) */
     }
     f3d_vtx_xform(&c, in, n, out);
     if (g_stats > 0) {
@@ -604,9 +640,20 @@ static int cmd_blk(struct rare *f)         /* b1 RDP commands from the data buff
     unsigned n = (f->w0 >> 16) & 0xff, i;
     if (!n || 8 * n > f->buf.len)
         return hle_decline(t, "RDP block: more than was transferred");
-    for (i = 0; i < n; i++)
-        if (emit8(f, bb32(&f->buf, 8 * i), bb32(&f->buf, 8 * i + 4)) != HLE_OK)
+    for (i = 0; i < n; i++) {
+        uint32_t w0 = bb32(&f->buf, 8 * i), w1 = bb32(&f->buf, 8 * i + 4);
+        if (g_wide_k > 0) {                             /* (N64_WIDE 2D) */
+            if ((w0 >> 24 == 0xe4 || w0 >> 24 == 0xe5) && wide2d_on() && i + 1 < n) {
+                i++;
+                if (wide2d_rect(f, w2r, w0, w1, bb32(&f->buf, 8 * i), bb32(&f->buf, 8 * i + 4), hle_dm32(t, OTHER_H), hle_dm32(t, OTHER_L)))
+                    return HLE_DECLINE;
+                continue;
+            }
+            w0 = wide2d_rdp(w0, w1);
+        }
+        if (emit8(f, w0, w1) != HLE_OK)
             return HLE_DECLINE;
+    }
     return HLE_OK;
 }
 
@@ -618,7 +665,7 @@ static int cmd_other(struct rare *f, int high)    /* SETOTHERMODE_H (0xba, word 
     if (len > 31 || shift > 31)
         return hle_decline(t, "other mode: field outside the word");
     hle_st32(t, a, (hle_dm32(t, a) & ~m) | f->w1);
-    return emit8(f, hle_dm32(t, OTHER_H), hle_dm32(t, OTHER_L));
+    return emit8(f, wide2d_om(hle_dm32(t, OTHER_H), hle_dm32(t, OTHER_L)), hle_dm32(t, OTHER_L));
 }
 
 static int cmd_moveword(struct rare *f)
@@ -798,7 +845,9 @@ static int run_loop(struct rare *f, int *done)
                 }
                 w1r = seg(t, w1r);
             }
-            if (emit8(f, w0, w1r) != HLE_OK)
+            if (g_wide_k > 0 && (op == 0xe4 || op == 0xe5) && wide2d_on()) {      /* (N64_WIDE 2D: held for its halves) */
+                w2_held = 1; w2_hw0 = w0; w2_hw1 = w1r;
+            } else if (emit8(f, wide2d_rdp(w0, w1r), w1r) != HLE_OK)
                 return HLE_DECLINE;
             kind = K_NOP;
             if (g_prof > 0) {
@@ -820,6 +869,12 @@ static int run_loop(struct rare *f, int *done)
         case K_DL: rc = cmd_dl(f); break;
         case K_BLK: rc = cmd_blk(f); break;
         case K_HALF1: case K_HALF2:
+            if (w2_held) {
+                w2_held = 0;
+                if (wide2d_rect(f, w2r, w2_hw0, w2_hw1, hle_dm32(t, HALF), w1, hle_dm32(t, OTHER_H), hle_dm32(t, OTHER_L)))
+                    return HLE_DECLINE;
+                break;
+            }
             rc = emit8(f, MUT(52, hle_dm32(t, HALF), w0), w1);
             break;
         case K_HALF3: hle_st32(t, HALF, w1); break;
@@ -922,6 +977,9 @@ static int rare_run(struct hle_task *t, const struct hle_ucode *u)
         f.kind0[op] = (uint8_t)kind_of(b, hle_dm16(t, TAB0 + 2 * op) & 0xfff);
         f.kind2[op] = (uint8_t)kind_of(b, hle_dm16(t, TAB2 + 2 * ((op + 0x80) & 0x7f)) & 0xfff);
     }
+    if (g_wide_k)
+        wide2d_task_begin();                            /* (N64_WIDE 2D) */
+    w2_held = 0;
     rc = run_loop(&f, &done);
     if (f.trace)
         fprintf(stderr, "LOOP DONE rc %d done %d\n", rc, done);
