@@ -421,6 +421,10 @@ int main(void)
             { "Hexen", 1.6296, 320, 240, WIDE_NORMAL }, { "Mario Kart 64 PAL", 1.6, 320, 240, WIDE_NORMAL }, { "Mario Kart 64 PAL, 2 players", 3.2, 320, 120, WIDE_NORMAL }, { "Pilotwings 64 PAL", 1.694, 310, 224, WIDE_NORMAL },
             { "Mortal Kombat 4 PAL", 1.5, 352, 300, WIDE_NORMAL }, { "Body Harvest PAL", 1.69, 320, 240, WIDE_NORMAL }, { "GoldenEye, its own 16:9", 1.773, 320, 220, WIDE_ALREADY },
             { "a 16:9 code in 320x240", 1.7778, 320, 240, WIDE_ALREADY }, { "a 16:9 code, Banjo", 1.803, 292, 216, WIDE_ALREADY }, { "much wider", 2.0, 320, 240, WIDE_OTHER }, { "no viewport yet", 1.48, 0, 0, WIDE_OTHER },
+            { "Shadowgate 64", 1.0, 320, 240, WIDE_NORMAL }, { "WCW Mayhem", 1.0, 512, 240, WIDE_NORMAL }, { "Top Gear Overdrive, 2 players", 2.6667, 580, 120, WIDE_NORMAL },
+            { "Star Wars Racer", 1.3571, 612, 228, WIDE_NORMAL }, { "Star Wars Racer, 480 lines", 1.3572, 308, 452, WIDE_NORMAL }, { "World Cup 98, a 16:9 code", 1.7778, 512, 240, WIDE_ALREADY },
+            { "640x240, a 16:9 code", 1.7778, 640, 240, WIDE_ALREADY }, { "320x480, a 16:9 code", 1.7778, 320, 480, WIDE_ALREADY }, { "a texture in a tall viewport", 2.1111, 308, 452, WIDE_OTHER },
+            { "too narrow", 0.9, 320, 240, WIDE_OTHER },
         };
         for (unsigned i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
             enum wide_kind k2 = wide_classify(c[i].a, (int)(c[i].w * 2), (int)(c[i].h * 2));

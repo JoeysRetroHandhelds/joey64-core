@@ -96,31 +96,38 @@ static inline int wide_matches(const struct f3d_mtx *p, double native)
 /* What a perspective of aspect a is in a viewport of half extents sx, sy (the microcode's scale words; 0 = not set yet). Games make their
  * camera from their own viewport (Banjo-Kazooie 1.352 in 292x216, Super Smash Bros. 1.364 in 300x220, GoldenEye 1.455 in 320x220, half
  * a split screen 2.667 in 320x120), so the camera is compared with that viewport, d = a / (sx / sy):
- *  - d near 1: made for this viewport, the game's own 4:3 picture: WIDE_NORMAL;
+ *  - an aspect of 4:3 is WIDE_NORMAL whatever the viewport (512x240, 640x240, 384x224: the pixels are not square there);
  *  - d near 16:9 / 4:3: a widescreen camera drawn in a 4:3 viewport (a widescreen code, or the game's own option): WIDE_ALREADY;
  *    also an aspect of 1.70-1.85 from d 1.15 up: codes put 16:9 whatever the viewport (GoldenEye 1.773 in 320x220 is d 1.22);
- *  - d up to 1.29 (and not such a 16:9): a camera a little wider than its viewport, the game's own too (PAL builds that keep the NTSC
- *    picture's shape in more lines: Mario Kart 64 1.6 in 320x240, Pilotwings 64 1.694 in 310x224; Hexen 1.63 in 320x240): WIDE_NORMAL;
- *  - an aspect of 4:3 is WIDE_NORMAL whatever the viewport (512x240, 640x240, 384x224: the pixels are not square there).
+ *  - d 0.74-1.29 otherwise: made for this viewport, the game's own 4:3 picture, WIDE_NORMAL. Above 1.10: PAL builds that keep the NTSC
+ *    picture's shape in more lines (Mario Kart 64 1.6 in 320x240, Pilotwings 64 1.694 in 310x224), Hexen 1.63. Down to 0.75: Shadowgate 64,
+ *    1.0 in 320x240.
+ * A viewport of 400 or more by 300 or less, or 400 or less by 300 or more, may be a 640x240 or a 320x480 picture's (Star Wars Episode I: Racer
+ * 1.357 in 612x228 and in 308x452, Top Gear Overdrive's half screens 2.667 in 580x120): d is also taken with its pixels twice as high or as
+ * wide, and widescreen by either is WIDE_ALREADY.
  * Dolphin compares projection and viewport the same way (VideoCommon/VertexManagerBase.cpp). Anything else: WIDE_OTHER, left alone. */
 enum wide_kind { WIDE_OTHER, WIDE_NORMAL, WIDE_ALREADY };
-#define WIDE_VP_LO 0.93
+#define WIDE_VP_LO 0.74
 #define WIDE_VP_HI 1.29
+static inline int wide_d_wide(double a, double d) { return (d >= 1.30 && d <= 1.37) || (a >= 1.70 && a <= 1.85 && d >= 1.15); }
+static inline int wide_d_normal(double d) { return d >= WIDE_VP_LO && d <= WIDE_VP_HI; }
 static inline enum wide_kind wide_classify(double a, int sx, int sy)
 {
-    double d;
+    double d, d2;
     if (sx < 0) sx = -sx;
     if (sy < 0) sy = -sy;
     if (fabs(a - 4.0 / 3.0) <= WIDE_RATIO_TOL * 4.0 / 3.0)
         return WIDE_NORMAL;
     if (!sx || !sy)
         return WIDE_OTHER;
-    d = a * sy / sx;
-    if ((d >= 1.30 && d <= 1.37) || (a >= 1.70 && a <= 1.85 && d >= 1.15))
+    d = d2 = a * sy / sx;
+    if (sx >= 800 && sy <= 600)                         /* (half extents in quarter pixels: 800 = 400 pixels) */
+        d2 = d * 2;
+    else if (sx <= 800 && sy >= 600)
+        d2 = d / 2;
+    if (wide_d_wide(a, d) || wide_d_wide(a, d2))
         return WIDE_ALREADY;
-    if (d >= WIDE_VP_LO && d <= WIDE_VP_HI)
-        return WIDE_NORMAL;
-    return WIDE_OTHER;
+    return wide_d_normal(d) || wide_d_normal(d2) ? WIDE_NORMAL : WIDE_OTHER;
 }
 
 /* the squeeze for a target aspect, in 0.16 (16:9 from 4:3: 0.75 = 49152) */
