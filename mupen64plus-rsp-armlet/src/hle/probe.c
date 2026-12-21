@@ -549,7 +549,9 @@ static int run_canned(struct armlet_ctx *c, struct pair *p, unsigned kind, unsig
 #endif
 
     sp_pc = *c->rsp.SP_PC_REG;
+    armlet_wide_pause(1);                               /* (N64_WIDE: the JIT does not widen) */
     st = armlet_hle_probe_pair(&p->b->uc, &g_pb, &opts, lo, hi, base + 0x1200, base + 0x1600, g_priv, out);
+    armlet_wide_pause(0);
     prsp_native_load(&g_real);                          /* the state, the registers, MI_INTR and the status poll bookkeeping as they were; the JIT drops what no longer matches IMEM */
     prsp_native_resync();
     *c->rsp.SP_PC_REG = sp_pc;

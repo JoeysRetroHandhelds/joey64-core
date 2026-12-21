@@ -521,6 +521,8 @@ static inline int wide2d_is_side(const struct wide2d_win *w, int xl, int yl, int
  * is no longer current: the game's own othermode goes back to the RDP at this task's first command. */
 static inline void wide2d_task_begin(void)
 {
+    if (!g_wide_k)                                      /* (off, or paused: armlet_wide_pause) */
+        return;
     g_wide2d_prev = g_wide2d_cur;
     g_wide2d_cur = 0;
     g_w2s.fw[1] = g_w2s.fw[0];

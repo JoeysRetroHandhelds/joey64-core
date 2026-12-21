@@ -241,6 +241,19 @@ int g_sq2d, g_om_restore;
 struct wide2d_counts g_w2;
 struct wide2d_state g_w2s;
 int g_wide_vt;
+/* the probe's canned tasks (probe.c) compare a derived build with the JIT, which never widens: N64_WIDE is off while one runs, and the
+ * game's own state of it comes back afterwards */
+void armlet_wide_pause(int on)
+{
+    static struct { int32_t k; int pend, sq, om, vt; } was;
+    if (on) {
+        was.k = g_wide_k; was.pend = g_ortho_pending; was.sq = g_sq2d; was.om = g_om_restore; was.vt = g_wide_vt;
+        g_wide_k = g_ortho_pending = g_sq2d = g_om_restore = g_wide_vt = 0;
+    } else {
+        g_wide_k = was.k; g_ortho_pending = was.pend; g_sq2d = was.sq; g_om_restore = was.om; g_wide_vt = was.vt;
+    }
+}
+int armlet_wide_env(void) { return wide_parse_env(getenv("N64_WIDE")) > 0; }
 static void wide_note(void)
 {
     if (++g_wide.n % 4096 == 0) {

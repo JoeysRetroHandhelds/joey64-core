@@ -27,6 +27,7 @@
 #include "dispatch.h"
 #include "gfx_ucode.h"
 #include "hle/hle.h"
+#include "hle/probe.h"
 #include "hle/validate.h"
 #include "prsp_bridge.h"
 #include "rdp_defer.h"
@@ -133,6 +134,13 @@ int joey64_armlet_pre_init(RSP_INFO *info)
     c->rsp = *info;
     c->cached_seen = 0;
     armlet_config_load(&c->cfg);        /* (no config section in the core: the defaults, then the ARMLET_* environment) */
+    if (c->cfg.probe && armlet_wide_env()) {
+        /* N64_WIDE: only native tasks are widened. The validator (a real task on the JIT against its native replay) would see two different
+         * pictures, and each task it samples would be drawn unwidened: a build runs as soon as its canned tasks are equal, one with a few
+         * unexplained words too when they all are (not the default-record arm). */
+        c->cfg.probe_latch = c->cfg.probe_loose = 1;
+        c->cfg.probe_default = 0;
+    }
     c->prsp = *info;
     armlet_rdp_defer_init(c);           /* ARMLET_RDP_COALESCE=on only: its callback goes in front of the video plugin's */
     c->cfg.rdp_direct = !c->cfg.rdp_coalesce && info->ProcessRdpList && info->ProcessRdpList == parallelProcessRDPList;

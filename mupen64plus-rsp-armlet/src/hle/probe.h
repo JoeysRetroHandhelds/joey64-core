@@ -65,6 +65,10 @@ static inline bool armlet_probe_gate(struct armlet_ctx *c, const struct armlet_u
 static inline void armlet_probe_declined(struct armlet_ctx *c, const struct armlet_ucode_id *u) { (void)c; (void)u; }
 #endif
 
+/* N64_WIDE (f3d.c): off while a canned task runs; set in the environment */
+void armlet_wide_pause(int on);
+int armlet_wide_env(void);
+
 #ifdef __cplusplus
 }
 #endif
