@@ -349,6 +349,14 @@ static int emit8(struct f3dex_task *f, uint32_t w0, uint32_t w1)
 
 /* N64_WIDE 2D (wide2d.h): the emitter, and a G_TEXRECT held until its RDPHALF_2 */
 static int w2e(void *c, uint32_t w0, uint32_t w1) { return emit8((struct f3dex_task *)c, w0, w1) != HLE_OK; }
+static uint32_t w2_rd(void *c, uint32_t a) { return hle_rd32(((struct f3dex_task *)c)->t, a); }
+static uint32_t w2_seg(void *c, uint32_t a) { return seg((struct f3dex_task *)c, a); }
+static struct wide2d_src w2_src(struct f3dex_task *f, uint32_t pc)
+{
+    struct wide2d_src s = { f, pc, 1, 0, w2_rd, w2_seg, NULL, NULL, hle_dm32(f->t, f->L->mtx_sp) & 0xffffff, (int8_t)hle_dm8(f->t, f->L->depth) / 4, { 0 } };
+    for (int i = 0; i < s.depth && i < 18; i++) s.ret[i] = ld32u(f->t, f->L->retstack + 4 * (unsigned)i);
+    return s;
+}
 static int w2_held;
 static uint32_t w2_hw0, w2_hw1;
 #define W2_SQUEEZE(mp) do { _Static_assert(sizeof(*(mp)) == sizeof(struct f3d_mtx), "matrix layout"); wide_squeeze_x((struct f3d_mtx *)(void *)(mp), g_wide_k); } while (0)
@@ -394,7 +402,7 @@ static void mvp_recompute(const struct f3dex_task *f)
     f3dex_load_mtx(&pj, f->t->dmem, f->L->proj, 0);
     fx_mtx_mul(&mv, &pj, &mp);
     wide_forced = 0;
-    wide_mvp_any(&pj, &mp, (int16_t)hle_dm16(f->t, f->L->viewport), (int16_t)hle_dm16(f->t, f->L->viewport + 2));     /* (N64_WIDE, off by default: wide.h) */
+    wide_mvp_any(&pj, &mp, (int16_t)hle_dm16(f->t, f->L->viewport), (int16_t)hle_dm16(f->t, f->L->viewport + 2), (int16_t)hle_dm16(f->t, f->L->viewport + 8), (int16_t)hle_dm16(f->t, f->L->viewport + 10));     /* (N64_WIDE, off by default: wide.h) */
     wide2d_recompute(&pj);
     f3dex_store_mtx(&mp, f->t->dmem, f->L->mvp);
 }
@@ -456,14 +464,14 @@ static int cmd_movemem(struct f3dex_task *f, uint32_t w0, uint32_t w1)
     n = 16 - (dest & 15);                               /* LQV + SQV: up to the next 16-byte boundary */
     if (n > dma_bytes(w0))
         return hle_decline(t, "G_MOVEMEM length shorter than the bytes stored");
-    uint32_t vp = hle_dm32(t, f->L->viewport);
+    uint32_t vp = hle_dm32(t, f->L->viewport), vt = hle_dm32(t, f->L->viewport + 8);
     for (i = 0; i < n; i++) {
         unsigned a = s.base + i;
         hle_st8(t, dest + i, s.ram ? ((const uint8_t *)s.img)[(a & 0x7fffff) ^ 3] : hle_dm8(t, a));
     }
     if (dest >= f->L->mvp && dest < f->L->mvp + 64u)
-        wide_forced = 1;
-    if (g_wide_k > 0 && !wide_forced && dest == f->L->viewport && hle_dm32(t, dest) != vp)
+        wide_forced = 1, g_wide_vt = 0;
+    if (g_wide_k > 0 && !wide_forced && dest == f->L->viewport && (hle_dm32(t, dest) != vp || hle_dm32(t, dest + 8) != vt))
         mvp_recompute(f);                               /* (N64_WIDE: the camera is judged against its viewport) */
     return HLE_OK;
 }
@@ -555,7 +563,12 @@ static int cmd_vtx(struct f3dex_task *f, uint32_t w0, uint32_t w1)
         double v[32][3];
         f3dex_load_mtx(&mp, t->dmem, f->L->mvp, 0);
         for (i = 0; i < cnt; i++) { v[i][0] = in[i].x; v[i][1] = in[i].y; v[i][2] = in[i].z; }
-        if (wide2d_batch(&mp, v, cnt)) {
+        struct f3dex_mtx mv, pj;
+        struct wide2d_src src = w2_src(f, f->k0 - 8);
+        f3dex_load_mtx(&mv, t->dmem, f->L->mv, 0);
+        f3dex_load_mtx(&pj, t->dmem, f->L->proj, 0);
+        src.mv = (const struct f3d_mtx *)(const void *)&mv; src.pj = (const struct f3d_mtx *)(const void *)&pj;
+        if (wide2d_batch(&mp, v, cnt, &src)) {
             W2_SQUEEZE(&mp);
             f3dex_store_mtx(&mp, t->dmem, f->L->mvp);
             if (f3dex_load_vctx(&ctx, t->dmem, f->fx))
@@ -1171,7 +1184,7 @@ static int f3dex_run(struct hle_task *t, const struct hle_ucode *u)
             }
             if (g_wide_k > 0 && (op == 0xe4 || op == 0xe5) && wide2d_on()) {     /* (N64_WIDE 2D: held for its halves) */
                 w2_held = 1; w2_hw0 = w0; w2_hw1 = w1;
-            } else if (emit8(&f, wide2d_rdp(w0, w1), w1) != HLE_OK)
+            } else if (g_wide_k > 0 ? wide2d_pass(&f, w2e, w0, w1) : emit8(&f, w0, w1) != HLE_OK)
                 return HLE_DECLINE;
         } else if (op >= 0x40 && op < 0x80) {
             /* class 1: a no-op without a DMA */
@@ -1218,8 +1231,9 @@ static int f3dex_run(struct hle_task *t, const struct hle_ucode *u)
                 break;
             case K1_HALF2:
                 if (w2_held) {
+                    struct wide2d_src src = w2_src(&f, f.k0);
                     w2_held = 0;
-                    if (wide2d_rect(&f, w2e, w2_hw0, w2_hw1, hle_dm32(t, L->half1), w1, hle_dm32(t, L->omh), hle_dm32(t, L->oml)))
+                    if (wide2d_rect(&f, w2e, w2_hw0, w2_hw1, hle_dm32(t, L->half1), w1, hle_dm32(t, L->omh), hle_dm32(t, L->oml), &src))
                         return HLE_DECLINE;
                     break;
                 }

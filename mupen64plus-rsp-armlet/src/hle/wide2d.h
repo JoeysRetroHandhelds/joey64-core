@@ -5,20 +5,25 @@
  *  - with a 4:3 perspective widened this task or the last one, an orthographic projection waits for its first G_VTX: a batch that
  *    reaches both sides (full-screen fades) or past an edge (backgrounds) keeps the whole frame, else clip X is squeezed by k;
  *  - texture rectangles are squeezed about the colour image's centre, the step times 1/k (copy mode through 1-cycle and back);
- *  - point sampling under a squeezed matrix or in a squeezed rectangle is drawn bilinear at native 1x only (wide_soften).
+ *  - point sampling under a squeezed matrix or in a squeezed rectangle is drawn bilinear at native 1x only (wide_soften);
+ *  - one layout: what reaches the picture's edge stays there, everything else moves with the squeeze about the picture's centre, so
+ *    parts drawn in different ways keep their places against each other. That covers fill rectangles, scissors and small viewports too;
+ *  - left alone: images drawn into something other than the picture (shadows, read-backs), copies of the picture itself, and rectangles
+ *    that tile a whole picture between them (backgrounds, a frozen frame behind a pause menu).
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #ifndef WIDE2D_H
 #define WIDE2D_H
 
 #include <stdint.h>
+#include <string.h>
 #include "wide.h"
 
 /* the state, defined in f3d.c */
 extern int32_t g_wide_k;
 extern int g_wide2d_cur, g_wide2d_prev, g_ortho_pending, g_cc_seen, g_om_seen, g_sq2d, g_om_restore, g_wide_down;
 extern uint32_t g_cc0, g_cc1, g_omh, g_oml;
-struct wide2d_counts { unsigned long ortho_sq, ortho_full, rect_sq, rect_copy, rect_full, rect_marked, rect_flip, rect_nocc, rect_relin, ortho_relin; };
+struct wide2d_counts { unsigned long ortho_sq, ortho_full, rect_sq, rect_copy, rect_full, rect_marked, rect_flip, rect_nocc, rect_relin, ortho_relin, rect_off, rect_layer, rect_frame, rect_side, fill_sq, fill_kept, scissor_sq, vp_moved; };
 extern struct wide2d_counts g_w2;
 
 unsigned joey64_rdp_upscaling(void);
@@ -54,8 +59,463 @@ static inline uint32_t wide2d_shift_s(uint32_t h1, int32_t sh)
 
 typedef int (*wide_emit_fn)(void *ctx, uint32_t w0, uint32_t w1);     /* returns 0 (HLE_OK) or nonzero */
 
-/* the colour image's width (G_SETCIMG), the frame centre for rectangles; per microcode file */
-static unsigned w2_cw __attribute__((unused)) = 320;
+/* Where the picture is. The colour image is not always the picture (a 64x64 shadow, an 8x8 read-back) and not always as wide as it
+ * (Mario Tennis shows 304 of its 384 columns): the picture's image is the widest one of this task and the last, and the picture in it is
+ * what the scissors used there cover. Positions in 10.2, as the RDP's. */
+/* A run of 2D read ahead in the display list: its pieces (10.2) in drawing order, and which rectangles or matrices (id) are background. */
+#define W2_PIECES 1024
+struct wide2d_piece { int16_t l, t, r, b; uint16_t id; };
+struct wide2d_run {
+    int i, n, np;                       /* the next id, how many, how many pieces */
+    uint8_t keep[W2_PIECES / 8];
+    uint32_t at[W2_PIECES];             /* where each matrix's first G_VTX is */
+    struct wide2d_piece p[W2_PIECES];
+};
+struct wide2d_state {
+    int cw;                             /* the colour image's width, 0 before the first G_SETCIMG */
+    int fw[2];                          /* the widest colour image a picture can have: this task, the last one */
+    int win[2][4];                      /* the scissors drawn under in it, their union: left, top, right, bottom (right 0: none) */
+    uint32_t sc0, sc1, se0, se1;        /* the game's scissor, and the one the RDP has */
+    int have_sc;
+    int vp_sx, vp_tx;                   /* the viewport's scale and translation, x (the last product's) */
+    uint32_t ti_w0;                     /* the last G_SETTIMG's first word */
+    int vp_sy, vp_ty;
+    struct wide2d_run rr, fr;           /* what was read ahead: rectangles, flat (orthographic) triangles by matrix */
+};
+extern struct wide2d_state g_w2s;
+extern int g_wide_vt;                   /* added to the viewport's x translation as the vertex code reads it (a small viewport moved with the squeeze) */
+
+#define W2_FW_MIN 256
+#define W2_FW_MAX 640
+static inline int wide2d_fw(void) { return g_w2s.fw[0] > g_w2s.fw[1] ? g_w2s.fw[0] : g_w2s.fw[1]; }
+/* drawing into something other than the picture */
+static inline int wide2d_offscreen(void) { return g_w2s.cw && (g_w2s.cw * 10 < wide2d_fw() * 9 || g_w2s.cw > W2_FW_MAX); }
+struct wide2d_win { int l, t, r, b, c; };
+static inline struct wide2d_win wide2d_window(void)
+{
+    int cw = (g_w2s.cw && !wide2d_offscreen() ? g_w2s.cw : wide2d_fw() ? wide2d_fw() : 320) * 4;
+    struct wide2d_win w = { 0, 0, 0, 0, 0 };
+    for (int i = 0; i < 2; i++) {
+        const int *u = g_w2s.win[i];
+        if (!u[2])
+            continue;
+        if (!w.r) { w.l = u[0]; w.t = u[1]; w.r = u[2]; w.b = u[3]; continue; }
+        if (u[0] < w.l) w.l = u[0];
+        if (u[1] < w.t) w.t = u[1];
+        if (u[2] > w.r) w.r = u[2];
+        if (u[3] > w.b) w.b = u[3];
+    }
+    if (w.r > cw)
+        w.r = cw;
+    if ((w.r - w.l) * 10 < cw * 6 && !(w.l == 0 && w.r * 2 == cw)) {    /* (nothing drawn yet but a small part; half the columns from the left: an interlaced picture) */
+        w.l = 0; w.r = cw;
+        w.t = 0; w.b = cw * 3 / 4;
+    }
+    if (w.b - w.t < 400) { w.t = 0; w.b = (w.r - w.l) * 3 / 4; }
+    w.c = (w.l + w.r) / 2;
+    if (abs(w.c - cw / 2) * 50 <= cw)                                    /* (a border drawn on one side only) */
+        w.c = cw / 2;
+    return w;
+}
+/* a draw uses the scissor: it is part of the picture */
+static inline void wide2d_commit(void)
+{
+    int *u = g_w2s.win[0], l = (g_w2s.sc0 >> 12) & 0xfff, t = g_w2s.sc0 & 0xfff, r = (g_w2s.sc1 >> 12) & 0xfff, b = g_w2s.sc1 & 0xfff;
+    if (!g_w2s.have_sc || !g_w2s.cw || wide2d_offscreen() || r <= l || b <= t)
+        return;
+    if (!u[2]) { u[0] = l; u[1] = t; u[2] = r; u[3] = b; return; }
+    if (l < u[0]) u[0] = l;
+    if (t < u[1]) u[1] = t;
+    if (r > u[2]) u[2] = r;
+    if (b > u[3]) u[3] = b;
+}
+static inline int wide2d_x(int x, int c) { return c + (int)(((int64_t)(x - c) * g_wide_k) >> 16); }
+
+/* What a viewport is (scale sx = 4 x half its width, translation tx = 4 x its centre): 0 the picture or a player's part of it (its own
+ * centre stays), 1 a view placed in the picture (an item, a map, a car set to one side: *d moves its centre with the squeeze), -1 a
+ * corner of the picture used as scratch memory. A view wider than its part is cut to it by the scissor. */
+static inline int wide2d_inset(int sx, int tx, int *d)
+{
+    struct wide2d_win w = wide2d_window();
+    int W = w.r - w.l, vw = abs(sx) * 2, off = abs(tx - w.c), l = tx - vw / 2, r = tx + vw / 2;
+    if (!sx || off * 100 <= 3 * W || (vw * 10 >= W * 9 && off * 10 <= W))
+        return 0;
+    for (int i = 0; i < 2; i++) {
+        if (l >= w.l - W / 50 && r <= w.r + W / 50) {
+            if ((r - l) * 4 >= W && (l <= w.l + W / 10 || r >= w.r - W / 10))
+                return 0;
+            if (!i && (r - l) * 4 < W && (l <= w.l + 4 || r >= w.r - 4))
+                return -1;
+        }
+        if (!i && g_w2s.have_sc) {                      /* (again with the scissor) */
+            int sl = (int)(g_w2s.sc0 >> 12 & 0xfff), sr = (int)(g_w2s.sc1 >> 12 & 0xfff);
+            if ((sr - sl) * 10 >= W * 9 || sl >= r - 4 || sr <= l + 4)
+                break;
+            if (l < sl) l = sl;
+            if (r > sr) r = sr;
+        }
+    }
+    *d = wide2d_x(tx, w.c) - tx;
+    return 1;
+}
+
+/* The display list, read ahead: pc is the next command's address, gbi the commands (0 Fast3D, 1 F3DEX, 2 F3DEX2). */
+struct wide2d_src {
+    void *t;
+    uint32_t pc;
+    int gbi, no_dl;                     /* no_dl: G_DL has another form (Rare's), stop there */
+    uint32_t (*rd)(void *t, uint32_t a);
+    uint32_t (*seg)(void *t, uint32_t a);
+    const struct f3d_mtx *mv, *pj;      /* the matrices now, for flat triangles */
+    uint32_t msp;                       /* the matrix stack's top, 0 unknown */
+    int depth;                          /* the lists to go back to: how many, and where (ret) */
+    uint32_t ret[18];
+};
+#define W2_GX 80
+#define W2_GY 60
+struct wide2d_grid { uint64_t row[W2_GY][2], now[W2_GY][2]; int l, t, r, b, n, minw, cells, id, m0, m1; };   /* now: the current id's (rows m0..m1) */
+static inline void wide2d_merge(struct wide2d_grid *g)
+{
+    for (int y = g->m0; y < g->m1; y++)
+        for (int k = 0; k < 2; k++) {
+            g->cells += __builtin_popcountll(g->now[y][k] & ~g->row[y][k]);
+            g->row[y][k] |= g->now[y][k];
+            g->now[y][k] = 0;
+        }
+    g->m0 = W2_GY;
+    g->m1 = 0;
+}
+static inline void wide2d_grid0(struct wide2d_grid *g) { memset(g, 0, sizeof(*g)); g->id = -1; g->m0 = W2_GY; }
+/* a piece taken: 0 when a quarter of it lies on others' already taken, or it covers a quarter of those (it is drawn on top of them; the
+ * pieces of one id are one piece) */
+static inline int wide2d_cover(struct wide2d_grid *g, const struct wide2d_win *w, const struct wide2d_piece *p, int force)
+{
+    int W = w->r - w->l, H = w->b - w->t, c0, c1, r0, r1, n = 0, hit = 0;
+    if (p->r <= p->l || p->b <= p->t)
+        return 1;
+    if (p->id != g->id) {
+        wide2d_merge(g);
+        g->id = p->id;
+    }
+    c0 = ((p->l - w->l) * W2_GX + W / 2) / W; c1 = ((p->r - w->l) * W2_GX + W / 2) / W;
+    r0 = ((p->t - w->t) * W2_GY + H / 2) / H; r1 = ((p->b - w->t) * W2_GY + H / 2) / H;
+    if (c0 < 0) c0 = 0;
+    if (r0 < 0) r0 = 0;
+    if (c1 > W2_GX) c1 = W2_GX;
+    if (r1 > W2_GY) r1 = W2_GY;
+    if (!force) {
+        for (int y = r0; y < r1; y++)
+            for (int x = c0; x < c1; x++, n++)
+                hit += (int)(g->row[y][x >> 6] >> (x & 63) & 1);
+        if (!n && p->l >= w->l && p->r <= w->r && p->l > g->l + 4 && p->r < g->r - 4 && p->t > g->t + 4 && p->b < g->b - 4 && c0 < W2_GX && r0 < W2_GY && (g->row[r0][c0 >> 6] >> (c0 & 63) & 1))
+            return 0;                                   /* (a line thinner than a cell) */
+        if (hit * 4 > n || (hit > 2 && hit * 4 > g->cells))
+            return 0;
+    }
+    for (int y = r0; y < r1; y++)
+        for (int x = c0; x < c1; x++)
+            g->now[y][x >> 6] |= (uint64_t)1 << (x & 63);
+    if (r0 < g->m0) g->m0 = r0;
+    if (r1 > g->m1) g->m1 = r1;
+    if (!g->n || p->l < g->l) g->l = p->l;
+    if (!g->n || p->t < g->t) g->t = p->t;
+    if (!g->n || p->r > g->r) g->r = p->r;
+    if (!g->n || p->b > g->b) g->b = p->b;
+    if (!g->n || (p->r - p->l < g->minw && c1 > c0)) g->minw = p->r - p->l;
+    g->n++;
+    return 1;
+}
+static inline void wide2d_keep(struct wide2d_run *q, int id) { q->keep[id >> 3] |= (uint8_t)(1 << (id & 7)); }
+/* The pieces k0..k1, which don't cover each other: background when they make one piece across the picture, that is 0.9 of its width, no
+ * holes, and half its height or pieces 16 pixels wide at least (a line of text is neither). Of those the ones whose row goes from side
+ * to side: text above or below is not background. 1 when there is one. */
+static inline int wide2d_whole(struct wide2d_run *q, struct wide2d_grid *g, const struct wide2d_win *w, int k0, int k1)
+{
+    int W = w->r - w->l, H = w->b - w->t, l = g->l > w->l ? g->l : w->l, r = g->r < w->r ? g->r : w->r, t = g->t > w->t ? g->t : w->t, b = g->b < w->b ? g->b : w->b;
+    wide2d_merge(g);
+    if (!g->n || (r - l) * 10 < W * 9 || b <= t || ((b - t) * 2 < H && g->minw < 64)
+        || (double)g->cells / (W2_GX * W2_GY) < 0.9 * (r - l) / W * (b - t) / H - 1.0 / W2_GY)
+        return 0;
+    for (int k = k0; k < k1; k++) {
+        int y = ((q->p[k].t + q->p[k].b) / 2 - w->t) * W2_GY / H;
+        y = y < 0 ? 0 : y >= W2_GY ? W2_GY - 1 : y;
+        if ((__builtin_popcountll(g->row[y][0]) + __builtin_popcountll(g->row[y][1]) + 1) * 10 * W >= 9 * W2_GX * (r - l))
+            wide2d_keep(q, q->p[k].id);
+    }
+    return 1;
+}
+/* Which of a run's pieces are background. What is drawn on top of others starts anew: after the last of those, or after the background
+ * when they are one. */
+static inline void wide2d_judge(struct wide2d_run *q, const struct wide2d_win *w)
+{
+    struct wide2d_grid g;
+    int W = w->r - w->l, k0 = 0, left = 8192, c0 = 0, cl = 0, cr = 0, cw = 0;
+    wide2d_grid0(&g);
+    for (int k = 0; k < q->np; k++) {
+        const struct wide2d_piece *p = &q->p[k];
+        if (!wide2d_cover(&g, w, p, 0)) {
+            int j = k - 1;
+            if (wide2d_whole(q, &g, w, k0, k))
+                k0 = k;
+            for (; j >= k0; j--) {                      /* the last one under it */
+                const struct wide2d_piece *o = &q->p[j];
+                int x = (o->r < p->r ? o->r : p->r) - (o->l > p->l ? o->l : p->l), y = (o->b < p->b ? o->b : p->b) - (o->t > p->t ? o->t : p->t);
+                float a = (float)(o->r - o->l) * (float)(o->b - o->t), c = (float)(p->r - p->l) * (float)(p->b - p->t);
+                if (o->id != p->id && x > 0 && y > 0 && (float)x * (float)y * 8 > (a < c ? a : c))
+                    break;
+            }
+            k0 = j < k0 ? k : j + 1;
+            while (k0 < k && k0 && q->p[k0].id == q->p[k0 - 1].id) k0++;
+            if ((left -= k - k0) < 0) k0 = k;
+            wide2d_grid0(&g);
+            for (j = k0; j <= k; j++) wide2d_cover(&g, w, &q->p[j], 1);
+        }
+    }
+    wide2d_whole(q, &g, w, k0, q->np);
+    for (int k = 0; k < q->np; k++) {                   /* strips: touching pieces of one height across the picture, 16 pixels wide at least */
+        const struct wide2d_piece *p = &q->p[k], *o = k ? p - 1 : p;
+        if (p->r <= p->l || p->b <= p->t)
+            continue;
+        if (k && cr > cl && p->t == o->t && p->b == o->b && abs(p->l - cr) <= 4) {
+            cr = p->r;
+            if (p->r - p->l < cw && p->l < w->r - 64 && p->r > w->l + 64) cw = p->r - p->l;
+        } else {
+            c0 = k; cl = p->l; cr = p->r;
+            cw = p->l <= w->l || p->r >= w->r ? 0x7fff : p->r - p->l;       /* (one cut by the picture's edge can be any width) */
+        }
+        if (((cr < w->r ? cr : w->r) - (cl > w->l ? cl : w->l)) * 10 >= W * 9 && cw >= 64)
+            for (int j = c0; j <= k; j++) wide2d_keep(q, q->p[j].id);
+    }
+}
+static inline struct wide2d_piece wide2d_box(uint32_t w0, uint32_t w1, int excl, int id)
+{
+    struct wide2d_piece p = { (int16_t)(w1 >> 12 & 0xfff), (int16_t)(w1 & 0xfff), (int16_t)((int)(w0 >> 12 & 0xfff) + excl), (int16_t)((int)(w0 & 0xfff) + excl), (uint16_t)id };
+    return p;
+}
+/* 1 when this rectangle is a piece of a background. The run is read ahead in the display list from the rectangle on, up to the first
+ * command that draws or changes anything else. */
+static inline int wide2d_layer(const struct wide2d_src *s, uint32_t w0, uint32_t w1, int excl)
+{
+    struct wide2d_run *q = &g_w2s.rr;
+    struct wide2d_win w;
+    uint32_t st[26], pc;
+    int sp = 0, ex2;
+    if (q->i < q->n) {
+        struct wide2d_piece p = wide2d_box(w0, w1, excl, q->i);
+        if (!memcmp(&p, &q->p[q->i], sizeof(p))) {
+            int n = q->i++;
+            return q->keep[n >> 3] >> (n & 7) & 1;
+        }
+    }
+    q->i = q->n = 0;
+    if (!s)
+        return 0;
+    w = wide2d_window();
+    ex2 = s->gbi == 2;
+    for (sp = 0; sp < s->depth && sp < 18; sp++) st[sp] = s->ret[sp];
+    memset(q->keep, 0, sizeof(q->keep));
+    pc = s->pc;
+    for (int i = 0; i < 20000 && q->n < W2_PIECES; i++) {
+        uint32_t a = w0, b = w1;
+        unsigned op;
+        if (i) { a = s->rd(s->t, pc); b = s->rd(s->t, pc + 4); pc += 8; }
+        op = a >> 24;
+        if (op == 0xe4 || op == 0xe5) {
+            q->p[q->n] = wide2d_box(a, b, excl, q->n);
+            q->n++;
+        } else if (op == 0xf6 || op == 0xff || (op >= 0xc8 && op <= 0xcf))
+            break;
+        else if (op == (ex2 ? 0xdeu : 0x06u)) {
+            if (s->no_dl)
+                break;
+            if (!(a >> 16 & 0xff)) {
+                if (sp == 26)
+                    break;
+                st[sp++] = pc;
+            }
+            pc = s->seg(s->t, b);
+        } else if (op == (ex2 ? 0xdfu : 0xb8u)) {
+            if (!sp)
+                break;
+            pc = st[--sp];
+        } else if (ex2 ? (op != 0 && op < 0xd7) || op == 0xda || op == 0xdb || op == 0xdc || op == 0xdd
+                       : (op != 0 && op < 0xb2) || op == 0xbc || op == 0xbd || op == 0xbe || op == 0xbf || op == 0xb5)
+            break;                                                      /* (vertices, triangles, matrices, a segment, a viewport) */
+    }
+    q->np = q->n;
+    q->i = 1;
+    wide2d_judge(q, &w);
+    return q->keep[0] & 1;
+}
+
+static inline void wide2d_fmtx(const struct f3d_mtx *m, float o[4][4])
+{
+    for (int r = 0; r < 4; r++) for (int c = 0; c < 4; c++) o[r][c] = (float)(wide_mtx_get(m, r, c) / 65536.0);
+}
+static inline void wide2d_rmtx(const struct wide2d_src *s, uint32_t p, float m[4][4])
+{
+    for (int k = 0; k < 16; k++) {
+        uint32_t h = s->rd(s->t, p + (uint32_t)(k / 2) * 4), f = s->rd(s->t, p + 32 + (uint32_t)(k / 2) * 4);
+        m[k / 4][k % 4] = (float)(int16_t)(k & 1 ? h : h >> 16) + (float)(uint16_t)(k & 1 ? f : f >> 16) / 65536.0f;
+    }
+}
+static inline void wide2d_fmul(float a[4][4], float b[4][4], float o[4][4])
+{
+    float t[4][4];
+    for (int r = 0; r < 4; r++) for (int c = 0; c < 4; c++) t[r][c] = a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c] + a[r][3] * b[3][c];
+    memcpy(o, t, sizeof(t));
+}
+/* Flat (orthographic) triangles, from the G_VTX at s->pc on: 1 when this matrix's are a piece of a background (a matrix for each piece, or
+ * one for all of them), or one of them is that wide itself; -1 when the list can't be read. */
+static inline int wide2d_flat(const struct wide2d_src *s)
+{
+    struct wide2d_run *q = &g_w2s.fr;
+    struct wide2d_win w;
+    float mv[4][4], pj[4][4], mp[4][4], stk[8][4][4], vx[80], vy[80];
+    uint8_t ok[80] = { 0 };
+    uint32_t st[26], pc, msp;
+    int sp = 0, ms = 0, dirty = 1, ex2, W;
+    if (!s || !s->mv || !s->pj)
+        return -1;
+    if (q->i < q->n && q->at[q->i] == (s->pc & 0xffffff)) {
+        int n = q->i++;
+        return q->keep[n >> 3] >> (n & 7) & 1;
+    }
+    q->i = q->n = q->np = 0;
+    memset(q->keep, 0, sizeof(q->keep));
+    ex2 = s->gbi == 2;
+    for (sp = 0; sp < s->depth && sp < 18; sp++) st[sp] = s->ret[sp];
+    msp = s->msp;
+    w = wide2d_window();
+    W = w.r - w.l;
+    wide2d_fmtx(s->mv, mv);
+    wide2d_fmtx(s->pj, pj);
+    pc = s->pc;
+    for (int i = 0; i < 20000 && q->np < W2_PIECES - 2; i++) {
+        uint32_t a = s->rd(s->t, pc), b = s->rd(s->t, pc + 4);
+        unsigned op = a >> 24;
+        int t[2][3], nt = 0;
+        pc += 8;
+        if (op == (ex2 ? 0x01u : 0x04u)) {
+            int n = ex2 ? (int)(a >> 12 & 0xff) : s->gbi ? (int)(a >> 10 & 63) : (int)(a >> 20 & 15) + 1;
+            int v0 = ex2 ? (int)(a & 0xff) / 2 - n : s->gbi ? (int)(a >> 16 & 0xff) / 2 : (int)(a >> 16 & 15);
+            uint32_t p = s->seg(s->t, b);
+            if (dirty) {
+                if (q->n == W2_PIECES)
+                    break;
+                q->at[q->n++] = (pc - 8) & 0xffffff;
+                dirty = 0;
+                wide2d_fmul(mv, pj, mp);
+            }
+            if (v0 < 0 || v0 + n > 80)
+                break;
+            for (int k = 0; k < n; k++) {
+                uint32_t q0 = s->rd(s->t, p + 16 * (uint32_t)k), q1 = s->rd(s->t, p + 16 * (uint32_t)k + 4);
+                float x = (int16_t)(q0 >> 16), y = (int16_t)q0, z = (int16_t)(q1 >> 16), cw = x * mp[0][3] + y * mp[1][3] + z * mp[2][3] + mp[3][3];
+                ok[v0 + k] = cw > 0;
+                if (cw <= 0)
+                    continue;
+                vx[v0 + k] = (x * mp[0][0] + y * mp[1][0] + z * mp[2][0] + mp[3][0]) / cw * (float)g_w2s.vp_sx + (float)g_w2s.vp_tx;
+                vy[v0 + k] = (float)g_w2s.vp_ty - (x * mp[0][1] + y * mp[1][1] + z * mp[2][1] + mp[3][1]) / cw * (float)g_w2s.vp_sy;
+            }
+            continue;
+        }
+#define W2_T(w_, d) (t[nt][0] = (int)((w_) >> 16 & 0xff) / (d), t[nt][1] = (int)((w_) >> 8 & 0xff) / (d), t[nt][2] = (int)((w_) & 0xff) / (d), nt++)
+        if (ex2 ? op == 0x05 : op == 0xbf)
+            W2_T(ex2 ? a : b, s->gbi ? 2 : 10);
+        else if (ex2 ? op == 0x06 || op == 0x07 : s->gbi && op == 0xb1) {
+            W2_T(a, 2); W2_T(b, 2);
+        } else if (op == 0xb5 && s->gbi == 1) {
+            W2_T(b, 2); t[1][0] = (int)(b >> 24) / 2; t[1][1] = t[0][0]; t[1][2] = t[0][2]; nt = 2;
+        }
+#undef W2_T
+        if (nt) {
+            for (int k = 0; k < nt; k++) {
+                float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f;
+                int l, r, u, d, bad = 0;
+                for (int j = 0; j < 3; j++) {
+                    int v = t[k][j];
+                    if (v >= 80 || !ok[v]) { bad = 1; break; }
+                    if (vx[v] < x0) x0 = vx[v];
+                    if (vx[v] > x1) x1 = vx[v];
+                    if (vy[v] < y0) y0 = vy[v];
+                    if (vy[v] > y1) y1 = vy[v];
+                }
+                if (bad || x0 < -30000 || x1 > 30000 || y0 < -30000 || y1 > 30000)
+                    continue;
+                l = (int)x0; r = (int)(x1 + 0.99f); u = (int)y0; d = (int)(y1 + 0.99f);
+                if (((r < w.r ? r : w.r) - (l > w.l ? l : w.l)) * 10 >= W * 9)
+                    wide2d_keep(q, q->n - 1);
+                {
+                    struct wide2d_piece o = { (int16_t)l, (int16_t)u, (int16_t)r, (int16_t)d, (uint16_t)(q->n - 1) };
+                    if (!q->np || memcmp(&o, &q->p[q->np - 1], sizeof(o)))      /* (not a quad's second triangle) */
+                        q->p[q->np++] = o;
+                }
+            }
+            continue;
+        }
+        if (op == (ex2 ? 0xdau : 0x01u)) {
+            unsigned fl = ex2 ? (a & 0xff) ^ 1 : a >> 16 & 0xff;
+            float m[4][4];
+            wide2d_rmtx(s, s->seg(s->t, b), m);
+            if (fl & (ex2 ? 4 : 1)) {
+                if (fl & 2) memcpy(pj, m, sizeof(pj)); else wide2d_fmul(m, pj, pj);
+                if (fabsf(pj[2][3]) > 1e-4f || fabsf(pj[3][3]) < 1e-4f)
+                    break;                              /* (a perspective: not flat) */
+            } else {
+                if (fl & (ex2 ? 1 : 4)) {
+                    if (ms == 8)
+                        break;
+                    memcpy(stk[ms++], mv, sizeof(mv));
+                }
+                if (fl & 2) memcpy(mv, m, sizeof(mv)); else wide2d_fmul(m, mv, mv);
+            }
+            dirty = 1;
+        } else if (op == (ex2 ? 0xd8u : 0xbdu)) {
+            int k = ex2 ? (int)(b / 64) : 1;
+            if (k < 1 || (k > ms && !msp))
+                break;
+            if (k > ms) {                               /* (one pushed before the look ahead began: from the game's stack) */
+                msp -= 64 * (uint32_t)(k - ms);
+                ms = 0;
+                wide2d_rmtx(s, msp, mv);
+            } else {
+                ms -= k;
+                memcpy(mv, stk[ms], sizeof(mv));
+            }
+            dirty = 1;
+        } else if (op == (ex2 ? 0xdeu : 0x06u)) {
+            if (!(a >> 16 & 0xff)) {
+                if (sp == 26)
+                    break;
+                st[sp++] = pc;
+            }
+            pc = s->seg(s->t, b);
+        } else if (op == (ex2 ? 0xdfu : 0xb8u)) {
+            if (!sp)
+                break;
+            pc = st[--sp];
+        } else if ((op >= 0xe4 && op <= 0xe5) || op == 0xf6 || op == 0xff || (op >= 0xc8 && op <= 0xcf)
+                   || (ex2 ? (op != 0 && op != 0x03 && op < 0xd7) || (op >= 0xdb && op <= 0xdd)
+                           : (op != 0 && op < 0xb2) || (op == 0xb2 && s->gbi) || op == 0xbc))
+            break;                                      /* (anything else that draws, a segment, a viewport, another microcode) */
+    }
+    q->i = 1;
+    wide2d_judge(q, &w);
+    return q->keep[0] & 1;
+}
+/* a rectangle that copies the picture (or an image as wide as it) to where it already is: S follows X, one texel a pixel */
+static inline int wide2d_is_copy(uint32_t w1, uint32_t h1, int dsdx_px)
+{
+    int xl = (int)(w1 >> 12 & 0xfff), s = (int16_t)(h1 >> 16), src = (int)(g_w2s.ti_w0 & 0xfff) + 1;
+    return g_w2s.ti_w0 && src == g_w2s.cw && dsdx_px == 1024 && abs(s / 8 - xl) <= 4;
+}
+/* a strip down the picture's side: its border */
+static inline int wide2d_is_side(const struct wide2d_win *w, int xl, int yl, int xh, int yh)
+{
+    int W = w->r - w->l;
+    return (yh - yl) * 10 >= (w->b - w->t) * 8 && (xh <= w->l + W * 12 / 100 || xl >= w->r - W * 12 / 100);
+}
 
 /* a task's start. A squeezed orthographic matrix left by the last task (F3DEX2 has no end hook: the outermost G_ENDDL hands over)
  * is no longer current: the game's own othermode goes back to the RDP at this task's first command. */
@@ -63,6 +523,11 @@ static inline void wide2d_task_begin(void)
 {
     g_wide2d_prev = g_wide2d_cur;
     g_wide2d_cur = 0;
+    g_w2s.fw[1] = g_w2s.fw[0];
+    memcpy(g_w2s.win[1], g_w2s.win[0], sizeof(g_w2s.win[0]));
+    memset(g_w2s.win[0], 0, sizeof(g_w2s.win[0]));
+    g_w2s.fw[0] = g_w2s.cw >= W2_FW_MIN && g_w2s.cw <= W2_FW_MAX ? g_w2s.cw : 0;
+    g_w2s.rr.i = g_w2s.rr.n = g_w2s.fr.i = g_w2s.fr.n = 0;
     if (g_sq2d) {
         g_sq2d = 0;
         g_om_restore = 1;
@@ -85,17 +550,37 @@ static inline void wide2d_recompute_(int persp)
 #define wide2d_recompute(pj) wide2d_recompute_(wide_is_perspective((const struct f3d_mtx *)(const void *)(pj)))
 
 /* the first batch after an orthographic recompute: 1 when the product mp is to be squeezed (then g_sq2d is set); v = model x y z */
-static inline int wide2d_batch_(const struct f3d_mtx *mp, const double (*v)[3], unsigned n)
+static inline int wide2d_batch_(const struct f3d_mtx *mp, const double (*v)[3], unsigned n, const struct wide2d_src *src)
 {
     double mn = 1e30, mx = -1e30;
-    int past = 0;
+    int past = 0, in, d = 0;
     unsigned i;
     if (!g_ortho_pending)
         return 0;
     g_ortho_pending = 0;
-    if (!wide2d_on())
+    if (!wide2d_on() || wide2d_offscreen())
         return 0;
-    for (i = 0; i < n; i++) {
+    wide2d_commit();
+    in = wide2d_inset(g_w2s.vp_sx, g_w2s.vp_tx, &d);
+    if (in < 0)
+        return 0;
+    if (in) {                                           /* (a small view: all of it goes with the squeeze) */
+        g_wide_vt = d;
+        g_w2.ortho_sq++;
+        g_sq2d = 1;
+        return 1;
+    }
+    in = wide2d_flat(src);
+    if (in > 0) {
+        g_w2.ortho_full++;
+        return 0;
+    }
+    if (!in) {                                          /* (all of it seen: what slides in from the side is squeezed on its way too) */
+        g_w2.ortho_sq++;
+        g_sq2d = 1;
+        return 1;
+    }
+    for (i = 0; i < n; i++) {                           /* the first batch alone */
         double cx = 0, cw = 0;
         for (int r = 0; r < 4; r++) {
             double c = r < 3 ? v[i][r] : 1.0;
@@ -116,7 +601,7 @@ static inline int wide2d_batch_(const struct f3d_mtx *mp, const double (*v)[3], 
     g_sq2d = 1;
     return 1;
 }
-#define wide2d_batch(mp, v, n) wide2d_batch_((const struct f3d_mtx *)(const void *)(mp), (v), (n))
+#define wide2d_batch(mp, v, n, src) wide2d_batch_((const struct f3d_mtx *)(const void *)(mp), (v), (n), (src))
 
 /* after the squeeze: the RDP gets the effective othermode (point sampling drawn bilinear at 1x) */
 static inline int wide2d_after_squeeze(void *ctx, wide_emit_fn emit)
@@ -148,21 +633,101 @@ static inline void wide2d_task_end(void *ctx, wide_emit_fn emit)
     g_sq2d = g_om_restore = 0;
 }
 
-/* an RDP command passed through (not a rectangle): tracking; returns the first word to send */
-static inline uint32_t wide2d_rdp(uint32_t w0, uint32_t w1)
+/* the scissor for the RDP: an edge inside the picture moves with the squeeze (a 3D scissor too: GoldenEye clips each room to its door),
+ * one at or near the picture's side stays (a scissor too wide cuts nothing) */
+static inline void wide2d_scissor_eff(uint32_t *e0, uint32_t *e1)
+{
+    int l = (int)(g_w2s.sc0 >> 12 & 0xfff), r = (int)(g_w2s.sc1 >> 12 & 0xfff);
+    *e0 = g_w2s.sc0; *e1 = g_w2s.sc1;
+    if (!wide2d_on() || wide2d_offscreen() || r <= l)
+        return;
+    {
+        struct wide2d_win w = wide2d_window();
+        int W, d, pl = g_w2s.vp_tx - abs(g_w2s.vp_sx), pr = g_w2s.vp_tx + abs(g_w2s.vp_sx);
+        if (abs(g_w2s.vp_tx - w.c) * 100 > 3 * (w.r - w.l) && !wide2d_inset(g_w2s.vp_sx, g_w2s.vp_tx, &d) && l >= pl - 8 && r <= pr + 8) {
+            w.l = pl; w.r = pr; w.c = g_w2s.vp_tx;      /* (a player's part of the picture: its 3D is squeezed about its own centre) */
+        }
+        W = w.r - w.l;
+        if (l > w.l + W / 10) {                         /* (outwards to a whole pixel) */
+            int n = wide2d_x(l, w.c) & ~3;
+            *e0 = (*e0 & 0xff000fffu) | (uint32_t)(n < 0 ? 0 : n) << 12;
+        }
+        if (r < w.r - W / 10) {
+            int n = (wide2d_x(r, w.c) + 3) & ~3;
+            *e1 = (*e1 & 0xff000fffu) | (uint32_t)(n > 0xfff ? 0xfff : n) << 12;
+        }
+        if (*e0 != g_w2s.sc0 || *e1 != g_w2s.sc1)
+            g_w2.scissor_sq++;
+    }
+}
+
+/* a fill rectangle: drawn in 1- or 2-cycle mode it is part of the layout (a gauge, a box's shade); in fill mode only a narrow one is,
+ * the others clear a view */
+static inline void wide2d_fill(uint32_t *w0, uint32_t *w1)
+{
+    int xh = (int)(*w0 >> 12 & 0xfff), yh = (int)(*w0 & 0xfff), xl = (int)(*w1 >> 12 & 0xfff), yl = (int)(*w1 & 0xfff);
+    int cyc = (int)(g_omh >> 20 & 3), fill = cyc == 3, W;
+    struct wide2d_win w;
+    if (!fill)                                          /* (a clear reaches past the picture: Mario Tennis's 384 columns for 304) */
+        wide2d_commit();
+    if (!wide2d_on() || wide2d_offscreen() || !g_om_seen || cyc == 2 || xh < xl)
+        return;
+    w = wide2d_window();
+    W = w.r - w.l;
+    if (fill)
+        xh += 4;                                        /* (its right edge is inclusive) */
+    if ((xh - xl) * 10 >= W * (fill ? 4 : 9) || wide2d_is_side(&w, xl, yl, xh, yh + (fill ? 4 : 0))) { g_w2.fill_kept++; return; }
+    if (fill && g_w2s.have_sc && abs(xl - (int)(g_w2s.sc0 >> 12 & 0xfff)) <= 4 && abs(xh - (int)(g_w2s.sc1 >> 12 & 0xfff)) <= 4) { g_w2.fill_kept++; return; }
+    xl = wide2d_x(xl, w.c); xh = wide2d_x(xh, w.c);
+    if (fill) {                                         /* whole pixels, one at least */
+        xl = (xl + 2) & ~3; xh = (xh + 2) & ~3;
+        if (xh < xl + 4) xh = xl + 4;
+        xh -= 4;
+    }
+    if (xl < 0) xl = 0;
+    if (xh < xl) xh = xl;
+    *w0 = (*w0 & 0xff000fffu) | (uint32_t)xh << 12;
+    *w1 = (*w1 & 0xff000fffu) | (uint32_t)xl << 12;
+    g_w2.fill_sq++;
+}
+
+/* an RDP command passed through (not a texture rectangle) while N64_WIDE is set: tracked, and sent */
+static inline int wide2d_pass(void *ctx, wide_emit_fn emit, uint32_t w0, uint32_t w1)
 {
     unsigned op = w0 >> 24;
-    if (g_wide_k <= 0)
-        return w0;
-    if (op == 0xff)
-        w2_cw = (w0 & 0xfff) + 1;
+    if (op == 0xed) {
+        g_w2s.sc0 = w0; g_w2s.sc1 = w1; g_w2s.have_sc = 1;
+        wide2d_scissor_eff(&g_w2s.se0, &g_w2s.se1);
+        return emit(ctx, g_w2s.se0, g_w2s.se1);
+    }
+    if (op == 0xff) {
+        int n = (int)(w0 & 0xfff) + 1;
+        g_w2s.cw = n;
+        if (n >= W2_FW_MIN && n <= W2_FW_MAX && n > g_w2s.fw[0])
+            g_w2s.fw[0] = n;
+        if (emit(ctx, w0, w1))
+            return 1;
+        if (g_w2s.have_sc) {                            /* (a scissor set before its image: judged again) */
+            uint32_t e0, e1;
+            wide2d_scissor_eff(&e0, &e1);
+            if (e0 != g_w2s.se0 || e1 != g_w2s.se1) {
+                g_w2s.se0 = e0; g_w2s.se1 = e1;
+                return emit(ctx, e0, e1);
+            }
+        }
+        return 0;
+    }
+    if (op == 0xf6)
+        wide2d_fill(&w0, &w1);
+    else if (op == 0xfd)
+        g_w2s.ti_w0 = w0;
     else if (op == 0xef) {
         g_omh = w0; g_oml = w1; g_om_seen = 1;
-        return om_h_eff();
+        w0 = om_h_eff();
     } else if (op == 0xfc) {
         g_cc0 = w0; g_cc1 = w1; g_cc_seen = 1;
     }
-    return w0;
+    return emit(ctx, w0, w1);
 }
 
 /* the othermode pair the microcode sends (G_SETOTHERMODE_H / _L): tracking; returns the first word to send */
@@ -176,16 +741,26 @@ static inline uint32_t wide2d_om(uint32_t omh, uint32_t oml)
 
 /* a texture rectangle (w0 w1: G_TEXRECT / FLIP, h1: s t, h2: dsdx dtdy) while wide2d_on(): squeezed about the frame centre, or as it
  * is (flipped, marked by a code's hook, fill mode, 90% of the frame wide, copy mode without a known combiner). dm_omh / dm_oml: the
- * microcode's othermode copy, used until a mode has been seen going to the RDP. Same rules as f3d.c's wide_rect. */
-static inline int wide2d_rect(void *ctx, wide_emit_fn emit, uint32_t w0, uint32_t w1, uint32_t h1, uint32_t h2, uint32_t dm_omh, uint32_t dm_oml)
+ * microcode's othermode copy, used until a mode has been seen going to the RDP. src: the display list after it, or NULL. */
+static inline int wide2d_rect(void *ctx, wide_emit_fn emit, uint32_t w0, uint32_t w1, uint32_t h1, uint32_t h2, uint32_t dm_omh, uint32_t dm_oml, const struct wide2d_src *src)
 {
     unsigned xh = (w0 >> 12) & 0xfff, yh = w0 & 0xfff, xl = (w1 >> 12) & 0xfff;
     uint32_t omh = g_om_seen ? g_omh : dm_omh, oml = g_om_seen ? g_oml : dm_oml;
     int copy = ((omh >> 20) & 3) == 2, fill = ((omh >> 20) & 3) == 3;
-    int32_t dsdx = (int16_t)(h2 >> 16), c = (int32_t)w2_cw * 2;          /* the centre in 10.2 */
+    int32_t dsdx = (int16_t)(h2 >> 16), c, W;
+    struct wide2d_win w;
+    int layer;
+    wide2d_commit();
+    if (wide2d_offscreen()) { g_w2.rect_off++; goto as_is; }
+    layer = wide2d_layer(src, w0, w1, copy ? 4 : 0);
+    w = wide2d_window();
+    c = w.c; W = w.r - w.l;                              /* the centre, 10.2 */
     if ((w0 >> 24) == 0xe5) { g_w2.rect_flip++; goto as_is; }
     if (w1 & 0x80000000u) { g_w2.rect_marked++; goto as_is; }
-    if (fill || (int)(xh - xl) >= (int)w2_cw * 4 * 9 / 10) { g_w2.rect_full++; goto as_is; }
+    if (fill || (int)(xh - xl) + (copy ? 4 : 0) >= W * 9 / 10) { g_w2.rect_full++; goto as_is; }
+    if (layer) { g_w2.rect_layer++; goto as_is; }
+    if (wide2d_is_copy(w1, h1, copy ? dsdx / 4 : dsdx)) { g_w2.rect_frame++; goto as_is; }
+    if (wide2d_is_side(&w, (int)xl, (int)(w1 & 0xfff), (int)xh, (int)yh)) { g_w2.rect_side++; goto as_is; }
     if (copy && !g_cc_seen) { g_w2.rect_nocc++; goto as_is; }
     if (copy) {
         xh += 4;                                        /* copy mode's lower-right edge is inclusive, 1-cycle's is not */

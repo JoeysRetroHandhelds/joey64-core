@@ -191,6 +191,14 @@ static int w2e2(void *c, uint32_t w0, uint32_t w1)
 }
 
 /* ---- the commands ------------------------------------------------------------------------------------------------------------------------------------------------------------- */
+static uint32_t w2_rd2(void *c, uint32_t a) { return hle_rd32(((struct f3 *)c)->t, a); }
+static uint32_t w2_seg2(void *c, uint32_t a) { return seg_addr(((struct f3 *)c)->t, a); }
+static struct wide2d_src w2_src2(struct f3 *f)
+{
+    struct wide2d_src s = { f, f->k0 + f->k1, 2, 0, w2_rd2, w2_seg2, NULL, NULL, hle_dm32(f->t, 0xf4) & 0xffffff, hle_dm8(f->t, DL_DEPTH) / 4, { 0 } };
+    for (int i = 0; i < s.depth && i < 18; i++) s.ret[i] = hle_dm32(f->t, DL_STACK + 4 * (unsigned)i);
+    return s;
+}
 static int g_wide_mvp;                                  /* N64_WIDE: MVP is the product made here (not one the game put there) */
 static void do_mtx_mul_mvp(struct f3 *f, uint32_t w0)
 {
@@ -198,7 +206,7 @@ static void do_mtx_mul_mvp(struct f3 *f, uint32_t w0)
     f2_ld_mtx(f->t, F2_MV, &mv);
     f2_ld_mtx(f->t, F2_P, &p);
     fx2_mtx_mul(&mv, &p, &r);
-    wide_mvp_any(&p, &r, (int16_t)hle_dm16(f->t, F2_VIEWPORT_SCALE), (int16_t)hle_dm16(f->t, F2_VIEWPORT_SCALE + 2));  /* (N64_WIDE, off by default: wide.h) */
+    wide_mvp_any(&p, &r, (int16_t)hle_dm16(f->t, F2_VIEWPORT_SCALE), (int16_t)hle_dm16(f->t, F2_VIEWPORT_SCALE + 2), (int16_t)hle_dm16(f->t, F2_VIEWPORT_TRANS), (int16_t)hle_dm16(f->t, F2_VIEWPORT_TRANS + 2));  /* (N64_WIDE, off by default: wide.h) */
     g_wide_mvp = g_wide_k > 0;
     wide2d_recompute(&p);
     f2_st_mtx(f->t, F2_MVP, &r);
@@ -343,7 +351,13 @@ static int cmd_vtx(struct f3 *f)
         double v[34][3];
         f2_ld_mtx(t, F2_MVP, &mp);
         for (i = 0; i < n; i++) { v[i][0] = in[i].x; v[i][1] = in[i].y; v[i][2] = in[i].z; }
-        if (wide2d_batch(&mp, v, n)) {
+        struct fx2_mtx mv, pj;
+        struct wide2d_src src = w2_src2(f);
+        f2_ld_mtx(t, F2_MV, &mv);
+        f2_ld_mtx(t, F2_P, &pj);
+        src.pc -= 8;
+        src.mv = (const struct f3d_mtx *)(const void *)&mv; src.pj = (const struct f3d_mtx *)(const void *)&pj;
+        if (wide2d_batch(&mp, v, n, &src)) {
             _Static_assert(sizeof(mp) == sizeof(struct f3d_mtx), "matrix layout");
             wide_squeeze_x((struct f3d_mtx *)(void *)&mp, g_wide_k);
             f2_st_mtx(t, F2_MVP, &mp);
@@ -947,7 +961,8 @@ static int run_loop(struct f3 *f, int *handover)
             break;
         case K_HALF2:
             if (g_wide_k > 0 && wide2d_on()) {          /* (N64_WIDE 2D: the rectangle squeezed, wide2d.h) */
-                rc = wide2d_rect(f, w2e2, hle_dm32(t, 0xd0), hle_dm32(t, 0xd4), hle_dm32(t, 0xd8), w1, hle_dm32(t, 0xc8), hle_dm32(t, 0xcc)) ? HLE_DECLINE : HLE_OK;
+                struct wide2d_src src = w2_src2(f);
+                rc = wide2d_rect(f, w2e2, hle_dm32(t, 0xd0), hle_dm32(t, 0xd4), hle_dm32(t, 0xd8), w1, hle_dm32(t, 0xc8), hle_dm32(t, 0xcc), &src) ? HLE_DECLINE : HLE_OK;
                 break;
             }
             hle_st32(t, f->s7, hle_dm32(t, 0xd0));
@@ -973,12 +988,12 @@ static int run_loop(struct f3 *f, int *handover)
             dst = hle_dm16(t, f2L->movemem_tab + (w0 & 0xfe)) + (w0 >> 5);
             if (MUT(219, f3_store_unmodelled(f, dst, (w0 >> 16) & 0xff), 0))
                 return hle_decline(t, "G_MOVEMEM into the microcode's own buffers");
-            uint32_t vp = hle_dm32(t, F2_VIEWPORT_SCALE);
+            uint32_t vp = hle_dm32(t, F2_VIEWPORT_SCALE), vt = hle_dm32(t, F2_VIEWPORT_TRANS);
             f3_dma_rd(f, dst, seg_addr(t, w1), (w0 >> 16) & 0xff);
-            if (g_wide_k > 0 && g_wide_mvp && dst != F2_MVP && hle_dm32(t, F2_VIEWPORT_SCALE) != vp)
+            if (g_wide_k > 0 && g_wide_mvp && dst != F2_MVP && (hle_dm32(t, F2_VIEWPORT_SCALE) != vp || hle_dm32(t, F2_VIEWPORT_TRANS) != vt))
                 hle_st8(t, F2_MVP_VALID, 0);            /* (the camera is judged against its viewport: the next G_VTX makes MVP again) */
             if (dst >= F2_MVP && dst < F2_MVP + 64)
-                g_wide_mvp = 0;
+                g_wide_mvp = 0, g_wide_vt = 0;
             break;
         }
         case K_OMH:
@@ -1009,11 +1024,12 @@ static int run_loop(struct f3 *f, int *handover)
                 hle_st32(t, 0xc0, w0);
                 hle_st32(t, 0xc4, w1);
             }
+            if (g_wide_k > 0 && kd != K_SYNC) {         /* (N64_WIDE 2D: images, scissors, fills, modes: wide2d.h) */
+                rc = wide2d_pass(f, w2e2, w0, w1) ? HLE_DECLINE : HLE_OK;
+                break;
+            }
             if (kd != K_SYNC)
                 hle_st32(t, f->s7 + MUT(1, 4, 0), w1);
-            if (kd != K_SYNC)
-                w0 = wide2d_rdp(w0, w1);                /* (N64_WIDE 2D: the colour image, combiner and othermode tracked) */
-
             hle_st32(t, f->s7, w0);
             f->s7 += 8;
             rc = after_emit(f);

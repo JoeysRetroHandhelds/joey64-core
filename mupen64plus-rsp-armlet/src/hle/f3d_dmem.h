@@ -157,6 +157,7 @@ static inline void f3d_store_vtx(const struct f3d_vtx *v, uint32_t *dmem, unsign
 
 /* The G_VTX state from DMEM. Returns nonzero when the lights are in a state the functions do not model (a pending relight (D32[0x12c] < 0), a count that is not a multiple of 32, fewer than one
  * or more than F3D_MAX_SLOTS slots) and lighting is on; without lighting the light words are not read. */
+extern int g_wide_vt;                   /* N64_WIDE: a small viewport moved with the squeeze (wide2d.h), 0 when off */
 static inline int f3d_load_vctx(struct f3d_vctx *c, const uint32_t *dmem, const struct f3d_layout *lay)
 {
     f3d_load_mtx(&c->mp, dmem, lay->mp, 0);
@@ -166,6 +167,7 @@ static inline int f3d_load_vctx(struct f3d_vctx *c, const uint32_t *dmem, const 
         c->vsign[k] = (int16_t)fd16(dmem, lay->vsign + 2 * k);
         c->lim[k] = (int16_t)fd16(dmem, lay->lim + 2 * k);
     }
+    c->vtrans[0] = (int16_t)(c->vtrans[0] + g_wide_vt);
     c->persp = fd16(dmem, lay->persp);
     c->clip_k = (int16_t)fd16(dmem, lay->clip_k);
     c->tscale[0] = fd16(dmem, lay->texture + 4);

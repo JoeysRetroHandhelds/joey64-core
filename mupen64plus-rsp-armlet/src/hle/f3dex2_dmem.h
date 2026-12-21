@@ -239,6 +239,7 @@ static inline void f2_ld_lights(const struct hle_task *t, unsigned nlights, stru
 }
 
 /* the vertex state */
+extern int g_wide_vt;                   /* N64_WIDE: a small viewport moved with the squeeze (wide2d.h), 0 when off */
 static inline void f2_ld_vctx(const struct hle_task *t, struct fx2_vctx *c)
 {
     unsigned k;
@@ -247,6 +248,7 @@ static inline void f2_ld_vctx(const struct hle_task *t, struct fx2_vctx *c)
         c->scale[k] = (int16_t)hle_dm16(t, F2_VIEWPORT_SCALE + 2 * k);
         c->trans[k] = (int16_t)hle_dm16(t, F2_VIEWPORT_TRANS + 2 * k);
     }
+    c->trans[0] = (int16_t)(c->trans[0] + g_wide_vt);
     c->scale[1] = hle_clamp16(-(int32_t)c->scale[1]);
     c->scale[3] = (int16_t)hle_dm16(t, F2_FOG_MUL);      /* the fog multiplier and offset (G_MV_FOG) take the fourth lane of the viewport scale and translation */
     c->trans[3] = (int16_t)hle_dm16(t, F2_FOG_OFS);

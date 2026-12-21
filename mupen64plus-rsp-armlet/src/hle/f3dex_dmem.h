@@ -119,6 +119,7 @@ static inline void f3dex_store_vtx(const struct f3dex_vtx *v, uint32_t *dmem, un
 }
 
 /* The G_VTX state from DMEM without the lights (what the clipper and the triangle code need). */
+extern int g_wide_vt;                   /* N64_WIDE: a small viewport moved with the squeeze (wide2d.h), 0 when off */
 static inline void f3dex_load_vctx_geom(struct f3dex_vctx *c, const uint32_t *dmem, const struct f3dex_build *b)
 {
     const struct f3dex_layout *L = f3dex_lay(b);
@@ -130,6 +131,7 @@ static inline void f3dex_load_vctx_geom(struct f3dex_vctx *c, const uint32_t *dm
         c->vsign[k] = (int16_t)xd16(dmem, L->vsign + 2 * k);
         c->lim[k] = (int16_t)xd16(dmem, L->lim + 2 * k);
     }
+    c->vtrans[0] = (int16_t)(c->vtrans[0] + g_wide_vt);
     c->persp = xd16(dmem, L->persp);
     c->clip_k = (int16_t)xd16(dmem, L->clip_k);
     c->tscale[0] = xd16(dmem, L->texture + 4);

@@ -79,7 +79,6 @@ struct f3d_task {
     uint32_t vb_ok;
     int held;                           /* N64_WIDE 2D: a G_TEXRECT held until its RDPHALF_2 says the steps (hw0 hw1) */
     uint32_t hw0, hw1;
-    unsigned cw;                        /* N64_WIDE 2D: the colour image's width (G_SETCIMG), the frame centre for the squeeze */
     uint32_t phantom;                   /* slots the microcode's pair store overwrote with the flags of a vertex it computed from stale input (the partner of an odd count): their flags are not the record's */
 };
 
@@ -175,6 +174,16 @@ static int emit8(struct f3d_task *f, uint32_t w0, uint32_t w1)
     f->pend += 8;
     return f->exact ? flush_pending(f) : HLE_OK;       /* exact events: every command is a list of its own, like the microcode's */
 }
+/* N64_WIDE 2D (wide2d.h): the emitter, and the display list read ahead */
+static int w2e3(void *c, uint32_t w0, uint32_t w1) { return emit8((struct f3d_task *)c, w0, w1) != HLE_OK; }
+static uint32_t w2_rd3(void *c, uint32_t a) { return hle_rd32(((struct f3d_task *)c)->t, a); }
+static uint32_t w2_seg3(void *c, uint32_t a) { return seg((struct f3d_task *)c, a); }
+static struct wide2d_src w2_src3(struct f3d_task *f, uint32_t pc)
+{
+    struct wide2d_src s = { f, pc, 0, 0, w2_rd3, w2_seg3, NULL, NULL, hle_dm32(f->t, f->L->mtx_sp) & 0xffffff, (int8_t)hle_dm8(f->t, f->L->depth) / 4, { 0 } };
+    for (int i = 0; i < s.depth && i < 18; i++) s.ret[i] = dm32u(f->t, f->L->retstack + 4 * (unsigned)i);
+    return s;
+}
 
 /* the bytes of an RDP triangle (big-endian) into the output buffer */
 static int emit_bytes(struct f3d_task *f, const uint8_t *cmd, unsigned len)
@@ -230,21 +239,30 @@ int g_sq2d, g_om_restore;
 /* Squeezed 2D at native 1x has 3 pixels for 4 texels: point sampling drops columns, so it is drawn bilinear (softer, complete). At
  * 2x and up every texel keeps a pixel, so point sampling stays as the game set it (crisp): wide_soften, om_h_eff, wide2d_on in wide2d.h. */
 struct wide2d_counts g_w2;
+struct wide2d_state g_w2s;
+int g_wide_vt;
 static void wide_note(void)
 {
     if (++g_wide.n % 4096 == 0) {
         armlet_log(M64MSG_INFO, "wide: of the last 4096 MP recomputes %lu had the game's own perspective and were widened (k %.4f), %lu a perspective of another aspect (last %.4f) left as it is, %lu no perspective (orthographic, left as it is)",
                    g_wide.widened, g_wide_k / 65536.0, g_wide.other_persp, g_wide.last_other, g_wide.flat);
-        armlet_log(M64MSG_INFO, "wide 2D: orthographic draws squeezed %lu, kept full (full width or past an edge) %lu; texture rectangles squeezed %lu (of them copy mode %lu), kept full %lu, marked by a code %lu, flipped (left) %lu, copy mode without a known combiner (left) %lu, point-sampled made bilinear %lu; squeezed orthographic draws made bilinear %lu",
-                   g_w2.ortho_sq, g_w2.ortho_full, g_w2.rect_sq, g_w2.rect_copy, g_w2.rect_full, g_w2.rect_marked, g_w2.rect_flip, g_w2.rect_nocc, g_w2.rect_relin, g_w2.ortho_relin);
+        armlet_log(M64MSG_INFO, "wide 2D: orthographic draws squeezed %lu, kept full (full width or past an edge) %lu; texture rectangles squeezed %lu (of them copy mode %lu), kept full %lu, marked by a code %lu, flipped (left) %lu, copy mode without a known combiner (left) %lu, point-sampled made bilinear %lu; squeezed orthographic draws made bilinear %lu; rectangles left: off the picture %lu, tiling the whole picture %lu, copies of it %lu, side borders %lu; fills squeezed %lu, kept %lu; scissors moved %lu, small views moved %lu",
+                   g_w2.ortho_sq, g_w2.ortho_full, g_w2.rect_sq, g_w2.rect_copy, g_w2.rect_full, g_w2.rect_marked, g_w2.rect_flip, g_w2.rect_nocc, g_w2.rect_relin, g_w2.ortho_relin,
+                   g_w2.rect_off, g_w2.rect_layer, g_w2.rect_frame, g_w2.rect_side, g_w2.fill_sq, g_w2.fill_kept, g_w2.scissor_sq, g_w2.vp_moved);
         g_wide.widened = g_wide.other_persp = g_wide.flat = 0;
         memset(&g_w2, 0, sizeof(g_w2));
     }
 }
 
-void wide_mvp(const struct f3d_mtx *pj, struct f3d_mtx *mp, int sx, int sy)
+void wide_mvp(const struct f3d_mtx *pj, struct f3d_mtx *mp, int sx, int sy, int tx, int ty)
 {
     double a;
+    int in, d = 0;
+    g_wide_vt = 0;
+    g_w2s.vp_sx = sx;
+    g_w2s.vp_tx = tx;
+    g_w2s.vp_sy = sy;
+    g_w2s.vp_ty = ty;
     if (g_wide_k < 0) {
         g_wide_k = wide_parse_env(getenv("N64_WIDE"));
         if (g_wide_k)
@@ -271,6 +289,10 @@ void wide_mvp(const struct f3d_mtx *pj, struct f3d_mtx *mp, int sx, int sy)
         return;
     enum wide_kind kind = WIDE_OTHER;
     int persp = wide_persp_aspect(pj, &a);
+    if (persp && wide2d_offscreen())                    /* (a view drawn into an image of its own: squeezed where that image is shown) */
+        return;
+    wide2d_commit();
+    in = wide2d_inset(sx, tx, &d);
     if (persp) {
         kind = wide_classify(a, sx, sy);
         if (hi > 0 && kind != WIDE_ALREADY)
@@ -282,8 +304,12 @@ void wide_mvp(const struct f3d_mtx *pj, struct f3d_mtx *mp, int sx, int sy)
         g_wide_down = 1;
         armlet_log(M64MSG_INFO, "wide: a widescreen projection (aspect %.4f in a viewport of %.4f): the picture is already wide (a code or the game's own option), N64_WIDE stands down for this run", a, sy ? fabs((double)sx / sy) : 0.0);
         return;
-    } else if (kind == WIDE_NORMAL) {
+    } else if (kind == WIDE_NORMAL && in >= 0) {
         wide_squeeze_x(mp, g_wide_k);
+        if (in) {
+            g_wide_vt = d;
+            g_w2.vp_moved++;
+        }
         g_wide.widened++;
         g_wide2d_cur = 1;
     } else {
@@ -312,7 +338,7 @@ static void mtx_recompute(struct hle_task *t, const struct f3d_layout *lay)
             g_sq2d = 0;
             g_om_restore = 1;
         }
-        wide_mvp(&pj, &mp, (int16_t)hle_dm16(t, lay->viewport), (int16_t)hle_dm16(t, lay->viewport + 2));
+        wide_mvp(&pj, &mp, (int16_t)hle_dm16(t, lay->viewport), (int16_t)hle_dm16(t, lay->viewport + 2), (int16_t)hle_dm16(t, lay->viewport + 8), (int16_t)hle_dm16(t, lay->viewport + 10));
         if (!wide_is_perspective(&pj))
             g_ortho_pending = 1;                        /* decided at the next G_VTX (wide2d_on, the batch's place) */
     }
@@ -404,14 +430,14 @@ static int cmd_movemem(struct f3d_task *f, uint32_t w0, uint32_t w1)
     n = 16 - (dest & 15);                               /* LQV + SQV: only up to the next 16-byte boundary */
     if (n > (((w0 & 0x1ff) + 1 + 7) & ~7u))
         return hle_decline(t, "G_MOVEMEM length shorter than the bytes stored");
-    uint32_t vp = hle_dm32(t, f->L->viewport);
+    uint32_t vp = hle_dm32(t, f->L->viewport), vt = hle_dm32(t, f->L->viewport + 8);
     for (i = 0; i < n; i++) {
         unsigned a = s.base + i;
         hle_st8(t, dest + i, s.ram ? ((const uint8_t *)s.img)[(a & 0x7fffff) ^ 3] : hle_dm8(t, a));
     }
     if (dest >= f->L->mp && dest < f->L->mp + 64u)
-        wide_forced = 1;
-    if (g_wide_k > 0 && !wide_forced && dest == f->L->viewport && hle_dm32(t, dest) != vp)
+        wide_forced = 1, g_wide_vt = 0;
+    if (g_wide_k > 0 && !wide_forced && dest == f->L->viewport && (hle_dm32(t, dest) != vp || hle_dm32(t, dest + 8) != vt))
         mtx_recompute(t, f->L);                         /* (N64_WIDE: the camera is judged against its viewport) */
     return HLE_OK;
 }
@@ -497,41 +523,24 @@ static int cmd_vtx(struct f3d_task *f, uint32_t w0, uint32_t w1)
             f3d_load_vin12(&in[i], s.img, s.base + MUT(497, off, 0) + 12 * i, s.ram, t->dmem, f->b->pal);
         else
             f3d_load_vin(&in[i], s.img, s.base + 16 * i, s.ram);
-    if (g_ortho_pending) {
-        g_ortho_pending = 0;
-        if (wide2d_on()) {
-            struct f3d_mtx mp;
-            double mn = 1e30, mx = -1e30;
-            int past = 0;
-            f3d_load_mtx(&mp, t->dmem, lay->mp, 0);
-            for (i = 0; i < n; i++) {
-                double v[4] = { in[i].x, in[i].y, in[i].z, 1.0 }, cx = 0, cw = 0;
-                for (int r = 0; r < 4; r++) {
-                    cx += v[r] * wide_mtx_get(&mp, r, 0) / 65536.0;
-                    cw += v[r] * wide_mtx_get(&mp, r, 3) / 65536.0;
-                }
-                if (cw <= 0) { past = 1; continue; }
-                cx /= cw;
-                if (cx < mn) mn = cx;
-                if (cx > mx) mx = cx;
-                if (cx < -1.001 || cx > 1.001) past = 1;
-            }
-            if (past || (mn < -0.9 && mx > 0.9))
-                g_w2.ortho_full++;
-            else {
-                wide_squeeze_x(&mp, g_wide_k);
-                f3d_store_mtx(&mp, t->dmem, lay->mp);
-                f->ctx_bad = f3d_load_vctx(&f->ctx, t->dmem, lay);
-                if (f->ctx_bad)
-                    return hle_decline(t, "G_VTX: light state unusual");
-                g_w2.ortho_sq++;
-                g_sq2d = 1;
-                if (g_om_seen && om_h_eff() != g_omh) {
-                    if (emit8(f, 0xe7000000u, 0) != HLE_OK || emit8(f, om_h_eff(), g_oml) != HLE_OK)
-                        return HLE_DECLINE;
-                    g_w2.ortho_relin++;
-                }
-            }
+    if (g_ortho_pending) {                              /* (N64_WIDE 2D: the first batch through an orthographic projection, wide2d.h) */
+        struct f3d_mtx mp;
+        double v[32][3];
+        f3d_load_mtx(&mp, t->dmem, lay->mp, 0);
+        for (i = 0; i < n && i < 32; i++) { v[i][0] = in[i].x; v[i][1] = in[i].y; v[i][2] = in[i].z; }
+        struct f3d_mtx mv, pj;
+        struct wide2d_src src = w2_src3(f, f->k0 - 8);
+        f3d_load_mtx(&mv, t->dmem, lay->mv, 0);
+        f3d_load_mtx(&pj, t->dmem, lay->mv + 0x40, 0);
+        src.mv = &mv; src.pj = &pj;
+        if (wide2d_batch(&mp, v, i, f->b->vtx12 || f->b->tri_wr ? NULL : &src)) {
+            wide_squeeze_x(&mp, g_wide_k);
+            f3d_store_mtx(&mp, t->dmem, lay->mp);
+            f->ctx_bad = f3d_load_vctx(&f->ctx, t->dmem, lay);
+            if (f->ctx_bad)
+                return hle_decline(t, "G_VTX: light state unusual");
+            if (wide2d_after_squeeze(f, w2e3))
+                return HLE_DECLINE;
         }
     }
     if (f3d_vtx_xform(ctxp, in, n, out))
@@ -557,67 +566,6 @@ static int cmd_vtx(struct f3d_task *f, uint32_t w0, uint32_t w1)
         if (i & 1)
             hle_st16(t, a + 38, out[i - 1].flags);           /* the pair's word store: the first vertex's flags land in the second one's padding */
     }
-    return HLE_OK;
-}
-
-/* N64_WIDE 2D: the held G_TEXRECT (f->hw0 hw1) with its RDPHALF_1 / _2 words (h1: s t, h2: dsdx dtdy), squeezed about the frame centre */
-static int wide_rect(struct f3d_task *f, uint32_t h1, uint32_t h2)
-{
-    struct hle_task *t = f->t;
-    const struct f3d_layout *lay = f->L;
-    uint32_t w0 = f->hw0, w1 = f->hw1;
-    unsigned xh = (w0 >> 12) & 0xfff, yh = w0 & 0xfff, xl = (w1 >> 12) & 0xfff;
-    uint32_t omh = g_om_seen ? g_omh : hle_dm32(t, lay->omh), oml = g_om_seen ? g_oml : hle_dm32(t, lay->oml);
-    int copy = ((omh >> 20) & 3) == 2, fill = ((omh >> 20) & 3) == 3;
-    int32_t dsdx = (int16_t)(h2 >> 16), c = (int32_t)(f->cw ? f->cw : 320) * 2;    /* the centre in 10.2 */
-    f->held = 0;
-    if ((w0 >> 24) == 0xe5) { g_w2.rect_flip++; goto as_is; }
-    if (w1 & 0x80000000u) { g_w2.rect_marked++; goto as_is; }
-    if (fill || (int)(xh - xl) >= (int)(f->cw ? f->cw : 320) * 4 * 9 / 10) { g_w2.rect_full++; goto as_is; }
-    if (copy && !g_cc_seen) { g_w2.rect_nocc++; goto as_is; }
-    if (copy) {
-        xh += 4;                                        /* copy mode's lower-right edge is inclusive, 1-cycle's is not */
-        yh += 4;
-        dsdx /= 4;                                      /* copy mode's 4.0 = one texel a pixel = 1-cycle's 1.0 */
-    }
-    {
-        int64_t nxl = c + ((int64_t)((int32_t)xl - c) * g_wide_k >> 16), nxh = c + ((int64_t)((int32_t)xh - c) * g_wide_k >> 16);
-        int64_t nd = ((int64_t)dsdx << 16) / g_wide_k;
-        if (nxl < 0) nxl = 0;
-        if (nxh > 0xfff) nxh = 0xfff;
-        if (nd > 32767) nd = 32767;
-        if (nd < -32768) nd = -32768;
-        uint32_t nw0 = (w0 & 0xff000000u) | ((uint32_t)nxh << 12) | (yh & 0xfff), nw1 = (w1 & 0xff000fffu) | ((uint32_t)nxl << 12);
-        uint32_t nh2 = ((uint32_t)(uint16_t)nd << 16) | (h2 & 0xffff);
-        if (!wide_soften() && (copy || ((omh >> 12) & 3) == 0))          /* point at 2x and up: sample at pixel centres (wide2d.h) */
-            h1 = wide2d_shift_s(h1, wide2d_s_shift((int32_t)xh, (int32_t)xl, dsdx, nxh, nxl, nd));
-        /* a point-sampled rectangle squeezed to 3/4 drops every fourth texel column (o3p run, the pause menu's text): bilinear for it */
-        int relin = !copy && ((omh >> 12) & 3) != 2 && wide_soften();
-        if (copy) {
-            /* 1-cycle, bilinear, no perspective (TLUT kept); render mode XLU_SURF (both cycles), no Z, no alpha compare; combine TEXEL0 */
-            uint32_t h = (omh & ~((3u << 20) | (3u << 12) | (1u << 19))) | (wide_soften() ? (2u << 12) : 0);     /* (point at 2x and up) */
-            if (emit8(f, 0xe7000000u, 0) != HLE_OK || emit8(f, h, 0x00504240u) != HLE_OK || emit8(f, 0xfcffffffu, 0xfffcf279u) != HLE_OK)
-                return HLE_DECLINE;
-        } else if (relin) {
-            if (emit8(f, 0xe7000000u, 0) != HLE_OK || emit8(f, (omh & ~(3u << 12)) | (2u << 12), oml) != HLE_OK)
-                return HLE_DECLINE;
-        }
-        if (emit8(f, nw0, nw1) != HLE_OK || emit8(f, h1, nh2) != HLE_OK)
-            return HLE_DECLINE;
-        if (g_om_seen)
-            omh = om_h_eff();
-        if (copy && (emit8(f, 0xe7000000u, 0) != HLE_OK || emit8(f, omh, oml) != HLE_OK || emit8(f, g_cc0, g_cc1) != HLE_OK))
-            return HLE_DECLINE;
-        if (relin && (emit8(f, 0xe7000000u, 0) != HLE_OK || emit8(f, omh, oml) != HLE_OK))
-            return HLE_DECLINE;
-        if (relin) g_w2.rect_relin++;
-        g_w2.rect_sq++;
-        if (copy) g_w2.rect_copy++;
-        return HLE_OK;
-    }
-as_is:
-    if (emit8(f, w0, w1) != HLE_OK || emit8(f, h1, h2) != HLE_OK)
-        return HLE_DECLINE;
     return HLE_OK;
 }
 
@@ -841,9 +789,7 @@ static int f3d_run(struct hle_task *t, const struct hle_ucode *u)
 
     memset(&f, 0, sizeof(f));
     f.t = t;
-    f.cw = 320;
-    g_wide2d_prev = g_wide2d_cur;                       /* N64_WIDE 2D: this task's and the last one's widening */
-    g_wide2d_cur = 0;
+    wide2d_task_begin();                                /* (N64_WIDE 2D) */
     g_ortho_pending = 0;
     f.b = b;
     f.L = L;
@@ -913,18 +859,14 @@ static int f3d_run(struct hle_task *t, const struct hle_ucode *u)
         if (op >= 0xc0) {                               /* the RDP commands: copied, the segment address of the image commands resolved */
             if (op >= 0xfd)
                 w1 = seg(&f, w1);
-            if (g_wide_k > 0) {
-                if (op == 0xff)
-                    f.cw = (w0 & 0xfff) + 1;
-                else if (op == 0xef) {
-                    g_omh = w0; g_oml = w1; g_om_seen = 1;
-                    w0 = om_h_eff();
-                } else if (op == 0xfc) {
-                    g_cc0 = w0; g_cc1 = w1; g_cc_seen = 1;
-                } else if ((op == 0xe4 || op == 0xe5) && wide2d_on()) {
+            if (g_wide_k > 0) {                         /* (N64_WIDE 2D: wide2d.h) */
+                if ((op == 0xe4 || op == 0xe5) && wide2d_on()) {
                     f.held = 1; f.hw0 = w0; f.hw1 = w1;
                     goto next;
                 }
+                if (wide2d_pass(&f, w2e3, w0, w1))
+                    return HLE_DECLINE;
+                goto next;
             }
             if (emit8(&f, w0, w1) != HLE_OK)
                 return HLE_DECLINE;
@@ -987,7 +929,9 @@ static int f3d_run(struct hle_task *t, const struct hle_ucode *u)
             break;
         case K3_HALF2:
             if (f.held) {
-                if (wide_rect(&f, hle_dm32(t, L->half1), w1) != HLE_OK)
+                struct wide2d_src src = w2_src3(&f, f.k0);
+                f.held = 0;
+                if (wide2d_rect(&f, w2e3, f.hw0, f.hw1, hle_dm32(t, L->half1), w1, hle_dm32(t, L->omh), hle_dm32(t, L->oml), &src))
                     return HLE_DECLINE;
                 break;
             }

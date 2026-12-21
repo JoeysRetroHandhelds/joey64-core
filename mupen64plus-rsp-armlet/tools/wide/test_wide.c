@@ -12,7 +12,9 @@ int32_t g_wide_k = 49152;
 int g_wide2d_cur, g_wide2d_prev, g_ortho_pending, g_cc_seen, g_om_seen, g_sq2d, g_om_restore, g_wide_down;
 uint32_t g_cc0, g_cc1, g_omh, g_oml;
 struct wide2d_counts g_w2;
-static uint32_t cap[32][2];
+struct wide2d_state g_w2s;
+int g_wide_vt;
+static uint32_t cap[4096][2];
 static int ncap;
 static int capture(void *c, uint32_t w0, uint32_t w1) { (void)c; cap[ncap][0] = w0; cap[ncap][1] = w1; ncap++; return 0; }
 
@@ -52,6 +54,248 @@ static void xform(const struct f3d_mtx *m, const double v[4], double out[4])
         out[c] = 0;
         for (int r = 0; r < 4; r++) out[c] += v[r] * wide_mtx_get(m, r, c) / 65536.0;
     }
+}
+
+/* ---- the layout rules, with commands measured in games (pixels) ---- */
+#define W0(op, xh, yh) ((uint32_t)(op) << 24 | (uint32_t)((xh) * 4) << 12 | (uint32_t)((yh) * 4))
+#define W1(xl, yl) ((uint32_t)((xl) * 4) << 12 | (uint32_t)((yl) * 4))
+#define CL(i) ((cap[i][1] >> 12 & 0xfff) / 4.0)                     /* a captured rectangle's left and right */
+#define CR(i) ((cap[i][0] >> 12 & 0xfff) / 4.0)
+#define SL(i) ((cap[i][0] >> 12 & 0xfff) / 4.0)                     /* a captured scissor's */
+#define SR(i) ((cap[i][1] >> 12 & 0xfff) / 4.0)
+static uint32_t dl[8192];
+static int ndl;
+static uint32_t dl_rd(void *t, uint32_t a) { (void)t; return a / 4 < 8192 ? dl[a / 4] : 0; }
+static uint32_t dl_seg(void *t, uint32_t a) { (void)t; return a & 0xffffff; }
+static void put(uint32_t a, uint32_t b) { dl[ndl++] = a; dl[ndl++] = b; }
+static void cimg(int w) { wide2d_pass(0, capture, 0xff100000u | (uint32_t)(w - 1), 0x100000); }
+static void scissor(double l, double t, double r, double b) { wide2d_pass(0, capture, 0xed000000u | (uint32_t)(l * 4) << 12 | (uint32_t)(t * 4), (uint32_t)(r * 4) << 12 | (uint32_t)(b * 4)); }
+static void fillrect(double l, double t, double r, double b) { wide2d_pass(0, capture, W0(0xf6, r, b), W1(l, t)); }
+static void mode(unsigned cyc) { wide2d_pass(0, capture, 0xef000000u | cyc << 20 | 2u << 12, 0); }
+/* a running game: two pictures cw wide drawn under one scissor, both widened; then the test's own task */
+static void game(int cw, double l, double t, double r, double b)
+{
+    memset(&g_w2s, 0, sizeof(g_w2s)); memset(&g_w2, 0, sizeof(g_w2));
+    g_wide_k = 49152; g_wide_down = 0; g_wide_vt = 0; g_sq2d = g_om_restore = g_ortho_pending = 0;
+    g_cc_seen = 1; g_cc0 = 0xfc121824u; g_cc1 = 0xff33ffffu;
+    for (int i = 0; i < 3; i++) {
+        wide2d_task_begin();
+        g_wide2d_cur = 1;
+        cimg(cw); scissor(0, 0, cw, 240); mode(3); fillrect(0, 0, cw - 1, 239);     /* (the clear is wider than the picture) */
+        scissor(l, t, r, b); mode(0); fillrect(l, t, r, b);
+    }
+    mode(0);
+    ncap = 0;
+}
+/* a texture rectangle sent through, with the list after it (dl from pc) */
+static void trect(double l, double t, double r, double b, uint32_t st, unsigned step, uint32_t pc, int gbi2)
+{
+    struct wide2d_src src = { 0, pc, gbi2 ? 2 : 1, 0, dl_rd, dl_seg, 0, 0, 0, 0, { 0 } };
+    CHECK(!wide2d_rect(0, capture, W0(0xe4, r, b), W1(l, t), st, step << 16 | 1024u, 0, 0, pc ? &src : 0), "rect emit failed");
+}
+struct tr { double l, t, r, b; };
+/* a list of rectangles as a game writes it (load, rectangle, halves), then each sent through in order; how many kept their place */
+static int run(const struct tr *q, int n, int gbi2, unsigned step, uint32_t tail)
+{
+    int kept = 0, copy = step == 4096;
+    ndl = 2;
+    for (int i = 0; i < n; i++) {
+        put(0xfd100000u | 31u, 0x200000); put(0xf3000000u, 0x073ff100u);
+        put(W0(0xe4, q[i].r, q[i].b), W1(q[i].l, q[i].t)); put(gbi2 ? 0xe1000000u : 0xb4000000u, 0); put(gbi2 ? 0xf1000000u : 0xb3000000u, 0);
+    }
+    put(tail, 0); put(gbi2 ? 0xdf000000u : 0xb8000000u, 0);
+    if (copy) mode(2);
+    for (int i = 0; i < n; i++) {
+        ncap = 0;
+        trect(q[i].l, q[i].t, q[i].r, q[i].b, 0, step, (uint32_t)(2 + 10 * i + 10) * 4, gbi2);
+        kept += ncap == 2 && CL(0) == q[i].l && CR(0) == q[i].r;
+    }
+    return kept;
+}
+/* flat tiles, each with a matrix of its own: loaded, or pushed and multiplied onto the last one and popped; four or five vertices, two
+ * triangles, or four that meet in the middle. Sent through in order; how many kept their place. gbi 0 Fast3D, 1 F3DEX, 2 F3DEX2. */
+static int flats(const struct tr *q, int n, int gbi, int push, int fan)
+{
+    static const int two[2][3] = { { 0, 1, 2 }, { 1, 3, 2 } }, four[4][3] = { { 0, 1, 4 }, { 1, 3, 4 }, { 3, 2, 4 }, { 2, 0, 4 } };
+    struct f3d_mtx pj, mv, mp;
+    double v[5][3];
+    int kept = 0, pc[200], nv = fan ? 5 : 4;
+    ortho(&pj, 0, 320, 0, 240, -10, 10, 1);
+    ndl = 0;
+    for (int i = 0; i <= n; i++) {                      /* its matrix at 0x4000 + 160 i, its vertices behind it; the last one is the base, on the game's stack */
+        uint32_t *m = dl + (i < n ? 0x4000 + 160 * i : 0x3000 - 64) / 4, *vt = m + 16;
+        int w = (int)(q[i].r - q[i].l), h = (int)(q[i].b - q[i].t), tx = i < n ? (int)(q[i].l * 65536) : 0, ty = i < n ? (int)((240 - q[i].b) * 65536) : 0;
+        memset(m, 0, 64);
+        m[0] = 1u << 16; m[2] = 1; m[5] = 1u << 16; m[7] = 1;      /* (whole parts: 1 on the diagonal) */
+        m[6] = ((uint32_t)tx & 0xffff0000u) | (uint32_t)ty >> 16;
+        m[14] = (uint32_t)tx << 16 | ((uint32_t)ty & 0xffff);
+        if (i == n) break;
+        for (int k = 0; k < nv; k++) { vt[k * 4] = (uint32_t)(k == 4 ? w / 2 : k & 1 ? w : 0) << 16 | (uint32_t)(k == 4 ? h / 2 : k & 2 ? h : 0); vt[k * 4 + 1] = 0; }
+        put(gbi == 2 ? 0xda380000u | (push ? 0 : 3) : 0x01000040u | (push ? 4u : 2u) << 16, 0x4000 + 160 * i);
+        pc[i] = ndl * 4;
+        put(gbi == 2 ? 0x01000000u | (uint32_t)nv << 12 | (uint32_t)nv * 2 : gbi ? 0x04000000u | (uint32_t)nv << 10 | 0x3f : 0x04000040u | (uint32_t)(nv - 1) << 20, 0x4000 + 160 * i + 64);
+        for (int k = 0; k < (fan ? 4 : 2); k++) {
+            const int *t = fan ? four[k] : two[k], x = gbi ? 2 : 10;
+            uint32_t tri = (uint32_t)(t[0] * x) << 16 | (uint32_t)(t[1] * x) << 8 | (uint32_t)(t[2] * x);
+            put(gbi == 2 ? 0x05000000u | tri : 0xbf000000u, gbi == 2 ? 0 : tri);
+        }
+        if (push) put(gbi == 2 ? 0xd8380002u : 0xbd000000u, gbi == 2 ? 64 : 0);
+    }
+    put(gbi == 2 ? 0xdf000000u : 0xb8000000u, 0);
+    g_w2s.vp_sx = 640; g_w2s.vp_tx = 640; g_w2s.vp_sy = 480; g_w2s.vp_ty = 480;
+    for (int i = 0; i < n; i++) {
+        struct wide2d_src src = { 0, (uint32_t)pc[i], gbi, 0, dl_rd, dl_seg, &mv, &pj, 0x3000, 0, { 0 } };
+        double w = q[i].r - q[i].l, h = q[i].b - q[i].t;
+        memset(&mv, 0, sizeof(mv));
+        for (int k = 0; k < 4; k++) mv.i[k][k] = 1;
+        mv.i[3][0] = (int16_t)floor(q[i].l); mv.f[3][0] = (uint16_t)((q[i].l - floor(q[i].l)) * 65536); mv.i[3][1] = (int16_t)(240 - q[i].b);
+        f3d_mtx_mul_scalar(&mv, &pj, &mp);
+        for (int k = 0; k < nv; k++) { v[k][0] = k == 4 ? w / 2 : k & 1 ? w : 0; v[k][1] = k == 4 ? h / 2 : k & 2 ? h : 0; v[k][2] = 0; }
+        g_ortho_pending = 1; g_sq2d = 0;
+        kept += !wide2d_batch(&mp, v, (unsigned)nv, &src);
+    }
+    return kept;
+}
+static void layout(void)
+{
+    static struct tr q[400];
+    int n, d;
+    /* the picture: what the scissors cover, centred on the image unless the game shows only a part of it */
+    game(320, 0, 0, 320, 240); CHECK(wide2d_window().c == 640, "full frame: centre %d", wide2d_window().c);
+    game(384, 0, 8, 304, 232); CHECK(wide2d_window().c == 608, "Mario Tennis: centre %d (want 152 px)", wide2d_window().c);
+    game(320, 0, 12, 308, 228); CHECK(wide2d_window().c == 616 || wide2d_window().c == 640, "Paper Mario: centre %d", wide2d_window().c);
+    game(320, 12, 8, 308, 232); CHECK(wide2d_window().c == 640, "Tsumi: centre %d", wide2d_window().c);
+    game(640, 0, 0, 320, 240); CHECK(wide2d_window().c == 640, "a picture in half of a 640 image: centre %d", wide2d_window().c);
+    /* Banjo-Kazooie's pause: the last picture drawn back in 32 x 32 pieces from an image as wide as the picture */
+    game(292, 0, 0, 292, 216);
+    wide2d_pass(0, capture, 0xfd100000u | 291u, 0x200000);
+    for (int y = 0; y < 7; y++) for (int x = 0; x < 9; x++) {
+        ncap = 0; trect(x * 32, y * 32, x * 32 + 32, y * 32 + 32, (uint32_t)(x * 32 * 32) << 16 | (uint32_t)(y * 32 * 32), 1024, 0, 0);
+        CHECK(ncap == 2 && CL(0) == x * 32, "Banjo-Kazooie's frozen frame: piece %d,%d moved to %.2f", x, y, CL(0));
+    }
+    ncap = 0; trect(100, 20, 116, 36, 0, 1024, 0, 0);
+    CHECK(CL(0) != 100, "an item from a 292 wide image not at its own place: not squeezed");
+    /* Paper Mario's background: two columns of strips 12 .. 160 .. 308; its HUD after it */
+    for (n = 0; n < 60; n++) { q[n].l = n & 1 ? 160 : 12; q[n].r = n & 1 ? 308 : 160; q[n].t = 20 + (n / 2) * 6; q[n].b = q[n].t + 6; }
+    q[n].l = 40; q[n].t = 30; q[n].r = 56; q[n].b = 46; n++;
+    game(320, 12, 20, 308, 220); d = run(q, n, 1, 1024, 0x05000000u); CHECK(d == 60, "Paper Mario's background: %d of 60 kept, the HUD on it squeezed", d);
+    game(320, 12, 20, 308, 220); d = run(q, n, 0, 1024, 0xbf000000u); CHECK(d == 60, "the same with F3DEX commands: %d of 60", d);
+    /* each row in a list of its own, called one after the other */
+    for (int gbi2 = 0; gbi2 < 2; gbi2++) {
+        int kept = 0, sub[10];
+        ndl = 100;
+        for (int y = 0; y < 10; y++) {
+            sub[y] = ndl;
+            for (int x = 0; x < 2; x++) { put(W0(0xe4, 160 + x * 160, 24 + y * 24), W1(x * 160, y * 24)); put(gbi2 ? 0xe1000000u : 0xb4000000u, 0); put(gbi2 ? 0xf1000000u : 0xb3000000u, 0); }
+            put(gbi2 ? 0xdf000000u : 0xb8000000u, 0);
+            put(gbi2 ? 0x05000000u : 0xbf000000u, 0);     /* (what follows a list isn't part of it) */
+        }
+        /* (the first rectangle as the microcode meets it: its list's stack is not known here, so the look ahead starts in a list that jumps to the rest) */
+        put(W0(0xe4, 160, 24), W1(0, 0)); int pc = ndl; put(gbi2 ? 0xde000000u : 0x06000000u, (uint32_t)(sub[0] + 6) * 4);
+        for (int y = 1; y < 10; y++) put(gbi2 ? 0xde000000u : 0x06000000u, (uint32_t)sub[y] * 4);
+        put(0x05000000u, 0);
+        game(320, 0, 0, 320, 240);
+        for (int i = 0; i < 20; i++) { ncap = 0; trect(i % 2 * 160, i / 2 * 24, i % 2 * 160 + 160, i / 2 * 24 + 24, 0, 1024, i ? 4 : (uint32_t)pc * 4, gbi2); kept += CL(0) == i % 2 * 160; }
+        CHECK(kept == 20, "a background in lists of its own (%s): %d of 20 kept", gbi2 ? "F3DEX2" : "F3DEX", kept);
+    }
+    /* a strip across the picture, low as it is; one cut by the picture's edge starts with a sliver */
+    for (n = 0; n < 10; n++) { q[n].l = n * 32; q[n].r = q[n].l + 32; q[n].t = 100; q[n].b = 124; }
+    game(320, 0, 0, 320, 240); d = run(q, n, 1, 1024, 0x05000000u); CHECK(d == n, "a strip of tiles: %d of %d kept", d, n);
+    for (n = 0; n < 4; n++) { q[n].l = n ? n * 128 - 126.5 : 0; q[n].r = n * 128 + 1.5; q[n].t = 0; q[n].b = 11; }
+    game(320, 0, 0, 320, 240); d = run(q, n, 0, 1024, 0xbf000000u); CHECK(d == n, "a strip that starts with a sliver: %d of %d kept", d, n);
+    /* a line of 8 pixel letters from side to side is not one; lines thinner than the look ahead's cells on a whole picture */
+    for (n = 0; n < 38; n++) { q[n].l = 8 + n * 8; q[n].r = q[n].l + 8; q[n].t = 100; q[n].b = 108; }
+    game(320, 0, 0, 320, 240); d = run(q, n, 1, 1024, 0x05000000u); CHECK(d == 0, "a line of letters: %d kept", d);
+    q[0].l = 0; q[0].r = 320; q[0].t = 0; q[0].b = 240;
+    for (n = 1; n < 40; n++) { q[n].l = 30; q[n].r = 118; q[n].t = 22 + n; q[n].b = q[n].t + 1; }
+    game(320, 0, 0, 320, 240); d = run(q, n, 1, 1024, 0x05000000u); CHECK(d == 1, "thin lines on a picture: %d kept (want 1)", d);
+    /* text above a layer of rows; a title on top of a tiled layer; a title under one; pieces with no size among them */
+    for (n = 0; n < 4; n++) { q[n].l = 24 + n * 55; q[n].r = q[n].l + 48; q[n].t = 50; q[n].b = 62; }
+    for (; n < 24; n++) { q[n].l = n & 1 ? 160 : 0; q[n].r = q[n].l + 160; q[n].t = 62 + (n - 4) / 2 * 16; q[n].b = q[n].t + 16; }
+    game(320, 0, 24, 320, 232); d = run(q, n, 1, 1024, 0x05000000u); CHECK(d == 20, "text above a layer: %d kept (want 20)", d);
+    for (n = 0; n < 40; n++) { q[n].l = n % 10 * 32; q[n].r = q[n].l + 32; q[n].t = n / 10 * 64; q[n].b = n < 30 ? q[n].t + 64 : 240; }
+    for (; n < 48; n++) { q[n].l = 35 + n % 4 * 64; q[n].r = q[n].l + 64; q[n].t = n < 44 ? 35 : 67; q[n].b = q[n].t + 32; }
+    game(320, 0, 0, 320, 240); d = run(q, n, 1, 1024, 0x05000000u); CHECK(d == 40, "a title on a tiled layer: %d kept (want 40)", d);
+    for (n = 0; n < 6; n++) { q[n].l = 97 + n % 2 * 64; q[n].r = q[n].l + 64; q[n].t = 86 + n / 2 * 32; q[n].b = q[n].t + 32; }
+    for (; n < 46; n++) { q[n].l = (n - 6) % 5 * 64; q[n].r = q[n].l + 64; q[n].t = (n - 6) / 5 * 32; q[n].b = q[n].t + 32; }
+    game(320, 0, 0, 320, 240); d = run(q, n, 1, 1024, 0x05000000u); CHECK(d == 40, "a tiled layer over a title: %d kept (want 40)", d);
+    for (n = 0; n < 36; n++) { q[n].l = n % 3 * 128; q[n].r = n % 3 == 2 ? 320 : q[n].l + 128; q[n].t = n / 6 * 40; q[n].b = n / 3 & 1 ? q[n].t : q[n].t + 40; }
+    game(320, 0, 0, 320, 240); d = run(q, n, 1, 1024, 0x05000000u); CHECK(d == n, "rows with no height between: %d of %d kept", d, n);
+    /* one of the run's rectangles never sent (its halves are not there): the ones after it are not taken for it */
+    for (n = 0; n < 24; n++) { q[n].l = n < 20 ? n % 2 * 160 : 100 + (n - 20) * 20; q[n].r = q[n].l + (n < 20 ? 160 : 16); q[n].t = n < 20 ? n / 2 * 24 : 100; q[n].b = q[n].t + (n < 20 ? 24 : 16); }
+    game(320, 0, 0, 320, 240); run(q, n, 1, 1024, 0x05000000u); g_w2s.rr.i = g_w2s.rr.n = 0; d = 0;
+    for (int i = 0; i < n; i++) { if (i == 7) continue; ncap = 0; trect(q[i].l, q[i].t, q[i].r, q[i].b, 0, 1024, (uint32_t)(2 + 10 * i + 10) * 4, 1); d += CL(0) == q[i].l && CR(0) == q[i].r; }
+    CHECK(d == 19, "one of a layer's rectangles left out: %d kept (want 19)", d);
+    /* flat tiles with a matrix each: Super Mario 64's title, 4 x 3 of 80; 9 x 6 of 64 that go on past the picture's sides; icons; a title over tiles */
+    for (int gbi = 0; gbi < 3; gbi++) for (int push = 0; push < 2; push++) for (int fan = 0; fan < 2; fan++) {
+        for (n = 0; n < 12; n++) { q[n].l = n % 4 * 80; q[n].r = q[n].l + 80; q[n].t = n / 4 * 80; q[n].b = q[n].t + 80; }
+        game(320, 0, 0, 320, 240); d = flats(q, n, gbi, push, fan); CHECK(d == n, "flat tiles (gbi %d, push %d, fan %d): %d of %d kept", gbi, push, fan, d, n);
+        for (n = 0; n < 54; n++) { q[n].l = (6 - n % 9) * 64 + 0.25; q[n].r = q[n].l + 64; q[n].t = (n / 9 - 1) * 64; q[n].b = q[n].t + 64; }
+        game(320, 0, 0, 320, 240); d = flats(q, n, gbi, push, fan); CHECK(d == n, "flat tiles past the picture (gbi %d, push %d, fan %d): %d of %d kept", gbi, push, fan, d, n);
+        for (n = 0; n < 8; n++) { q[n].l = 20 + n * 34; q[n].r = q[n].l + 32; q[n].t = 20; q[n].b = 52; }
+        game(320, 0, 0, 320, 240); d = flats(q, n, gbi, push, fan); CHECK(d == 0, "flat icons (gbi %d, push %d, fan %d): %d kept", gbi, push, fan, d);
+        for (n = 0; n < 12; n++) { q[n].l = n % 4 * 80; q[n].r = q[n].l + 80; q[n].t = n / 4 * 80; q[n].b = q[n].t + 80; }
+        for (; n < 15; n++) { q[n].l = 60 + (n - 12) * 64; q[n].r = q[n].l + 64; q[n].t = 40; q[n].b = 104; }
+        game(320, 0, 0, 320, 240); d = flats(q, n, gbi, push, fan); CHECK(d == 12, "a flat title over tiles (gbi %d, push %d, fan %d): %d kept (want 12)", gbi, push, fan, d);
+    }
+    /* in copy mode (inclusive right edges) */
+    for (n = 0; n < 35; n++) { q[n].l = n % 5 * 64; q[n].r = q[n].l + 63; q[n].t = n / 5 * 32; q[n].b = q[n].t + 31; }
+    game(320, 0, 0, 320, 240); d = run(q, n, 1, 4096, 0x05000000u); CHECK(d == n, "a copied background: %d of %d kept", d, n);
+    /* a row of HUD icons, a text box half as wide, a letter grid: not a picture */
+    for (n = 0; n < 16; n++) { q[n].l = 20 + n * 17; q[n].r = q[n].l + 16; q[n].t = 20; q[n].b = 36; }
+    game(320, 0, 0, 320, 240); d = run(q, n, 1, 1024, 0x05000000u); CHECK(d == 0, "a row of icons: %d kept", d);
+    for (n = 0; n < 48; n++) { q[n].l = 64 + n % 6 * 32; q[n].r = q[n].l + 32; q[n].t = n / 6 * 28; q[n].b = q[n].t + 28; }
+    game(320, 0, 0, 320, 240); d = run(q, n, 1, 1024, 0x05000000u); CHECK(d == 0, "a middle panel: %d kept", d);
+    /* off the picture: Snap's 8 wide read-back, a 64 wide shadow */
+    game(320, 0, 0, 320, 240); cimg(8); scissor(0, 0, 8, 8); mode(2); ncap = 0; trect(0, 0, 7, 7, 0, 4096, 0, 1);
+    CHECK(ncap == 2 && CL(0) == 0 && CR(0) == 7 && wide2d_offscreen(), "Snap's read-back squeezed");
+    ncap = 0; mode(3); ncap = 0; fillrect(0, 0, 3, 7); CHECK(CL(0) == 0 && CR(0) == 3, "a fill off the picture moved");
+    ncap = 0; cimg(320); CHECK(!wide2d_offscreen() && wide2d_window().r == 1280, "back on the picture");
+    /* Tsumi: the health bar in 1-cycle fills, its borders */
+    game(320, 12, 8, 308, 232);
+    fillrect(194, 21, 297, 28); CHECK(CL(0) == 185.5 && CR(0) == 262.75, "Tsumi's bar at %.2f .. %.2f", CL(0), CR(0));
+    ncap = 0; fillrect(307, 8, 309, 232); CHECK(CL(0) == 307 && CR(0) == 309, "Tsumi's side line moved to %.2f", CL(0));
+    ncap = 0; fillrect(12, 8, 308, 232); CHECK(CL(0) == 12 && CR(0) == 308, "a whole picture's shade moved");
+    /* fill mode: a clear stays, a narrow bar goes, at least one pixel wide */
+    game(320, 0, 0, 320, 240); mode(3); ncap = 0;
+    fillrect(0, 0, 319, 239); CHECK(CL(0) == 0 && CR(0) == 319, "a clear moved");
+    ncap = 0; fillrect(0, 0, 159, 119); CHECK(CL(0) == 0 && CR(0) == 159, "a player's clear moved");
+    ncap = 0; fillrect(200, 30, 200, 40); CHECK(CL(0) == CR(0) && CL(0) == 190, "a one pixel column at %.2f .. %.2f", CL(0), CR(0));
+    /* scissors: the picture's stays, one inside moves; a split screen's halves stay */
+    game(320, 0, 0, 320, 240); scissor(8, 8, 312, 232); CHECK(SL(0) == 8 && SR(0) == 312, "the picture's scissor moved");
+    ncap = 0; scissor(0, 0, 160, 120); CHECK(SL(0) == 0 && SR(0) == 160, "player 1's scissor moved: %.2f .. %.2f", SL(0), SR(0));
+    ncap = 0; scissor(160, 120, 320, 240); CHECK(SL(0) == 160 && SR(0) == 320, "player 4's scissor moved: %.2f .. %.2f", SL(0), SR(0));
+    ncap = 0; scissor(186, 9, 231, 54); CHECK(SL(0) == 179 && SR(0) == 214, "Ocarina's button scissor: %.2f .. %.2f", SL(0), SR(0));
+    g_w2s.vp_sx = 320; g_w2s.vp_tx = 960;               /* player 2's quarter: a door in it goes about 240 */
+    ncap = 0; scissor(200, 20, 280, 100); CHECK(SL(0) == 210 && SR(0) == 270, "a door in player 2's view: %.2f .. %.2f", SL(0), SR(0));
+    ncap = 0; scissor(160, 0, 320, 120); CHECK(SL(0) == 160 && SR(0) == 320, "player 2's scissor moved: %.2f .. %.2f", SL(0), SR(0));
+    /* a scissor set before its image is judged again */
+    game(320, 0, 0, 320, 240); cimg(64); scissor(40, 0, 60, 64); CHECK(SL(1) == 40, "a scissor off the picture moved");
+    ncap = 0; cimg(320); CHECK(ncap == 2 && SL(1) == 70, "a scissor before its image: %d commands", ncap);
+    /* viewports: the picture and players' parts stay, small ones move */
+    game(320, 0, 0, 320, 240);
+    CHECK(wide2d_inset(640, 640, &d) == 0 && wide2d_inset(320, 320, &d) == 0 && wide2d_inset(320, 960, &d) == 0, "a player's view taken for a small one");
+    CHECK(wide2d_inset(90, 834, &d) == 1 && d == -49, "Ocarina's button: moved by %d (want -48.5)", d);
+    CHECK(wide2d_inset(64, 64, &d) == -1, "a scratch corner taken for a view");
+    CHECK(wide2d_inset(640, 1120, &d) == 1 && d == -120, "a full view set to the side: %d", d);
+    CHECK(wide2d_inset(640, 680, &d) == 0, "a full view 10 pixels off the centre taken for a small one");
+    CHECK(wide2d_inset(400, 500, &d) == 0, "a part of the picture that reaches its edge taken for a small view");
+    scissor(0, 0, 160, 240); CHECK(wide2d_inset(640, 320, &d) == 0, "a full view cut to the left half by the scissor taken for a small one");
+    scissor(0, 0, 320, 240);
+    cimg(1024); CHECK(wide2d_offscreen(), "an image 1024 wide taken for the picture"); cimg(320);
+    /* an orthographic batch through a small view: all of it */
+    { struct f3d_mtx o; double full[4][3] = { { 0, 0, 0 }, { 320, 0, 0 }, { 0, 240, 0 }, { 320, 240, 0 } };
+      ortho(&o, 0, 320, 0, 240, -10, 10, 1);
+      g_w2s.vp_sx = 90; g_w2s.vp_tx = 834; g_ortho_pending = 1;
+      CHECK(wide2d_batch(&o, full, 4, 0) && g_wide_vt == -49, "a small orthographic view not moved");
+      g_wide_vt = 0; g_w2s.vp_sx = 640; g_w2s.vp_tx = 640; g_ortho_pending = 1; g_sq2d = 0;
+      CHECK(!wide2d_batch(&o, full, 4, 0) && !g_wide_vt, "a full orthographic view moved");
+      cimg(64); g_ortho_pending = 1; { double v[1][3] = { { 100, 100, 0 } }; CHECK(!wide2d_batch(&o, v, 1, 0), "an orthographic draw off the picture squeezed"); } }
+    /* off: everything through as it was */
+    game(320, 0, 0, 320, 240); g_wide_down = 1; ncap = 0;
+    scissor(186, 9, 231, 54); fillrect(194, 21, 297, 28);
+    CHECK(ncap == 2 && SL(0) == 186 && CL(1) == 194, "moved after standing down");
+    g_wide_down = 0;
 }
 
 int main(void)
@@ -172,24 +416,24 @@ int main(void)
         ortho(&o, 0, 320, 0, 240, -10, 10, 1);
         g_wide2d_cur = 1;
         g_ortho_pending = 0;
-        CHECK(!wide2d_batch(&o, hud, 4), "batch decided without a pending orthographic recompute");
+        CHECK(!wide2d_batch(&o, hud, 4, 0), "batch decided without a pending orthographic recompute");
         wide2d_recompute(&o);
         CHECK(g_ortho_pending, "orthographic recompute not pending");
-        CHECK(wide2d_batch(&o, hud, 4) && g_sq2d, "a HUD batch not squeezed");
+        CHECK(wide2d_batch(&o, hud, 4, 0) && g_sq2d, "a HUD batch not squeezed");
         CHECK(!g_ortho_pending, "pending after the batch");
         wide2d_recompute(&o);
         CHECK(!g_sq2d && g_om_restore, "a new recompute did not end the squeezed state");
         g_om_restore = 0;
-        CHECK(!wide2d_batch(&o, full, 4) && !g_sq2d, "a full-screen batch squeezed");
+        CHECK(!wide2d_batch(&o, full, 4, 0) && !g_sq2d, "a full-screen batch squeezed");
         wide2d_recompute(&o);
-        CHECK(!wide2d_batch(&o, past, 2), "a batch past the edge squeezed");
+        CHECK(!wide2d_batch(&o, past, 2, 0), "a batch past the edge squeezed");
         g_wide2d_cur = g_wide2d_prev = 0;
         wide2d_recompute(&o);
-        CHECK(!wide2d_batch(&o, hud, 4), "squeezed with nothing widened");
+        CHECK(!wide2d_batch(&o, hud, 4, 0), "squeezed with nothing widened");
         g_wide2d_cur = 1;
         g_wide_down = 1;
         wide2d_recompute(&o);
-        CHECK(!wide2d_batch(&o, hud, 4) && !wide2d_on(), "squeezed after standing down (a widescreen code)");
+        CHECK(!wide2d_batch(&o, hud, 4, 0) && !wide2d_on(), "squeezed after standing down (a widescreen code)");
         g_wide_down = 0;
         persp(&o, 45, 4.0f / 3, 100, 12800, 1);
         wide2d_recompute(&o);
@@ -197,31 +441,32 @@ int main(void)
         /* rectangles: 1-cycle bilinear, x 20 .. 60 at 320 wide -> about the centre by 0.75, the step 1/0.75 */
         g_om_seen = 1; g_omh = 0xef000000u | (0u << 20) | (2u << 12); g_oml = 0x00504240u; g_sq2d = 0;
         ncap = 0;
-        CHECK(!wide2d_rect(0, capture, 0xe4000000u | (240u << 12) | 80u, (80u << 12) | 40u, 0, (1024u << 16) | 1024u, 0, 0), "rect emit failed");
+        CHECK(!wide2d_rect(0, capture, 0xe4000000u | (240u << 12) | 80u, (80u << 12) | 40u, 0, (1024u << 16) | 1024u, 0, 0, 0), "rect emit failed");
         CHECK(ncap == 2, "bilinear rect: %d commands", ncap);
         CHECK(((cap[0][1] >> 12) & 0xfff) == 220 && ((cap[0][0] >> 12) & 0xfff) == 340, "rect x %u .. %u (want 220 .. 340)", (cap[0][1] >> 12) & 0xfff, (cap[0][0] >> 12) & 0xfff);
         CHECK((cap[1][1] >> 16) == 1365, "rect step %u (want 1365)", cap[1][1] >> 16);
         /* point-sampled at 1x: drawn bilinear, the mode put back */
         g_omh = 0xef000000u; ncap = 0;
-        wide2d_rect(0, capture, 0xe4000000u | (240u << 12) | 80u, (80u << 12) | 40u, 0, (1024u << 16) | 1024u, 0, 0);
+        wide2d_rect(0, capture, 0xe4000000u | (240u << 12) | 80u, (80u << 12) | 40u, 0, (1024u << 16) | 1024u, 0, 0, 0);
         CHECK(ncap == 6 && ((cap[1][0] >> 12) & 3) == 2 && cap[5][0] == g_omh, "point rect: %d commands", ncap);
         /* copy mode: through 1-cycle and back, combiner restored */
         g_omh = 0xef000000u | (2u << 20); g_cc_seen = 1; g_cc0 = 0xfc121824u; g_cc1 = 0xff33ffffu; ncap = 0;
-        wide2d_rect(0, capture, 0xe4000000u | (240u << 12) | 80u, (80u << 12) | 40u, 0, (4096u << 16) | 1024u, 0, 0);
+        wide2d_rect(0, capture, 0xe4000000u | (240u << 12) | 80u, (80u << 12) | 40u, 0, (4096u << 16) | 1024u, 0, 0, 0);
         CHECK(ncap == 8 && cap[7][0] == g_cc0 && cap[7][1] == g_cc1 && (cap[4][1] >> 16) == 1365, "copy rect: %d commands, step %u", ncap, cap[4][1] >> 16);
         /* left as they are: flipped, marked, nearly full width */
         g_omh = 0xef000000u | (2u << 12); ncap = 0;
-        wide2d_rect(0, capture, 0xe5000000u | (240u << 12) | 80u, (80u << 12) | 40u, 1, 2, 0, 0);
-        wide2d_rect(0, capture, 0xe4000000u | (240u << 12) | 80u, 0x80000000u | (80u << 12) | 40u, 1, 2, 0, 0);
-        wide2d_rect(0, capture, 0xe4000000u | (1280u << 12) | 80u, (4u << 12) | 40u, 1, 2, 0, 0);
+        wide2d_rect(0, capture, 0xe5000000u | (240u << 12) | 80u, (80u << 12) | 40u, 1, 2, 0, 0, 0);
+        wide2d_rect(0, capture, 0xe4000000u | (240u << 12) | 80u, 0x80000000u | (80u << 12) | 40u, 1, 2, 0, 0, 0);
+        wide2d_rect(0, capture, 0xe4000000u | (1280u << 12) | 80u, (4u << 12) | 40u, 1, 2, 0, 0, 0);
         CHECK(ncap == 6 && cap[0][0] >> 24 == 0xe5 && ((cap[2][1] >> 12) & 0xfff) == 80 && ((cap[4][1] >> 12) & 0xfff) == 4, "kept rects: %d commands", ncap);
         /* othermode tracking: point sampling shown bilinear only while squeezed */
         g_sq2d = 1;
         CHECK(((wide2d_om(0xef000000u, 0) >> 12) & 3) == 2, "point sampling under a squeezed matrix not bilinear");
         g_sq2d = 0;
         CHECK(((wide2d_om(0xef000000u, 0) >> 12) & 3) == 0, "point sampling changed without a squeeze");
-        CHECK(wide2d_rdp(0xff100000u | 639u, 0) && w2_cw == 640, "colour image width not tracked");
+        CHECK(!wide2d_pass(0, capture, 0xff100000u | 639u, 0) && g_w2s.cw == 640, "colour image width not tracked");
     }
+    layout();
     printf(fails ? "%d FAILED\n" : "all passed\n", fails);
     return fails != 0;
 }

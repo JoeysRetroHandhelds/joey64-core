@@ -149,13 +149,13 @@ static inline int32_t wide_parse_env(const char *e)
     return wide_factor_q16(4.0 / 3.0, w / h);
 }
 
-/* N64_WIDE across the microcodes (f3d.c holds the state and the counters): given the projection pj and the viewport's scale words, squeeze
+/* N64_WIDE across the microcodes (f3d.c holds the state and the counters): given the projection pj and the viewport's scale and translation, squeeze
  * the product mp when pj is the game's own camera (wide_classify). The F3DEX / F3DEX2 matrices have f3d_mtx's layout (wide_mvp_any). A
  * viewport loaded after the matrix makes the caller recompute the product. */
-void wide_mvp(const struct f3d_mtx *pj, struct f3d_mtx *mp, int sx, int sy);
-#define wide_mvp_any(pj, mp, sx, sy) do { \
+void wide_mvp(const struct f3d_mtx *pj, struct f3d_mtx *mp, int sx, int sy, int tx, int ty);
+#define wide_mvp_any(pj, mp, sx, sy, tx, ty) do { \
         _Static_assert(sizeof(*(pj)) == sizeof(struct f3d_mtx) && sizeof(*(mp)) == sizeof(struct f3d_mtx), "matrix layout"); \
-        wide_mvp((const struct f3d_mtx *)(const void *)(pj), (struct f3d_mtx *)(void *)(mp), (sx), (sy)); \
+        wide_mvp((const struct f3d_mtx *)(const void *)(pj), (struct f3d_mtx *)(void *)(mp), (sx), (sy), (tx), (ty)); \
     } while (0)
 
 #endif

@@ -279,9 +279,12 @@ static void wide_rare(struct f3d_vctx *c)
             return;
         }
     }
-    wide_mvp(&c->mp, &c->mp, c->vscale[0], c->vscale[1]);
+    wide_mvp(&c->mp, &c->mp, c->vscale[0], c->vscale[1], c->vtrans[0], c->vtrans[1]);
+    c->vtrans[0] = (int16_t)(c->vtrans[0] + g_wide_vt);
 }
 static int w2r(void *c, uint32_t w0, uint32_t w1) { return emit8((struct rare *)c, w0, w1) != HLE_OK; }
+static uint32_t w2_rdr(void *c, uint32_t a) { return hle_rd32(((struct rare *)c)->t, a); }
+static uint32_t w2_segr(void *c, uint32_t a) { return seg(((struct rare *)c)->t, a); }
 static int w2_held;
 static uint32_t w2_hw0, w2_hw1;
 
@@ -454,8 +457,10 @@ static int cmd_vtx(struct rare *f)
         double v[32][3];
         for (i = 0; i < n; i++) { v[i][0] = in[i].x; v[i][1] = in[i].y; v[i][2] = in[i].z; }
         g_ortho_pending = 1;
-        if (wide2d_batch(&c.mp, v, n))
+        if (wide2d_batch(&c.mp, v, n, NULL)) {
             wide_squeeze_x(&c.mp, g_wide_k);
+            c.vtrans[0] = (int16_t)(c.vtrans[0] + g_wide_vt);
+        }
         g_sq2d = 0;                                     /* (its sampling stays the game's) */
     }
     f3d_vtx_xform(&c, in, n, out);
@@ -645,11 +650,13 @@ static int cmd_blk(struct rare *f)         /* b1 RDP commands from the data buff
         if (g_wide_k > 0) {                             /* (N64_WIDE 2D) */
             if ((w0 >> 24 == 0xe4 || w0 >> 24 == 0xe5) && wide2d_on() && i + 1 < n) {
                 i++;
-                if (wide2d_rect(f, w2r, w0, w1, bb32(&f->buf, 8 * i), bb32(&f->buf, 8 * i + 4), hle_dm32(t, OTHER_H), hle_dm32(t, OTHER_L)))
+                if (wide2d_rect(f, w2r, w0, w1, bb32(&f->buf, 8 * i), bb32(&f->buf, 8 * i + 4), hle_dm32(t, OTHER_H), hle_dm32(t, OTHER_L), NULL))
                     return HLE_DECLINE;
                 continue;
             }
-            w0 = wide2d_rdp(w0, w1);
+            if (wide2d_pass(f, w2r, w0, w1))
+                return HLE_DECLINE;
+            continue;
         }
         if (emit8(f, w0, w1) != HLE_OK)
             return HLE_DECLINE;
@@ -847,7 +854,7 @@ static int run_loop(struct rare *f, int *done)
             }
             if (g_wide_k > 0 && (op == 0xe4 || op == 0xe5) && wide2d_on()) {      /* (N64_WIDE 2D: held for its halves) */
                 w2_held = 1; w2_hw0 = w0; w2_hw1 = w1r;
-            } else if (emit8(f, wide2d_rdp(w0, w1r), w1r) != HLE_OK)
+            } else if (g_wide_k > 0 ? wide2d_pass(f, w2r, w0, w1r) : emit8(f, w0, w1r) != HLE_OK)
                 return HLE_DECLINE;
             kind = K_NOP;
             if (g_prof > 0) {
@@ -870,8 +877,9 @@ static int run_loop(struct rare *f, int *done)
         case K_BLK: rc = cmd_blk(f); break;
         case K_HALF1: case K_HALF2:
             if (w2_held) {
+                struct wide2d_src src = { f, f->k0, 0, 1, w2_rdr, w2_segr, NULL, NULL, 0, 0, { 0 } };
                 w2_held = 0;
-                if (wide2d_rect(f, w2r, w2_hw0, w2_hw1, hle_dm32(t, HALF), w1, hle_dm32(t, OTHER_H), hle_dm32(t, OTHER_L)))
+                if (wide2d_rect(f, w2r, w2_hw0, w2_hw1, hle_dm32(t, HALF), w1, hle_dm32(t, OTHER_H), hle_dm32(t, OTHER_L), &src))
                     return HLE_DECLINE;
                 break;
             }
