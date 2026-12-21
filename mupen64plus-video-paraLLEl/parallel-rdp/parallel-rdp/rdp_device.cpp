@@ -224,7 +224,10 @@ void CommandProcessor::build_pipelines_ahead(const Vulkan::PipelineRecord *recor
 	// Joey64 (shader-prep 1221, idea 2): the import warm-up also builds the scan-out's pipelines (graphics, never
 	// recorded); the renderer adds them to its known set.
 	static const bool known_full = [] { const char *e = getenv("N64_KNOWN_FULL"); return e && e[0] == '1'; }();
-	if (joey_known_extended || known_full)
+	// Joey64 (shader-prep 1221, idea 2): game starts add the VI scan-out pipelines too (N64_VI_KNOWN_GAME=0: warm-up
+	// only). Cold starts on the 735/740/830 compiled the VI graphics pipeline e9e0ecce (8-12 ms) in play every time.
+	static const bool vi_in_game = [] { const char *e = getenv("N64_VI_KNOWN_GAME"); return !(e && e[0] == '0'); }();
+	if (joey_known_extended || known_full || vi_in_game)
 		vi.known_pipelines(renderer.joey_extra_known, renderer.get_scaling_factor());
 	renderer.build_pipelines_ahead(records, count, num_urgent, num_background);
 	renderer.wait_pipelines_ahead();
