@@ -285,6 +285,15 @@ void vi_vertical_interrupt_event(void* opaque)
     /* toggle vi field if in interlaced mode */
     vi->field ^= (vi->regs[VI_STATUS_REG] >> 6) & 0x1;
 
+#ifdef JOEY64_INTERP_TRACE
+    {   /* (developer only, the interpolation study P0) */
+        extern int itr_on;
+        void itr_vi(uint32_t origin, uint32_t width, uint32_t status, uint32_t v_current);
+        if (itr_on)
+            itr_vi(vi->regs[VI_ORIGIN_REG], vi->regs[VI_WIDTH_REG], vi->regs[VI_STATUS_REG], vi->regs[VI_CURRENT_REG]);
+    }
+#endif
+
     /* Joey64 (dev, 2026-12-01, SM64 hacks that go black): N64_PC_SAMPLE=<n> logs where the CPU is (pc, ra, sp, a0,
      * status, cause) at every n-th VI interrupt, to find where a game waits. */
     {

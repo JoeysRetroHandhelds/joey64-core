@@ -122,9 +122,22 @@ public:
 // Joey64: called every few seconds during the Preparing graphics wait (rdp.cpp saves the pipeline cache there).
 extern void (*joey_prepare_tick)();
 
+// Joey64: a render pass's own working state (the depth-blend box, the tile bounds, the flush tags), one per Renderer:
+// as file statics the interpolation build's second processor shared them with the main one, so a pass could dispatch
+// the other's box (2026-12-18, single-frame framebuffer differences on the Flip and the Odin 3 Portal).
+struct JoeyPass
+{
+	int box_x0 = 0, box_y0 = 0, box_x1 = 0, box_y1 = 0;
+	bool box_any = false;
+	unsigned tm_last_tiles = 0;
+	unsigned tm_state_bound[Limits::MaxStaticRasterizationStates] = {};
+	int flush_tag = 0, need_flush_why = 0;
+};
+
 class Renderer : public Vulkan::DebugChannelInterface
 {
 public:
+	mutable JoeyPass joey_pass;   // (need_flush, a const member, notes why it flushes)
 	explicit Renderer(CommandProcessor &processor);
 	~Renderer();
 	void set_device(Vulkan::Device *device);

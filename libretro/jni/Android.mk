@@ -84,6 +84,11 @@ ifeq ($(HAVE_PARALLEL_RSP),1)
   COREFLAGS += -DJOEY64_ARMLET
 endif
 endif
+# development only (the interpolation study P0): INTERP_TRACE=1 compiles the frame trace in (mupen64plus-rsp-armlet/src/interp_trace.c,
+# switched on by N64_ITR=<file>); without it none of the hooks exist
+ifeq ($(INTERP_TRACE),1)
+  COREFLAGS += -DJOEY64_INTERP_TRACE
+endif
 # development: JOEY64_NO_NATIVE_NEON=1 builds parallel-RSP's vector multiplies through SSE2NEON (RSP_NO_NATIVE_NEON), to check 502d881 against arMLEt's verify
 ifeq ($(JOEY64_NO_NATIVE_NEON),1)
   CXXFLAGS  += -DRSP_NO_NATIVE_NEON

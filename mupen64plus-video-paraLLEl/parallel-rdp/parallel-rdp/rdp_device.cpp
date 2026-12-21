@@ -212,6 +212,11 @@ void CommandProcessor::begin_frame_context()
 	vi.begin_frame_context();
 }
 
+void CommandProcessor::follow_frame_context()
+{
+	vi.begin_frame_context();
+}
+
 void CommandProcessor::build_pipelines_ahead(const Vulkan::PipelineRecord *records, size_t count,
                                              unsigned &num_urgent, unsigned &num_background)
 {

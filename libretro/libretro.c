@@ -2334,10 +2334,26 @@ void retro_run (void)
         // screen_pitch will be 0 for GLN
         video_cb(NULL, retro_screen_width, retro_screen_height, screen_pitch);
     }
+#if defined(JOEY64_INTERP_TRACE) && defined(HAVE_PARALLEL_RDP)
+    {   /* (developer only, the interpolation study P0) */
+        extern int itr_on;
+        void itr_present(int swap, int valid, unsigned w, unsigned h, const uint32_t *rdram, uint32_t rdram_size);
+        if (itr_on)
+            itr_present(libretro_swap_buffer, current_rdp_type == RDP_PLUGIN_PARALLEL && parallel_frame_is_valid(),
+                        parallel_frame_width(), parallel_frame_height(), g_dev.rdram.dram, (uint32_t)g_dev.rdram.dram_size);
+    }
+#endif
 }
 
+#ifdef JOEY64_INTERP_TRACE
+void itp_reset(const char *why);   /* interpolation P2 (developer builds): no history across these */
+#define ITP_RESET(w) itp_reset(w)
+#else
+#define ITP_RESET(w) ((void)0)
+#endif
 void retro_reset (void)
 {
+    ITP_RESET("reset");
     /* Joey64 (2026-11-16): a hard reset (power off and on), not the Reset button's soft one. The soft reset raises the
      * pre-NMI interrupt and lets the game run half a second before the NMI reboots it; with parallel-RSP a game's RSP
      * task could then loop inside one recompiled block forever (no CP0 read, so no yield), the CPU never ran again
@@ -2686,6 +2702,7 @@ job:
 
 bool retro_unserialize(const void *data, size_t size)
 {
+   ITP_RESET("state load");
    if (initializing)
       return false;
    state_hooks();
@@ -2807,6 +2824,7 @@ unsigned retro_api_version(void) { return RETRO_API_VERSION; }
 
 void retro_cheat_reset(void)
 {
+    ITP_RESET("cheats reset");
     cheat_delete_all(&g_cheat_ctx);
     /* Joey64 (2026-12-06): the ROM database's own fixes (its Cheat0 lines, e.g. Star Revenge 4.9's osViBlack) stay on
      * when the frontend resets its cheats; before, any cheat change dropped them until the next start. */
@@ -2816,6 +2834,7 @@ void retro_cheat_reset(void)
 
 void retro_cheat_set(unsigned index, bool enabled, const char* codeLine)
 {
+    ITP_RESET("cheat set");
     char name[256];
     m64p_cheat_code *mupenCode;
     int matchLength=0,partCount=0,maxParts=0;

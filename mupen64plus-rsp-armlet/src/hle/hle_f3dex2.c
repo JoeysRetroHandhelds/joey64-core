@@ -23,6 +23,11 @@
 #include "latch.h"
 #include "probe.h"
 #include "prsp_native.h"
+#ifdef JOEY64_INTERP_TRACE
+#include "../interp_trace.h"
+#include "../interp_gen.h"
+#include <math.h>
+#endif
 
 #ifdef ARMLET_NATIVE
 
@@ -804,6 +809,89 @@ static int f3_resume(struct hle_task *t, const struct f3dex2_build *b, struct hl
     return rc;
 }
 
+#ifdef JOEY64_INTERP_TRACE
+/* F3DEX2 uses a signed refill offset, a different vertex count and separate
+ * projection flag. Retain only the ranges read by the shadow interpreter. */
+static void itp_f2_command(struct f3 *f, unsigned kd)
+{
+    struct hle_task *t = f->t;
+    const uint32_t w0 = f->w0, w1 = f->w1, pc = f->k0 + f->k1 - 8;
+    if (t->dx && (itp_shadow_dx != (void *)t->dx || kd != K_VTX))
+        return;
+    if (!t->dx)
+        itp_mark(pc, F2_IN_REFILL);
+    if (kd == K_VTX) {
+        double mv[16], pj[16];
+        struct fx2_mtx m, p;
+        f2_ld_mtx(t, F2_MV, &m);
+        f2_ld_mtx(t, F2_P, &p);
+        if (!t->dx) {
+            unsigned n = (w0 >> 12) & 255;
+            if (!n || n > 32) return;
+            uint32_t addr = seg_addr(t, w1);
+            itp_mark(addr, n * 16);
+            for (int i = 0; i < 16; ++i) {
+                int r = i/4, c = i%4;
+                mv[i] = m.i[r][c] + m.f[r][c] / 65536.0;
+                pj[i] = p.i[r][c] + p.f[r][c] / 65536.0;
+            }
+            itp_rec_vtx(pc, addr, n, mv, pj);
+        } else if (itp_shadow_vtx(pc, mv, pj)) {
+            struct fx2_mtx a, b;
+            for (int i = 0; i < 16; ++i) {
+                int r = i/4, c = i%4;
+                for (int j = 0; j < 2; ++j) {
+                    struct fx2_mtx *dst = j ? &b : &a;
+                    double x = (j ? pj[i] : mv[i]) * 65536.0;
+                    int32_t v = x > INT32_MAX ? INT32_MAX : x < INT32_MIN ? INT32_MIN : (int32_t)llround(x);
+                    dst->i[r][c] = (int16_t)((uint32_t)v >> 16);
+                    dst->f[r][c] = (uint16_t)v;
+                }
+            }
+            if (memcmp(&m, &a, sizeof(m)) || memcmp(&p, &b, sizeof(p))) {
+                f2_st_mtx(t, F2_MV, &a);
+                f2_st_mtx(t, F2_P, &b);
+                for (int k = 0; k < 4; ++k) hle_st8(t, F2_MVP_VALID + k, 0);
+            }
+        }
+        return;
+    }
+    switch (kd) {
+    case K_MTX: {
+        uint32_t a = seg_addr(t, w1);
+        itp_mark(a, 64);
+        if (w0 & 4) itp_rec_cmd(ITP_K_PROJ, 0, 0, 0);
+        else if (w0 & 2) {
+            uint64_t h = 0xcbf29ce484222325ull;
+            for (int i = 0; i < 16; ++i)
+                h = (h ^ hle_rd32(t, a + 4*i)) * 0x100000001b3ull;
+            itp_rec_cmd(ITP_K_MTX_LOAD, 0, 0, h);
+        } else itp_rec_cmd(ITP_K_MTX_MUL, 0, 0, 0);
+        break;
+    }
+    case K_POPMTX:
+        itp_mark(hle_dm32(t, 0xf4) - w1, 64);
+        itp_rec_cmd(ITP_K_POP, 0, 0, 0);
+        break;
+    case K_MOVEMEM: itp_mark(seg_addr(t, w1), ((w0 >> 16) & 255) + 1); break;
+    case K_TRI1: itp_rec_cmd(ITP_K_TRI, 1, 0, 0); break;
+    case K_TRI2: itp_rec_cmd(ITP_K_TRI, 2, 0, 0); break;
+    case K_TRI4: itp_rec_cmd(ITP_K_TRI, 4, 0, 0); break;
+    case K_OML: itp_rec_cmd(ITP_K_STATE, 1, w0, w1); break;
+    case K_OMH: itp_rec_cmd(ITP_K_STATE, 2, w0, w1); break;
+    case K_GEOM:
+        itp_rec_cmd(ITP_K_STATE, 4, ~(w0 & 0xffffff), 0);
+        itp_rec_cmd(ITP_K_STATE, 3, w1, 0);
+        break;
+    case K_TEXTURE: itp_rec_cmd(ITP_K_STATE, 5, 0, (uint64_t)w0 << 32 | w1); break;
+    default:
+        if ((w0 >> 24) == 0xfc) itp_rec_cmd(ITP_K_STATE, 0, 0, (uint64_t)(w0 & 0xffffff) << 32 | w1);
+        if ((w0 >> 24) == 0xfd) itp_rec_cmd(ITP_K_TIMG, seg_addr(t, w1), 0, 0);
+        if ((w0 >> 24) == 0xff) itp_rec_cmd(ITP_K_CIMG, seg_addr(t, w1), w0 & 0xffffff, 0);
+    }
+}
+#endif
+
 static int run_loop(struct f3 *f, int *handover)
 {
     struct hle_task *t = f->t;
@@ -835,6 +923,10 @@ static int run_loop(struct f3 *f, int *handover)
         f->polls++;
         f->k1 += 8;
         kd = f->kind[w0 >> 24];
+#ifdef JOEY64_INTERP_TRACE
+        if ((itp_live && !t->dx) || (itp_shadow_dx && (void *)t->dx == itp_shadow_dx))
+            itp_f2_command(f, kd);
+#endif
         if (hle_cmd(t, w0 >> 24))                       /* (the latch policy's command-kind gate; the count of a replay under validation) */
             return HLE_DECLINE;
         t_cmd = g_prof ? ticks() : 0;
@@ -1022,9 +1114,13 @@ static int run_loop(struct f3 *f, int *handover)
             uint32_t m = b->reject_mask;
             for (;;) {
                 m &= hle_dm32(t, a + 0x24);
-                if (!m)
-                    break;
-                if (a == z) {
+                if (!m || a == z) {
+                    unsigned culled = m != 0;
+#ifdef JOEY64_INTERP_TRACE
+                    if (t->dx || itp_live)
+                        culled = itp_path_event(t->dx, f->k0 + f->k1 - 8, 0, culled);
+#endif
+                    if (!culled) break;
                     if (hle_cmd(t, LATCH_K_CULLDL))
                         return HLE_DECLINE;
                     rc = do_enddl(f, handover);
@@ -1041,6 +1137,10 @@ static int run_loop(struct f3 *f, int *handover)
                 return hle_decline(t, "G_BRANCH_Z with an unusual vertex number");
             unsigned vs = hle_dm16(t, F2_VTAB + (w0 & 0xfff));
             uint32_t z = (b->zex && MUT(259, !b->gen204, 1) && MUT(246, 1, 0) && MUT(317, !b->bz_z, 1)) || MUT(321, b->bz_w, 0) ? (uint32_t)(int32_t)(int16_t)hle_dm16(t, vs + 6) : hle_dm32(t, vs + 0x1c);   /* F3DZEX compares the integer part of the clip w (`lh 6(vertex)`), the others (F3DEX2 2.04 / 2.04H, which have the `zex` triangle constants, too) the screen z */
+#ifdef JOEY64_INTERP_TRACE
+            if (t->dx || itp_live)
+                itp_path_event(t->dx, f->k0 + f->k1 - 8, 1, (int32_t)(z - w1) < 0);
+#endif
             if ((int32_t)(z - w1) < 0) {                /* a branch (no stack) to the address G_RDPHALF_1 left at 0xd8 */
                 if (hle_cmd(t, LATCH_K_BRZ))
                     return HLE_DECLINE;

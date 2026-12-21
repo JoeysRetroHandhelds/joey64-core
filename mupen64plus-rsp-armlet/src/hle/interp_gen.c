@@ -1,0 +1,1633 @@
+/*
+ * Joey64 interpolation P2 (developer only, INTERP_TRACE=1 builds, N64_INTERP=1): one generated frame between two real ones
+ * for a game drawn by a native F3D front-end at half the VI rate (Super Mario 64 (USA): 30 new images a second).
+ *
+ * The real frames are untouched: the game's RDRAM, the RSP, the real task's RDP stream and the emulated VI are never written.
+ *
+ * Real task (emulation thread, f3d.c hooks while itp_live):
+ * - every RDRAM block the front-end will read (each executed command's DL bytes and the next 320, each class-0 operand, the
+ *   matrix stack, the task header's ranges) is copied, the first time it is marked, into a snapshot slot of its own at the same
+ *   address (64-byte blocks): only what the replay reads is copied, before the task's own writes reach it;
+ * - each vertex load is recorded with the modelview and projection it is transformed with (read from DMEM), the render state
+ *   of its first triangle, its triangle count, the vertex source, the target (as P0's matcher keys a draw);
+ * - the texture loads in the task's RDP words (rdp.cpp) mark the blocks the second RDP will read; they are copied the same way.
+ * Task end: the slot goes to the worker (newest wins; a slot still waiting is dropped).
+ *
+ * Worker thread:
+ * - matching against the previous real frame (P0's automatic matcher, ported: key buckets, world-space cost, the ambiguity
+ *   rule, no determinant flips, cost limit 0.6; rotations up to 90 degrees blend, larger ones are snapped, as decided in P1);
+ *   a scene cut (P0's scene_cut) or no camera: no generated frame;
+ * - the camera: the inverse view (eye and orientation) blended at t = 0.5 (slerp + lerp); objects: model = mv x view^-1
+ *   blended (slerp, scale and translation lerp); unmatched objects keep their model under the blended camera; the camera's own
+ *   draws (the level) take the blended view; ortho draws (HUD) stay as they are;
+ * - the task replayed on the snapshot through the same front-end (armlet_hle_dx_run, under the front-end lock, as the
+ *   validator replays), each vertex load's matrices replaced; a vertex load the real run did not make (the list took another
+ *   path) drops the frame;
+ * - its RDP stream and the texture blocks go to the second parallel-RDP (rdp.cpp itp_gpu_submit), drawn into its own RDRAM.
+ * Present (rdp.cpp): on the VI where a new image appears, the generated frame is scanned out from the second RDP's RDRAM,
+ * and the real image on the next VI; when it is not ready the real image goes out on time (dropped, never waited for).
+ *
+ * N64_INTERP_IDENT=1: weight 1.0 (no matrix changes) and the generated stream compared byte for byte with the real one, the
+ * snapshot's unmarked blocks poisoned: proves the copy covers every byte the replay reads.
+ *
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+#ifdef JOEY64_INTERP_TRACE
+#if defined(__ANDROID__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
+#include <math.h>
+#include <pthread.h>
+#ifdef __ANDROID__
+#include <sched.h>
+#endif
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <time.h>
+
+#include "armlet.h"
+#include "hle_internal.h"
+#include "../interp_gen.h"
+#include "../interp_cadence.h"
+#include "../interp_trace.h"
+
+#define ITP_INFO 3
+#define RD_SIZE 0x800000u
+#define BLK 64u
+#define NBLK (RD_SIZE / BLK)
+#define NSLOT 3
+#define MAXU 4096
+
+int itp_on;
+__thread int itp_live;
+void *itp_shadow_dx;
+
+static int g_ident;             /* N64_INTERP_IDENT=1 */
+static double g_t = 0.5;
+static uint64_t g_seq;          /* real tasks recorded */
+static _Atomic unsigned g_gen;  /* reset generation */
+static _Atomic uint64_t g_real_seq[8];
+
+/* ---- one recorded real frame ---- */
+struct unit {
+    uint32_t k0, vsrc, tris, nv;
+    uint64_t state, mvw;        /* render state hash at the first triangle; the exactly-loaded modelview's words hash (0: composed) */
+    uint32_t cimg;              /* the colour image drawn into */
+    double mv[16], pj[16];
+    /* worker */
+    double model[16], world[3], eye_z, scr[2], det;
+    uint64_t key;
+    int ortho, stat, used;
+    double sub[16];
+};
+
+struct rec {
+    struct unit *u;
+    unsigned n, overflow;
+    uint32_t cimg[8], cimg_fmt[8];
+    unsigned ncimg;
+    double proj0[16];
+    int nproj;
+};
+
+#define ITP_PATH_LIMIT 1024
+struct path_step { uint32_t pc; unsigned depth, taken, vertices; };
+struct slot {
+    struct path_step path[ITP_PATH_LIMIT];
+    unsigned path_n;
+    _Atomic int state;          /* 0 free, 1 filling, 2 pending, 3 running */
+    uint64_t seq;
+    unsigned gen;
+    PrspNativeSnap s0;
+    const struct hle_ucode *uc;
+    uint8_t *rdram;             /* 8 MiB, only the marked blocks meaningful */
+    uint8_t *mark;              /* NBLK / 8 bits */
+    uint32_t *blocks, nblocks;  /* every block copied (for re-poisoning) */
+    uint32_t *tex, ntex;        /* the texture blocks for the second RDP */
+    struct rec r;
+    uint8_t *real;              /* N64_INTERP_IDENT: the real stream, normalised */
+    size_t real_n, real_cap;
+};
+
+static struct slot g_slot[NSLOT];
+static int path_enabled;
+static int path_lock;
+static unsigned path_locked;
+static struct slot *path_replay;
+static unsigned path_at, path_changed, path_point;
+static struct slot *g_fill;     /* the slot the running real task records into */
+static int g_init_ok;
+
+/* recording state (emulation thread) */
+static uint64_t r_comb, r_oml, r_omh, r_geom, r_tex, r_timg;
+static uint64_t r_mvw;
+static uint32_t r_cimg;
+static struct unit *r_cur;      /* the last vertex load (its triangles follow) */
+static uint32_t t_addr, t_siz, t_w; /* the RDP's texture image */
+static struct hle_stream r_rs;  /* ident: the real stream normaliser */
+static uint8_t *r_raw;
+static size_t r_raw_n, r_raw_cap;
+
+/* worker */
+static pthread_t w_th;
+static pthread_mutex_t w_mx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t w_cv = PTHREAD_COND_INITIALIZER;
+static struct hle_dx w_dx;
+static struct unit *w_prev;     /* the previous real frame's units (owned by the worker) */
+static unsigned w_prev_n, w_prev_gen;
+static uint64_t w_prev_seq;
+static double w_prev_view[16], w_prev_proj0[16];
+static int w_prev_has_view, w_prev_nproj;
+static uint32_t w_prev_fmt;
+static struct unit *w_cur_units;    /* the replay's substitution table */
+static unsigned w_cur_n, w_k, w_diverged, w_first_miss, w_next_gap;
+
+/* statistics (worker and emulation thread; read for the log only) */
+static _Atomic uint64_t s_tasks, s_dropped_busy, s_no_slot, s_jobs, s_no_prev, s_cut, s_no_cam, s_diverged, s_declined, s_submitted,
+    s_gpu_fail, s_exact, s_mismatch, s_matched, s_unmatched, s_snapped, s_static, s_units, s_copy_bytes, s_job_ns, s_job_max_ns,
+    s_wait_ns, s_resets;
+
+static uint64_t now_ns(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+}
+
+static uint64_t fnv(uint64_t h, uint64_t v)
+{
+    int i;
+    for (i = 0; i < 8; i++) {
+        h ^= (v >> (8 * i)) & 0xff;
+        h *= 0x100000001b3ull;
+    }
+    return h;
+}
+
+/* ---- matrices: row vectors (v' = v M), 4x4 row-major doubles ---- */
+static void mmul(const double *a, const double *b, double *o)
+{
+    double r[16];
+    int i, j, k;
+    for (i = 0; i < 4; i++)
+        for (j = 0; j < 4; j++) {
+            double s = 0;
+            for (k = 0; k < 4; k++)
+                s += a[4 * i + k] * b[4 * k + j];
+            r[4 * i + j] = s;
+        }
+    memcpy(o, r, sizeof(r));
+}
+
+static double det3(const double *m)
+{
+    return m[0] * (m[5] * m[10] - m[6] * m[9]) - m[1] * (m[4] * m[10] - m[6] * m[8]) + m[2] * (m[4] * m[9] - m[5] * m[8]);
+}
+
+static int inv_affine(const double *m, double *o)
+{
+    double d = det3(m), inv[9];
+    int r, c;
+    if (fabs(d) < 1e-9)
+        return 0;
+    inv[0] = (m[5] * m[10] - m[6] * m[9]) / d;
+    inv[1] = -(m[1] * m[10] - m[2] * m[9]) / d;
+    inv[2] = (m[1] * m[6] - m[2] * m[5]) / d;
+    inv[3] = -(m[4] * m[10] - m[6] * m[8]) / d;
+    inv[4] = (m[0] * m[10] - m[2] * m[8]) / d;
+    inv[5] = -(m[0] * m[6] - m[2] * m[4]) / d;
+    inv[6] = (m[4] * m[9] - m[5] * m[8]) / d;
+    inv[7] = -(m[0] * m[9] - m[1] * m[8]) / d;
+    inv[8] = (m[0] * m[5] - m[1] * m[4]) / d;
+    for (r = 0; r < 3; r++) {
+        for (c = 0; c < 3; c++)
+            o[4 * r + c] = inv[3 * r + c];
+        o[4 * r + 3] = 0;
+    }
+    for (c = 0; c < 3; c++)
+        o[12 + c] = -(m[12] * inv[c] + m[13] * inv[3 + c] + m[14] * inv[6 + c]);
+    o[15] = 1;
+    return 1;
+}
+
+/* an affine matrix as rotation (quaternion), per-row scale (the sign of a mirror on row 2) and translation */
+struct dec { double q[4], s[3], t[3]; };
+
+static void decompose(const double *m, struct dec *d)
+{
+    double r[3][3], tr;
+    int i;
+    for (i = 0; i < 3; i++) {
+        double l = sqrt(m[4 * i] * m[4 * i] + m[4 * i + 1] * m[4 * i + 1] + m[4 * i + 2] * m[4 * i + 2]);
+        if (l < 1e-12)
+            l = 1e-12;
+        d->s[i] = l;
+        r[i][0] = m[4 * i] / l;
+        r[i][1] = m[4 * i + 1] / l;
+        r[i][2] = m[4 * i + 2] / l;
+        d->t[i] = m[12 + i];
+    }
+    /* Gram-Schmidt: rows 0 and 1, row 2 their cross product (a mirror goes into the sign of s[2]) */
+    {
+        double dp = r[1][0] * r[0][0] + r[1][1] * r[0][1] + r[1][2] * r[0][2], l, c[3];
+        for (i = 0; i < 3; i++)
+            r[1][i] -= dp * r[0][i];
+        l = sqrt(r[1][0] * r[1][0] + r[1][1] * r[1][1] + r[1][2] * r[1][2]);
+        if (l < 1e-12)
+            l = 1e-12;
+        for (i = 0; i < 3; i++)
+            r[1][i] /= l;
+        c[0] = r[0][1] * r[1][2] - r[0][2] * r[1][1];
+        c[1] = r[0][2] * r[1][0] - r[0][0] * r[1][2];
+        c[2] = r[0][0] * r[1][1] - r[0][1] * r[1][0];
+        if (c[0] * r[2][0] + c[1] * r[2][1] + c[2] * r[2][2] < 0)
+            d->s[2] = -d->s[2];
+        for (i = 0; i < 3; i++)
+            r[2][i] = c[i];
+    }
+    tr = r[0][0] + r[1][1] + r[2][2];
+    if (tr > 0) {
+        double s = sqrt(tr + 1.0) * 2;
+        d->q[0] = 0.25 * s;
+        d->q[1] = (r[1][2] - r[2][1]) / s;
+        d->q[2] = (r[2][0] - r[0][2]) / s;
+        d->q[3] = (r[0][1] - r[1][0]) / s;
+    } else if (r[0][0] > r[1][1] && r[0][0] > r[2][2]) {
+        double s = sqrt(1.0 + r[0][0] - r[1][1] - r[2][2]) * 2;
+        d->q[0] = (r[1][2] - r[2][1]) / s;
+        d->q[1] = 0.25 * s;
+        d->q[2] = (r[1][0] + r[0][1]) / s;
+        d->q[3] = (r[2][0] + r[0][2]) / s;
+    } else if (r[1][1] > r[2][2]) {
+        double s = sqrt(1.0 + r[1][1] - r[0][0] - r[2][2]) * 2;
+        d->q[0] = (r[2][0] - r[0][2]) / s;
+        d->q[1] = (r[1][0] + r[0][1]) / s;
+        d->q[2] = 0.25 * s;
+        d->q[3] = (r[2][1] + r[1][2]) / s;
+    } else {
+        double s = sqrt(1.0 + r[2][2] - r[0][0] - r[1][1]) * 2;
+        d->q[0] = (r[0][1] - r[1][0]) / s;
+        d->q[1] = (r[2][0] + r[0][2]) / s;
+        d->q[2] = (r[2][1] + r[1][2]) / s;
+        d->q[3] = 0.25 * s;
+    }
+}
+
+static void compose(const struct dec *d, double *m)
+{
+    double w = d->q[0], x = d->q[1], y = d->q[2], z = d->q[3], r[3][3];
+    int i;
+    /* the inverse of decompose's conversion (r[i][j] row i of the rotation) */
+    r[0][0] = 1 - 2 * (y * y + z * z);
+    r[0][1] = 2 * (x * y + w * z);
+    r[0][2] = 2 * (x * z - w * y);
+    r[1][0] = 2 * (x * y - w * z);
+    r[1][1] = 1 - 2 * (x * x + z * z);
+    r[1][2] = 2 * (y * z + w * x);
+    r[2][0] = 2 * (x * z + w * y);
+    r[2][1] = 2 * (y * z - w * x);
+    r[2][2] = 1 - 2 * (x * x + y * y);
+    for (i = 0; i < 3; i++) {
+        m[4 * i] = r[i][0] * d->s[i];
+        m[4 * i + 1] = r[i][1] * d->s[i];
+        m[4 * i + 2] = r[i][2] * d->s[i];
+        m[4 * i + 3] = 0;
+        m[12 + i] = d->t[i];
+    }
+    m[15] = 1;
+}
+
+/* the rotation between two affine matrices, degrees */
+static double rot_deg(const double *a, const double *b)
+{
+    struct dec da, db;
+    double dp;
+    decompose(a, &da);
+    decompose(b, &db);
+    dp = fabs(da.q[0] * db.q[0] + da.q[1] * db.q[1] + da.q[2] * db.q[2] + da.q[3] * db.q[3]);
+    if (dp > 1)
+        dp = 1;
+    return 2 * acos(dp) * 180.0 / M_PI;
+}
+
+static void blend(const double *a, const double *b, double t, double *o)
+{
+    struct dec da, db, dr;
+    double dp, th, sa, sb;
+    int i;
+    decompose(a, &da);
+    decompose(b, &db);
+    dp = da.q[0] * db.q[0] + da.q[1] * db.q[1] + da.q[2] * db.q[2] + da.q[3] * db.q[3];
+    if (dp < 0) {
+        for (i = 0; i < 4; i++)
+            db.q[i] = -db.q[i];
+        dp = -dp;
+    }
+    if (dp > 0.9995) {
+        sa = 1 - t;
+        sb = t;
+    } else {
+        th = acos(dp);
+        sa = sin((1 - t) * th) / sin(th);
+        sb = sin(t * th) / sin(th);
+    }
+    {
+        double l = 0;
+        for (i = 0; i < 4; i++) {
+            dr.q[i] = sa * da.q[i] + sb * db.q[i];
+            l += dr.q[i] * dr.q[i];
+        }
+        l = sqrt(l);
+        for (i = 0; i < 4; i++)
+            dr.q[i] /= l;
+    }
+    for (i = 0; i < 3; i++) {
+        dr.s[i] = da.s[i] + (db.s[i] - da.s[i]) * t;
+        dr.t[i] = da.t[i] + (db.t[i] - da.t[i]) * t;
+    }
+    compose(&dr, o);
+}
+
+/* the camera between two views: the inverse views (eye, orientation) blended, inverted back */
+static int blend_view(const double *va, const double *vb, double t, double *o)
+{
+    double ia[16], ib[16], ic[16];
+    if (!inv_affine(va, ia) || !inv_affine(vb, ib))
+        return 0;
+    blend(ia, ib, t, ic);
+    return inv_affine(ic, o);
+}
+
+/* ---- slots ---- */
+static int slot_init(struct slot *s)
+{
+    void *m = mmap(NULL, RD_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (m == MAP_FAILED)
+        return 0;
+    s->rdram = (uint8_t *)m;
+    memset(s->rdram, 0xa5, RD_SIZE);            /* the poison an unmarked read finds (N64_INTERP_IDENT) */
+    s->mark = (uint8_t *)calloc(NBLK / 8, 1);
+    s->blocks = (uint32_t *)malloc(NBLK * sizeof(uint32_t));
+    s->tex = (uint32_t *)malloc(NBLK * sizeof(uint32_t));
+    s->r.u = (struct unit *)malloc(MAXU * sizeof(struct unit));
+    return s->mark && s->blocks && s->tex && s->r.u;
+}
+
+static void *worker(void *arg);
+
+void itp_init(void)
+{
+    static int done;
+    const char *e;
+    int i;
+    if (done)
+        return;
+    done = 1;
+    e = getenv("N64_INTERP");
+    if (!e || e[0] != '1')
+        return;
+    g_ident = (e = getenv("N64_INTERP_IDENT")) && e[0] == '1';
+    path_enabled = getenv("N64_INTERP_CONTROL") && getenv("N64_P2_PATH_TRACE");
+    path_lock = path_enabled && !g_ident && getenv("N64_P2_CULL_CURRENT") && getenv("N64_P2_FRACTION");
+    if (g_ident)
+        g_t = 1.0;
+    for (i = 0; i < NSLOT; i++)
+        if (!slot_init(&g_slot[i])) {
+            armlet_log(ITP_INFO, "interp: no memory for the snapshot slots: off");
+            return;
+        }
+    w_dx.cpu = hle_dx_cpu_new();
+    w_dx.dmem = (uint32_t *)calloc(1024, 4);
+    w_dx.imem = (uint32_t *)calloc(1024, 4);
+    w_dx.st.keep = 8u << 20;
+    w_prev = (struct unit *)malloc(MAXU * sizeof(struct unit));
+    w_cur_units = NULL;
+    if (!w_dx.cpu || !w_dx.dmem || !w_dx.imem || !w_prev || pthread_create(&w_th, NULL, worker, NULL)) {
+        armlet_log(ITP_INFO, "interp: worker not started: off");
+        return;
+    }
+    /* The worker's replays go through the same front-ends as the real tasks, which share their statics: the real tasks must
+     * take the front-end lock too (off unless a validator turned it on; armlet_det waits for a replay rather than going to
+     * the JIT, so the emulation stays the same). */
+    armlet_hle_fe_enable(1);
+    g_init_ok = 1;
+    itp_on = 1;
+    armlet_log(ITP_INFO, "interp: on (P2 developer build): t %.2f%s", g_t, g_ident ? ", identity check (N64_INTERP_IDENT=1)" : "");
+}
+
+void itp_reset(const char *why)
+{
+    if (!itp_on)
+        return;
+    atomic_fetch_add(&g_gen, 1);
+    /* A pending worker can still finish. Its sequence must never match after a reset. */
+    for (unsigned j = 0; j < 8; ++j)
+        atomic_store(&g_real_seq[j], 0);
+    atomic_fetch_add(&s_resets, 1);
+    armlet_log(ITP_INFO, "interp: history reset (%s)", why ? why : "?");
+}
+
+/* ---- recording (emulation thread) ---- */
+static inline void mark_blk(struct slot *s, uint32_t b)
+{
+    if (s->mark[b >> 3] & (1u << (b & 7)))
+        return;
+    s->mark[b >> 3] |= (uint8_t)(1u << (b & 7));
+    s->blocks[s->nblocks++] = b;
+}
+
+static const uint8_t *g_live;   /* the live RDRAM (prsp_native_view) */
+
+void itp_mark(uint32_t addr, uint32_t len)
+{
+    struct slot *s = g_fill;
+    uint32_t a, e, b;
+    if (!s || !len)
+        return;
+    a = addr & 0x7fffff;
+    e = a + len;
+    if (e > RD_SIZE)
+        e = RD_SIZE;
+    for (b = a / BLK; b * BLK < e; b++) {
+        if (s->mark[b >> 3] & (1u << (b & 7)))
+            continue;
+        mark_blk(s, b);
+        memcpy(s->rdram + b * BLK, g_live + b * BLK, BLK);
+    }
+}
+
+static void tex_mark(uint32_t addr, uint32_t len)
+{
+    struct slot *s = g_fill;
+    uint32_t a, e, b;
+    if (!s || !len)
+        return;
+    if (len > 0x40000)
+        len = 0x40000;
+    a = addr & 0x7fffff;
+    e = a + len + BLK;
+    if (e > RD_SIZE)
+        e = RD_SIZE;
+    for (b = a / BLK; b * BLK < e; b++) {
+        if (!(s->mark[b >> 3] & (1u << (b & 7)))) {
+            mark_blk(s, b);
+            memcpy(s->rdram + b * BLK, g_live + b * BLK, BLK);
+        }
+        if (s->ntex < NBLK)
+            s->tex[s->ntex++] = b;
+    }
+}
+
+void itp_task_begin(int fresh_gfx, uint32_t sp_pc)
+{
+    struct slot *s = NULL;
+    PrspNativeView v;
+    int i, expect = 0;
+    g_fill = NULL;
+    itp_live = 0;
+    if (!itp_on || !fresh_gfx)
+        return;
+    for (i = 0; i < NSLOT; i++)
+        if (atomic_compare_exchange_strong(&g_slot[i].state, &expect, 1)) {
+            s = &g_slot[i];
+            break;
+        } else
+            expect = 0;
+    if (!s) {
+        atomic_fetch_add(&s_no_slot, 1);
+        return;
+    }
+    prsp_native_view(&v);
+    g_live = (const uint8_t *)v.rdram;
+    prsp_native_save(&s->s0);
+    s->s0.pc = sp_pc & 0xfff;
+    /* the blocks of the slot's last use: poisoned again (ident) or just unmarked */
+    for (i = 0; i < (int)s->nblocks; i++) {
+        uint32_t b = s->blocks[i];
+        s->mark[b >> 3] = 0;
+        if (g_ident)
+            memset(s->rdram + b * BLK, 0xa5, BLK);
+    }
+    s->nblocks = s->ntex = 0;
+    s->r.n = s->r.overflow = s->r.ncimg = 0;
+    s->r.nproj = 0;
+    s->real_n = 0;
+    s->uc = NULL;
+    s->gen = atomic_load(&g_gen);
+    s->path_n = 0;
+    g_fill = s;
+    r_comb = r_oml = r_omh = r_geom = r_tex = r_timg = 0;
+    r_mvw = 0;
+    r_cimg = 0;
+    r_cur = NULL;
+    r_raw_n = 0;
+    itp_live = 1;
+    /* the task header's ranges: the boot's microcode DMAs, the matrix stack (a pop may read what an earlier task pushed) */
+    {
+        const uint32_t *dm = s->s0.dmem;
+        itp_mark(dm[0xfc8 >> 2], dm[0xfcc >> 2]);       /* boot */
+        itp_mark(dm[0xfd0 >> 2], 0x1000);              /* ucode text */
+        itp_mark(dm[0xfd8 >> 2], dm[0xfdc >> 2] ? dm[0xfdc >> 2] : 0x800);     /* ucode data */
+        itp_mark(dm[0xfe0 >> 2], dm[0xfe4 >> 2] ? dm[0xfe4 >> 2] : 0x400);     /* the matrix stack */
+        itp_mark(dm[0xff0 >> 2], 0x140);               /* the display list's first block */
+    }
+}
+
+void itp_rec_restart(void)
+{
+    if (!g_fill)
+        return;
+    g_fill->r.n = g_fill->r.ncimg = 0;
+    r_comb = r_oml = r_omh = r_geom = r_tex = r_timg = 0;
+    r_mvw = 0;
+    r_cimg = 0;
+    r_cur = NULL;
+}
+
+void itp_rec_vtx(uint32_t cmd_addr, uint32_t vsrc, unsigned nv, const double mv[16], const double pj[16])
+{
+    struct slot *s = g_fill;
+    struct unit *u;
+    if (!s)
+        return;
+    if (s->r.n >= MAXU) {
+        s->r.overflow = 1;
+        r_cur = NULL;
+        return;
+    }
+    u = &s->r.u[s->r.n++];
+    u->k0 = cmd_addr;
+    u->vsrc = vsrc;
+    u->nv = nv;
+    u->tris = 0;
+    u->state = 0;
+    u->mvw = r_mvw;
+    u->cimg = r_cimg;
+    memcpy(u->mv, mv, sizeof(u->mv));
+    memcpy(u->pj, pj, sizeof(u->pj));
+    r_cur = u;
+}
+
+void itp_rec_cmd(unsigned kind, uint32_t a, uint32_t b, uint64_t hash)
+{
+    struct slot *s = g_fill;
+    if (!s)
+        return;
+    switch (kind) {
+    case ITP_K_MTX_LOAD:
+        r_mvw = hash;
+        break;
+    case ITP_K_MTX_MUL:
+    case ITP_K_POP:
+        r_mvw = 0;
+        break;
+    case ITP_K_TRI:
+        if (r_cur) {
+            if (!r_cur->tris) {
+                uint64_t h = 0xcbf29ce484222325ull;
+                h = fnv(h, r_comb);
+                h = fnv(h, r_oml);
+                h = fnv(h, r_omh);
+                h = fnv(h, r_geom);
+                h = fnv(h, r_timg);
+                h = fnv(h, r_tex);
+                r_cur->state = h;
+            }
+            r_cur->tris += a;
+        }
+        break;
+    case ITP_K_STATE:          /* a: which (0 combine, 1 oml, 2 omh, 3 geom set, 4 geom clear, 5 texture), b / hash: the value */
+        switch (a) {
+        case 0: r_comb = hash; break;
+        case 1:
+        case 2: {               /* set other mode: the field (shift, length in w0) replaced, as P0's matcher keeps it */
+            uint32_t sh = (b >> 8) & 31, ln = b & 31;
+            uint64_t msk = (((uint64_t)1 << ln) - 1) << sh;
+            uint64_t *om = a == 1 ? &r_oml : &r_omh;
+            *om = (*om & ~msk) | (uint32_t)hash;
+            break;
+        }
+        case 3: r_geom |= b; break;
+        case 4: r_geom &= ~(uint64_t)b; break;
+        case 5: r_tex = hash; break;
+        }
+        break;
+    case ITP_K_TIMG:
+        r_timg = a;
+        break;
+    case ITP_K_CIMG:
+        r_cimg = a;
+        if (s->r.ncimg < 8) {
+            s->r.cimg[s->r.ncimg] = a;
+            s->r.cimg_fmt[s->r.ncimg++] = b;
+        }
+        break;
+    case ITP_K_PROJ:
+        break;
+    }
+}
+
+/* the real task's RDP words: texture loads mark the blocks the second RDP reads; ident keeps the stream */
+void itp_rdp_words(const uint32_t *w, unsigned n)
+{
+    unsigned op;
+    if (!g_fill || n < 2)
+        return;
+    if (g_ident) {
+        unsigned i;
+        for (i = 0; i < n; i++) {
+            if (r_raw_n + 4 > r_raw_cap) {
+                r_raw_cap = r_raw_cap ? r_raw_cap * 2 : 1u << 20;
+                r_raw = (uint8_t *)realloc(r_raw, r_raw_cap);
+                if (!r_raw)
+                    abort();
+            }
+            r_raw[r_raw_n++] = (uint8_t)(w[i] >> 24);
+            r_raw[r_raw_n++] = (uint8_t)(w[i] >> 16);
+            r_raw[r_raw_n++] = (uint8_t)(w[i] >> 8);
+            r_raw[r_raw_n++] = (uint8_t)w[i];
+        }
+    }
+    op = (w[0] >> 24) & 0x3f;
+    switch (op) {
+    case 0x3d:                  /* set texture image */
+        t_addr = w[1] & 0xffffff;
+        t_siz = (w[0] >> 19) & 3;
+        t_w = (w[0] & 0x3ff) + 1;
+        break;
+    case 0x34:                  /* load tile */
+    case 0x30: {                /* load TLUT */
+        uint32_t tl = (w[0] & 0xfff) >> 2, th = (w[1] & 0xfff) >> 2, row = (t_w << t_siz) >> 1;
+        if (th < tl)
+            th = tl;
+        uint32_t length = (th - tl + 1) * row;
+        /* The texture image width is the row stride. A palette load can
+           specify width 1 but read 256 entries in its only row. */
+        if (t_siz && getenv("N64_P2_TEX_SPAN")) {
+            const uint32_t sl = (w[0] >> 14) & 1023, sh = (w[1] >> 14) & 1023;
+            const uint32_t pixels = ((sh - sl) & 4095) + 1;
+            const uint32_t last = ((th - tl) * t_w + sl + pixels) << (t_siz - 1);
+            if (last > length) {
+                static unsigned logged[2];
+                if (!logged[op == 0x30]++)
+                    armlet_log(ITP_INFO, "interp: texture span op=%x stride=%u previous=%u extended=%u",
+                               op, row, length, last);
+                length = last;
+            }
+        }
+        tex_mark(t_addr + tl * row, length);
+        break;
+    }
+    case 0x33: {                /* load block */
+        uint32_t sl = (w[0] >> 12) & 0xfff, tl = w[0] & 0xfff, sh = (w[1] >> 12) & 0xfff, siz = t_siz ? t_siz : 1;
+        if (sh < sl)
+            sh = sl;
+        tex_mark(t_addr + (((tl * t_w + sl) << siz) >> 1), ((sh - sl + 1) << siz) >> 1);
+        break;
+    }
+    }
+}
+
+static struct slot *g_pending;
+static uint32_t g_real_cimg[8];  /* the colour images real tasks drew last, and which task (the present matches the generated frame to it) */
+uint64_t itp_real_seq_for(uint32_t addr)
+{
+    unsigned j;
+    for (j = 0; j < 8; j++)
+        if (g_real_cimg[j] == addr)
+            return atomic_load(&g_real_seq[j]);
+    return 0;
+}
+
+
+void itp_task_end(int native)
+{
+    struct slot *s = g_fill;
+    g_fill = NULL;
+    itp_live = 0;
+    if (!s)
+        return;
+    atomic_fetch_add(&s_tasks, 1);
+    s->uc = native ? armlet_hle_find(itr_offer_id) : NULL;
+    if (!native || !s->uc || s->r.overflow) {
+        atomic_store(&s->state, 0);
+        itp_reset(native ? "recording overflow" : "a graphics task ran on the JIT");
+        return;
+    }
+    s->seq = ++g_seq;
+    {
+        unsigned i, j;
+        for (i = 0; i < s->r.ncimg; i++) {
+            for (j = 0; j < 8 && g_real_cimg[j] && g_real_cimg[j] != s->r.cimg[i]; j++)
+                ;
+            if (j == 8)
+                j = (unsigned)(s->seq % 8);
+            g_real_cimg[j] = s->r.cimg[i];
+            atomic_store(&g_real_seq[j], s->seq);
+        }
+    }
+    if (g_ident) {
+        size_t i;
+        hle_stream_reset(&r_rs, s->uc);
+        for (i = 0; i < r_raw_n; i++) {
+            struct hle_stream *q = &r_rs;
+            uint8_t byte = r_raw[i];
+            if (q->cmd_pos == q->cmd_end) {
+                unsigned op = byte & 0x3f;
+                q->cmd_pos = 0;
+                q->cmd_end = q->size ? q->size(byte) : hle_rdp_cmd_size(op);
+                q->ignore_from = hle_rdp_w1_ignored(op) ? 4 : ~0u;
+            }
+            if (q->cmd_pos >= q->ignore_from && q->cmd_pos < q->ignore_from + 4)
+                byte = 0;
+            q->cmd_pos++;
+            if (s->real_n == s->real_cap) {
+                s->real_cap = s->real_cap ? s->real_cap * 2 : 1u << 20;
+                s->real = (uint8_t *)realloc(s->real, s->real_cap);
+                if (!s->real)
+                    abort();
+            }
+            s->real[s->real_n++] = byte;
+        }
+    }
+    atomic_fetch_add(&s_copy_bytes, (uint64_t)s->nblocks * BLK);
+    pthread_mutex_lock(&w_mx);
+    if (g_pending) {
+        atomic_store(&g_pending->state, 0);         /* the worker is behind: the older one is dropped */
+        atomic_fetch_add(&s_dropped_busy, 1);
+    }
+    atomic_store(&s->state, 2);
+    g_pending = s;
+    pthread_cond_signal(&w_cv);
+    pthread_mutex_unlock(&w_mx);
+}
+
+/* ---- worker ---- */
+static void derive(struct unit *u, const double *vinv)
+{
+    double c[4], mp[16];
+    int i;
+    u->ortho = fabs(u->pj[15]) > 0.5 && fabs(u->pj[11]) < 1e-6;
+    u->eye_z = u->mv[14];
+    u->det = det3(u->mv);
+    mmul(u->mv, u->pj, mp);
+    for (i = 0; i < 4; i++)
+        c[i] = mp[12 + i];
+    if (fabs(c[3]) > 1e-6) {
+        u->scr[0] = c[0] / c[3];
+        u->scr[1] = c[1] / c[3];
+    } else
+        u->scr[0] = u->scr[1] = 0;
+    if (vinv) {
+        mmul(u->mv, vinv, u->model);
+        for (i = 0; i < 3; i++)
+            u->world[i] = u->model[12 + i];
+    }
+    u->used = 0;
+}
+
+static double pair_cost(const struct unit *a, const struct unit *b)
+{
+    double za = fabs(a->eye_z) > 50 ? fabs(a->eye_z) : 50, d = 0;
+    int i;
+    for (i = 0; i < 3; i++)
+        d += (a->world[i] - b->world[i]) * (a->world[i] - b->world[i]);
+    return sqrt(d) / za;
+}
+
+static int find_camera(struct unit *u, unsigned n, uint64_t *cam, double *view)
+{
+    /* the most common exactly-loaded modelview among perspective draws, at least 3 (SM64's level geometry) */
+    unsigned i, j, best = 0;
+    uint64_t bw = 0;
+    for (i = 0; i < n; i++) {
+        unsigned c = 0;
+        if (!u[i].mvw || u[i].ortho)
+            continue;
+        /* A preceding orthographic draw was never counted as a candidate. */
+        if (i && !u[i - 1].ortho && u[i].mvw == u[i - 1].mvw)
+            continue;
+        for (j = 0; j < n; j++)
+            c += u[j].mvw == u[i].mvw && !u[j].ortho;
+        if (c > best) {
+            best = c;
+            bw = u[i].mvw;
+        }
+    }
+    if (best < 3)
+        return 0;
+    for (i = 0; i < n; i++)
+        if (!u[i].ortho && u[i].mvw == bw) {
+            memcpy(view, u[i].mv, 16 * sizeof(double));
+            break;
+        }
+    *cam = bw;
+    return 1;
+}
+
+static int scene_cut(const double *va, const double *vb, const double *pa, const double *pb, uint32_t fa, uint32_t fb)
+{
+    double ia[16], ib[16], d = 0, ra, rb;
+    int i;
+    if (fa != fb)
+        return 1;
+    if (rot_deg(va, vb) > 60)
+        return 2;
+    if (inv_affine(va, ia) && inv_affine(vb, ib)) {
+        for (i = 0; i < 3; i++)
+            d += (ia[12 + i] - ib[12 + i]) * (ia[12 + i] - ib[12 + i]);
+        if (sqrt(d) > 2000)
+            return 3;
+    }
+    if (pa && pb && pa[0] != 0 && pb[0] != 0) {
+        ra = pa[5] / pa[0];
+        rb = pb[5] / pb[0];
+        if (fabs(ra - rb) > 0.05 * (fabs(ra) > 1e-6 ? fabs(ra) : 1e-6))
+            return 4;
+        if (fabs(pa[0] / pb[0] - 1) > 0.25)
+            return 5;
+    }
+    return 0;
+}
+
+static int vsrc_in(const struct unit *u, unsigned n, uint32_t v)
+{
+    unsigned i;
+    for (i = 0; i < n; i++)
+        if (u[i].vsrc == v)
+            return 1;
+    return 0;
+}
+
+static uint64_t unit_key(const struct unit *u, int vsrc_shared, uint32_t cimg_ord)
+{
+    uint64_t h = 0xcbf29ce484222325ull;
+    h = fnv(h, u->state);
+    h = fnv(h, cimg_ord);
+    h = fnv(h, u->nv);
+    h = fnv(h, u->tris);
+    h = fnv(h, vsrc_shared ? u->vsrc : 0xffffffffu);
+    h = fnv(h, (uint64_t)u->ortho);
+    return h;
+}
+
+static uint32_t cimg_ord(const struct rec *r, uint32_t cimg)
+{
+    unsigned i;
+    for (i = 0; i < r->ncimg; i++)
+        if (r->cimg[i] == cimg)
+            return i << 24 | (r->cimg_fmt[i] & 0xfff000) >> 12;   /* the order among the task's targets and its format, not the address */
+    return 0xffffffffu;
+}
+
+/* The single worker owns this plan only during one run_job. A new job
+ * always plans point zero. All later fractions use the same two poses. */
+static double batch_view[16];
+static int batch_match[MAXU];
+
+static int reblend(struct slot *s)
+{
+    double camera[16];
+    if (!blend_view(w_prev_view, batch_view, g_t, camera))
+        return 0;
+    for (unsigned i = 0; i < s->r.n; ++i) {
+        struct unit *u = &s->r.u[i];
+        int j = batch_match[i];
+        if (u->ortho)
+            memcpy(u->sub, u->mv, sizeof(u->sub));
+        else if (u->stat)
+            memcpy(u->sub, camera, sizeof(u->sub));
+        else if (j < 0)
+            mmul(u->model, camera, u->sub);
+        else {
+            double m[16];
+            if ((unsigned)j >= w_prev_n) return 0;
+            blend(w_prev[j].model, u->model, g_t, m);
+            mmul(m, camera, u->sub);
+        }
+    }
+    return 1;
+}
+
+static int projection_midpoint(const double *, const double *, double *);
+static double fraction_pj[16];
+static const double *fraction_source;
+
+/* Keep only scalar camera step magnitudes. No changes to acceptance. */
+static void trace_projection_step(const double *a, const double *b, unsigned reason,
+                                  int fixed, int accepted, unsigned long long job)
+{
+    double angle=0, norm=0, shift=0;
+    for (unsigned j=0; j<4; j++) {
+        double aa=0, bb=0, ab=0;
+        for (unsigned i=j; i<12; i+=4) {
+            aa+=a[i]*a[i]; bb+=b[i]*b[i]; ab+=a[i]*b[i];
+        }
+        if (!(aa>1e-8 && bb>1e-8 && isfinite(aa) && isfinite(bb) && isfinite(ab))) {
+            armlet_log(ITP_INFO,"interp: invalid axis job=%llu",job);
+            return;
+        }
+        double cos_theta=ab/sqrt(aa*bb);
+        angle=fmax(angle,acos(fmin(1.,fmax(-1.,cos_theta)))*180/M_PI);
+        norm=fmax(norm,fabs(aa-bb)/aa);
+        shift=fmax(shift,fabs(a[12+j]-b[12+j])/sqrt(aa));
+    }
+    armlet_log(ITP_INFO,"interp: axes job=%llu reason=%u fixed=%d strict=%d angle=%.5f norm=%.7f shift=%.5f canonical=%d",
+        job,reason,fixed,accepted,angle,norm,shift,fabs(b[3])+fabs(b[7])+fabs(b[15]) < 1e-5);
+}
+
+/* Private rotating-lens control. For larger rotations require much smaller
+ * scale changes and translation, and a noncanonical camera on both ends. */
+static int six_degree_step(const double *a,const double *b)
+{
+    if (!(fabs(a[3])+fabs(a[7])+fabs(a[15])>=1e-5 &&
+          fabs(b[3])+fabs(b[7])+fabs(b[15])>=1e-5)) return 0;
+    for (int j=0;j<4;j++) {
+        double aa=0,bb=0,ab=0;
+        for (int i=j;i<12;i+=4) {
+            aa+=a[i]*a[i]; bb+=b[i]*b[i]; ab+=a[i]*b[i];
+        }
+        if (!(aa>1e-8 && bb>1e-8 && fabs(aa-bb)<aa*.001 &&
+              ab>cos(M_PI/30)*sqrt(aa*bb) && fabs(a[12+j]-b[12+j])<128*sqrt(aa)))
+            return 0;
+    }
+    return 1;
+}
+
+static int fractional_camera(const double *a, const double *b, int reason, int fixed, double t, double *out)
+{
+    if (!fixed || !a || !b || (reason != 0 && reason != 4) || !(t > 0 && t < 1) ||
+        !memcmp(a,b,16*sizeof(double)) || (!projection_midpoint(a,b,out) &&
+        !(getenv("N64_P2_SIX_DEG") && six_degree_step(a,b))))
+        return 0;
+    for (unsigned i=0;i<16;i++) {
+        out[i] = (1-t)*a[i]+t*b[i];
+        if (!isfinite(out[i])) return 0;
+    }
+    return 1;
+}
+
+/* matches prev -> cur and fills each cur unit's substitution; 0 when no frame can be generated */
+static int plan(struct slot *s)
+{
+    struct unit *c = s->r.u, *p = w_prev;
+    unsigned n = s->r.n, pn = w_prev_n, i, j;
+    double view[16], vinv[16], view_t[16], *proj0 = NULL;
+    uint64_t cam;
+    uint32_t fmt = s->r.ncimg ? s->r.cimg_fmt[0] & 0xffffff : 0;
+    int have_cam, cut;
+    for (i = 0; i < n; i++)
+        c[i].ortho = fabs(c[i].pj[15]) > 0.5 && fabs(c[i].pj[11]) < 1e-6;
+    have_cam = find_camera(c, n, &cam, view) && inv_affine(view, vinv);
+    for (i = 0; i < n; i++)
+        derive(&c[i], have_cam ? vinv : NULL);
+    if (!have_cam) {
+        uint64_t missed = atomic_fetch_add(&s_no_cam, 1);
+        if (g_ident && (missed < 4 || missed % 60 == 59)) {
+            unsigned perspective = 0, loaded = 0, best = 0, ties = 0;
+            unsigned win = 0;
+            uint64_t selected = 0;
+            double candidate[16];
+            int found = find_camera(c, n, &selected, candidate);
+            for (unsigned k = 0; k < n; k++) {
+                if (c[k].ortho) continue;
+                perspective++;
+                if (!c[k].mvw) continue;
+                loaded++;
+                unsigned j, count = 1;
+                for (j = 0; j < k; j++)
+                    if (!c[j].ortho && c[j].mvw == c[k].mvw) break;
+                if (j != k) continue;
+                for (j = k + 1; j < n; j++)
+                    count += !c[j].ortho && c[j].mvw == c[k].mvw;
+                if (count > best) { best = count; ties = 1; win = k; }
+                else if (count == best) ties++;
+            }
+            armlet_log(ITP_INFO, "interp: camera miss draws=%u perspective=%u loaded=%u best=%u ties=%u",
+                       n, perspective, loaded, best, ties);
+            if (best) {
+                unsigned skipped = win && c[win-1].ortho && c[win-1].mvw == c[win].mvw;
+                armlet_log(ITP_INFO, "interp: camera sample found=%d winner=%d skipped=%u det=%g selectedDet=%g projectionW=%g,%g,%g,%g",
+                           found, found && selected == c[win].mvw, skipped,
+                           det3(c[win].mv), found ? det3(candidate) : 0.0,
+                           c[win].pj[3], c[win].pj[7], c[win].pj[11], c[win].pj[15]);
+            }
+        }
+        return 0;
+    }
+    for (i = 0; i < n; i++)
+        c[i].stat = c[i].mvw == cam;
+    if (!w_prev_has_view || w_prev_gen != s->gen || w_prev_seq + 1 != s->seq) {
+        atomic_fetch_add(&s_no_prev, 1);
+        return 0;
+    }
+    for (i = 0; i < n; i++)
+        if (!c[i].ortho) {
+            proj0 = c[i].pj;
+            break;
+        }
+    cut = scene_cut(w_prev_view, view, w_prev_nproj ? w_prev_proj0 : NULL, proj0, w_prev_fmt, fmt);
+    if (getenv("N64_INTERP_CONTROL") && getenv("N64_P2_CUT_TRACE") && !g_ident) {
+        static unsigned reasons[6], fixed, smooth, changed, eligible;
+        double midpoint[16];
+        int same = !memcmp(view,w_prev_view,sizeof(view));
+        int moving = w_prev_nproj && proj0 && memcmp(w_prev_proj0,proj0,sizeof(midpoint));
+        int gentle = moving && projection_midpoint(w_prev_proj0,proj0,midpoint);
+        if (moving && getenv("N64_P2_AXIS_TRACE")) {
+            static uint64_t logged;
+            uint64_t job=atomic_load(&s_jobs);
+            if (logged!=job) {
+                logged=job;
+                trace_projection_step(w_prev_proj0,proj0,cut,same,gentle,(unsigned long long)job);
+            }
+        }
+        fixed += same;
+        changed += moving;
+        smooth += gentle;
+        eligible += (cut==4 || cut==5) && same && gentle;
+        reasons[cut]++;
+        if (cut || reasons[0]%100==0)
+            armlet_log(ITP_INFO,"interp: cut trace job=%llu pass=%u format=%u rotate=%u position=%u ratio=%u scale=%u fixed=%u moving=%u gentle=%u eligible=%u",
+                       (unsigned long long)atomic_load(&s_jobs),reasons[0],reasons[1],reasons[2],reasons[3],reasons[4],reasons[5],
+                       fixed,changed,smooth,eligible);
+    }
+    if (!g_ident && getenv("N64_INTERP_CONTROL") && getenv("N64_P2_FRACTION") &&
+        fractional_camera(w_prev_nproj ? w_prev_proj0 : NULL,proj0,cut,
+                          !memcmp(view,w_prev_view,sizeof(view)),g_t,fraction_pj)) {
+        static unsigned blended, recovered;
+        recovered += cut==4;
+        fraction_source = proj0;
+        cut = 0;
+        if (++blended%50==0)
+            armlet_log(ITP_INFO,"interp: fractional points=%u ratio points=%u",blended,recovered);
+    }
+    if (cut) {
+        atomic_fetch_add(&s_cut, 1);
+        return 0;
+    }
+    if (!blend_view(w_prev_view, view, g_t, view_t))
+        return 0;
+    memcpy(batch_view, view, sizeof(batch_view));
+    /* keys */
+    for (i = 0; i < n; i++)
+        c[i].key = unit_key(&c[i], vsrc_in(p, pn, c[i].vsrc), cimg_ord(&s->r, c[i].cimg));
+    /* the previous frame's keys against this frame (keep_prev stored each unit's target order and format in its cimg) */
+    for (i = 0; i < pn; i++)
+        p[i].key = unit_key(&p[i], vsrc_in(c, n, p[i].vsrc), p[i].cimg);
+    for (i = 0; i < n; i++) {
+        struct unit *u = &c[i];
+        double cost[2] = { 1e30, 1e30 };
+        int best = -1, cands = 0;
+        batch_match[i] = -1;
+        if (u->ortho) {
+            memcpy(u->sub, u->mv, sizeof(u->sub));
+            continue;
+        }
+        if (u->stat) {
+            memcpy(u->sub, view_t, sizeof(u->sub));
+            atomic_fetch_add(&s_static, 1);
+            continue;
+        }
+        /* the cheapest unused candidate of the same key, and the second (ambiguity) */
+        for (j = 0; j < pn; j++) {
+            double k;
+            if (p[j].key != u->key || p[j].ortho)
+                continue;
+            cands++;
+            if (p[j].used)
+                continue;
+            k = pair_cost(&p[j], u);
+            if (k < cost[0]) {
+                cost[1] = cost[0];
+                cost[0] = k;
+                best = (int)j;
+            } else if (k < cost[1])
+                cost[1] = k;
+        }
+        u->used = -1;
+        if (best >= 0 && !(cands > 1 && cost[1] < (cost[0] > 0.02 ? cost[0] : 0.02) * 1.5) && (p[best].det > 0) == (u->det > 0) &&
+            cost[0] <= 0.6) {
+            if (rot_deg(p[best].model, u->model) <= 90) {
+                double m[16];
+                p[best].used = 1;
+                batch_match[i] = best;
+                blend(p[best].model, u->model, g_t, m);
+                mmul(m, view_t, u->sub);
+                atomic_fetch_add(&s_matched, 1);
+                continue;
+            }
+            atomic_fetch_add(&s_snapped, 1);
+        } else
+            atomic_fetch_add(&s_unmatched, 1);
+        mmul(u->model, view_t, u->sub);         /* unmatched or snapped: its own pose under the blended camera */
+    }
+    atomic_fetch_add(&s_units, n);
+    return 1;
+}
+
+static void keep_prev(struct slot *s)
+{
+    unsigned i;
+    double view[16];
+    uint64_t cam;
+    memcpy(w_prev, s->r.u, s->r.n * sizeof(struct unit));
+    w_prev_n = s->r.n;
+    for (i = 0; i < w_prev_n; i++) {
+        w_prev[i].used = 0;
+        w_prev[i].cimg = cimg_ord(&s->r, w_prev[i].cimg);
+    }
+    w_prev_has_view = find_camera(w_prev, w_prev_n, &cam, view);
+    if (w_prev_has_view)
+        memcpy(w_prev_view, view, sizeof(view));
+    w_prev_nproj = 0;
+    for (i = 0; i < w_prev_n; i++)
+        if (!w_prev[i].ortho) {
+            memcpy(w_prev_proj0, w_prev[i].pj, sizeof(w_prev_proj0));
+            w_prev_nproj = 1;
+            break;
+        }
+    w_prev_fmt = s->r.ncimg ? s->r.cimg_fmt[0] & 0xffffff : 0;
+    w_prev_gen = s->gen;
+    w_prev_seq = s->seq;
+}
+
+/* Private MK64 experiment. Some scenes put camera motion into projection
+   while the dominant modelview remains unchanged. Only attempt a midpoint
+   on a small continuous step with matching basis lengths. */
+static double probe_pj[16];
+static const double *probe_current;
+
+/* Diagnostic: only share an unambiguous transform inside one draw target.
+ * Never feed a substituted unit back into the match table. */
+static unsigned reuse_sibling(struct unit *units, unsigned n, const int *matches, const double *proj)
+{
+    unsigned changed = 0;
+    for (unsigned i = 0; i < n; i++) {
+        struct unit *u = units + i;
+        if (u->ortho || u->stat || matches[i] >= 0 || memcmp(u->pj, proj, sizeof(u->pj))) continue;
+        const struct unit *found = NULL;
+        for (unsigned j = 0; j < n; j++) {
+            const struct unit *v = units + j;
+            if (v->ortho || v->stat || matches[j] < 0 || v->cimg != u->cimg ||
+                memcmp(v->pj, proj, sizeof(v->pj)) || memcmp(v->mv, u->mv, sizeof(v->mv))) continue;
+            if (found && memcmp(found->sub, v->sub, sizeof(v->sub))) {
+                found = NULL;
+                break;
+            }
+            found = v;
+        }
+        if (found && memcmp(u->sub, found->sub, sizeof(u->sub))) {
+            memcpy(u->sub, found->sub, sizeof(u->sub));
+            changed++;
+        }
+    }
+    return changed;
+}
+
+/* Report projected draw origins and match counts only. Capture no vertex data. */
+static void trace_draw_origins(unsigned job)
+{
+    if (job < 110 || job > 440 || (job % 10 && (job < 180 || job > 190))) return;
+    unsigned emitted = 0;
+    for (unsigned i = 0; i < w_cur_n && emitted < 12; ++i) {
+        const struct unit *u = &w_cur_units[i];
+        if (u->ortho || u->stat || !u->tris || memcmp(u->pj,probe_current,sizeof(u->pj))) continue;
+        if (fabs(u->scr[0]) > .3 || u->scr[1] > .04 || u->scr[1] < -.85) continue;
+        double mid[16], end[16];
+        mmul(u->sub, probe_pj, mid);
+        mmul(u->mv, u->pj, end);
+        if (mid[15] <= 1e-6 || end[15] <= 1e-6) continue;
+        unsigned shape = 0, vertex = 0, state = 0;
+        double best = 1e30;
+        int nearest = -1;
+        for (unsigned j = 0; j < w_prev_n; ++j) {
+            const struct unit *p = &w_prev[j];
+            if (p->ortho || p->stat || p->nv != u->nv || p->tris != u->tris) continue;
+            ++shape;
+            vertex += p->vsrc == u->vsrc;
+            state += p->state == u->state;
+            double dx = p->scr[0]-u->scr[0], dy = p->scr[1]-u->scr[1];
+            if (dx*dx+dy*dy < best) {
+                best = dx*dx+dy*dy;
+                nearest = (int)j;
+            }
+        }
+        int j = batch_match[i] >= 0 ? batch_match[i] : nearest;
+        armlet_log(ITP_INFO, "interp: draw job=%u i=%u nv=%u tris=%u matches=%u,%u,%u chosen=%d near=%d prevY=%.3f midY=%.3f y=%.3f x=%.3f w=%.3f",
+            job, i, u->nv, u->tris, shape, vertex, state, batch_match[i], nearest,
+            j>=0 ? 120*(1-w_prev[j].scr[1]) : -999., 120*(1-mid[13]/mid[15]),
+            120*(1-u->scr[1]),320*(1+u->scr[0]),end[15]);
+        ++emitted;
+    }
+}
+
+static int projection_midpoint(const double *a, const double *b, double *out)
+{
+    unsigned i, j;
+    if (fabs(b[3]) + fabs(b[7]) + fabs(b[15]) < 1e-5) return 0;
+    for (j = 0; j < 4; ++j) {
+        double aa = 0, bb = 0, ab = 0;
+        for (i = j; i < 12; i += 4) {
+            aa += a[i]*a[i];
+            bb += b[i]*b[i];
+            ab += a[i]*b[i];
+        }
+        if (!(aa > 1e-8 && bb > 1e-8 && fabs(aa-bb) < aa*0.01 &&
+              ab > 0.998*sqrt(aa*bb) && fabs(a[12+j]-b[12+j]) < 512*sqrt(aa)))
+            return 0;
+    }
+    for (i = 0; i < 16; ++i)
+        out[i] = (a[i]+b[i])*0.5;
+    return 1;
+}
+
+unsigned itp_path_event(void *dx, uint32_t pc, unsigned depth, unsigned taken)
+{
+    if (!path_enabled) return taken;
+    if (!dx) {
+        struct slot *s = g_fill;
+        if (!s) return taken;
+        if (s->path_n < ITP_PATH_LIMIT)
+            s->path[s->path_n] = (struct path_step){ pc, depth, taken, s->r.n };
+        ++s->path_n;
+        return taken;
+    }
+    if (dx != &w_dx || !path_replay) return taken;
+    unsigned at = path_at++;
+    if (path_changed || at >= path_replay->path_n || at >= ITP_PATH_LIMIT) return taken;
+    const struct path_step *p = path_replay->path + at;
+    /* Only shadow display-list visibility. Never force depth branches or
+       use a decision from a different command or vertex sequence. */
+    if (path_lock && probe_current && !w_diverged && path_replay->path_n <= ITP_PATH_LIMIT &&
+        !depth && !p->depth && p->pc == pc && p->vertices == w_k && p->taken != taken) {
+        ++path_locked;
+        return p->taken;
+    }
+    if (p->pc != pc || p->depth != depth || p->vertices != w_k || p->taken != taken) {
+        path_changed = at + 1;
+        armlet_log(ITP_INFO, "interp: path job=%llu point=%u ordinal=%u aligned=%u depth=%u real=%u replay=%u vertices=%u prior_miss=%u",
+                   (unsigned long long)atomic_load(&s_jobs), path_point, at,
+                   (unsigned)(p->pc == pc && p->depth == depth && p->vertices == w_k),
+                   depth, p->taken, taken, w_k, !!w_diverged);
+    }
+    return taken;
+}
+
+int itp_shadow_vtx(uint32_t cmd_addr, double mv[16], double pj[16])
+{
+    struct unit *u;
+    if (w_k >= w_cur_n || w_cur_units[w_k].k0 != cmd_addr) {
+        if (!w_diverged && getenv("N64_P2_MISS_TRACE")) {
+            w_first_miss = w_k;
+            w_next_gap = 0;
+            for (unsigned j = w_k + 1; j < w_cur_n; ++j)
+                if (w_cur_units[j].k0 == cmd_addr) {
+                    w_next_gap = j - w_k;
+                    break;
+                }
+        }
+        w_diverged = 1;
+        w_k++;
+        return 0;
+    }
+    u = &w_cur_units[w_k++];
+    if (g_ident)
+        return 0;
+    const int mid = probe_current && !u->ortho && !memcmp(probe_current, u->pj, sizeof(u->pj));
+    // A moving camera and an unmatched sprite can move in opposite directions.
+    // Isolate the effect of keeping the sprite's two matrices together.
+    if (mid && !u->stat && u->nv == 4 && u->tris == 2 && batch_match[w_k-1] < 0 &&
+        getenv("N64_INTERP_CONTROL") && getenv("N64_P2_QUAD_CURRENT")) {
+        static unsigned held_quads;
+        memcpy(mv, u->mv, sizeof(u->mv));
+        memcpy(pj, u->pj, sizeof(u->pj));
+        if (++held_quads % 500 == 1)
+            armlet_log(ITP_INFO, "interp: held quads=%u", held_quads);
+        return 1;
+    }
+    memcpy(mv, u->sub, 16 * sizeof(double));
+    memcpy(pj, mid ? probe_pj : u->pj, sizeof(u->pj));
+    return 1;
+}
+
+static void log_stats(void)
+{
+    char line[600];
+    uint64_t jobs = atomic_load(&s_jobs);
+    snprintf(line, sizeof(line),
+             "interp: %llu tasks, %llu jobs: %llu drawn, no history %llu, cut %llu, no camera %llu, diverged %llu, declined %llu, GPU busy/failed %llu, "
+             "worker behind %llu, no slot %llu, resets %llu; draws matched %llu, unmatched %llu, snapped %llu, level %llu of %llu; "
+             "%s%.1f KB copied a task, job %.3f ms avg (max %.3f), front-end lock wait %.3f ms avg",
+             (unsigned long long)atomic_load(&s_tasks), (unsigned long long)jobs, (unsigned long long)atomic_load(&s_submitted),
+             (unsigned long long)atomic_load(&s_no_prev), (unsigned long long)atomic_load(&s_cut), (unsigned long long)atomic_load(&s_no_cam),
+             (unsigned long long)atomic_load(&s_diverged), (unsigned long long)atomic_load(&s_declined), (unsigned long long)atomic_load(&s_gpu_fail),
+             (unsigned long long)atomic_load(&s_dropped_busy), (unsigned long long)atomic_load(&s_no_slot), (unsigned long long)atomic_load(&s_resets),
+             (unsigned long long)atomic_load(&s_matched), (unsigned long long)atomic_load(&s_unmatched), (unsigned long long)atomic_load(&s_snapped),
+             (unsigned long long)atomic_load(&s_static), (unsigned long long)atomic_load(&s_units),
+             "", atomic_load(&s_copy_bytes) / 1024.0 / (double)(atomic_load(&s_tasks) ? atomic_load(&s_tasks) : 1),
+             atomic_load(&s_job_ns) / 1e6 / (double)(jobs ? jobs : 1), atomic_load(&s_job_max_ns) / 1e6,
+             atomic_load(&s_wait_ns) / 1e6 / (double)(jobs ? jobs : 1));
+    armlet_log(ITP_INFO, "%s", line);
+    if (g_ident)
+        armlet_log(ITP_INFO, "interp: identity check: %llu exact, %llu mismatched", (unsigned long long)atomic_load(&s_exact),
+                   (unsigned long long)atomic_load(&s_mismatch));
+}
+
+/* Match each point against the same two real frames. The previous-frame
+ * candidate flags belong to a single matching pass, never to the interval. */
+static _Atomic unsigned point_count = 1;
+static struct itp_stream replay_streams[5];
+/* Only the replay worker writes these. Include failed attempts in the cost. */
+static uint64_t stage_plan, stage_shadow, stage_submit;
+
+void itp_set_points(unsigned count)
+{
+    atomic_store(&point_count, count <= 5 ? count : 0);
+}
+
+static int replay_point(struct slot *s, unsigned index, unsigned count)
+{
+    uint64_t t1;
+    int rc, ok;
+    if (index >= count || count > 5 || s->gen != atomic_load(&g_gen))
+        return 0;
+    g_t = g_ident ? 1.0 : itp_fraction(index, count);
+    // Private 30 -> 60 camera forecast. The normal midpoint would be older
+    // than the source already displayed. Keep identity comparisons untouched.
+    if (!getenv("N64_INTERP_IDENT") && count == 1 && getenv("N64_INTERP_CONTROL") &&
+        getenv("N64_P2_PREDICT60") && getenv("N64_INTERP_TARGET") &&
+        !strcmp(getenv("N64_INTERP_TARGET"), "60"))
+        g_t = 1.5;
+    const char *reuse = getenv("N64_P2_PLAN");
+    fraction_source = NULL;
+    if (getenv("N64_P2_FRACTION")) reuse = NULL;
+    static uint64_t first_cost, later_cost;
+    static unsigned first_n, later_n;
+    const uint64_t plan_start = now_ns();
+    if (index && reuse && (*reuse == '1' || *reuse == '2') && getenv("N64_INTERP_CONTROL")) {
+        ok = reblend(s);
+        if (*reuse == '2') {
+            static double reference[MAXU][16];
+            static unsigned verified;
+            for (unsigned i = 0; i < s->r.n; ++i)
+                memcpy(reference[i], s->r.u[i].sub, sizeof(reference[i]));
+            for (unsigned i = 0; i < w_prev_n; ++i) w_prev[i].used = 0;
+            int full = plan(s);
+            int same = ok == full;
+            for (unsigned i = 0; same && full && i < s->r.n; ++i)
+                same = !memcmp(reference[i], s->r.u[i].sub, sizeof(reference[i]));
+            if (!same) {
+                armlet_log(ITP_INFO, "interp: plan MISMATCH at point %u", index);
+                return 0;
+            }
+            if (ok && ++verified % 100 == 0)
+                armlet_log(ITP_INFO, "interp: plan exact %u", verified);
+        }
+    } else {
+        if (index)
+            for (unsigned i = 0; i < w_prev_n; ++i)
+                w_prev[i].used = 0;
+        ok = plan(s);
+    }
+    const uint64_t elapsed = now_ns() - plan_start;
+    stage_plan += elapsed;
+    if (count > 1 && getenv("N64_INTERP_CONTROL")) {
+        if (!index) { first_cost += elapsed; ++first_n; }
+        else {
+            later_cost += elapsed;
+            if (++later_n == 300) {
+                armlet_log(ITP_INFO, "interp: plan mode=%c first_us=%llu later_us=%llu later_n=300",
+                    reuse && *reuse ? *reuse : '0',
+                    (unsigned long long)(first_cost / (first_n ? first_n : 1) / 1000),
+                    (unsigned long long)(later_cost / later_n / 1000));
+                first_cost = later_cost = first_n = later_n = 0;
+            }
+        }
+    }
+    if (g_ident)
+        ok = 1;                 /* the identity check replays every task (no matrix changes) */
+    if (ok) {
+        w_cur_units = s->r.u;
+        w_cur_n = s->r.n;
+        probe_current = NULL;
+        if (fraction_source) {
+            probe_current = fraction_source;
+            memcpy(probe_pj,fraction_pj,sizeof(probe_pj));
+        } else if (!g_ident && count == 1 && g_t == 0.5 && getenv("N64_P2_PROJECTION")) {
+            static unsigned jobs, stationary, changes, accepted;
+            for (unsigned i = 0; i < w_cur_n; ++i) {
+                const struct unit *u = &w_cur_units[i];
+                if (u->ortho || !w_prev_nproj) continue;
+                const int fixed = !memcmp(w_prev_view, batch_view, sizeof(batch_view));
+                const int moving = memcmp(w_prev_proj0, u->pj, sizeof(u->pj)) != 0;
+                stationary += fixed;
+                changes += moving;
+                if (fixed && moving && projection_midpoint(w_prev_proj0, u->pj, probe_pj)) {
+                    probe_current = u->pj;
+                    accepted++;
+                }
+                break;
+            }
+            if (probe_current && getenv("N64_INTERP_CONTROL") && getenv("N64_P2_DRAW_TRACE"))
+                trace_draw_origins(jobs+1);
+            if (probe_current && getenv("N64_INTERP_CONTROL") && getenv("N64_P2_SIBLING")) {
+                static unsigned samples, changed;
+                changed += reuse_sibling(w_cur_units, w_cur_n, batch_match, probe_current);
+                if (++samples % 50 == 0)
+                    armlet_log(ITP_INFO, "interp: sibling samples=%u changed=%u", samples, changed);
+            }
+            if (++jobs % 100 == 0)
+                armlet_log(ITP_INFO, "interp: projection jobs=%u fixed=%u moving=%u accepted=%u",
+                           jobs, stationary, changes, accepted);
+        }
+        w_k = 0;
+        w_diverged = 0;
+        w_dx.rdram = s->rdram;
+        w_dx.cand = s->uc;
+        w_dx.st.keep = 8u << 20;
+        t1 = now_ns();
+        armlet_hle_fe_lock();
+        atomic_fetch_add(&s_wait_ns, now_ns() - t1);
+        path_at = path_changed = path_locked = 0;
+        path_point = index;
+        path_replay = s;
+        itp_shadow_dx = &w_dx;
+        rc = armlet_hle_dx_run(&w_dx, s->uc, &s->s0);
+        itp_shadow_dx = NULL;
+        path_replay = NULL;
+        if (path_locked) {
+            armlet_log(ITP_INFO, "interp: visibility job=%llu seq=%llu point=%u locks=%u aligned=%u",
+                       (unsigned long long)atomic_load(&s_jobs), (unsigned long long)s->seq, index, path_locked,
+                       (unsigned)(!path_changed && path_at == s->path_n && !w_diverged && w_k == w_cur_n));
+            if (path_changed || path_at != s->path_n) w_diverged = 1;
+        }
+        if (path_enabled && (path_changed || w_diverged || w_k != w_cur_n ||
+                             s->path_n != path_at || s->path_n > ITP_PATH_LIMIT || path_at > ITP_PATH_LIMIT))
+            armlet_log(ITP_INFO,"interp: pathcheck job=%llu point=%u expected=%u seen=%u change=%u",
+                       (unsigned long long)atomic_load(&s_jobs), index, s->path_n, path_at, path_changed);
+        armlet_hle_fe_unlock();
+        stage_shadow += now_ns() - t1;
+        if (rc != HLE_OK) {
+            uint64_t failed = atomic_fetch_add(&s_declined, 1);
+            if (g_ident && (failed < 3 || failed % 200 == 199)) {
+                unsigned perspective = 0, loaded = 0;
+                for (unsigned j = 0; j < w_cur_n; ++j) {
+                    perspective += !w_cur_units[j].ortho;
+                    loaded += !w_cur_units[j].ortho && !!w_cur_units[j].mvw;
+                }
+                armlet_log(ITP_INFO, "interp: shadow declined rc=%d, draws %u/%u, perspective %u, loaded %u, reason %.120s",
+                           rc, w_k, w_cur_n, perspective, loaded, w_dx.why ? w_dx.why : "unspecified");
+            }
+            ok = 0;
+        } else if (w_diverged || w_k != w_cur_n) {
+            if (getenv("N64_INTERP_CONTROL") && getenv("N64_P2_MISS_TRACE"))
+                armlet_log(ITP_INFO, "interp: refusal job=%llu point=%u count=%u camera=%u expected=%u seen=%u first=%u gap=%u",
+                           (unsigned long long)atomic_load(&s_jobs), index, count,
+                           (unsigned)(probe_current != NULL), w_cur_n, w_k,
+                           w_diverged ? w_first_miss : w_k, w_diverged ? w_next_gap : 0u);
+            atomic_fetch_add(&s_diverged, 1);
+            ok = 0;
+        }
+        if (g_ident && rc == HLE_OK) {
+            if (w_dx.st.len == s->real_n && w_dx.st.len <= w_dx.st.keep && !memcmp(w_dx.st.bytes, s->real, s->real_n))
+                atomic_fetch_add(&s_exact, 1);
+            else {
+                uint64_t m = atomic_fetch_add(&s_mismatch, 1);
+                ok = 0;
+                if (m < 16) {
+                    size_t k = 0, lim = w_dx.st.len < s->real_n ? (size_t)w_dx.st.len : s->real_n;
+                    while (k < lim && w_dx.st.bytes[k] == s->real[k])
+                        k++;
+                    armlet_log(ITP_INFO, "interp: identity MISMATCH at task %llu: generated %llu bytes, real %zu, first difference at byte %zu",
+                               (unsigned long long)s->seq, (unsigned long long)w_dx.st.len, s->real_n, k);
+                }
+            }
+        }
+        if (ok && s->gen == atomic_load(&g_gen)) {
+            uint32_t cf[16];
+            unsigned i;
+            struct itp_stream *p = &replay_streams[index];
+            if (!w_dx.st.len || w_dx.st.len > w_dx.st.keep)
+                return 0;
+            p->size = (size_t)w_dx.st.len;
+            if (count > 1) {
+                if (p->capacity < p->size) {
+                    void *larger = realloc(p->data, p->size);
+                    if (!larger) return 0;
+                    p->data = (uint8_t *)larger;
+                    p->capacity = p->size;
+                }
+                memcpy(p->data, w_dx.st.bytes, p->size);
+                if (index + 1 < count) return 1;
+            }
+            for (i = 0; i < s->r.ncimg; i++) {
+                cf[2 * i] = s->r.cimg[i];
+                cf[2 * i + 1] = s->r.cimg_fmt[i];
+            }
+            /* Retain any owned buffer at this position when the budget shrinks. */
+            struct itp_stream owned = *p;
+            if (count == 1) p->data = w_dx.st.bytes;
+            t1 = now_ns();
+            int accepted = itp_gpu_submit(replay_streams, count, s->rdram, s->tex, s->ntex, s->seq, cf, s->r.ncimg);
+            stage_submit += now_ns() - t1;
+            if (count == 1) *p = owned;
+            if (accepted)
+                atomic_fetch_add(&s_submitted, 1);
+            else {
+                atomic_fetch_add(&s_gpu_fail, 1);
+                return 0;
+            }
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void run_job(struct slot *s)
+{
+#ifdef __ANDROID__
+    const int measure_cpu = getenv("N64_P2_WORKER_TRACE") != NULL;
+    struct timespec cpu_start, cpu_end;
+    const int first_cpu = measure_cpu ? sched_getcpu() : -1;
+    const int cpu_ok = measure_cpu && clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu_start) == 0;
+#endif
+    uint64_t t0 = now_ns(), dt;
+    atomic_fetch_add(&s_jobs, 1);
+    unsigned count = g_ident ? 1 : atomic_load(&point_count);
+    for (unsigned point = 0; point < count; ++point)
+        if (!replay_point(s, point, count)) break;
+    keep_prev(s);
+    dt = now_ns() - t0;
+    static uint64_t stage_total;
+    static unsigned stage_jobs;
+#ifdef __ANDROID__
+    if (measure_cpu) {
+        static uint64_t cpu_ns;
+        static unsigned samples, moved, last[8], other;
+        const int valid = cpu_ok && clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu_end) == 0;
+        const int end_cpu = sched_getcpu();
+        if (valid) {
+            cpu_ns += (cpu_end.tv_sec - cpu_start.tv_sec) * 1000000000LL +
+                      cpu_end.tv_nsec - cpu_start.tv_nsec;
+            ++samples;
+        }
+        if (first_cpu >= 0 && end_cpu >= 0 && first_cpu != end_cpu) ++moved;
+        if ((unsigned)end_cpu < 8) ++last[end_cpu];
+        else ++other;
+        if (stage_jobs == 299) {
+            armlet_log(ITP_INFO, "interp: CPU samples=%u meanUs=%llu endCPU=%u,%u,%u,%u,%u,%u,%u,%u other=%u changedEndpoints=%u",
+                       samples, (unsigned long long)(samples ? cpu_ns / samples / 1000 : 0),
+                       last[0],last[1],last[2],last[3],last[4],last[5],last[6],last[7],other,moved);
+            cpu_ns = samples = moved = other = 0;
+            memset(last, 0, sizeof last);
+        }
+    }
+#endif
+    stage_total += dt;
+    if (++stage_jobs == 300) {
+        if (getenv("N64_INTERP_CONTROL"))
+            armlet_log(ITP_INFO, "interp: worker 300 jobs us/job total=%llu plan=%llu replayWithLock=%llu submitCall=%llu",
+                       (unsigned long long)(stage_total / 300000),
+                       (unsigned long long)(stage_plan / 300000),
+                       (unsigned long long)(stage_shadow / 300000),
+                       (unsigned long long)(stage_submit / 300000));
+        stage_jobs = 0;
+        stage_total = stage_plan = stage_shadow = stage_submit = 0;
+    }
+    atomic_fetch_add(&s_job_ns, dt);
+    if (dt > atomic_load(&s_job_max_ns))
+        atomic_store(&s_job_max_ns, dt);
+    const uint64_t job_number = atomic_load(&s_jobs);
+    if (job_number % 600 == 0 || (job_number % 50 == 0 && getenv("N64_INTERP_CONTROL") &&
+        getenv("N64_P2_JOB_TRACE") && !g_ident))
+        log_stats();
+}
+
+static void *worker(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        struct slot *s;
+        pthread_mutex_lock(&w_mx);
+        while (!g_pending)
+            pthread_cond_wait(&w_cv, &w_mx);
+        s = g_pending;
+        g_pending = NULL;
+        atomic_store(&s->state, 3);
+        pthread_mutex_unlock(&w_mx);
+        run_job(s);
+        atomic_store(&s->state, 0);
+    }
+    return NULL;
+}
+
+void itp_note_stat(const char *line)
+{
+    armlet_log(ITP_INFO, "%s", line);
+}
+
+#endif

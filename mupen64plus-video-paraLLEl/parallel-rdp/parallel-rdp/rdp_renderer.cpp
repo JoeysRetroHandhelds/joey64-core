@@ -56,8 +56,9 @@ extern std::atomic<uint32_t> joey_flush_why[5], joey_submit_why[5]; // ten ideas
 // Joey64 DEV N64_TILEMEM_LOG=1 (2026-12-12): the CPU-side upper bounds the tile buffers must hold per pass
 // (stream.max_shaded_tiles in total, and the same bound split per static raster state, the tile_work_list slice each
 // state gets), so the buffers can be sized to what passes need instead of 32768 x scale^2 per state.
-static unsigned joey_tm_last_tiles;
-static unsigned joey_tm_state_bound[Limits::MaxStaticRasterizationStates];
+// Per-pass working state: the Renderer's joey_pass (rdp_renderer.hpp); the helpers below take it as their first argument.
+#define joey_tm_last_tiles (joey_pass.tm_last_tiles)
+#define joey_tm_state_bound (joey_pass.tm_state_bound)
 static unsigned joey_tile_cap_div = 1;
 // Tile fit (on with a divided cap since 2026-12-14, N64_TILE_FIT=0 the old scissor reserve): with a divided cap, a pass flushes only when the next primitive's own tile count
 // would not fit (checked before it is added), not when a whole scissor's worth might not (THPS2 at 2x on the O3P:
@@ -82,14 +83,15 @@ static bool joey_tilemem_log_on()
 // 7-10 need_flush (triangles full, a state cache full, span setups full, shaded tiles full), 11 idle flush,
 // 12 TMEM range load from memory the pass writes, 13 TMEM load from memory the pass writes, 14 TMEM instance cap, 0 other.
 // Set and read on the renderer thread only.
-static int joey_flush_tag, joey_need_flush_why;
+#define joey_flush_tag (joey_pass.flush_tag)
+#define joey_need_flush_why (joey_pass.need_flush_why)
 static bool joey_flush_stats_on()
 {
 	static const bool on = getenv("N64_FLUSH_STATS") && getenv("N64_FLUSH_STATS")[0] == '1';
 	return on;
 }
 static uint64_t joey_fs_count[15], joey_fs_prims[15], joey_fs_total;
-static void joey_flush_stats_pass(unsigned prims)
+static void joey_flush_stats_pass(JoeyPass &joey_pass, unsigned prims)
 {
 	int t = (joey_flush_tag >= 0 && joey_flush_tag < 15) ? joey_flush_tag : 0;
 	joey_fs_count[t]++;
@@ -1857,10 +1859,13 @@ static bool joey_dbox_on()
 	static const bool on = getenv("N64_DBOX") && getenv("N64_DBOX")[0] == '1';
 	return on;
 }
-static int joey_box_x0, joey_box_y0, joey_box_x1, joey_box_y1;
-static bool joey_box_any;
-static void joey_box_reset() { joey_box_any = false; }
-static void joey_box_add(const TriangleSetup &setup, const ScissorState &scissor)
+#define joey_box_x0 (joey_pass.box_x0)
+#define joey_box_y0 (joey_pass.box_y0)
+#define joey_box_x1 (joey_pass.box_x1)
+#define joey_box_y1 (joey_pass.box_y1)
+#define joey_box_any (joey_pass.box_any)
+static void joey_box_reset(JoeyPass &joey_pass) { joey_box_any = false; }
+static void joey_box_add(JoeyPass &joey_pass, const TriangleSetup &setup, const ScissorState &scissor)
 {
 	if (setup.yl <= setup.yh)
 		return;
@@ -1901,7 +1906,7 @@ static void joey_box_add(const TriangleSetup &setup, const ScissorState &scissor
 	}
 }
 // The box in workgroups of a depth-blend dispatch at the given scale, clipped to its grid; false when empty.
-static bool joey_box_tiles(unsigned scale, unsigned grid_w, unsigned grid_h, unsigned &tx0, unsigned &ty0, unsigned &tx1, unsigned &ty1)
+static bool joey_box_tiles(JoeyPass &joey_pass, unsigned scale, unsigned grid_w, unsigned grid_h, unsigned &tx0, unsigned &ty0, unsigned &tx1, unsigned &ty1)
 {
 	if (!joey_box_any)
 		return false;
@@ -2390,7 +2395,7 @@ void Renderer::draw_shaded_primitive(TriangleSetup &setup, const AttributeSetup 
 		{ joey_flush_tag = 11; flush_queues(); }
 	}
 	if (joey_dbox_stats_on() || joey_dbox_on())
-		joey_box_add(setup, stream.scissor_state);
+		joey_box_add(joey_pass, setup, stream.scissor_state);
 
 #if 0
 	// Don't exit early, throws off seeding of noise channels.
@@ -4168,7 +4173,7 @@ void Renderer::submit_depth_blend(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &tm
 		if (upscaled)
 			joey_dbox_disp_up++;
 		joey_dbox_full += uint64_t(gw) * gh;
-		if (joey_box_tiles(upscaled ? caps.upscaling : 1u, gw, gh, tx0, ty0, tx1, ty1))
+		if (joey_box_tiles(joey_pass, upscaled ? caps.upscaling : 1u, gw, gh, tx0, ty0, tx1, ty1))
 			joey_dbox_box += uint64_t(tx1 - tx0 + 1) * (ty1 - ty0 + 1);
 		joey_dbox_states += caps.ubershader ? 0u : unsigned(num_raster_states());
 		joey_dbox_prims += num_triangles();
@@ -4188,7 +4193,7 @@ void Renderer::submit_depth_blend(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &tm
 	if (joey_dbox_on() && !caps.ubershader)
 	{
 		unsigned gw = (push.fb_width + 7) / 8, gh = (push.fb_height + 7) / 8, tx0, ty0, tx1, ty1;
-		if (joey_box_tiles(upscaled ? caps.upscaling : 1u, gw, gh, tx0, ty0, tx1, ty1))
+		if (joey_box_tiles(joey_pass, upscaled ? caps.upscaling : 1u, gw, gh, tx0, ty0, tx1, ty1))
 		{
 			GlobalState boxed = push;
 			boxed.fb_width |= tx0 << 16;
@@ -4523,7 +4528,7 @@ void Renderer::reset_context()
 	stream.tile_info_state_cache.reset();
 	memo_dirty = 255;
 	stream.triangle_setup.reset();
-	joey_box_reset();
+	joey_box_reset(joey_pass);
 	stream.attribute_setup.reset();
 	stream.derived_setup.reset();
 	stream.state_indices.reset();
@@ -5183,7 +5188,7 @@ void Renderer::resolve_coherency_host_to_gpu(Vulkan::CommandBuffer &cmd)
 
 void Renderer::flush_queues()
 {
-	struct JoeyTagReset { ~JoeyTagReset() { joey_flush_tag = 0; } } joey_tag_reset;
+	struct JoeyTagReset { JoeyPass &p; ~JoeyTagReset() { p.flush_tag = 0; } } joey_tag_reset{joey_pass};
 	// Every draw handed over so far is in the stream now and is recorded below (or was already).
 	flushed_draws = processor.draws_processed();
 	// Native-first: the CPU waited on drawn pages, so it may write them next; the held-back upscaled passes go
@@ -5207,7 +5212,7 @@ void Renderer::flush_queues()
 	}
 	joey_flush_why[0].fetch_add(1, std::memory_order_relaxed);
 	if (joey_flush_stats_on())
-		joey_flush_stats_pass(unsigned(stream.triangle_setup.size()));
+		joey_flush_stats_pass(joey_pass, unsigned(stream.triangle_setup.size()));
 
 	if (!is_host_coherent)
 	{

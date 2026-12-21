@@ -9,6 +9,7 @@
 #include "joey/texpack_ghq.h"
 #include "joey/fd_link.h"
 #include "timeline_trace_file.hpp"
+#include "thread_id.hpp"
 #include "Gfx #1.3.h"
 #include "parallel.h"
 #include "z64.h"
@@ -5714,6 +5715,533 @@ void ra_state(bool restore)
 		frontend->ra_state(restore);
 }
 
+#ifdef JOEY64_INTERP_TRACE
+// Joey64 interpolation P2 (developer only, INTERP_TRACE=1 builds, N64_INTERP=1; design in armlet's hle/interp_gen.c): a second
+// CommandProcessor with RDRAM of its own draws the generated frames; it is shown on the VI where a new image appears, and the
+// real image on the next VI. The real frontend, its RDRAM and the emulated VI are untouched.
+#include "../mupen64plus-rsp-armlet/src/interp_gen.h"
+#include "../mupen64plus-rsp-armlet/src/interp_cadence.h"
+namespace Itp
+{
+// The thread driving the second processor (the emulation thread at a scanout or a rebuild, the worker at a submit)
+// records on Granite thread index 2 while it holds mtx: index 0 is the main ring's and the emulation thread's own.
+struct ThreadIndex2
+{
+	ThreadIndex2() { Util::register_thread_index(2); }
+	~ThreadIndex2() { Util::register_thread_index(0); }
+};
+static std::mutex mtx;                        // the second processor: the worker's submit and the present's scanout
+static unique_ptr<CommandProcessor> cp;
+static uint8_t *mem;                          // its RDRAM (host memory, imported where the GPU allows)
+static unsigned cp_upscale;
+static uint64_t last_tl;
+struct Drawn { uint32_t addr, width, siz; uint64_t seq; bool batched; };
+static Drawn drawn[8];                        // colour images the generated frames drew, by the real task they stand for
+static itp_stream pending[5];
+// A producer may finish another frame between two VIs of the one being
+// displayed. Keep its texture data off the active processor until selection.
+struct ReplayBatch {
+	itp_stream points[5]{};
+	unsigned count = 0, block_count = 0;
+	uint64_t seq = 0;
+	struct Block { uint32_t index; uint8_t bytes[64]; };
+	std::unique_ptr<Block[]> blocks;
+	void release()
+	{
+		for (auto &p : points) { free(p.data); p = {}; }
+		blocks.reset();
+		count = block_count = 0;
+		seq = 0;
+	}
+};
+static ReplayBatch batches[3];
+// Private pilot. The worker owns this lease exclusively while copying.
+static std::unique_ptr<ReplayBatch::Block[]> copy_spare;
+static uint64_t copy_epoch;
+static void retire_spare()
+{
+	++copy_epoch;
+	copy_spare.reset();
+}
+static unsigned next_batch;
+static std::atomic<unsigned> st_queued{0}, st_taken{0}, st_missed{0};
+static unsigned pending_count, pending_index;
+static uint64_t pending_seq;
+static uint64_t selected_seq;
+static uint32_t selected_addr;
+static bool selected_batch;
+static bool next_point;
+static bool force_next;
+using StagePair = void (*)(const retro_vulkan_image *, unsigned);
+// Query the features actually enabled by Granite, never infer from the GPU name.
+extern "C" __attribute__((visibility("default"))) int joey64_ls_features(VkDevice logical, int fp16)
+{
+	if (!device || !context || context->get_device() != logical) return 0;
+	const auto &f = device->get_device_features();
+	return f.pdf2 && f.pdf2->features.shaderStorageImageWriteWithoutFormat &&
+	       f.pdf2->features.shaderStorageImageExtendedFormats && f.vk12_features.vulkanMemoryModel &&
+	       f.vk12_features.vulkanMemoryModelDeviceScope && (!fp16 || f.vk12_features.shaderFloat16);
+}
+static StagePair stage_pair;
+static bool double_refresh;
+static Vulkan::ImageHandle second_images[8];
+static unsigned second_cursor;
+extern "C" __attribute__((visibility("default"))) void joey64_interp_pair(unsigned hz, StagePair stage)
+{
+	stage_pair = stage;
+	const bool enable = hz == 120 && stage;
+	if (enable != double_refresh)
+	{
+		double_refresh = enable;
+		itp_set_points(enable ? 0 : 1);
+		itp_reset("presentation rate");
+		force_next = false;
+	}
+}
+// Use the combined RDP render pass time as a conservative price for
+// each extra replay. This is not the total cost of a presentation.
+static uint64_t gpu_base, gpu_price;
+static unsigned gpu_samples;
+static unsigned price_held3, price_shown;
+static uint64_t price_trial;
+static void plan_interval(unsigned held)
+{
+	static const bool multi = getenv("N64_INTERP_TARGET") && !strcmp(getenv("N64_INTERP_TARGET"), "60");
+	if (!multi && !double_refresh) return;
+	uint64_t total = RDP::joey_gpu_total_ns.load(std::memory_order_relaxed);
+	static const bool observe = getenv("N64_INTERP_CONTROL") && getenv("N64_P2_OBSERVED") &&
+	                            !strcmp(getenv("N64_P2_OBSERVED"), "1");
+	price_held3 += held == 3;
+	if (++gpu_samples >= 8)
+	{
+		gpu_price = total > gpu_base ? (total - gpu_base) / gpu_samples : 0;
+		price_trial = itp_observed_price(total > gpu_base ? total - gpu_base : 0,
+		                                 gpu_samples, price_held3, price_shown);
+		price_held3 = price_shown = 0;
+		gpu_base = total;
+		gpu_samples = 0;
+	}
+	const unsigned hz = double_refresh ? 120 : 60;
+	const bool trial = observe && held == 3 && hz == 60 && gpu_price;
+	const auto price = trial ? price_trial : gpu_price;
+	unsigned points = itp_count(held, hz, hz, price, price);
+	// Keep each 120 Hz batch an integral number of real + intermediate pairs.
+	if (double_refresh && points && !(points & 1)) --points;
+	static const bool diagnose = getenv("N64_INTERP_CONTROL") != nullptr;
+	if (diagnose)
+	{
+		static unsigned intervals, held3, unknown, one, two;
+		if (held == 3)
+		{
+			++held3;
+			unknown += gpu_price == 0;
+			one += points == 1;
+			two += points == 2;
+		}
+		if (++intervals == 200)
+		{
+			char line[200];
+			snprintf(line, sizeof(line), "interp: budget 200 intervals held3=%u unknown3=%u one3=%u two3=%u last_ns=%llu observed=%u price_ns=%llu",
+			         held3, unknown, one, two, (unsigned long long)gpu_price, unsigned(trial), (unsigned long long)price);
+			itp_note_stat(line);
+			intervals = held3 = unknown = one = two = 0;
+		}
+	}
+	itp_set_points(points);
+}
+static bool enqueue_point(const itp_stream &point);
+static uint32_t last_origin;
+static unsigned run_now, run_prev;
+static bool create_failed;                     // not supported here: no generated frames, no retry every refresh
+static unsigned st_vis, st_new, st_shown, st_forced, st_late, st_short, st_busy, st_repeat;
+
+static void create()
+{
+	CommandProcessorFlags flags = 0;
+	if (active_upscaling == 2)
+		flags |= COMMAND_PROCESSOR_FLAG_UPSCALING_2X_BIT;
+	else if (active_upscaling == 4)
+		flags |= COMMAND_PROCESSOR_FLAG_UPSCALING_4X_BIT;
+	else if (active_upscaling == 8)
+		flags |= COMMAND_PROCESSOR_FLAG_UPSCALING_8X_BIT;
+	if (active_upscaling > 1 && super_sampled_read_back)
+		flags |= COMMAND_PROCESSOR_FLAG_SUPER_SAMPLED_READ_BACK_BIT;
+	if (super_sampled_dither)
+		flags |= COMMAND_PROCESSOR_FLAG_SUPER_SAMPLED_DITHER_BIT;
+	if (!mem)
+	{
+		void *p = nullptr;
+		if (posix_memalign(&p, 65536, 8u << 20) != 0)
+			return;
+		memset(p, 0, 8u << 20);
+		mem = static_cast<uint8_t *>(p);
+	}
+	joey_ring_thread_index = 1;
+	cp.reset(new CommandProcessor(*device, mem, 0, 8u << 20, 4u << 20, flags));
+	joey_ring_thread_index = 0;
+	if (!cp->device_is_supported())
+	{
+		cp.reset();
+		log_cb(RETRO_LOG_WARN, "interp: the second parallel-RDP is not supported: no generated frames.\n");
+		return;
+	}
+	cp_upscale = active_upscaling;
+	last_tl = 0;
+	memset(drawn, 0, sizeof(drawn));
+	for (auto &b : batches) b.release();
+	pending_count = pending_index = 0;
+	pending_seq = 0;
+	log_cb(RETRO_LOG_INFO, "interp: second parallel-RDP made (%ux).\n", active_upscaling);
+}
+
+static void log_stats()
+{
+	if (st_queued.load())
+		log_cb(RETRO_LOG_INFO, "interp: batches queued %u selected %u displaced %u\n",
+		       st_queued.exchange(0), st_taken.exchange(0), st_missed.exchange(0));
+	char line[300];
+	snprintf(line, sizeof(line), "interp: present, last %u VIs: %u new images; generated shown %u, real shown a VI later %u; "
+	         "not ready %u, image shown under 2 VIs before %u, processor busy %u, repeats %u; engine=P2 full-rate bypass=%u",
+	         st_vis, st_new, st_shown, st_forced, st_late, st_short, st_busy, st_repeat, st_short);
+	itp_note_stat(line);
+	st_vis = st_new = st_shown = st_forced = st_late = st_short = st_busy = st_repeat = 0;
+}
+
+// On every refresh, before the repeat check: 0 as usual, 1 show the generated frame, 2 scan out the real image (repeat or not)
+static int decide()
+{
+	uint32_t origin = *GET_GFX_INFO(VI_ORIGIN_REG) & 0xffffff;
+	bool newimg = origin != last_origin;
+	int mode = 0;
+	if (create_failed)
+		return 0;
+	if (!cp || cp_upscale != active_upscaling)
+	{
+		std::lock_guard<std::mutex> lk(mtx);
+		ThreadIndex2 ti;
+		retire_spare();
+		cp.reset();
+		create();
+		if (!cp)
+		{
+			create_failed = true;
+			return 0;
+		}
+	}
+	if (++st_vis >= 600)
+		log_stats();
+	if (newimg)
+	{
+		run_prev = run_now;
+		plan_interval(run_prev);
+		run_now = 1;
+		last_origin = origin;
+		st_new++;
+	}
+	else
+		run_now++;
+	next_point = false;
+	// Real first. Select the forecast only on an actual spare VI, after
+	// observing a two-VI source interval. Never hold the next real picture.
+	static const bool forecast = getenv("N64_INTERP_CONTROL") && getenv("N64_P2_PREDICT60") &&
+	    getenv("N64_INTERP_TARGET") && !strcmp(getenv("N64_INTERP_TARGET"), "60") &&
+	    !getenv("N64_INTERP_IDENT");
+	if (forecast)
+	{
+		force_next = false;
+		if (newimg || run_now != 2 || run_prev != 2) return 0;
+	}
+	if (force_next)
+	{
+		force_next = false;
+		if (!newimg)
+		{
+			std::unique_lock<std::mutex> lk(mtx, std::try_to_lock);
+			if (lk.owns_lock() && selected_seq == pending_seq && pending_index < pending_count &&
+			    itp_real_seq_for(selected_addr) == selected_seq && itp_spare_vi(run_now, run_prev, double_refresh))
+			{
+				next_point = true;
+				return 1;
+			}
+			st_forced++;
+			return 2;
+		}
+	}
+	if (!newimg && !forecast)
+	{
+		st_repeat++;
+		return 0;
+	}
+	if (run_prev < (double_refresh ? 1u : 2u))
+	{
+		st_short++;
+		return 0;
+	}
+	// The worker publishes Drawn and the replay batch together. Recheck after
+	// acquiring the scanout lock as another task can finish in between.
+	std::unique_lock<std::mutex> lk(mtx, std::try_to_lock);
+	if (!lk.owns_lock())
+	{
+		st_busy++;
+		return 0;
+	}
+	// Private 320-wide pilots. A 480-row range can overlap the next
+	// framebuffer. Do not fall back to an older image when its neighbor
+	// has no finished replay, and require the exact single-point sequence.
+	static const bool near_origin = getenv("N64_INTERP_CONTROL") && getenv("N64_P2_NEAR_ORIGIN");
+	unsigned skipped = 0;
+	for (auto &d : drawn)
+	{
+		uint32_t bytes = (d.width << d.siz) >> 1;
+		if (d.seq && origin >= d.addr && origin < d.addr + bytes * 480)
+		{
+			if (near_origin && (origin - d.addr >= bytes * 2 || (!d.batched && d.seq != pending_seq)))
+			{
+				++skipped;
+				continue;
+			}
+			if (d.seq != itp_real_seq_for(d.addr)) continue;
+			bool queued = false;
+			for (auto &b : batches)
+				if (b.count && b.seq == d.seq) queued = true;
+			if (forecast && d.batched) continue;
+			if (d.batched ? queued : pending_count == 1)
+			{
+				selected_seq = d.seq;
+				selected_addr = d.addr;
+				selected_batch = d.batched;
+				mode = 1;
+				break;
+			}
+		}
+	}
+	if (near_origin)
+	{
+		static unsigned checks, bypassed, replaced;
+		bypassed += skipped && !mode;
+		replaced += skipped && mode;
+		if (++checks % 100 == 0)
+			log_cb(RETRO_LOG_INFO, "interp: near origin checks=%u rejected=%u redirected=%u\n",
+			       checks, bypassed, replaced);
+	}
+	if (!mode)
+		st_late++;
+	return mode;
+}
+
+// The main processor started a new frame context: the second VI's image pool counts frames by it (without this it
+// never reused an image and made one a generated scanout until the driver ran out: Turnip at about 12,000 frames).
+static void follow_frame_context()
+{
+	std::lock_guard<std::mutex> lk(mtx);
+	if (cp)
+	{
+		ThreadIndex2 ti;
+		cp->follow_frame_context();
+	}
+}
+
+static Vulkan::ImageHandle scanout(const ScanoutOptions &opts, bool *more = nullptr)
+{
+	std::unique_lock<std::mutex> lk(mtx, std::try_to_lock);
+	if (!lk.owns_lock() || !cp)
+	{
+		st_busy++;
+		return {};
+	}
+	ThreadIndex2 ti;
+	if (itp_real_seq_for(selected_addr) != selected_seq ||
+	    (next_point && selected_seq != pending_seq))
+		return {};
+	if (!next_point)
+	{
+		for (auto &b : batches)
+		{
+			if (!b.count || b.seq != selected_seq) continue;
+			if (last_tl) cp->wait_for_timeline(last_tl);
+			for (unsigned i = 0; i < b.block_count; ++i)
+				memcpy(mem + size_t(b.blocks[i].index) * 64, b.blocks[i].bytes, 64);
+			pending_count = pending_index = 0;
+			if (!enqueue_point(b.points[0])) return {};
+			for (unsigned i = 1; i < b.count; ++i)
+				std::swap(pending[i], b.points[i]);
+			pending_count = b.count;
+			pending_index = 1;
+			pending_seq = b.seq;
+			b.count = 0;
+			++st_taken;
+			break;
+		}
+		if (getenv("N64_INTERP_CONTROL") && getenv("N64_P2_NEAR_ORIGIN") && pending_seq != selected_seq)
+			return {};
+		if (selected_batch ? (pending_count <= 1 || pending_seq != selected_seq) : pending_count != 1)
+			return {};
+	}
+	if (next_point)
+	{
+		if (pending_index >= pending_count || !enqueue_point(pending[pending_index++]))
+			return {};
+	}
+	static const VIRegister regs[] = { VIRegister::Control, VIRegister::Origin, VIRegister::Width, VIRegister::Intr,
+	                                   VIRegister::VCurrentLine, VIRegister::Timing, VIRegister::VSync, VIRegister::HSync,
+	                                   VIRegister::Leap, VIRegister::HStart, VIRegister::VStart, VIRegister::VBurst,
+	                                   VIRegister::XScale, VIRegister::YScale };
+	const uint32_t vals[] = { *GET_GFX_INFO(VI_STATUS_REG), *GET_GFX_INFO(VI_ORIGIN_REG), *GET_GFX_INFO(VI_WIDTH_REG),
+	                          *GET_GFX_INFO(VI_INTR_REG), *GET_GFX_INFO(VI_V_CURRENT_LINE_REG), *GET_GFX_INFO(VI_V_BURST_REG),
+	                          *GET_GFX_INFO(VI_V_SYNC_REG), *GET_GFX_INFO(VI_H_SYNC_REG), *GET_GFX_INFO(VI_LEAP_REG),
+	                          *GET_GFX_INFO(VI_H_START_REG), *GET_GFX_INFO(VI_V_START_REG), *GET_GFX_INFO(VI_V_BURST_REG),
+	                          *GET_GFX_INFO(VI_X_SCALE_REG), *GET_GFX_INFO(VI_Y_SCALE_REG) };
+	for (unsigned i = 0; i < sizeof(vals) / sizeof(vals[0]); i++)
+		cp->set_vi_register(regs[i], vals[i]);
+	auto image = cp->scanout(opts);
+	last_tl = cp->signal_timeline();
+	if (image)
+	{
+		st_shown++;
+		++price_shown;
+		if (getenv("N64_P2_LINK_TRACE") && getenv("N64_INTERP_CONTROL") && getenv("N64_LS_VIDEO"))
+			log_cb(RETRO_LOG_INFO, "interp: link scan seq=%llu point=%u\n",
+			       (unsigned long long)selected_seq, next_point ? unsigned(pending_index - 1) : 0u);
+		force_next = true;
+		if (more) *more = pending_index < pending_count;
+	}
+	return image;
+}
+}
+
+// the worker thread: one generated frame's RDP stream (big-endian bytes) and the texture blocks it reads
+static bool Itp::enqueue_point(const itp_stream &point)
+{
+	const uint8_t *be = point.data;
+	size_t n = point.size;
+	uint32_t words[44];
+	size_t i = 0;
+	while (i + 8 <= n)
+	{
+		uint32_t w0 = uint32_t(be[i]) << 24 | uint32_t(be[i + 1]) << 16 | uint32_t(be[i + 2]) << 8 | be[i + 3];
+		unsigned len = cmd_len_lut[(w0 >> 24) & 63];
+		if (!len || len > 22 || i + size_t(len) * 8 > n)
+			return false;
+		for (unsigned k = 0; k < len * 2; k++)
+		{
+			const uint8_t *b = be + i + 4 * k;
+			words[k] = uint32_t(b[0]) << 24 | uint32_t(b[1]) << 16 | uint32_t(b[2]) << 8 | b[3];
+		}
+		cp->enqueue_command(len * 2, words);
+		i += size_t(len) * 8;
+	}
+	last_tl = cp->signal_timeline();
+	return i == n;
+}
+
+extern "C" int itp_gpu_submit(itp_stream *points, unsigned count, const uint8_t *src,
+                              const uint32_t *blocks, unsigned nblocks, uint64_t seq,
+                              const uint32_t *cimgs, unsigned ncimg)
+{
+	using namespace Itp;
+	std::unique_lock<std::mutex> lk(mtx);
+	if (!cp || !count || count > 5)
+		return 0;
+	constexpr unsigned limit = 32768;
+	const bool stage = count > 1 && getenv("N64_INTERP_CONTROL") && getenv("N64_P2_STAGE_BLOCKS");
+	std::unique_ptr<ReplayBatch::Block[]> lease;
+	if (stage)
+	{
+		if (nblocks > limit) return 0;
+		const uint64_t epoch = copy_epoch;
+		lease.swap(copy_spare);
+		lk.unlock();
+		// Only the active worker slot and private memory are touched here.
+		if (!lease) lease.reset(new (std::nothrow) ReplayBatch::Block[limit]);
+		if (!lease) return 0;
+		for (unsigned i = 0; i < nblocks; ++i)
+		{
+			if (blocks[i] >= (8u << 20) / 64) return 0;
+			lease[i].index = blocks[i];
+			memcpy(lease[i].bytes, src + size_t(blocks[i]) * 64, 64);
+		}
+		lk.lock();
+		if (epoch != copy_epoch || !cp) return 0;
+		bool live = false;
+		for (unsigned c = 0; c < ncimg; ++c)
+			live |= itp_real_seq_for(cimgs[2 * c]) == seq;
+		if (!live) return 0;
+	}
+	ThreadIndex2 ti;
+	if (count > 1)
+	{
+		if (!stage)
+		{
+			if (nblocks > limit) return 0;
+			for (unsigned i = 0; i < nblocks; ++i)
+				if (blocks[i] >= (8u << 20) / 64) return 0;
+		}
+		auto &b = batches[next_batch++ % 3];
+		if (stage)
+		{
+			b.blocks.swap(lease);
+			copy_spare.swap(lease);
+			if (getenv("N64_P2_LINK_TRACE") && seq % 100 == 0)
+				log_cb(RETRO_LOG_INFO, "interp: staged seq=%llu blocks=%u\n",
+				       (unsigned long long)seq, nblocks);
+		}
+		else
+		{
+			if (!b.blocks) b.blocks.reset(new (std::nothrow) ReplayBatch::Block[limit]);
+			if (!b.blocks) return 0;
+			for (unsigned i = 0; i < nblocks; ++i)
+			{
+				b.blocks[i].index = blocks[i];
+				memcpy(b.blocks[i].bytes, src + size_t(blocks[i]) * 64, 64);
+			}
+		}
+		if (b.count) ++st_missed;
+		for (unsigned i = 0; i < count; ++i) std::swap(b.points[i], points[i]);
+		b.seq = seq;
+		b.block_count = nblocks;
+		b.count = count;
+		++st_queued;
+	}
+	else
+	{
+	if (last_tl)
+		cp->wait_for_timeline(last_tl);
+	for (unsigned i = 0; i < nblocks; i++)
+		memcpy(mem + size_t(blocks[i]) * 64, src + size_t(blocks[i]) * 64, 64);
+	pending_count = pending_index = 0;
+	if (!enqueue_point(points[0]))
+		return 0;
+	for (unsigned i = 1; i < count; ++i)
+		std::swap(pending[i], points[i]);
+	pending_count = count;
+	pending_index = 1;
+	pending_seq = seq;
+	}
+	for (unsigned c = 0; c < ncimg; c++)
+	{
+		uint32_t addr = cimgs[2 * c], fmt = cimgs[2 * c + 1];
+		unsigned slot = 8;
+		for (unsigned j = 0; j < 8; j++)
+			if (drawn[j].addr == addr || (slot == 8 && !drawn[j].seq))
+			{
+				slot = j;
+				if (drawn[j].addr == addr)
+					break;
+			}
+		if (slot == 8)
+			slot = unsigned(seq % 8);
+		drawn[slot].addr = addr;
+		drawn[slot].seq = seq;
+		drawn[slot].batched = count > 1;
+		drawn[slot].width = (fmt & 0xfff) + 1;
+		drawn[slot].siz = (fmt >> 19) & 3;
+	}
+	return 1;
+}
+
+extern "C" int itr_on;
+extern "C" void itr_rdp_cmd(const uint32_t *words, unsigned n);
+#endif
 void process_commands()
 {
 	const uint32_t DP_CURRENT = *GET_GFX_INFO(DPC_CURRENT_REG) & 0x00FFFFF8;
@@ -5781,6 +6309,12 @@ void process_commands()
 			scissor_stand_in = false;
 		}
 
+#ifdef JOEY64_INTERP_TRACE
+		if (itr_on)
+			itr_rdp_cmd(&cmd_data[2 * cmd_cur], cmd_length * 2);
+		if (itp_on)
+			itp_rdp_words(&cmd_data[2 * cmd_cur], cmd_length * 2);
+#endif
 		// before the command is queued: texture packs queue the draw's replacements ahead of it
 		if (TexKeys::enabled)
 			TexKeys::track(RDP::Op(command), &cmd_data[2 * cmd_cur]);
@@ -5844,6 +6378,9 @@ void process_commands()
 				       syncs_since_frame_context, (unsigned long long)words_since_frame_context, early_frame_contexts + 1);
 			early_frame_contexts++;
 			frontend->begin_frame_context();
+#ifdef JOEY64_INTERP_TRACE
+			Itp::follow_frame_context();
+#endif
 			syncs_since_frame_context = 0;
 			words_since_frame_context = 0;
 		}
@@ -6115,6 +6652,28 @@ void deinit()
 	retro_images.clear();
 	TexPack::stop();
 	texpack_ghq_shutdown(); // the worker is gone; the next ROM opens its own pack
+#ifdef JOEY64_INTERP_TRACE
+	{
+		std::lock_guard<std::mutex> lk(Itp::mtx);
+		Itp::ThreadIndex2 ti;
+		Itp::retire_spare();
+		Itp::cp.reset();
+		for (auto &batch : Itp::batches) batch.release();
+		for (auto &img : Itp::second_images) img.reset();
+		for (auto &p : Itp::pending)
+		{
+			free(p.data);
+			p = {};
+		}
+		Itp::pending_count = Itp::pending_index = 0;
+		Itp::pending_seq = Itp::selected_seq = 0;
+		Itp::gpu_base = Itp::gpu_price = Itp::gpu_samples = 0;
+		Itp::price_trial = Itp::price_held3 = Itp::price_shown = 0;
+		itp_set_points(1);
+		Itp::next_point = Itp::force_next = false;
+		for (auto &d : Itp::drawn) d = {};
+	}
+#endif
 	frontend.reset();
 	device.reset();
 	context.reset();
@@ -6370,6 +6929,11 @@ void complete_frame()
 		frame_valid = false; // the picture before it stays
 		return;
 	}
+#ifdef JOEY64_INTERP_TRACE
+	const int itp_mode = itp_on ? Itp::decide() : 0;
+#else
+	const int itp_mode = 0;
+#endif
 	if (Dup::enabled)
 	{
 		bool same = Dup::same_as_last();
@@ -6440,7 +7004,7 @@ void complete_frame()
 			       Dup::skipped, Dup::why_vi, Dup::why_drew, Dup::why_overflow, Dup::why_hash);
 			Dup::skipped = Dup::scanned = Dup::why_vi = Dup::why_drew = Dup::why_overflow = Dup::why_hash = 0;
 		}
-		if (same)
+		if (same && !itp_mode)
 			return;
 	}
 	frame_valid = true;
@@ -6475,7 +7039,30 @@ void complete_frame()
 	opts.crop_overscan_pixels = overscan;
 	const bool joey_ws = RDP::joey_waitstats_on();
 	const auto joey_t0 = std::chrono::steady_clock::now();
-	auto image = frontend->scanout(opts);
+	Vulkan::ImageHandle image;
+#ifdef JOEY64_INTERP_TRACE
+	Vulkan::ImageHandle second;
+	bool more = false, second_generated = false;
+	if (itp_mode == 1)
+		image = Itp::scanout(opts, &more);
+	bool generated = bool(image);
+	if (generated && Itp::double_refresh)
+	{
+		if (more)
+		{
+			Itp::next_point = true;
+			second = Itp::scanout(opts);
+			second_generated = bool(second);
+		}
+		if (!second)
+		{
+			second = frontend->scanout(opts);
+			Itp::force_next = false;
+		}
+	}
+	if (!image)
+#endif
+		image = frontend->scanout(opts);
 	if (joey_ws)
 	{
 		static uint64_t scan_ns = 0;
@@ -6553,6 +7140,20 @@ void complete_frame()
 	height = image->get_height();
 	retro_image_handles[index] = image;
 
+#ifdef JOEY64_INTERP_TRACE
+	if (Itp::stage_pair && itp_on)
+	{
+		if (second && second->get_width() == width && second->get_height() == height)
+		{
+			auto extra = retro_images[index];
+			extra.create_info.image = second->get_image();
+			extra.image_view = second->get_view().get_view();
+			Itp::second_images[Itp::second_cursor++ % 8] = second;
+			Itp::stage_pair(&extra, 1u | (second_generated ? 2u : 0u));
+		}
+		else Itp::stage_pair(nullptr, generated ? 1u : 0u);
+	}
+#endif
 	end_ts = device->write_calibrated_timestamp();
 	device->register_time_interval("Emulation", begin_ts, end_ts, "frame");
 	begin_ts.reset();
@@ -6566,6 +7167,9 @@ void complete_frame()
 	apply_upscaling_change();
 	if (frontend)
 		frontend->begin_frame_context();
+#ifdef JOEY64_INTERP_TRACE
+		Itp::follow_frame_context();
+#endif
 	syncs_since_frame_context = 0;
 	words_since_frame_context = 0;
 }
@@ -6581,6 +7185,11 @@ bool parallel_create_device(struct retro_vulkan_context *frontend_context, VkIns
 		return false;
 
 	::RDP::context.reset(new Vulkan::Context);
+#ifdef JOEY64_INTERP_TRACE
+	// interpolation P2: 0 the emulation thread and the main ring, 1 the second processor's ring, 2 the emulation thread
+	// while it drives the second processor
+	::RDP::context->set_num_thread_indices(3);
+#endif
 
 	::Vulkan::Context::SystemHandles handles;
 

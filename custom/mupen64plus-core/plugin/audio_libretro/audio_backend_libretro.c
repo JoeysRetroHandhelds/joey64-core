@@ -287,6 +287,14 @@ static void aiLenChanged(void* user_data, const void* buffer, size_t size)
    int16_t *raw_data = (int16_t*)buffer;
    size_t frames     = size / 4;
    uint8_t *p        = (uint8_t*)buffer;
+#ifdef JOEY64_INTERP_TRACE
+   {  /* (developer only, the interpolation study P0) */
+      extern int itr_on;
+      void itr_audio(const void *buf, size_t bytes);
+      if (itr_on)
+         itr_audio(buffer, size);
+   }
+#endif
 #ifdef __ANDROID__
    if (audlog < 0) { const char *e = getenv("N64_AUDIO_LOG"); audlog = e && e[0] == '1'; }
    if (audlog)
