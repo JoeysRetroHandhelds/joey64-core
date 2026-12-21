@@ -30,6 +30,28 @@ static inline uint32_t om_h_eff(void)
 }
 static inline int wide2d_on(void) { return g_wide_k > 0 && !g_wide_down && (g_wide2d_cur || g_wide2d_prev); }
 
+/* a point-sampled squeezed rectangle at 2x and up (native-resolution rectangles: one sample per N64 pixel, at its left corner) reads
+ * texel floor(S + (x - xh) * nd): squeezed to 3/4 its samples sit half a pixel right of where the 1x bilinear draw (and the 4:3 picture
+ * scaled by k) puts the texels, so glyphs land up to one N64 pixel right and their last column is drawn whole (SM64's HUD digits at 2x,
+ * 3 screen px right and 6 px wider on the Odin 3 Portal). S moves on by half a step, so each pixel reads at its centre, but never so far
+ * that the last drawn pixel reads past the rectangle's own texels (a wrap into the tile's other edge). As the texrect words carry them:
+ * xh/nxh the right edge (w0), xl/nxl the left edge (w1), in 10.2; dsdx/nd in 5.10 (copy mode already as 1-cycle), the result in S's 10.5. */
+static inline int32_t wide2d_s_shift(int64_t xh, int64_t xl, int64_t dsdx, int64_t nxh, int64_t nxl, int64_t nd)
+{
+    int64_t last_q, room, off;
+    if (nd <= 0 || dsdx <= 0 || nxh <= nxl)
+        return 0;
+    last_q = (((nxh + 3) >> 2) - 1) * 4 - nxl;       /* the last drawn pixel's corner from the squeezed left edge, in quarters */
+    room = (((xh - xl) * dsdx - last_q * nd) >> 2) - 32;
+    off = nd >> 1;
+    if (off > room) off = room;
+    return off > 0 ? (int32_t)(off >> 5) : 0;
+}
+static inline uint32_t wide2d_shift_s(uint32_t h1, int32_t sh)
+{
+    return sh ? ((uint32_t)(uint16_t)((int16_t)(h1 >> 16) + sh) << 16) | (h1 & 0xffff) : h1;
+}
+
 typedef int (*wide_emit_fn)(void *ctx, uint32_t w0, uint32_t w1);     /* returns 0 (HLE_OK) or nonzero */
 
 /* the colour image's width (G_SETCIMG), the frame centre for rectangles; per microcode file */
@@ -182,6 +204,8 @@ static inline int wide2d_rect(void *ctx, wide_emit_fn emit, uint32_t w0, uint32_
         nw0 = (w0 & 0xff000000u) | ((uint32_t)nxh << 12) | (yh & 0xfff);
         nw1 = (w1 & 0xff000fffu) | ((uint32_t)nxl << 12);
         nh2 = ((uint32_t)(uint16_t)nd << 16) | (h2 & 0xffff);
+        if (!wide_soften() && (copy || ((omh >> 12) & 3) == 0))
+            h1 = wide2d_shift_s(h1, wide2d_s_shift((int32_t)xh, (int32_t)xl, dsdx, nxh, nxl, nd));
         if (copy) {
             uint32_t h = (omh & ~((3u << 20) | (3u << 12) | (1u << 19))) | (wide_soften() ? (2u << 12) : 0);
             if (emit(ctx, 0xe7000000u, 0) || emit(ctx, h, 0x00504240u) || emit(ctx, 0xfcffffffu, 0xfffcf279u))

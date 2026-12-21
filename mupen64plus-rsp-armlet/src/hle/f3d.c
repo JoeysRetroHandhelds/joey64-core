@@ -575,6 +575,8 @@ static int wide_rect(struct f3d_task *f, uint32_t h1, uint32_t h2)
         if (nd < -32768) nd = -32768;
         uint32_t nw0 = (w0 & 0xff000000u) | ((uint32_t)nxh << 12) | (yh & 0xfff), nw1 = (w1 & 0xff000fffu) | ((uint32_t)nxl << 12);
         uint32_t nh2 = ((uint32_t)(uint16_t)nd << 16) | (h2 & 0xffff);
+        if (!wide_soften() && (copy || ((omh >> 12) & 3) == 0))          /* point at 2x and up: sample at pixel centres (wide2d.h) */
+            h1 = wide2d_shift_s(h1, wide2d_s_shift((int32_t)xh, (int32_t)xl, dsdx, nxh, nxl, nd));
         /* a point-sampled rectangle squeezed to 3/4 drops every fourth texel column (o3p run, the pause menu's text): bilinear for it */
         int relin = !copy && ((omh >> 12) & 3) != 2 && wide_soften();
         if (copy) {
