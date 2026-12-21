@@ -223,6 +223,8 @@ void write_vi_regs(void* opaque, uint32_t address, uint32_t value, uint32_t mask
     }
 }
 
+int vi_dp_held;     /* this update comes while the DP is frozen with a finished list (vi_scanout, read by parallel-RDP) */
+
 /* Show the frame and end the libretro frame. */
 static void vi_scanout(struct vi_controller* vi)
 {
@@ -235,7 +237,24 @@ static void vi_scanout(struct vi_controller* vi)
         scanouts = new_frames = 0;
     }
 
-    if (vi->dp->do_on_unfreeze & DELAY_DP_INT)
+    /* A game that keeps the DP frozen between pictures (Banjo-Kazooie, DK64) puts this scanout off until it unfreezes it, in
+     * the next retro_run: that one then has two updates and shows only the second, this one none. N64_INTERP_NOHOLD=1 has a
+     * picture to show at every VI, so there the update comes now, with vi_dp_held set: the game's list for a later picture
+     * already ran (a real RDP would wait), maybe into the buffer on screen, so that buffer must not be read again. */
+    static int frozen = -1;
+    if (frozen < 0) {
+        const char *n = getenv("N64_INTERP_NOHOLD");
+        frozen = n && n[0] == '1';
+    }
+    static uint32_t held, held_vis;
+    held += (vi->dp->do_on_unfreeze & DELAY_DP_INT) != 0;
+    if (++held_vis == 600) {
+        if (held)
+            DebugMessage(M64MSG_INFO, "VI: DP frozen at %u of 600 scanouts (%s)", held, frozen ? "shown as held" : "put off");
+        held = held_vis = 0;
+    }
+    vi_dp_held = frozen && (vi->dp->do_on_unfreeze & DELAY_DP_INT);
+    if (!frozen && (vi->dp->do_on_unfreeze & DELAY_DP_INT))
         vi->dp->do_on_unfreeze |= DELAY_UPDATESCREEN;
     else
         gfx.updateScreen();

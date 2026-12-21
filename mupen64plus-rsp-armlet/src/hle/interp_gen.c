@@ -44,6 +44,8 @@
 #endif
 #include <stdatomic.h>
 #include <stdio.h>
+#include <dlfcn.h>
+#include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -628,6 +630,7 @@ void itp_rec_cmd(unsigned kind, uint32_t a, uint32_t b, uint64_t hash)
         r_timg = a;
         break;
     case ITP_K_CIMG:
+        a &= 0xffffff;      /* as the RDP takes it: Pokemon Snap sends 803da800, and the VI's origin has no such bits */
         r_cimg = a;
         if (s->r.ncimg < 8) {
             s->r.cimg[s->r.ncimg] = a;
@@ -700,6 +703,12 @@ void itp_rdp_words(const uint32_t *w, unsigned n)
     }
 }
 
+static _Atomic int s_hold;
+void itp_choose_hold(int hold)
+{
+    atomic_store(&s_hold, hold);
+}
+
 int itp_nohold(void)
 {
     static int v = -1;
@@ -707,7 +716,7 @@ int itp_nohold(void)
         const char *e = getenv("N64_INTERP_NOHOLD");
         v = e && e[0] == '1' && !g_ident;
     }
-    return v;
+    return v && !atomic_load(&s_hold);
 }
 
 static struct slot *g_pending;
@@ -1177,6 +1186,32 @@ static int fractional_camera(const double *a, const double *b, int reason, int f
     return 1;
 }
 
+/* Developer only, N64_P2_MTX_TRACE=1: the camera and a few moving draws of every 100th picture, real and generated. */
+static void trace_mtx(const char *what, unsigned i, const double *m)
+{
+    armlet_log(ITP_INFO, "interp: mtx %s %u: %.4f %.4f %.4f %.4f / %.4f %.4f %.4f %.4f / %.4f %.4f %.4f %.4f / %.2f %.2f %.2f %.4f",
+               what, i, m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11], m[12], m[13], m[14], m[15]);
+}
+static void trace_matrices(const struct unit *c, unsigned n, const double *view, const double *view_t)
+{
+    static unsigned pictures;
+    unsigned i, shown = 0;
+    if (pictures++ % 100 != 50)
+        return;
+    trace_mtx("view", 0, view);
+    trace_mtx("view_t", 0, view_t);
+    for (i = 0; i < n && shown < 6; i++) {
+        const struct unit *u = &c[i];
+        if (u->ortho || u->stat || !u->tris || (i && !memcmp(u->mv, c[i - 1].mv, sizeof(u->mv))))
+            continue;
+        shown++;
+        trace_mtx("real", i, u->mv);
+        trace_mtx("made", i, u->sub);
+        trace_mtx("model", i, u->model);
+        trace_mtx("lens", i, u->pj);
+    }
+}
+
 /* matches prev -> cur and fills each cur unit's substitution; 0 when no frame can be generated */
 static int plan(struct slot *s)
 {
@@ -1343,6 +1378,8 @@ static int plan(struct slot *s)
         mmul(u->model, view_t, u->sub);         /* unmatched or snapped: its own pose under the blended camera */
     }
     atomic_fetch_add(&s_units, n);
+    if (getenv("N64_P2_MTX_TRACE"))
+        trace_matrices(c, n, view, view_t);
     return 1;
 }
 
@@ -1745,7 +1782,9 @@ static int replay_point(struct slot *s, unsigned index, unsigned count)
             if (!w_dx.st.len || w_dx.st.len > w_dx.st.keep)
                 return 0;
             p->size = (size_t)w_dx.st.len;
-            const int own = count > 1 || itp_nohold();
+            static int early;           /* the display can change its mind during a job */
+            if (!index) early = itp_nohold();
+            const int own = count > 1 || early;
             if (own) {
                 if (p->capacity < p->size) {
                     void *larger = realloc(p->data, p->size);
@@ -1754,7 +1793,12 @@ static int replay_point(struct slot *s, unsigned index, unsigned count)
                     p->capacity = p->size;
                 }
                 memcpy(p->data, w_dx.st.bytes, p->size);
-                if (index + 1 < count) return 1;
+                if (early) {
+                    if (index) {
+                        itp_gpu_append(p, index, s->seq);
+                        return 1;
+                    }
+                } else if (index + 1 < count) return 1;
             }
             for (i = 0; i < s->r.ncimg; i++) {
                 cf[2 * i] = s->r.cimg[i];
@@ -1764,7 +1808,7 @@ static int replay_point(struct slot *s, unsigned index, unsigned count)
             struct itp_stream owned = *p;
             if (!own) p->data = w_dx.st.bytes;
             t1 = now_ns();
-            int accepted = itp_gpu_submit(replay_streams, count, s->rdram, s->tex, s->ntex, s->seq, cf, s->r.ncimg);
+            int accepted = itp_gpu_submit(replay_streams, count, s->rdram, s->tex, s->ntex, s->seq, cf, s->r.ncimg, early);
             stage_submit += now_ns() - t1;
             if (!own) *p = owned;
             if (accepted)
@@ -1779,6 +1823,9 @@ static int replay_point(struct slot *s, unsigned index, unsigned count)
     return 0;
 }
 
+#ifdef __ANDROID__
+static void hint_job(uint64_t ns, unsigned count);
+#endif
 static void run_job(struct slot *s)
 {
 #ifdef __ANDROID__
@@ -1794,6 +1841,9 @@ static void run_job(struct slot *s)
         if (!replay_point(s, point, count)) break;
     keep_prev(s);
     dt = now_ns() - t0;
+#ifdef __ANDROID__
+    hint_job(dt, count);
+#endif
     static uint64_t stage_total;
     static unsigned stage_jobs;
 #ifdef __ANDROID__
@@ -1839,9 +1889,62 @@ static void run_job(struct slot *s)
         log_stats();
 }
 
+#ifdef __ANDROID__
+/* Dev, N64_P2_HINT_US=<us per generated picture>: the worker's own performance hint session (Android 13), its real work time
+ * against that target, so the governor sees when it is late. The host's session only knows the emulation thread's load. */
+struct AHintManager; struct AHintSession;
+static int (*hint_report)(struct AHintSession *, int64_t);
+static int (*hint_target)(struct AHintSession *, int64_t);
+static struct AHintSession *hint_session;
+static int64_t hint_us;
+
+static void hint_open(void)
+{
+    const char *e = getenv("N64_P2_HINT_US");
+    void *lib;
+    struct AHintManager *(*manager)(void);
+    struct AHintSession *(*create)(struct AHintManager *, const int32_t *, size_t, int64_t);
+    const int32_t tid = gettid();
+    if (!e || (hint_us = atoi(e)) <= 0)
+        return;
+    lib = dlopen("libandroid.so", RTLD_NOW);
+    if (lib) {
+        manager = (struct AHintManager *(*)(void))dlsym(lib, "APerformanceHint_getManager");
+        create = (struct AHintSession *(*)(struct AHintManager *, const int32_t *, size_t, int64_t))dlsym(lib, "APerformanceHint_createSession");
+        hint_report = (int (*)(struct AHintSession *, int64_t))dlsym(lib, "APerformanceHint_reportActualWorkDuration");
+        hint_target = (int (*)(struct AHintSession *, int64_t))dlsym(lib, "APerformanceHint_updateTargetWorkDuration");
+        if (manager && create && hint_report && hint_target && manager())
+            hint_session = create(manager(), &tid, 1, hint_us * 1000);
+    }
+    armlet_log(ITP_INFO, "interp: worker performance hint %s, %lld us a picture", hint_session ? "on" : "not available", (long long)hint_us);
+}
+
+static void hint_job(uint64_t ns, unsigned count)
+{
+    static unsigned last;
+    if (!hint_session || !ns || !count)
+        return;
+    if (count != last)
+        hint_target(hint_session, hint_us * 1000 * count);
+    last = count;
+    hint_report(hint_session, (int64_t)ns);
+}
+#endif
+
+int itp_in_work(uint64_t seq)
+{
+    for (int i = 0; i < NSLOT; i++)
+        if (atomic_load(&g_slot[i].state) >= 2 && g_slot[i].seq == seq)
+            return 1;
+    return 0;
+}
+
 static void *worker(void *arg)
 {
     (void)arg;
+#ifdef __ANDROID__
+    hint_open();
+#endif
     for (;;) {
         struct slot *s;
         pthread_mutex_lock(&w_mx);

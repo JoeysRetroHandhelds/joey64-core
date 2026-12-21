@@ -43,10 +43,17 @@ unsigned itp_path_event(void *dx, uint32_t pc, unsigned depth, unsigned taken);
 struct itp_stream { uint8_t *data; size_t size, capacity; };
 /* Lend the single midpoint. Transfer owned buffers for a complete multi-point batch. */
 int itp_gpu_submit(struct itp_stream *points, unsigned count, const uint8_t *src_rdram, const uint32_t *blocks, unsigned nblocks,
-                   uint64_t seq, const uint32_t *cimgs, unsigned ncimg);   /* cimgs: ncimg pairs (address, colour image word 0) */
+                   uint64_t seq, const uint32_t *cimgs, unsigned ncimg,    /* cimgs: ncimg pairs (address, colour image word 0) */
+                   int early);                                             /* no-hold: only points[0] is there yet */
+/* No-hold: the batch goes over with its first picture, the others follow one by one as they are replayed. */
+void itp_gpu_append(struct itp_stream *point, unsigned index, uint64_t seq);
+/* a replay of this real task is queued or running */
+int itp_in_work(uint64_t seq);
 void itp_set_points(unsigned count);
 /* N64_INTERP_NOHOLD=1: every batch is queued, and shown before its real picture's swap (rdp.cpp Itp::ahead) */
 int itp_nohold(void);
+/* the display: this game never has a picture ready before its swap, so its real pictures wait for the generated ones (or not) */
+void itp_choose_hold(int hold);
 /* the newest colour image of a real task at or below `origin`: its address and sequence; 0 when none covers it */
 uint64_t itp_real_at(uint32_t origin, uint32_t *addr);
 /* the seq of the real task that drew the colour image at `addr` last (0: none) */

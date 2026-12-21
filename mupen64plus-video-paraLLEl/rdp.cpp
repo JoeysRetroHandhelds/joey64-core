@@ -5721,6 +5721,8 @@ void ra_state(bool restore)
 // real image on the next VI. The real frontend, its RDRAM and the emulated VI are untouched.
 #include "../mupen64plus-rsp-armlet/src/interp_gen.h"
 #include "../mupen64plus-rsp-armlet/src/interp_cadence.h"
+#include "framegen_hold.h"
+extern "C" int vi_dp_held;
 namespace Itp
 {
 // The thread driving the second processor (the emulation thread at a scanout or a rebuild, the worker at a submit)
@@ -5743,6 +5745,7 @@ static itp_stream pending[5];
 struct ReplayBatch {
 	itp_stream points[5]{};
 	unsigned count = 0, block_count = 0;
+	unsigned ready = 0;                     // the points replayed so far (no-hold: they come one by one)
 	uint64_t seq = 0;
 	uint32_t cimgs[8]{};
 	unsigned ncimg = 0;
@@ -5752,7 +5755,7 @@ struct ReplayBatch {
 	{
 		for (auto &p : points) { free(p.data); p = {}; }
 		blocks.reset();
-		count = block_count = 0;
+		count = block_count = ready = 0;
 		seq = 0;
 	}
 };
@@ -5863,6 +5866,11 @@ static uint32_t last_origin;
 static unsigned run_now, run_prev;
 static bool create_failed;                     // not supported here: no generated frames, no retry every refresh
 static unsigned st_vis, st_new, st_shown, st_forced, st_late, st_short, st_busy, st_repeat;
+namespace Ahead
+{
+static std::condition_variable queued_cv;      // a batch was queued
+static unsigned st_held_us, st_held_n;
+}
 
 static void create()
 {
@@ -5913,6 +5921,12 @@ static void log_stats()
 	         "not ready %u, image shown under 2 VIs before %u, processor busy %u, repeats %u; engine=P2 full-rate bypass=%u",
 	         st_vis, st_new, st_shown, st_forced, st_late, st_short, st_busy, st_repeat, st_short);
 	itp_note_stat(line);
+	if (Ahead::st_held_n)
+	{
+		snprintf(line, sizeof(line), "interp: waited for a replay %u times, %.2f ms each", Ahead::st_held_n, Ahead::st_held_us / 1e3 / Ahead::st_held_n);
+		itp_note_stat(line);
+		Ahead::st_held_us = Ahead::st_held_n = 0;
+	}
 	st_vis = st_new = st_shown = st_forced = st_late = st_short = st_busy = st_repeat = 0;
 }
 
@@ -5930,7 +5944,8 @@ static uint64_t loaded_seq;
 static ReplayBatch active;
 static uint32_t active_addr;
 static unsigned slots;                         // refreshes from the picture on screen to the next, as the last interval held
-static unsigned st_pic, st_ahead, st_none, st_locked, st_wait_n;
+static bool moved;                             // the VI's origin moved this refresh, by a line for the next field when interlaced
+static unsigned st_pic, st_ahead, st_none, st_locked, st_unready, st_wait_n;
 static uint64_t st_wait;
 
 static bool load()                             // mtx held
@@ -5952,6 +5967,7 @@ static bool load()                             // mtx held
 			memcpy(mem + size_t(b.blocks[i].index) * 64, b.blocks[i].bytes, 64);
 		for (unsigned i = 0; i < 5; i++) std::swap(active.points[i], b.points[i]);
 		active.count = b.count;
+		active.ready = b.ready;
 		b.count = 0;
 		active_addr = addr;
 		loaded_seq = shown_seq + 1;
@@ -5969,8 +5985,20 @@ static Vulkan::ImageHandle point(unsigned slot, const ScanoutOptions &opts)
 	std::unique_lock<std::mutex> lk(mtx, std::try_to_lock);
 	if (!lk.owns_lock()) { st_locked++; return {}; }
 	ThreadIndex2 ti;
-	if (!load()) { st_none++; return {}; }
-	const int i = itp_slot_point(slot, slots, active.count);
+	bool have = load();
+	// Dev, N64_P2_WAIT_US=<us>: a game that finishes its picture just before a refresh (Mario Kart 64: 0-4 ms) has its first
+	// generated one a moment too late for the slot after it. Wait that long at most, only while its replay is in work.
+	static const int wait_us = getenv("N64_P2_WAIT_US") ? atoi(getenv("N64_P2_WAIT_US")) : 0;
+	if (!have && wait_us > 0 && itp_in_work(shown_seq + 1))
+	{
+		const auto t0 = std::chrono::steady_clock::now();
+		queued_cv.wait_for(lk, std::chrono::microseconds(wait_us), [&] { return have = load(); });
+		st_held_us += unsigned(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+		st_held_n++;
+	}
+	if (!have) { st_none++; return {}; }
+	const int due = itp_slot_point(slot, slots, active.count), i = std::min(due, int(active.ready) - 1); // the newest one replayed
+	if (i < due) st_unready++;
 	if (i <= last_point || itp_real_seq_for(active_addr) != loaded_seq) return {};
 	if (!enqueue_point(active.points[i])) return {};
 	last_point = i;
@@ -5998,7 +6026,9 @@ static bool tick()
 	const uint32_t origin = *GET_GFX_INFO(VI_ORIGIN_REG) & 0xffffff;
 	uint32_t addr = 0;
 	const uint64_t seq = itp_real_at(origin, &addr);
-	const bool fresh = seq != shown_seq || (seq && addr != shown_addr) || (!seq && origin != last_origin);
+	bool fresh = seq != shown_seq || (seq && addr != shown_addr) || (!seq && origin != last_origin);
+	if (vi_dp_held && origin == last_origin) fresh = false; // a later picture went into the buffer on screen early
+	moved = origin != last_origin;
 	last_origin = origin;
 	++st_vis;
 	if (fresh)
@@ -6019,12 +6049,12 @@ static bool tick()
 		run_now++;
 	if (st_vis >= 600)
 	{
-		char line[260];
-		snprintf(line, sizeof(line), "interp: nohold, last %u VIs: %u new images, %u generated ahead, no batch %u, locked %u, "
-		         "GPU wait %.2f ms x%u, slots %u", st_vis, st_pic, st_ahead, st_none, st_locked,
+		char line[320];
+		snprintf(line, sizeof(line), "interp: nohold, last %u VIs: %u new images, %u generated ahead, no batch %u, locked %u, not replayed yet %u, waited %.2f ms x%u, "
+		         "GPU wait %.2f ms x%u, slots %u", st_vis, st_pic, st_ahead, st_none, st_locked, st_unready, st_held_n ? st_held_us / 1e3 / st_held_n : 0.0, st_held_n,
 		         st_wait_n ? st_wait / 1e6 / st_wait_n : 0.0, st_wait_n, slots);
 		itp_note_stat(line);
-		st_pic = st_ahead = st_none = st_locked = st_wait_n = 0;
+		st_pic = st_ahead = st_none = st_locked = st_unready = st_wait_n = st_held_us = st_held_n = 0;
 		st_wait = 0;
 		log_stats();
 	}
@@ -6137,6 +6167,7 @@ static int decide()
 	// has no finished replay, and require the exact single-point sequence.
 	static const bool near_origin = getenv("N64_INTERP_CONTROL") && getenv("N64_P2_NEAR_ORIGIN");
 	unsigned skipped = 0;
+	const auto pick = [&] {
 	for (auto &d : drawn)
 	{
 		uint32_t bytes = (d.width << d.siz) >> 1;
@@ -6162,6 +6193,24 @@ static int decide()
 			}
 		}
 	}
+	return mode != 0;
+	};
+	pick();
+	// Dev, N64_P2_WAIT_US=<us>: a game that finishes its picture just before the refresh (Pokemon Snap: under 2 ms) has its replay
+	// still in work here. Wait that long at most: without it such a game never gets a generated picture.
+	static const int wait_us = getenv("N64_P2_WAIT_US") ? atoi(getenv("N64_P2_WAIT_US")) : 0;
+	if (!mode && wait_us > 0 && !forecast)
+	{
+		uint32_t addr = 0;
+		const uint64_t seq = itp_real_at(origin, &addr);
+		if (seq && itp_in_work(seq))
+		{
+			const auto t0 = std::chrono::steady_clock::now();
+			Ahead::queued_cv.wait_for(lk, std::chrono::microseconds(wait_us), [&] { return pick() || !itp_in_work(seq); });
+			Ahead::st_held_us += unsigned(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+			Ahead::st_held_n++;
+		}
+	}
 	if (near_origin)
 	{
 		static unsigned checks, bypassed, replaced;
@@ -6170,6 +6219,24 @@ static int decide()
 		if (++checks % 100 == 0)
 			log_cb(RETRO_LOG_INFO, "interp: near origin checks=%u rejected=%u redirected=%u\n",
 			       checks, bypassed, replaced);
+	}
+	static const bool misses = getenv("N64_INTERP_CONTROL") && getenv("N64_P2_MISS_TRACE");
+	if (!mode && misses)
+	{
+		static unsigned n;
+		if (n++ % 60 < 2)
+		{
+			uint32_t addr = 0;
+			const uint64_t seq = itp_real_at(origin, &addr);
+			char line[400];
+			int k = snprintf(line, sizeof(line), "interp: miss: origin %06x is %06x of task %llu%s; pending %u of task %llu; drawn", origin, addr,
+			                 (unsigned long long)seq, itp_in_work(seq) ? " (in work)" : "", pending_count, (unsigned long long)pending_seq);
+			for (auto &d : drawn)
+				if (d.seq && k < 340)
+					k += snprintf(line + k, sizeof(line) - k, " %06x:%llu%s(%llu)", d.addr, (unsigned long long)d.seq, d.batched ? "b" : "",
+					              (unsigned long long)itp_real_seq_for(d.addr));
+			itp_note_stat(line);
+		}
 	}
 	if (!mode)
 		st_late++;
@@ -6210,9 +6277,9 @@ static Vulkan::ImageHandle scanout(const ScanoutOptions &opts, bool *more = null
 				memcpy(mem + size_t(b.blocks[i].index) * 64, b.blocks[i].bytes, 64);
 			pending_count = pending_index = 0;
 			if (!enqueue_point(b.points[0])) return {};
-			for (unsigned i = 1; i < b.count; ++i)
+			for (unsigned i = 1; i < b.ready; ++i)
 				std::swap(pending[i], b.points[i]);
-			pending_count = b.count;
+			pending_count = b.ready;
 			pending_index = 1;
 			pending_seq = b.seq;
 			b.count = 0;
@@ -6282,14 +6349,14 @@ static bool Itp::enqueue_point(const itp_stream &point)
 
 extern "C" int itp_gpu_submit(itp_stream *points, unsigned count, const uint8_t *src,
                               const uint32_t *blocks, unsigned nblocks, uint64_t seq,
-                              const uint32_t *cimgs, unsigned ncimg)
+                              const uint32_t *cimgs, unsigned ncimg, int early)
 {
 	using namespace Itp;
 	std::unique_lock<std::mutex> lk(mtx);
 	if (!cp || !count || count > 5)
 		return 0;
 	constexpr unsigned limit = 32768;
-	const bool nohold = itp_nohold();
+	const bool nohold = early != 0;
 	const bool stage = nohold || (count > 1 && getenv("N64_INTERP_CONTROL") && getenv("N64_P2_STAGE_BLOCKS"));
 	std::unique_ptr<ReplayBatch::Block[]> lease;
 	if (stage)
@@ -6343,12 +6410,14 @@ extern "C" int itp_gpu_submit(itp_stream *points, unsigned count, const uint8_t 
 			}
 		}
 		if (b.count) ++st_missed;
-		for (unsigned i = 0; i < count; ++i) std::swap(b.points[i], points[i]);
+		b.ready = nohold ? 1 : count;
+		for (unsigned i = 0; i < b.ready; ++i) std::swap(b.points[i], points[i]);
 		b.seq = seq;
 		b.block_count = nblocks;
 		b.count = count;
 		b.ncimg = std::min(ncimg, 8u);
 		for (unsigned c = 0; c < b.ncimg; c++) b.cimgs[c] = cimgs[2 * c];
+		Ahead::queued_cv.notify_all();
 		++st_queued;
 	}
 	else
@@ -6385,7 +6454,20 @@ extern "C" int itp_gpu_submit(itp_stream *points, unsigned count, const uint8_t 
 		drawn[slot].width = (fmt & 0xfff) + 1;
 		drawn[slot].siz = (fmt >> 19) & 3;
 	}
+	Ahead::queued_cv.notify_all();
 	return 1;
+}
+
+extern "C" void itp_gpu_append(itp_stream *point, unsigned index, uint64_t seq)
+{
+	using namespace Itp;
+	std::lock_guard<std::mutex> lk(mtx);
+	ReplayBatch *to = Ahead::loaded_seq == seq && Ahead::active.count ? &Ahead::active : nullptr;
+	for (auto &b : batches)
+		if (b.count && b.seq == seq) to = &b;
+	if (!to || index >= to->count || index != to->ready) return;
+	std::swap(to->points[index], *point);
+	to->ready = index + 1;
 }
 
 extern "C" int itr_on;
@@ -6414,9 +6496,19 @@ static bool trace()
 	return v;
 }
 static unsigned lead[6], hold[8], margin[6], early2[6], pics, stale, unknown, resumed, origins;
+// Dev N64_INTERP_AUTOHOLD=1 (with N64_INTERP_NOHOLD=1): a game that never finishes a picture two refreshes before its swap
+// gets the hold instead, so its generated pictures have a refresh to go to.
+static FramegenHold choice;
+static bool choose()
+{
+	static const bool v = getenv("N64_INTERP_AUTOHOLD") && *getenv("N64_INTERP_AUTOHOLD") == '1' &&
+	                      getenv("N64_INTERP_NOHOLD") && *getenv("N64_INTERP_NOHOLD") == '1';
+	return v && itp_on;
+}
+static unsigned new_lead, new_up;              // the picture that came on screen this VI: its lead, how long the one before was up
 static bool on()
 {
-	return trace() || track;
+	return trace() || track || choose();
 }
 static int64_t now()
 {
@@ -6472,17 +6564,20 @@ static void tick()
 	origins += origin != last_origin;
 	last_origin = origin;
 	vi_ns[vi % 8] = now();
+	new_up = new_lead = 0;
 	if (!b) unknown++;
 	else if (b->addr != last_addr)
 	{
 		pics++;
 		hold[std::min<uint64_t>(vi - last_new, 7)]++;
+		new_up = unsigned(std::min<uint64_t>(vi - last_new, 60));
 		last_new = vi;
 		last_addr = b->addr;
 		if (!b->drawn || b->open || !b->fulls) stale++;
 		else
 		{
 			const uint64_t n = vi - b->vi;
+			new_lead = unsigned(std::min<uint64_t>(n, 60));
 			lead[std::min<uint64_t>(n, 5)]++;
 			if (n >= 1) margin[bucket(vi_ns[(vi - 1) % 8] - b->ns)]++;
 			if (n >= 2) early2[bucket(vi_ns[(vi - 2) % 8] - b->ns)]++;
@@ -7000,6 +7095,8 @@ void deinit()
 		Itp::gpu_base = Itp::gpu_samples = 0;
 		Itp::busy_cap = 5;
 		itp_set_points(1);
+		Gap::choice.reset();
+		itp_choose_hold(0);
 		Itp::next_point = Itp::force_next = false;
 		for (auto &d : Itp::drawn) d = {};
 	}
@@ -7295,6 +7392,20 @@ void complete_frame()
 #ifdef JOEY64_INTERP_TRACE
 	if (Gap::on())
 		Gap::tick();
+	if (Gap::choose() && Gap::new_up && Gap::choice.picture(Gap::new_up * (Itp::double_refresh ? 2 : 1), Gap::new_lead >= 2))
+	{
+		log_cb(RETRO_LOG_INFO, "interp: real pictures %s\n", Gap::choice.hold ? "wait for the generated ones (none is ready before its swap)"
+		                                                                       : "on their own refresh again");
+		itp_choose_hold(Gap::choice.hold);
+		std::lock_guard<std::mutex> lk(Itp::mtx);
+		Itp::ThreadIndex2 ti;
+		Itp::Ahead::drop();
+		for (auto &b : Itp::batches) b.count = 0;
+		memset(Itp::drawn, 0, sizeof(Itp::drawn));
+		Itp::pending_count = Itp::pending_index = 0;
+		Itp::pending_seq = 0;
+		Itp::force_next = Itp::next_point = false;
+	}
 	const bool nohold = itp_on && itp_nohold();
 	bool ahead_fresh = true;
 	if (nohold)
@@ -7329,6 +7440,16 @@ void complete_frame()
 	}
 	else if (next_on)
 		Next::offer(nullptr, next_state ? 2 : 0);
+	{
+		static uint32_t scanned;
+		const uint32_t origin = *GET_GFX_INFO(VI_ORIGIN_REG) & 0xffffff;
+		if (vi_dp_held && origin == scanned && !nohold)
+		{
+			frame_valid = false;
+			return;
+		}
+		scanned = origin;
+	}
 #else
 	const int itp_mode = 0;
 #endif
@@ -7466,9 +7587,15 @@ void complete_frame()
 				second_generated = false;
 			}
 		}
+		// The other field of the picture on screen (480i: THPS2 lost half its fields here), no generated one shown since.
+		if (!image && Itp::Ahead::moved && Itp::Ahead::last_point < 0)
+			image = frontend->scanout(opts);
 		// Nothing newer: what is on screen stays. Scanning the game's buffer again would step back behind a generated one.
 		if (!image)
+		{
+			frame_valid = false;
 			return;
+		}
 	}
 	else if (generated && Itp::double_refresh)
 	{
@@ -7565,6 +7692,7 @@ void complete_frame()
 	retro_image_handles[index] = image;
 
 #ifdef JOEY64_INTERP_TRACE
+	const unsigned held = itp_on && !itp_nohold() ? 4u : 0u; // the real pictures wait for the generated ones: the app's delay count needs it
 	if (Itp::stage_pair && itp_on)
 	{
 		if (second && second->get_width() == width && second->get_height() == height)
@@ -7573,9 +7701,9 @@ void complete_frame()
 			extra.create_info.image = second->get_image();
 			extra.image_view = second->get_view().get_view();
 			Itp::second_images[Itp::second_cursor++ % 8] = second;
-			Itp::stage_pair(&extra, (generated ? 1u : 0u) | (second_generated ? 2u : 0u));
+			Itp::stage_pair(&extra, (generated ? 1u : 0u) | (second_generated ? 2u : 0u) | held);
 		}
-		else Itp::stage_pair(nullptr, generated ? 1u : 0u);
+		else Itp::stage_pair(nullptr, (generated ? 1u : 0u) | held);
 	}
 #endif
 	end_ts = device->write_calibrated_timestamp();
