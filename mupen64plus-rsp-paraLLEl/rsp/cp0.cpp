@@ -21,6 +21,8 @@ extern "C" int rdram_dma_guard_src;
 // Dev (N64_AGUARD_READ, 2026-12-10): the microcode's DMA reads of RDRAM, and the end of each guarded DMA.
 extern "C" void (*rdram_read_guard)(uint32_t dram_addr, uint32_t length);
 extern "C" void (*rdram_dma_guard_end)(void);
+// N64_WIDE (arMLEt, joey64_armlet.c): called after a single 64-byte copy into DMEM, the size of a matrix. NULL unless it is on.
+extern "C" { void (*rsp_wide_dma)(uint32_t *words); }
 #endif
 #include "../prsp_rdp_defer.h"
 
@@ -310,6 +312,11 @@ extern "C"
 			source += length + skip;
 			dest += length;
 		} while (++i <= count);
+
+#ifdef PARALLEL_INTEGRATION
+		if (rsp_wide_dma && length == 64 && count == 0 && !((dest - 64) & 0x1000) && ((dest - 64) & 0xfff) <= 0xfc0)
+			rsp_wide_dma(rsp->dmem + (((dest - 64) & 0xfff) >> 2));
+#endif
 
 		*rsp->cp0.cr[CP0_REGISTER_DMA_DRAM] = source;
 		*rsp->cp0.cr[CP0_REGISTER_DMA_CACHE] = dest;

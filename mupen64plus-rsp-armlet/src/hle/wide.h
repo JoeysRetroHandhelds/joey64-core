@@ -148,6 +148,37 @@ static inline void wide_squeeze_x(struct f3d_mtx *mp, int32_t k_q16)
     }
 }
 
+/* A 64-byte block a microcode copies from RDRAM (words as the RSP's memory holds them), for the microcodes without a native build: a camera
+ * matrix of about 4:3 is squeezed in place. The viewport isn't known here, so only an aspect of 1.25-1.50 counts. 1: squeezed, 2: a 16:9 camera
+ * (a widescreen code's), 0: anything else (model matrices have no perspective column, vertices don't fit the shape). */
+#define WIDE_DMA_LO 1.25
+#define WIDE_DMA_HI 1.50
+static inline int wide_words_squeeze(uint32_t w[16], int32_t k_q16)
+{
+    struct f3d_mtx m;
+    double a;
+    if (!((w[1] | w[3] | w[5]) & 0xffff) && !((w[9] | w[11] | w[13]) & 0xffff))
+        return 0;                                       /* (column 3 of rows 0-2 is zero: no perspective, the common case) */
+    for (int i = 0; i < 8; i++) {
+        m.i[i / 2][i % 2 * 2] = (int16_t)(w[i] >> 16);
+        m.i[i / 2][i % 2 * 2 + 1] = (int16_t)w[i];
+        m.f[i / 2][i % 2 * 2] = (uint16_t)(w[8 + i] >> 16);
+        m.f[i / 2][i % 2 * 2 + 1] = (uint16_t)w[8 + i];
+    }
+    if (!wide_persp_aspect(&m, &a))
+        return 0;
+    if (a >= 1.70 && a <= 1.85)
+        return 2;
+    if (a < WIDE_DMA_LO || a > WIDE_DMA_HI)
+        return 0;
+    wide_squeeze_x(&m, k_q16);
+    for (int i = 0; i < 8; i += 2) {
+        w[i] = (uint32_t)(uint16_t)m.i[i / 2][0] << 16 | (w[i] & 0xffff);
+        w[8 + i] = (uint32_t)m.f[i / 2][0] << 16 | (w[8 + i] & 0xffff);
+    }
+    return 1;
+}
+
 /* N64_WIDE: unset, empty or "0" = off; "1" = 16:9; "W:H" = that aspect (W/H > 4/3, at most 4:1). Returns the 0.16 factor, or 0 when off. */
 static inline int32_t wide_parse_env(const char *e)
 {

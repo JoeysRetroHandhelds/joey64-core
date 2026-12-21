@@ -405,6 +405,40 @@ int main(void)
             }
         }
     }
+    {   /* a matrix as the RSP's memory holds it, squeezed in place: the same as wide_squeeze_x, nothing else touched */
+        struct f3d_mtx m, r;
+        uint32_t w[16], o[16];
+        static const struct { float asp; int want; } c[] = { { 1.3333f, 1 }, { 1.381f, 1 }, { 1.4545f, 1 }, { 1.7778f, 2 }, { 1.0f, 0 }, { 1.6f, 0 }, { 2.6667f, 0 } };
+        for (unsigned t = 0; t < sizeof(c) / sizeof(c[0]) + 2; t++) {
+            int want = t < sizeof(c) / sizeof(c[0]) ? c[t].want : 0;
+            if (t < sizeof(c) / sizeof(c[0]))
+                persp(&m, 45, c[t].asp, 100, 12800, 1);
+            else if (t == sizeof(c) / sizeof(c[0]))
+                ortho(&m, 0, 320, 0, 240, -10, 10, 1);
+            else {
+                float mv[4][4] = { { 0.6f, 0, 0.8f, 0 }, { 0, 1, 0, 0 }, { -0.8f, 0, 0.6f, 0 }, { 100, -20, 5, 1 } };
+                f2l(mv, &m);
+            }
+            for (int i = 0; i < 8; i++) {
+                w[i] = (uint32_t)(uint16_t)m.i[i / 2][i % 2 * 2] << 16 | (uint16_t)m.i[i / 2][i % 2 * 2 + 1];
+                w[8 + i] = (uint32_t)m.f[i / 2][i % 2 * 2] << 16 | m.f[i / 2][i % 2 * 2 + 1];
+            }
+            memcpy(o, w, sizeof(w));
+            int got = wide_words_squeeze(w, 49152);
+            CHECK(got == want, "matrix copy %u: %d, expected %d", t, got, want);
+            if (got != 1) {
+                CHECK(!memcmp(o, w, sizeof(w)), "matrix copy %u changed", t);
+                continue;
+            }
+            r = m;
+            wide_squeeze_x(&r, 49152);
+            for (int i = 0; i < 8; i++) {
+                CHECK(w[i] == ((uint32_t)(uint16_t)r.i[i / 2][i % 2 * 2] << 16 | (uint16_t)r.i[i / 2][i % 2 * 2 + 1]), "matrix copy %u, word %d", t, i);
+                CHECK(w[8 + i] == ((uint32_t)r.f[i / 2][i % 2 * 2] << 16 | r.f[i / 2][i % 2 * 2 + 1]), "matrix copy %u, word %d", t, 8 + i);
+            }
+            CHECK(memcmp(o, w, sizeof(w)), "matrix copy %u not changed", t);
+        }
+    }
     {   /* wide_classify: cameras and viewports as measured in save states (aspect, width, height) */
         static const struct { const char *what; double a, w, h; enum wide_kind k; } c[] = {
             { "Super Mario 64", 1.3333, 320, 240, WIDE_NORMAL }, { "Super Mario 64, code", 1.7734, 320, 240, WIDE_ALREADY },
