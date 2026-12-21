@@ -171,6 +171,7 @@ static int overlay_match(const struct hle_task *t, unsigned desc)
     unsigned reg = hle_dm16(t, desc + 4), imem = hle_dm16(t, desc + 6) & 0xff8, len = ((reg & 0xfff) + 1 + 7) & ~7u;
     if (imem + len > 0x1000 || (dram & 0x7fffff) + len > 0x800000)
         return 0;
+    HLE_SEEN(t, dram & 0x7ffff8, len);
     return memcmp((const uint8_t *)t->imem + imem, t->rdram + (dram & 0x7ffff8), len) == 0;
 }
 
@@ -642,6 +643,7 @@ static const struct hle_ucode *loaded_build(const struct hle_task *t, uint32_t s
     const struct hle_ucode *u = NULL;
     uint64_t key = 0;
     unsigned i;
+    HLE_SEEN(t, src, 0x1000);
     for (i = 0; i < 2; i++)
         if (slot[i].used && slot[i].addr == src && !memcmp(slot[i].text, t->rdram + src, 0xf48)) {
             key = slot[i].key;
@@ -745,6 +747,7 @@ static const char *f3_wait_state(struct hle_task *t, const struct f3dex2_build *
  * state it started from. The tracker of the fork is left as the slice's N idle polls leave it. */
 static int f3_wait_unchanged(struct hle_task *t, uint32_t target)
 {
+    HLE_SEEN(t, target, F2_IN_REFILL);
     return !MUT(481, memcmp(&t->dmem[F2_IN >> 2], t->rdram + target, F2_IN_REFILL), 0);
 }
 
@@ -956,6 +959,8 @@ static int run_loop(struct f3 *f, int *handover)
                 return hle_decline(t, "G_LOAD_UCODE outside RDRAM");
             }
             f->nb = b;
+            HLE_SEEN(t, src, 0x1000);
+            HLE_SEEN(t, cur, 0x1000);
             if (memcmp(t->rdram + src, t->rdram + cur, 0xf48)) {
                 const struct hle_ucode *nu = loaded_build(t, src);
                 /* the probe derives a loaded text too (the G_RDPHALF_1 address is the image of DMEM 0: docs/design.md, "The probe and the ucode cache"); a replay notes it as well: a latched
@@ -980,6 +985,7 @@ static int run_loop(struct f3 *f, int *handover)
             if (f->lean) {                              /* the stub reads the command's second word from the input buffer. The lean mode does not keep the buffer in DMEM, but the microcode that is loaded goes on from
                                                          * DMEM as it is: its output buffers lie over this one, and the bytes it does not write of its commands (the seven after a one-byte sync) are what the
                                                          * buffer held, so the last chunk of the display list (168 bytes before k0) is put there. */
+                HLE_SEEN(t, (f->k0 - F2_IN_REFILL) & 0x7ffff8, F2_IN_REFILL);
                 if (MUT(251, 1, 0))
                     memcpy(&t->dmem[F2_IN >> 2], t->rdram + ((f->k0 - F2_IN_REFILL) & 0x7ffff8), F2_IN_REFILL);
                 hle_st32(t, F2_IN_END + f->k1 - 8, w0);

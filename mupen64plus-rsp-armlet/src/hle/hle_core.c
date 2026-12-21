@@ -363,6 +363,7 @@ void hle_dma_read(struct hle_task *t, unsigned mem_addr, unsigned dram_addr, uin
         if ((cache & 0xfff) + length > 0x1000)
             length = 0x1000 - (cache & 0xfff);
         if (length && (dram & 0x7ffffc) + length <= 0x800000) {
+            HLE_SEEN(t, dram & 0x7ffffc, length);
             memcpy(t->dmem + (cache >> 2), ram_for(t->rdram, dram & 0x7ffffc, length, 0) + (dram & 0x7ffffc), length);
             *t->cr[0] = cache + length;
             *t->cr[1] = dram + length + skip;
@@ -527,6 +528,13 @@ int hle_mtc0(struct hle_task *t, unsigned rd, uint32_t value)
     if (t->dx)
         return dx_mtc0(t, rd, value);
     rd &= 15;
+#ifdef JOEY64_INTERP_TRACE
+    if (rd == 2 && __builtin_expect(itp_live, 0)) {      /* a DMA of the interpreter: rows of length, skip apart */
+        uint32_t len = ((value & 0xfff) + 8) & ~7u, step = len + ((value >> 20) & 0xfff), k;
+        for (k = 0; k <= ((value >> 12) & 0xff); k++)
+            itp_mark(dram + k * step, len);
+    }
+#endif
     mode = prsp_native_mtc0(rd, value);
     if (K.stream && t->log) {
         if (rd == 9)

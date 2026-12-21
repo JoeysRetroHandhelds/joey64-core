@@ -229,6 +229,7 @@ static struct src fetch(struct f3d_task *f, uint32_t dram, uint32_t lenreg)
         s.img = f->t->dmem; s.base = f->L->geombuf; s.ram = 0;
     } else {
         s.img = (const uint32_t *)f->t->rdram; s.base = dram & 0x7ffff8; s.ram = 1;
+        HLE_SEEN(f->t, s.base, ((lenreg & 0x1ff) | 7) + 9);
     }
     return s;
 }

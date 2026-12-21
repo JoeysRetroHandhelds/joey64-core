@@ -45,6 +45,10 @@ struct itp_stream { uint8_t *data; size_t size, capacity; };
 int itp_gpu_submit(struct itp_stream *points, unsigned count, const uint8_t *src_rdram, const uint32_t *blocks, unsigned nblocks,
                    uint64_t seq, const uint32_t *cimgs, unsigned ncimg);   /* cimgs: ncimg pairs (address, colour image word 0) */
 void itp_set_points(unsigned count);
+/* N64_INTERP_NOHOLD=1: every batch is queued, and shown before its real picture's swap (rdp.cpp Itp::ahead) */
+int itp_nohold(void);
+/* the newest colour image of a real task at or below `origin`: its address and sequence; 0 when none covers it */
+uint64_t itp_real_at(uint32_t origin, uint32_t *addr);
 /* the seq of the real task that drew the colour image at `addr` last (0: none) */
 uint64_t itp_real_seq_for(uint32_t addr);
 void itp_note_stat(const char *line);

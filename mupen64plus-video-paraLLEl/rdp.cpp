@@ -5744,6 +5744,8 @@ struct ReplayBatch {
 	itp_stream points[5]{};
 	unsigned count = 0, block_count = 0;
 	uint64_t seq = 0;
+	uint32_t cimgs[8]{};
+	unsigned ncimg = 0;
 	struct Block { uint32_t index; uint8_t bytes[64]; };
 	std::unique_ptr<Block[]> blocks;
 	void release()
@@ -5754,7 +5756,7 @@ struct ReplayBatch {
 		seq = 0;
 	}
 };
-static ReplayBatch batches[3];
+static ReplayBatch batches[4];
 // Private pilot. The worker owns this lease exclusively while copying.
 static std::unique_ptr<ReplayBatch::Block[]> copy_spare;
 static uint64_t copy_epoch;
@@ -5798,53 +5800,60 @@ extern "C" __attribute__((visibility("default"))) void joey64_interp_pair(unsign
 		force_next = false;
 	}
 }
-// Use the combined RDP render pass time as a conservative price for
-// each extra replay. This is not the total cost of a presentation.
-static uint64_t gpu_base, gpu_price;
+static uint64_t gpu_base;
 static unsigned gpu_samples;
-static unsigned price_held3, price_shown;
-static uint64_t price_trial;
+static unsigned busy_cap = 5;                  // generated pictures an interval the GPU keeps up with
 static void plan_interval(unsigned held)
 {
 	static const bool multi = getenv("N64_INTERP_TARGET") && !strcmp(getenv("N64_INTERP_TARGET"), "60");
 	if (!multi && !double_refresh) return;
-	uint64_t total = RDP::joey_gpu_total_ns.load(std::memory_order_relaxed);
-	static const bool observe = getenv("N64_INTERP_CONTROL") && getenv("N64_P2_OBSERVED") &&
-	                            !strcmp(getenv("N64_P2_OBSERVED"), "1");
-	price_held3 += held == 3;
+	// GPU time per picture says little: an idle GPU runs at a third of its clock, and the same picture then takes three times as
+	// long. What counts is whether it is busy all the time although its governor has had a second to raise the clock.
+	static std::chrono::steady_clock::time_point window, retry;
+	static unsigned hot, last_busy, peak;
+	const unsigned wanted = held && held <= 3 ? held * (double_refresh ? 2 : 1) - 1 : 0;
 	if (++gpu_samples >= 8)
 	{
-		gpu_price = total > gpu_base ? (total - gpu_base) / gpu_samples : 0;
-		price_trial = itp_observed_price(total > gpu_base ? total - gpu_base : 0,
-		                                 gpu_samples, price_held3, price_shown);
-		price_held3 = price_shown = 0;
+		const auto now = std::chrono::steady_clock::now();
+		const uint64_t total = RDP::joey_gpu_total_ns.load(std::memory_order_relaxed);
+		const uint64_t wall = std::chrono::duration_cast<std::chrono::nanoseconds>(now - window).count();
+		if (gpu_base && total > gpu_base && wall < 2000000000ull)
+		{
+			last_busy = unsigned((total - gpu_base) * 100 / wall);
+			peak = std::max(peak, last_busy);
+			hot = last_busy > 92 ? hot + 1 : 0;
+			if (hot >= 4 && std::min(busy_cap, wanted))
+			{
+				busy_cap = std::min(busy_cap, wanted) - 1;
+				hot = 0;
+				retry = now + std::chrono::seconds(5);
+			}
+			else if (busy_cap < wanted && last_busy < 70 && now >= retry)
+			{
+				busy_cap++;
+				retry = now + std::chrono::seconds(2);
+			}
+		}
 		gpu_base = total;
+		window = now;
 		gpu_samples = 0;
 	}
-	const unsigned hz = double_refresh ? 120 : 60;
-	const bool trial = observe && held == 3 && hz == 60 && gpu_price;
-	const auto price = trial ? price_trial : gpu_price;
-	unsigned points = itp_count(held, hz, hz, price, price);
-	// Keep each 120 Hz batch an integral number of real + intermediate pairs.
-	if (double_refresh && points && !(points & 1)) --points;
+	unsigned points = std::min(wanted, busy_cap);
+	// The held display needs an integral number of real + intermediate pairs at 120 Hz.
+	if (double_refresh && !itp_nohold() && points && !(points & 1)) --points;
 	static const bool diagnose = getenv("N64_INTERP_CONTROL") != nullptr;
 	if (diagnose)
 	{
-		static unsigned intervals, held3, unknown, one, two;
-		if (held == 3)
-		{
-			++held3;
-			unknown += gpu_price == 0;
-			one += points == 1;
-			two += points == 2;
-		}
+		static unsigned intervals, sum_wanted, sum_points;
+		sum_wanted += wanted;
+		sum_points += points;
 		if (++intervals == 200)
 		{
 			char line[200];
-			snprintf(line, sizeof(line), "interp: budget 200 intervals held3=%u unknown3=%u one3=%u two3=%u last_ns=%llu observed=%u price_ns=%llu",
-			         held3, unknown, one, two, (unsigned long long)gpu_price, unsigned(trial), (unsigned long long)price);
+			snprintf(line, sizeof(line), "interp: budget 200 intervals wanted=%u allowed=%u cap=%u gpu busy last %u%% peak %u%%",
+			         sum_wanted, sum_points, busy_cap, last_busy, peak);
 			itp_note_stat(line);
-			intervals = held3 = unknown = one = two = 0;
+			intervals = sum_wanted = sum_points = peak = 0;
 		}
 	}
 	itp_set_points(points);
@@ -5905,6 +5914,144 @@ static void log_stats()
 	         st_vis, st_new, st_shown, st_forced, st_late, st_short, st_busy, st_repeat, st_short);
 	itp_note_stat(line);
 	st_vis = st_new = st_shown = st_forced = st_late = st_short = st_busy = st_repeat = 0;
+}
+
+// No-hold display (N64_INTERP_NOHOLD=1). A game finishes a picture before it swaps to it, so the pictures between the one
+// on screen and the next are shown before that swap, and the real one goes out on its own VI, never later than without
+// interpolation. A batch belongs here only when its real task directly follows the one on screen.
+namespace Ahead
+{
+static uint32_t shown_addr;                    // the buffer on screen, and the real task that drew it
+static uint64_t shown_seq;
+static uint32_t displays[4];                   // buffers that have been on screen: which of a task's targets is the picture
+static unsigned next_display;
+static int last_point = -1;                    // of the batch now on the second processor
+static uint64_t loaded_seq;
+static ReplayBatch active;
+static uint32_t active_addr;
+static unsigned slots;                         // refreshes from the picture on screen to the next, as the last interval held
+static unsigned st_pic, st_ahead, st_none, st_locked, st_wait_n;
+static uint64_t st_wait;
+
+static bool load()                             // mtx held
+{
+	if (loaded_seq == shown_seq + 1) return true;
+	for (auto &b : batches)
+	{
+		if (!b.count || b.seq != shown_seq + 1) continue;
+		uint32_t addr = 0;
+		for (unsigned c = 0; c < b.ncimg; c++)
+			for (uint32_t d : displays)
+				if (d && d == b.cimgs[c] && d != shown_addr) addr = d;
+		if (!addr) return false;
+		const auto t0 = std::chrono::steady_clock::now();
+		if (last_tl) cp->wait_for_timeline(last_tl);
+		st_wait += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+		st_wait_n++;
+		for (unsigned i = 0; i < b.block_count; ++i)
+			memcpy(mem + size_t(b.blocks[i].index) * 64, b.blocks[i].bytes, 64);
+		for (unsigned i = 0; i < 5; i++) std::swap(active.points[i], b.points[i]);
+		active.count = b.count;
+		b.count = 0;
+		active_addr = addr;
+		loaded_seq = shown_seq + 1;
+		last_point = -1;
+		++st_taken;
+		return true;
+	}
+	return false;
+}
+
+// The picture for refresh `slot` after the one on screen, or none when there is nothing newer to show.
+static Vulkan::ImageHandle point(unsigned slot, const ScanoutOptions &opts)
+{
+	if (!shown_seq || !slot || !cp) return {};
+	std::unique_lock<std::mutex> lk(mtx, std::try_to_lock);
+	if (!lk.owns_lock()) { st_locked++; return {}; }
+	ThreadIndex2 ti;
+	if (!load()) { st_none++; return {}; }
+	const int i = itp_slot_point(slot, slots, active.count);
+	if (i <= last_point || itp_real_seq_for(active_addr) != loaded_seq) return {};
+	if (!enqueue_point(active.points[i])) return {};
+	last_point = i;
+	static const VIRegister regs[] = { VIRegister::Control, VIRegister::Origin, VIRegister::Width, VIRegister::Intr,
+	                                   VIRegister::VCurrentLine, VIRegister::Timing, VIRegister::VSync, VIRegister::HSync,
+	                                   VIRegister::Leap, VIRegister::HStart, VIRegister::VStart, VIRegister::VBurst,
+	                                   VIRegister::XScale, VIRegister::YScale };
+	const uint32_t origin = (*GET_GFX_INFO(VI_ORIGIN_REG) & 0xffffff) - shown_addr + active_addr;
+	const uint32_t vals[] = { *GET_GFX_INFO(VI_STATUS_REG), origin, *GET_GFX_INFO(VI_WIDTH_REG),
+	                          *GET_GFX_INFO(VI_INTR_REG), *GET_GFX_INFO(VI_V_CURRENT_LINE_REG), *GET_GFX_INFO(VI_V_BURST_REG),
+	                          *GET_GFX_INFO(VI_V_SYNC_REG), *GET_GFX_INFO(VI_H_SYNC_REG), *GET_GFX_INFO(VI_LEAP_REG),
+	                          *GET_GFX_INFO(VI_H_START_REG), *GET_GFX_INFO(VI_V_START_REG), *GET_GFX_INFO(VI_V_BURST_REG),
+	                          *GET_GFX_INFO(VI_X_SCALE_REG), *GET_GFX_INFO(VI_Y_SCALE_REG) };
+	for (unsigned k = 0; k < sizeof(vals) / sizeof(vals[0]); k++)
+		cp->set_vi_register(regs[k], vals[k]);
+	auto image = cp->scanout(opts);
+	last_tl = cp->signal_timeline();
+	if (image) { st_shown++; st_ahead++; }
+	return image;
+}
+
+// Each VI: a new real picture restarts the slots. True: a picture is due from the game itself.
+static bool tick()
+{
+	const uint32_t origin = *GET_GFX_INFO(VI_ORIGIN_REG) & 0xffffff;
+	uint32_t addr = 0;
+	const uint64_t seq = itp_real_at(origin, &addr);
+	const bool fresh = seq != shown_seq || (seq && addr != shown_addr) || (!seq && origin != last_origin);
+	last_origin = origin;
+	++st_vis;
+	if (fresh)
+	{
+		run_prev = run_now;
+		plan_interval(run_prev);
+		run_now = 1;
+		slots = run_prev <= 3 ? run_prev * (double_refresh ? 2 : 1) : 0;
+		shown_addr = addr;
+		shown_seq = seq;
+		last_point = -1;
+		st_new++; st_pic++;
+		bool known = false;
+		for (uint32_t d : displays) known |= d == addr;
+		if (addr && !known) displays[next_display++ % 4] = addr;
+	}
+	else
+		run_now++;
+	if (st_vis >= 600)
+	{
+		char line[260];
+		snprintf(line, sizeof(line), "interp: nohold, last %u VIs: %u new images, %u generated ahead, no batch %u, locked %u, "
+		         "GPU wait %.2f ms x%u, slots %u", st_vis, st_pic, st_ahead, st_none, st_locked,
+		         st_wait_n ? st_wait / 1e6 / st_wait_n : 0.0, st_wait_n, slots);
+		itp_note_stat(line);
+		st_pic = st_ahead = st_none = st_locked = st_wait_n = 0;
+		st_wait = 0;
+		log_stats();
+	}
+	return fresh;
+}
+
+static void drop()
+{
+	active.release();
+	loaded_seq = shown_seq = 0;
+	shown_addr = active_addr = 0;
+	last_point = -1;
+	next_display = 0;
+	memset(displays, 0, sizeof(displays));
+}
+}
+
+static void ensure_processor()
+{
+	if (create_failed || (cp && cp_upscale == active_upscaling)) return;
+	std::lock_guard<std::mutex> lk(mtx);
+	ThreadIndex2 ti;
+	retire_spare();
+	cp.reset();
+	Ahead::drop();
+	create();
+	create_failed = !cp;
 }
 
 // On every refresh, before the repeat check: 0 as usual, 1 show the generated frame, 2 scan out the real image (repeat or not)
@@ -6098,7 +6245,6 @@ static Vulkan::ImageHandle scanout(const ScanoutOptions &opts, bool *more = null
 	if (image)
 	{
 		st_shown++;
-		++price_shown;
 		if (getenv("N64_P2_LINK_TRACE") && getenv("N64_INTERP_CONTROL") && getenv("N64_LS_VIDEO"))
 			log_cb(RETRO_LOG_INFO, "interp: link scan seq=%llu point=%u\n",
 			       (unsigned long long)selected_seq, next_point ? unsigned(pending_index - 1) : 0u);
@@ -6143,7 +6289,8 @@ extern "C" int itp_gpu_submit(itp_stream *points, unsigned count, const uint8_t 
 	if (!cp || !count || count > 5)
 		return 0;
 	constexpr unsigned limit = 32768;
-	const bool stage = count > 1 && getenv("N64_INTERP_CONTROL") && getenv("N64_P2_STAGE_BLOCKS");
+	const bool nohold = itp_nohold();
+	const bool stage = nohold || (count > 1 && getenv("N64_INTERP_CONTROL") && getenv("N64_P2_STAGE_BLOCKS"));
 	std::unique_ptr<ReplayBatch::Block[]> lease;
 	if (stage)
 	{
@@ -6168,7 +6315,7 @@ extern "C" int itp_gpu_submit(itp_stream *points, unsigned count, const uint8_t 
 		if (!live) return 0;
 	}
 	ThreadIndex2 ti;
-	if (count > 1)
+	if (count > 1 || nohold)
 	{
 		if (!stage)
 		{
@@ -6176,7 +6323,7 @@ extern "C" int itp_gpu_submit(itp_stream *points, unsigned count, const uint8_t 
 			for (unsigned i = 0; i < nblocks; ++i)
 				if (blocks[i] >= (8u << 20) / 64) return 0;
 		}
-		auto &b = batches[next_batch++ % 3];
+		auto &b = batches[next_batch++ % 4];
 		if (stage)
 		{
 			b.blocks.swap(lease);
@@ -6200,6 +6347,8 @@ extern "C" int itp_gpu_submit(itp_stream *points, unsigned count, const uint8_t 
 		b.seq = seq;
 		b.block_count = nblocks;
 		b.count = count;
+		b.ncimg = std::min(ncimg, 8u);
+		for (unsigned c = 0; c < b.ncimg; c++) b.cimgs[c] = cimgs[2 * c];
 		++st_queued;
 	}
 	else
@@ -6232,7 +6381,7 @@ extern "C" int itp_gpu_submit(itp_stream *points, unsigned count, const uint8_t 
 			slot = unsigned(seq % 8);
 		drawn[slot].addr = addr;
 		drawn[slot].seq = seq;
-		drawn[slot].batched = count > 1;
+		drawn[slot].batched = count > 1 || nohold;
 		drawn[slot].width = (fmt & 0xfff) + 1;
 		drawn[slot].siz = (fmt >> 19) & 3;
 	}
@@ -6241,6 +6390,183 @@ extern "C" int itp_gpu_submit(itp_stream *points, unsigned count, const uint8_t 
 
 extern "C" int itr_on;
 extern "C" void itr_rdp_cmd(const uint32_t *words, unsigned n);
+#endif
+#ifdef JOEY64_INTERP_TRACE
+// Developer only, N64_GAP_TRACE=1, any game: how long before its swap a picture is finished. A buffer counts as finished at
+// the SyncFull after its last draw. lead: VIs from there to the VI that shows it. ready: ms from there to the VI before that.
+// Measures only, changes nothing.
+namespace Gap
+{
+struct Buf { uint32_t addr, bytes; bool drawn, open; unsigned fulls, resumed; uint64_t vi; int64_t ns; };
+static Buf bufs[16];
+static unsigned count, cursor;
+static Buf *cur;
+static uint64_t vi;
+static int64_t vi_ns[8];
+static uint32_t last_addr, last_origin;
+static uint64_t last_new;
+static int64_t shown_ns;                       // when the picture on screen was finished
+static unsigned passes;                        // how many tasks it took
+static bool track;                             // the picture engine wants the next finished buffer (Next, below)
+static bool trace()
+{
+	static const bool v = getenv("N64_GAP_TRACE") && *getenv("N64_GAP_TRACE") == '1';
+	return v;
+}
+static unsigned lead[6], hold[8], margin[6], early2[6], pics, stale, unknown, resumed, origins;
+static bool on()
+{
+	return trace() || track;
+}
+static int64_t now()
+{
+	return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+static void command(unsigned op, const uint32_t *w)
+{
+	if (op == 0x3f)
+	{
+		const uint32_t addr = w[1] & 0xffffff;
+		const uint32_t bytes = (((w[0] & 0x3ff) + 1) << ((w[0] >> 19) & 3)) >> 1;
+		cur = nullptr;
+		for (unsigned i = 0; i < count; i++)
+			if (bufs[i].addr == addr) cur = &bufs[i];
+		if (!cur)
+		{
+			cur = &bufs[count < 16 ? count++ : cursor++ % 16];
+			*cur = {};
+			cur->addr = addr;
+		}
+		cur->bytes = bytes;
+	}
+	else if (cur && ((op >= 8 && op <= 15) || op == 0x24 || op == 0x25 || op == 0x36))
+	{
+		if (cur->fulls && !cur->open) cur->resumed++;
+		cur->drawn = cur->open = true;
+	}
+	else if (op == 0x29)
+	{
+		const int64_t t = now();
+		for (unsigned i = 0; i < count; i++)
+			if (bufs[i].open)
+			{
+				bufs[i].open = false;
+				bufs[i].fulls++;
+				bufs[i].vi = vi;
+				bufs[i].ns = t;
+			}
+	}
+}
+static unsigned bucket(int64_t ns)
+{
+	const double ms = ns / 1e6;
+	return ms < 2 ? 0 : ms < 5 ? 1 : ms < 10 ? 2 : ms < 16 ? 3 : ms < 25 ? 4 : 5;
+}
+static void tick()
+{
+	const uint32_t origin = *GET_GFX_INFO(VI_ORIGIN_REG) & 0xffffff;
+	Buf *b = nullptr;
+	for (unsigned i = 0; i < count; i++)
+		if (origin >= bufs[i].addr && origin - bufs[i].addr < bufs[i].bytes * 480 && (!b || bufs[i].addr > b->addr))
+			b = &bufs[i];
+	origins += origin != last_origin;
+	last_origin = origin;
+	vi_ns[vi % 8] = now();
+	if (!b) unknown++;
+	else if (b->addr != last_addr)
+	{
+		pics++;
+		hold[std::min<uint64_t>(vi - last_new, 7)]++;
+		last_new = vi;
+		last_addr = b->addr;
+		if (!b->drawn || b->open || !b->fulls) stale++;
+		else
+		{
+			const uint64_t n = vi - b->vi;
+			lead[std::min<uint64_t>(n, 5)]++;
+			if (n >= 1) margin[bucket(vi_ns[(vi - 1) % 8] - b->ns)]++;
+			if (n >= 2) early2[bucket(vi_ns[(vi - 2) % 8] - b->ns)]++;
+			resumed += b->resumed != 0;
+		}
+		if (b->drawn && b->fulls)
+		{
+			shown_ns = b->ns;
+			passes = b->fulls;
+		}
+		b->drawn = false;
+		b->fulls = b->resumed = 0;
+	}
+	if (++vi % 300 == 0)
+		log_cb(RETRO_LOG_INFO, "gap: vis=%llu pics=%u origins=%u unknown=%u stale=%u resumed=%u hold1-7=%u,%u,%u,%u,%u,%u,%u "
+		       "lead0-5=%u,%u,%u,%u,%u,%u ready1=%u,%u,%u,%u,%u,%u ready2=%u,%u,%u,%u,%u,%u\n",
+		       (unsigned long long)vi, pics, origins, unknown, stale, resumed, hold[1], hold[2], hold[3], hold[4], hold[5], hold[6], hold[7],
+		       lead[0], lead[1], lead[2], lead[3], lead[4], lead[5], margin[0], margin[1], margin[2], margin[3], margin[4], margin[5],
+		       early2[0], early2[1], early2[2], early2[3], early2[4], early2[5]);
+}
+}
+
+// The next finished picture, before the game swaps to it, for an engine that works on finished pictures (any game, any microcode).
+// Every VI: state 0 the same picture is on screen, 1 a new one that was handed over before, 2 a new one that was not.
+namespace Next
+{
+using Offer = void (*)(const retro_vulkan_image *, unsigned state);
+static Offer offer;
+static uint32_t shown, handed;                 // buffer addresses
+static uint32_t displays[4];
+static unsigned next_display, cursor;
+static Vulkan::ImageHandle images[8];
+static unsigned st_vis, st_new, st_known, st_offered;
+extern "C" __attribute__((visibility("default"))) void joey64_next_picture(Offer fn)
+{
+	if (bool(fn) != bool(offer))
+	{
+		shown = handed = 0;
+		memset(displays, 0, sizeof(displays));
+	}
+	offer = fn;
+	Gap::track = fn != nullptr;
+}
+static unsigned tick()
+{
+	const uint32_t addr = Gap::last_addr;
+	st_vis++;
+	unsigned state = 0;
+	if (addr != shown)
+	{
+		state = addr && addr == handed ? 1 : 2;
+		st_new++;
+		st_known += state == 1;
+		shown = addr;
+		handed = 0;
+		bool known = false;
+		for (uint32_t d : displays) known |= d == addr;
+		if (addr && !known) displays[next_display++ % 4] = addr;
+	}
+	if (st_vis >= 600)
+	{
+		log_cb(RETRO_LOG_INFO, "next: last %u VIs: %u new images, %u offered, %u of them shown next\n", st_vis, st_new, st_offered, st_known);
+		st_vis = st_new = st_offered = st_known = 0;
+	}
+	return state;
+}
+// The buffer finished first among those not shown yet, or 0.
+static uint32_t find()
+{
+	const Gap::Buf *best = nullptr;
+	if (!shown || handed) return 0;
+	// Not one finished before the picture on screen: the game left that one out.
+	const int64_t since = Gap::shown_ns;
+	for (unsigned i = 0; i < Gap::count; i++)
+	{
+		const Gap::Buf &b = Gap::bufs[i];
+		if (b.addr == shown || !b.drawn || b.open || !b.fulls) continue;
+		bool display = false;
+		for (uint32_t d : displays) display |= d && d == b.addr;
+		if (display && b.fulls >= Gap::passes && b.ns > since && (!best || b.ns < best->ns)) best = &b;
+	}
+	return best ? best->addr : 0;
+}
+}
 #endif
 void process_commands()
 {
@@ -6312,6 +6638,8 @@ void process_commands()
 #ifdef JOEY64_INTERP_TRACE
 		if (itr_on)
 			itr_rdp_cmd(&cmd_data[2 * cmd_cur], cmd_length * 2);
+		if (Gap::on())
+			Gap::command(command, &cmd_data[2 * cmd_cur]);
 		if (itp_on)
 			itp_rdp_words(&cmd_data[2 * cmd_cur], cmd_length * 2);
 #endif
@@ -6658,8 +6986,10 @@ void deinit()
 		Itp::ThreadIndex2 ti;
 		Itp::retire_spare();
 		Itp::cp.reset();
+		Itp::Ahead::drop();
 		for (auto &batch : Itp::batches) batch.release();
 		for (auto &img : Itp::second_images) img.reset();
+		for (auto &img : Next::images) img.reset();
 		for (auto &p : Itp::pending)
 		{
 			free(p.data);
@@ -6667,8 +6997,8 @@ void deinit()
 		}
 		Itp::pending_count = Itp::pending_index = 0;
 		Itp::pending_seq = Itp::selected_seq = 0;
-		Itp::gpu_base = Itp::gpu_price = Itp::gpu_samples = 0;
-		Itp::price_trial = Itp::price_held3 = Itp::price_shown = 0;
+		Itp::gpu_base = Itp::gpu_samples = 0;
+		Itp::busy_cap = 5;
 		itp_set_points(1);
 		Itp::next_point = Itp::force_next = false;
 		for (auto &d : Itp::drawn) d = {};
@@ -6846,6 +7176,39 @@ static void joey_note_vi_area(uint32_t h_start_reg, uint32_t v_start_reg, uint32
 	}
 }
 
+#ifdef JOEY64_INTERP_TRACE
+// The VI's own picture with another buffer in place of the shown one.
+static Vulkan::ImageHandle scan_next(uint32_t shown, uint32_t next)
+{
+	frontend->set_vi_register(VIRegister::Control, *GET_GFX_INFO(VI_STATUS_REG));
+	frontend->set_vi_register(VIRegister::Origin, (*GET_GFX_INFO(VI_ORIGIN_REG) & 0xffffff) - shown + next);
+	frontend->set_vi_register(VIRegister::Width, *GET_GFX_INFO(VI_WIDTH_REG));
+	frontend->set_vi_register(VIRegister::Intr, *GET_GFX_INFO(VI_INTR_REG));
+	frontend->set_vi_register(VIRegister::VCurrentLine, *GET_GFX_INFO(VI_V_CURRENT_LINE_REG));
+	frontend->set_vi_register(VIRegister::Timing, *GET_GFX_INFO(VI_V_BURST_REG));
+	frontend->set_vi_register(VIRegister::VSync, *GET_GFX_INFO(VI_V_SYNC_REG));
+	frontend->set_vi_register(VIRegister::HSync, *GET_GFX_INFO(VI_H_SYNC_REG));
+	frontend->set_vi_register(VIRegister::Leap, *GET_GFX_INFO(VI_LEAP_REG));
+	frontend->set_vi_register(VIRegister::HStart, *GET_GFX_INFO(VI_H_START_REG));
+	frontend->set_vi_register(VIRegister::VStart, *GET_GFX_INFO(VI_V_START_REG));
+	frontend->set_vi_register(VIRegister::VBurst, *GET_GFX_INFO(VI_V_BURST_REG));
+	frontend->set_vi_register(VIRegister::XScale, *GET_GFX_INFO(VI_X_SCALE_REG));
+	frontend->set_vi_register(VIRegister::YScale, *GET_GFX_INFO(VI_Y_SCALE_REG));
+	ScanoutOptions opts;
+	opts.persist_frame_on_invalid_input = true;
+	opts.vi.aa = vi_aa;
+	opts.vi.scale = vi_scale;
+	opts.vi.dither_filter = dither_filter;
+	opts.vi.divot_filter = divot_filter;
+	opts.vi.gamma_dither = gamma_dither;
+	opts.upscale_deinterlacing = true;
+	opts.downscale_steps = downscaling_steps;
+	opts.crop_overscan_pixels = overscan;
+	auto image = frontend->scanout(opts);
+	return image && image->get_width() == width && image->get_height() == height ? image : Vulkan::ImageHandle{};
+}
+#endif
+
 void complete_frame()
 {
 	if (!frontend)
@@ -6930,7 +7293,42 @@ void complete_frame()
 		return;
 	}
 #ifdef JOEY64_INTERP_TRACE
-	const int itp_mode = itp_on ? Itp::decide() : 0;
+	if (Gap::on())
+		Gap::tick();
+	const bool nohold = itp_on && itp_nohold();
+	bool ahead_fresh = true;
+	if (nohold)
+	{
+		Itp::ensure_processor();
+		ahead_fresh = Itp::Ahead::tick();
+	}
+	const int itp_mode = nohold ? 4 : itp_on ? Itp::decide() : 0;
+	const bool next_on = Next::offer && !itp_on;
+	const unsigned next_state = next_on ? Next::tick() : 0;
+	if (next_on && !(*GET_GFX_INFO(VI_STATUS_REG) & 0x40))      // (not interlaced: the fields share a picture)
+	{
+		retro_vulkan_image early{};
+		const uint32_t next_addr = Next::find();
+		Vulkan::ImageHandle picture;
+		if (next_addr)
+			picture = scan_next(Next::shown, next_addr);
+		if (picture)
+		{
+			early.image_view = picture->get_view().get_view();
+			early.image_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+			early.create_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+			early.create_info.image = picture->get_image();
+			early.create_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+			early.create_info.format = VK_FORMAT_R8G8B8A8_UNORM;
+			early.create_info.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+			Next::images[Next::cursor++ % 8] = picture;
+			Next::handed = next_addr;
+			Next::st_offered++;
+		}
+		Next::offer(picture ? &early : nullptr, next_state);
+	}
+	else if (next_on)
+		Next::offer(nullptr, next_state ? 2 : 0);
 #else
 	const int itp_mode = 0;
 #endif
@@ -7046,7 +7444,33 @@ void complete_frame()
 	if (itp_mode == 1)
 		image = Itp::scanout(opts, &more);
 	bool generated = bool(image);
-	if (generated && Itp::double_refresh)
+	if (itp_mode == 4 && !Itp::create_failed)
+	{
+		const unsigned m = Itp::double_refresh ? 2 : 1, slot = (Itp::run_now - 1) * m;
+		if (ahead_fresh)
+			image = frontend->scanout(opts);
+		else
+		{
+			image = Itp::Ahead::point(slot, opts);
+			generated = bool(image);
+		}
+		if (m == 2 && (image || !ahead_fresh))
+		{
+			second = Itp::Ahead::point(slot + 1, opts);
+			second_generated = bool(second);
+			if (!image && second)
+			{
+				image = second;
+				second = {};
+				generated = true;
+				second_generated = false;
+			}
+		}
+		// Nothing newer: what is on screen stays. Scanning the game's buffer again would step back behind a generated one.
+		if (!image)
+			return;
+	}
+	else if (generated && Itp::double_refresh)
 	{
 		if (more)
 		{
@@ -7149,7 +7573,7 @@ void complete_frame()
 			extra.create_info.image = second->get_image();
 			extra.image_view = second->get_view().get_view();
 			Itp::second_images[Itp::second_cursor++ % 8] = second;
-			Itp::stage_pair(&extra, 1u | (second_generated ? 2u : 0u));
+			Itp::stage_pair(&extra, (generated ? 1u : 0u) | (second_generated ? 2u : 0u));
 		}
 		else Itp::stage_pair(nullptr, generated ? 1u : 0u);
 	}

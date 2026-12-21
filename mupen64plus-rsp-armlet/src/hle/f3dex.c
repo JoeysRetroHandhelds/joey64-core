@@ -372,6 +372,7 @@ static struct src fetch(struct f3dex_task *f, uint32_t dram, uint32_t lenreg)
         s.img = f->t->dmem; s.base = f->L->operand; s.ram = 0;
     } else {
         s.img = (const uint32_t *)f->t->rdram; s.base = dram & 0x7ffff8; s.ram = 1;
+        HLE_SEEN(f->t, s.base, ((lenreg & 0x3ff) | 7) + 9);
     }
     return s;
 }
@@ -811,6 +812,7 @@ static const struct hle_ucode *loaded_build(const struct hle_task *t, uint32_t s
     const struct hle_ucode *u;
     uint64_t key = 0;
     unsigned i;
+    HLE_SEEN(t, src, 0x1000);
     for (i = 0; i < 2; i++)
         if (slot[i].used && slot[i].addr == src && !memcmp(slot[i].text, t->rdram + src, 0xf48)) {
             key = slot[i].key;
@@ -971,6 +973,8 @@ static int load_ucode(struct f3dex_task *f, struct hle_cpu *c, uint32_t w0, uint
             load_note(f);
         return hle_decline(t, "G_LOAD_UCODE outside RDRAM");
     }
+    HLE_SEEN(t, src, 0x1000);
+    HLE_SEEN(t, cur, 0x1000);
     if (memcmp(t->rdram + src, t->rdram + cur, 0x1000)) {
         const struct hle_ucode *nu = loaded_build(t, src);
         if (MUT(463, 1, 0))                             /* (the probe derives a loaded text too, from a replay as well: the data image is what DMA fills DMEM 0 with, `size` bytes) */

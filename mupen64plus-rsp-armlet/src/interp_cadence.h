@@ -38,6 +38,19 @@ static inline int itp_spare_vi(unsigned vi, unsigned held, int doubled)
     return vi > 1 && held <= 3 && (vi < held || (doubled && vi == held));
 }
 
+/* No-hold slots: slot 0 is the real picture, 1..slots-1 the ones up to the next. The point (0-based) whose time has come at
+ * `slot`, -1 for none yet. Never runs backwards, and stays on the last point when the next picture is late. */
+static inline int itp_slot_point(unsigned slot, unsigned slots, unsigned count)
+{
+    unsigned i;
+    if (!slots || !count || !slot)
+        return -1;
+    i = slot * (count + 1) / slots;
+    if (i > count)
+        i = count;
+    return (int)i - 1;
+}
+
 static inline double itp_fraction(unsigned index, unsigned count)
 {
     return index < count && count <= 5 ? (double)(index + 1) / (double)(count + 1) : 0.0;

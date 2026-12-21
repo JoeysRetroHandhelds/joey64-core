@@ -692,7 +692,18 @@ void itp_rdp_words(const uint32_t *w, unsigned n)
     }
 }
 
+int itp_nohold(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("N64_INTERP_NOHOLD");
+        v = e && e[0] == '1' && !g_ident;
+    }
+    return v;
+}
+
 static struct slot *g_pending;
+static uint32_t g_real_bytes[8];
 static uint32_t g_real_cimg[8];  /* the colour images real tasks drew last, and which task (the present matches the generated frame to it) */
 uint64_t itp_real_seq_for(uint32_t addr)
 {
@@ -703,6 +714,18 @@ uint64_t itp_real_seq_for(uint32_t addr)
     return 0;
 }
 
+uint64_t itp_real_at(uint32_t origin, uint32_t *addr)
+{
+    unsigned j, best = 8;
+    for (j = 0; j < 8; j++)
+        if (g_real_cimg[j] && origin >= g_real_cimg[j] && origin - g_real_cimg[j] < g_real_bytes[j] * 480 &&
+            (best == 8 || g_real_cimg[j] > g_real_cimg[best]))
+            best = j;
+    if (best == 8)
+        return 0;
+    *addr = g_real_cimg[best];
+    return atomic_load(&g_real_seq[best]);
+}
 
 void itp_task_end(int native)
 {
@@ -714,8 +737,16 @@ void itp_task_end(int native)
     atomic_fetch_add(&s_tasks, 1);
     s->uc = native ? armlet_hle_find(itr_offer_id) : NULL;
     if (!native || !s->uc || s->r.overflow) {
+        static unsigned jit, over;
+        unsigned n = native ? ++over : ++jit;
         atomic_store(&s->state, 0);
-        itp_reset(native ? "recording overflow" : "a graphics task ran on the JIT");
+        atomic_fetch_add(&g_gen, 1);
+        for (unsigned j = 0; j < 8; ++j)
+            atomic_store(&g_real_seq[j], 0);
+        atomic_fetch_add(&s_resets, 1);
+        if (n <= 2 || n % 200 == 0)
+            armlet_log(ITP_INFO, "interp: not recorded, %s: %u (ucode %08x%08x)", native ? "overflow" : "task on the JIT", n,
+                       (unsigned)(itr_offer_id >> 32), (unsigned)itr_offer_id);
         return;
     }
     s->seq = ++g_seq;
@@ -727,6 +758,7 @@ void itp_task_end(int native)
             if (j == 8)
                 j = (unsigned)(s->seq % 8);
             g_real_cimg[j] = s->r.cimg[i];
+            g_real_bytes[j] = (((s->r.cimg_fmt[i] & 0x3ff) + 1) << ((s->r.cimg_fmt[i] >> 19) & 3)) >> 1;
             atomic_store(&g_real_seq[j], s->seq);
         }
     }
@@ -767,16 +799,153 @@ void itp_task_end(int native)
 }
 
 /* ---- worker ---- */
+/* Many games keep the camera in the projection (P1 = camera x lens) and only model matrices in the modelview. Such a matrix splits exactly:
+ * column 3 is the camera's z axis (times -1 and guPerspective's scale), columns 0 and 1 its x and y axes times the lens' two scales, column 2 the
+ * z axis times the depth scale plus the depth offset. The camera then blends as a camera (turn and position) and the lens as five numbers. */
+struct lens { double x, y, z, off, w; };
+#define MAXPJ 8
+static int pj_camera;                           /* this frame's camera is in the projection (N64_P2_LENS=0 turns the rule off) */
+static double cur_pj[MAXPJ][16], prev_pj[MAXPJ][16], sub_pj[MAXPJ][16];
+static unsigned cur_npj, prev_npj;
+static signed char pj_of[MAXU];
+static uint64_t st_lens, st_lens_blend, st_lens_cut;
+
+static int lens_on(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("N64_P2_LENS");
+        v = !(e && e[0] == '0');
+    }
+    return v;
+}
+
+static int split_pj(const double *m, double *v, struct lens *l)
+{
+    double n[3] = { 0, 0, 0 }, d01 = 0, d02 = 0, d12 = 0;
+    const int col[3] = { 0, 1, 3 };
+    int i, j;
+    for (j = 0; j < 3; j++) {
+        for (i = 0; i < 3; i++)
+            n[j] += m[4 * i + col[j]] * m[4 * i + col[j]];
+        n[j] = sqrt(n[j]);
+        if (!(n[j] > 1e-5) || !isfinite(n[j]))
+            return 0;
+    }
+    l->x = n[0];
+    l->y = n[1];
+    l->w = -n[2];
+    for (i = 0; i < 4; i++) {
+        v[4 * i] = m[4 * i] / l->x;
+        v[4 * i + 1] = m[4 * i + 1] / l->y;
+        v[4 * i + 2] = m[4 * i + 3] / l->w;
+        v[4 * i + 3] = i == 3;
+    }
+    for (i = 0; i < 3; i++) {
+        d01 += v[4 * i] * v[4 * i + 1];
+        d02 += v[4 * i] * v[4 * i + 2];
+        d12 += v[4 * i + 1] * v[4 * i + 2];
+    }
+    if (fabs(d01) > 0.02 || fabs(d02) > 0.02 || fabs(d12) > 0.02)
+        return 0;                               /* sheared or off centre: not a camera and a lens */
+    if (det3(v) < 0) {
+        l->x = -l->x;
+        for (i = 0; i < 4; i++)
+            v[4 * i] = -v[4 * i];
+    }
+    l->z = m[2] * v[2] + m[6] * v[6] + m[10] * v[10];
+    l->off = m[14] - l->z * v[14];
+    return 1;
+}
+
+static int pj_has_camera(const double *m)
+{
+    return fabs(m[3]) + fabs(m[7]) + fabs(m[15]) > 1e-4;
+}
+
+/* the distinct perspective projections of a frame in draw order; the first is the scene's */
+static unsigned list_pj(const struct unit *u, unsigned n, double out[MAXPJ][16], signed char *of)
+{
+    unsigned i, k, c = 0;
+    for (i = 0; i < n; i++) {
+        if (of)
+            of[i] = -1;
+        if (fabs(u[i].pj[15]) > 0.5 && fabs(u[i].pj[11]) + fabs(u[i].pj[3]) + fabs(u[i].pj[7]) < 1e-6)
+            continue;
+        for (k = c; k-- > 0;)
+            if (!memcmp(out[k], u[i].pj, sizeof(out[k])))
+                break;
+        if (k == ~0u) {
+            if (c == MAXPJ)
+                continue;
+            k = c++;
+            memcpy(out[k], u[i].pj, sizeof(out[k]));
+        }
+        if (of)
+            of[i] = (signed char)k;
+    }
+    return c;
+}
+
+/* 0: the same shot; else scene_cut's reasons */
+static int lens_cut(const double *a, const double *b)
+{
+    double va[16], vb[16], ia[16], ib[16], d = 0;
+    struct lens la, lb;
+    int i;
+    if (!split_pj(a, va, &la) || !split_pj(b, vb, &lb))
+        return 4;
+    if (rot_deg(va, vb) > 60)
+        return 2;
+    if (!inv_affine(va, ia) || !inv_affine(vb, ib))
+        return 3;
+    for (i = 0; i < 3; i++)
+        d += (ia[12 + i] - ib[12 + i]) * (ia[12 + i] - ib[12 + i]);
+    if (sqrt(d) > 2000)
+        return 3;
+    if (fabs(lb.y / lb.x - la.y / la.x) > 0.05 * fabs(la.y / la.x))
+        return 4;
+    return fabs(la.x / lb.x - 1) > 0.25 ? 5 : 0;
+}
+
+static void blend_projections(double t)
+{
+    unsigned k;
+    for (k = 0; k < cur_npj; k++) {
+        double va[16], vb[16], v[16];
+        const double *a = k < prev_npj ? prev_pj[k] : NULL, *b = cur_pj[k];
+        struct lens la, lb, l;
+        int i;
+        memcpy(sub_pj[k], b, sizeof(sub_pj[k]));
+        if (!a || !memcmp(a, b, sizeof(sub_pj[k])) || lens_cut(a, b) || !split_pj(a, va, &la) || !split_pj(b, vb, &lb) || !blend_view(va, vb, t, v))
+            continue;
+        l.x = la.x + (lb.x - la.x) * t;
+        l.y = la.y + (lb.y - la.y) * t;
+        l.z = la.z + (lb.z - la.z) * t;
+        l.w = la.w + (lb.w - la.w) * t;
+        l.off = la.off + (lb.off - la.off) * t;
+        for (i = 0; i < 4; i++) {
+            sub_pj[k][4 * i] = v[4 * i] * l.x;
+            sub_pj[k][4 * i + 1] = v[4 * i + 1] * l.y;
+            sub_pj[k][4 * i + 2] = v[4 * i + 2] * l.z + (i == 3 ? l.off : 0);
+            sub_pj[k][4 * i + 3] = v[4 * i + 2] * l.w;
+        }
+        st_lens_blend++;
+    }
+}
+
 static void derive(struct unit *u, const double *vinv)
 {
     double c[4], mp[16];
     int i;
-    u->ortho = fabs(u->pj[15]) > 0.5 && fabs(u->pj[11]) < 1e-6;
+    u->ortho = fabs(u->pj[15]) > 0.5 && fabs(u->pj[11]) < 1e-6 && fabs(u->pj[3]) + fabs(u->pj[7]) < 1e-6;
     u->eye_z = u->mv[14];
     u->det = det3(u->mv);
     mmul(u->mv, u->pj, mp);
     for (i = 0; i < 4; i++)
         c[i] = mp[12 + i];
+    if (pj_camera && !u->ortho)
+        u->eye_z = c[3] / sqrt(u->pj[3] * u->pj[3] + u->pj[7] * u->pj[7] + u->pj[11] * u->pj[11]);     /* the depth along the camera's own axis */
     if (fabs(c[3]) > 1e-6) {
         u->scr[0] = c[0] / c[3];
         u->scr[1] = c[1] / c[3];
@@ -801,6 +970,21 @@ static double pair_cost(const struct unit *a, const struct unit *b)
 
 static int find_camera(struct unit *u, unsigned n, uint64_t *cam, double *view)
 {
+    if (lens_on()) {
+        unsigned k;
+        for (k = 0; k < n && fabs(u[k].pj[15]) > 0.5 && fabs(u[k].pj[11]) + fabs(u[k].pj[3]) + fabs(u[k].pj[7]) < 1e-6; k++)
+            ;
+        if (k < n && pj_has_camera(u[k].pj)) {
+            struct lens l;
+            double v[16];
+            if (split_pj(u[k].pj, v, &l)) {     /* the modelviews are the models' places in the world */
+                memset(view, 0, 16 * sizeof(double));
+                view[0] = view[5] = view[10] = view[15] = 1;
+                *cam = 0xffffffffffffffffull;
+                return 2;
+            }
+        }
+    }
     /* the most common exactly-loaded modelview among perspective draws, at least 3 (SM64's level geometry) */
     unsigned i, j, best = 0;
     uint64_t bw = 0;
@@ -894,6 +1078,7 @@ static int reblend(struct slot *s)
     double camera[16];
     if (!blend_view(w_prev_view, batch_view, g_t, camera))
         return 0;
+    blend_projections(g_t);
     for (unsigned i = 0; i < s->r.n; ++i) {
         struct unit *u = &s->r.u[i];
         int j = batch_match[i];
@@ -981,8 +1166,11 @@ static int plan(struct slot *s)
     uint32_t fmt = s->r.ncimg ? s->r.cimg_fmt[0] & 0xffffff : 0;
     int have_cam, cut;
     for (i = 0; i < n; i++)
-        c[i].ortho = fabs(c[i].pj[15]) > 0.5 && fabs(c[i].pj[11]) < 1e-6;
-    have_cam = find_camera(c, n, &cam, view) && inv_affine(view, vinv);
+        c[i].ortho = fabs(c[i].pj[15]) > 0.5 && fabs(c[i].pj[11]) < 1e-6 && fabs(c[i].pj[3]) + fabs(c[i].pj[7]) < 1e-6;
+    have_cam = find_camera(c, n, &cam, view);
+    pj_camera = have_cam == 2;
+    cur_npj = lens_on() ? list_pj(c, n, cur_pj, pj_of) : 0;
+    have_cam = have_cam && inv_affine(view, vinv);
     for (i = 0; i < n; i++)
         derive(&c[i], have_cam ? vinv : NULL);
     if (!have_cam) {
@@ -1030,7 +1218,12 @@ static int plan(struct slot *s)
             proj0 = c[i].pj;
             break;
         }
-    cut = scene_cut(w_prev_view, view, w_prev_nproj ? w_prev_proj0 : NULL, proj0, w_prev_fmt, fmt);
+    cut = scene_cut(w_prev_view, view, !pj_camera && w_prev_nproj ? w_prev_proj0 : NULL, proj0, w_prev_fmt, fmt);
+    if (!cut && pj_camera) {
+        st_lens++;
+        cut = prev_npj ? lens_cut(prev_pj[0], cur_pj[0]) : 4;
+        st_lens_cut += cut != 0;
+    }
     if (getenv("N64_INTERP_CONTROL") && getenv("N64_P2_CUT_TRACE") && !g_ident) {
         static unsigned reasons[6], fixed, smooth, changed, eligible;
         double midpoint[16];
@@ -1072,6 +1265,7 @@ static int plan(struct slot *s)
     if (!blend_view(w_prev_view, view, g_t, view_t))
         return 0;
     memcpy(batch_view, view, sizeof(batch_view));
+    blend_projections(g_t);
     /* keys */
     for (i = 0; i < n; i++)
         c[i].key = unit_key(&c[i], vsrc_in(p, pn, c[i].vsrc), cimg_ord(&s->r, c[i].cimg));
@@ -1140,6 +1334,7 @@ static void keep_prev(struct slot *s)
         w_prev[i].used = 0;
         w_prev[i].cimg = cimg_ord(&s->r, w_prev[i].cimg);
     }
+    prev_npj = lens_on() ? list_pj(w_prev, w_prev_n, prev_pj, NULL) : 0;
     w_prev_has_view = find_camera(w_prev, w_prev_n, &cam, view);
     if (w_prev_has_view)
         memcpy(w_prev_view, view, sizeof(view));
@@ -1311,11 +1506,16 @@ int itp_shadow_vtx(uint32_t cmd_addr, double mv[16], double pj[16])
     }
     memcpy(mv, u->sub, 16 * sizeof(double));
     memcpy(pj, mid ? probe_pj : u->pj, sizeof(u->pj));
+    if (!mid && cur_npj && !u->ortho && pj_of[w_k - 1] >= 0)
+        memcpy(pj, sub_pj[pj_of[w_k - 1]], sizeof(u->pj));
     return 1;
 }
 
 static void log_stats(void)
 {
+    if (st_lens)
+        armlet_log(ITP_INFO, "interp: camera in the projection: %llu points planned, %llu cuts, %llu projections blended",
+                   (unsigned long long)st_lens, (unsigned long long)st_lens_cut, (unsigned long long)st_lens_blend);
     char line[600];
     uint64_t jobs = atomic_load(&s_jobs);
     snprintf(line, sizeof(line),
@@ -1514,7 +1714,8 @@ static int replay_point(struct slot *s, unsigned index, unsigned count)
             if (!w_dx.st.len || w_dx.st.len > w_dx.st.keep)
                 return 0;
             p->size = (size_t)w_dx.st.len;
-            if (count > 1) {
+            const int own = count > 1 || itp_nohold();
+            if (own) {
                 if (p->capacity < p->size) {
                     void *larger = realloc(p->data, p->size);
                     if (!larger) return 0;
@@ -1530,11 +1731,11 @@ static int replay_point(struct slot *s, unsigned index, unsigned count)
             }
             /* Retain any owned buffer at this position when the budget shrinks. */
             struct itp_stream owned = *p;
-            if (count == 1) p->data = w_dx.st.bytes;
+            if (!own) p->data = w_dx.st.bytes;
             t1 = now_ns();
             int accepted = itp_gpu_submit(replay_streams, count, s->rdram, s->tex, s->ntex, s->seq, cf, s->r.ncimg);
             stage_submit += now_ns() - t1;
-            if (count == 1) *p = owned;
+            if (!own) *p = owned;
             if (accepted)
                 atomic_fetch_add(&s_submitted, 1);
             else {
@@ -1602,7 +1803,7 @@ static void run_job(struct slot *s)
     if (dt > atomic_load(&s_job_max_ns))
         atomic_store(&s_job_max_ns, dt);
     const uint64_t job_number = atomic_load(&s_jobs);
-    if (job_number % 600 == 0 || (job_number % 50 == 0 && getenv("N64_INTERP_CONTROL") &&
+    if (job_number % 600 == 0 || (job_number % 200 == 0 && getenv("N64_GAP_TRACE")) || (job_number % 50 == 0 && getenv("N64_INTERP_CONTROL") &&
         getenv("N64_P2_JOB_TRACE") && !g_ident))
         log_stats();
 }
