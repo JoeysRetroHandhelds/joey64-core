@@ -6993,30 +6993,6 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 		std::stable_partition(list.begin(), list.end(),
 		                      [r](const Vulkan::DeferredPipelineCompile &c) { return c.program == r; });
 	}
-
-	// Joey64 (shader-prep 1221): where the snap programs draw (2x and up), a game start builds what its first frames bind
-	// first: the general snap rasterizers, the 16-bit depth blend, the count, then the scan-out pipelines, then the rest.
-	// The list took 3-6 s on one thread (735/740/830/722 at 2x) against a 1 s wait, and the snap depth blend and scan-out
-	// sat at its end: 46-125 ms and 7-31 ms compiles in play. Order only. N64_KNOWN_FIRST_USE=0: the order above.
-	static const bool first_use = [] { const char *e = getenv("N64_KNOWN_FIRST_USE"); return !(e && e[0] == '0'); }();
-	if (first_use && !joey_known_extended && !native_only && snap_r)
-	{
-		auto rank = [this](const Vulkan::DeferredPipelineCompile &c) -> unsigned {
-			const bool general = c.potential_static_state.spec_constant_mask == 7;
-			if (c.program && ((c.program == snap_r && general) || (c.program == snap_p && general)))
-				return 0;
-			if (c.program && c.program == snap_d)
-				return c.potential_static_state.spec_constants[1] == uint32_t(FBFormat::RGBA5551) ? 1 : 4;
-			if (c.program && c.program == snap_count)
-				return 2;
-			return c.program && !c.program->get_shader(Vulkan::ShaderStage::Compute) ? 3 : 5;
-		};
-		std::stable_sort(list.begin(), list.end(),
-		                 [&rank](const Vulkan::DeferredPipelineCompile &x, const Vulkan::DeferredPipelineCompile &y) {
-			                 return rank(x) < rank(y);
-		                 });
-		LOGI("paraLLEl-RDP: known: first-use order on.\n");
-	}
 #endif
 	return list;
 }
