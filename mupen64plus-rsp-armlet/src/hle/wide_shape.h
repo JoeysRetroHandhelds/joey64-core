@@ -140,13 +140,37 @@ static inline void ws_marktri(const struct ws_scan *s, uint8_t *g, int *n, const
     }
     d = px[0] * m[0][0] + py[0] * m[0][1] + pw[0] * m[0][2];
     if (d == 0) return;
-    for (int i = 0; i < WS_CELLS; i++) {
-        int x = L + W * (2 * (i % WS_GX) + 1) / (2 * WS_GX), y = T + H * (2 * (i / WS_GX) + 1) / (2 * WS_GY), in = !g[i] && x >= sc[0] && y >= sc[1] && x < sc[2] && y < sc[3] && x >= vp[0] && x < vp[2] && y >= vp[1] && y < vp[3];
+    /* only the cells the triangle, the viewport and the scissor can reach */
+    int x0 = sc[0] > vp[0] ? sc[0] : vp[0], y0 = sc[1] > vp[1] ? sc[1] : vp[1], x1 = sc[2] < vp[2] ? sc[2] : vp[2], y1 = sc[3] < vp[3] ? sc[3] : vp[3];
+    if (pw[0] > 0 && pw[1] > 0 && pw[2] > 0) {
+        float lx = 1e9f, hx1 = -1e9f, ly = 1e9f, hy1 = -1e9f;
+        for (int i = 0; i < 3; i++) {
+            float x = vp[0] + hx * (1 + px[i] / pw[i]), y = vp[1] + hy * (1 - py[i] / pw[i]);
+            if (x < lx) lx = x;
+            if (x > hx1) hx1 = x;
+            if (y < ly) ly = y;
+            if (y > hy1) hy1 = y;
+        }
+        if (lx > x0) x0 = lx < x1 ? (int)lx : x1;
+        if (ly > y0) y0 = ly < y1 ? (int)ly : y1;
+        if (hx1 < x1) x1 = hx1 > x0 ? (int)hx1 + 1 : x0;
+        if (hy1 < y1) y1 = hy1 > y0 ? (int)hy1 + 1 : y0;
+    }
+    if (x0 >= x1 || y0 >= y1) return;
+    int c0 = (x0 - L) * WS_GX / W - 1, c1 = (x1 - L) * WS_GX / W + 1, r0 = (y0 - T) * WS_GY / H - 1, r1 = (y1 - T) * WS_GY / H + 1;
+    if (c0 < 0) c0 = 0;
+    if (r0 < 0) r0 = 0;
+    if (c1 >= WS_GX) c1 = WS_GX - 1;
+    if (r1 >= WS_GY) r1 = WS_GY - 1;
+    for (int cy = r0; cy <= r1; cy++) for (int cx = c0; cx <= c1; cx++) {
+        int x = L + W * (2 * cx + 1) / (2 * WS_GX), y = T + H * (2 * cy + 1) / (2 * WS_GY), in = !g[cy * WS_GX + cx] && x >= x0 && y >= y0 && x < x1 && y < y1;
         float nx = (x - vp[0]) / hx - 1, ny = 1 - (y - vp[1]) / hy, w = 0;
         for (int j = 0; j < 3 && in; j++) { float q = (m[j][0] * nx + m[j][1] * ny + m[j][2]) / d; if (q < 0) in = 0; w += q; }
-        if (in && w > 0) g[i] = 1;
-        k += g[i];
+        if (in && w > 0) { g[cy * WS_GX + cx] = 1; k = 1; }
     }
+    if (!k) return;
+    k = 0;
+    for (int i = 0; i < WS_CELLS; i++) k += g[i];
     *n = k * 100 / WS_CELLS;
 }
 
@@ -156,7 +180,7 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
     int sp = 0, *sc = z->sc, vp[4] = { 0, 0, 0, 0 }, have_pj = 0, cam = 0, added = 0, texon = 0, copy = 0;
     int tw = 0, tsz = 0, tfm = 0, lw = 0, lblock = 0, lus = 0, lut = 0, l16 = 0, tus[8] = { 0 }, tut[8] = { 0 }, tl[8] = { 0 };
     struct f3d_mtx pj, m, r, mv[WS_MTX];
-    int mi = 0, mvok = 0, nin = 0, cov = 0;
+    int mi = 0, mvok = 0, nin = 0, cov = 0, ct = 0;       /* ct: a camera's triangle was seen, so what comes now is not behind the 3D */
     float vx[128][3];
     memset(vx, 0, sizeof(vx));
     memset(s, 0, offsetof(struct ws_scan, tex));
@@ -198,7 +222,7 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
                 pc = (pc + 16) & 0x7ffff8;
                 if (!z->cur) continue;
                 s->draws++;
-                if (op == 0xe4 && !s->geo) ws_mark(s, s->gb, &s->bgc, (int)(b >> 14 & 0x3ff), (int)(b >> 2 & 0x3ff), (int)(a >> 14 & 0x3ff) + copy, (int)(a >> 2 & 0x3ff) + copy);
+                if (op == 0xe4 && !ct && s->bgc < 70) ws_mark(s, s->gb, &s->bgc, (int)(b >> 14 & 0x3ff), (int)(b >> 2 & 0x3ff), (int)(a >> 14 & 0x3ff) + copy, (int)(a >> 2 & 0x3ff) + copy);
                 if (op == 0xe4 && l16 && s->ntex < WS_TEX && (!lblock || tl[k])) {
                     struct ws_tex *x = &s->tex[s->ntex++];
                     x->l = (int)(b >> 14 & 0x3ff); x->t = (int)(b >> 2 & 0x3ff); x->r = (int)(a >> 14 & 0x3ff) + copy; x->b = (int)(a >> 2 & 0x3ff) + copy;
@@ -246,7 +270,7 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
                 int iy = ws_h(rd, t, p + 8) & 0xffff, fy = ws_h(rd, t, p + 12), fh = ws_h(rd, t, p + 14) & 0xffff, fs = ws_h(rd, t, p + 22) & 0xffff;
                 s->draws++;
                 ws_box(s, sc);
-                if (!s->geo) ws_mark(s, s->gb, &s->bgc, fx / 4, fy / 4, (fx + fw) / 4, (fy + fh) / 4);
+                if (!ct && s->bgc < 70) ws_mark(s, s->gb, &s->bgc, fx / 4, fy / 4, (fx + fw) / 4, (fy + fh) / 4);
                 if (fs == 0x0002 && s->ntex < WS_TEX) {
                     struct ws_tex *x = &s->tex[s->ntex++];
                     x->l = fx / 4; x->t = fy / 4; x->r = (fx + fw) / 4; x->b = (fy + fh) / 4; x->s = ix; x->tt = iy; x->ds = x->dt = 1024;
@@ -276,7 +300,9 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
             mi -= ex2 ? (int)(b / 64) : 1;
             if (mi < 0) mi = 0;
         } else if (op == (ex2 ? 0x01u : 0x04u)) {
-            if (z->cur && have_pj) {
+            /* only while it can change the answer: the 2D behind the cameras, the 3D on a full page, and whether the cameras' corners lie in one plane */
+            int xy = cam ? s->bgc >= 70 && s->geo < WS_GEO_OUT : !ct && s->bgc < 70, dw = cam && !(s->w1 - s->w0 > 0.01 * s->w1);
+            if (z->cur && have_pj && (xy || dw)) {
                 int nv = ex2 ? (int)(a >> 12 & 0xff) : kind == WS_F3D ? (int)(a >> 20 & 15) + 1 : (int)(a >> 10 & 0x3f);
                 int v0 = ex2 ? (int)(a >> 1 & 0x7f) - nv : kind == WS_F3D ? (int)(a >> 16 & 15) : (int)(a >> 17 & 0x7f);
                 uint32_t p = ws_seg(seg, b);
@@ -286,7 +312,7 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
                 for (int i = 0; i < 4; i++) for (int k = 0; k < 4; k++) c[i][k] = r.i[i][k] + r.f[i][k] / 65536.0;
                 for (int i = 0; i < nv; i++, p += 16) {
                     double x = ws_h(rd, t, p), y = ws_h(rd, t, p + 2), h = ws_h(rd, t, p + 4), w = x * c[0][3] + y * c[1][3] + h * c[2][3] + c[3][3];
-                    if (v0 + i >= 0 && v0 + i < 128) {
+                    if (xy && v0 + i >= 0 && v0 + i < 128) {
                         float *o = vx[v0 + i];
                         o[0] = (float)(x * c[0][0] + y * c[1][0] + h * c[2][0] + c[3][0]); o[1] = (float)(x * c[0][1] + y * c[1][1] + h * c[2][1] + c[3][1]); o[2] = (float)w;
                     }
@@ -304,7 +330,8 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
         } else if (op == (ex2 ? 0xd7u : 0xbbu)) { texon = ex2 ? (a >> 1 & 0x7f) != 0 : (a & 0xff) != 0;
         } else if (z->cur && (ex2 ? op >= 5 && op <= 7 : op == 0xbf || (kind == WS_F3DEX && (op == 0xb1 || op == 0xb5)))) {
             if (texon) s->draws++;
-            if (cam || (texon && !s->geo)) {
+            if (cam) ct = 1;
+            if (cam ? s->bgc >= 70 && s->geo < WS_GEO_OUT : texon && !ct && s->bgc < 70) {
                 uint32_t e[2] = { ex2 || op == 0xb1 ? a : b, b };
                 for (int i = 0; i < ((ex2 && op > 5) || op == 0xb1 ? 2 : 1); i++) {
                     unsigned q = kind == WS_F3D ? 10 : 2, i0 = (e[i] >> 16 & 0xff) / q, i1 = (e[i] >> 8 & 0xff) / q, i2 = (e[i] & 0xff) / q;
