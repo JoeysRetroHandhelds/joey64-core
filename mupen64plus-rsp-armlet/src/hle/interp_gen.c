@@ -83,7 +83,7 @@ struct unit {
     double mv[16], pj[16];
     /* worker */
     double model[16], world[3], eye_z, scr[2], det;
-    uint64_t key;
+    uint64_t key, loose;        /* loose: the key without the render state, for sprites whose texture changes */
     int ortho, stat, used;
     double sub[16];
 };
@@ -152,7 +152,7 @@ static unsigned w_cur_n, w_k, w_diverged, w_first_miss, w_next_gap;
 
 /* statistics (worker and emulation thread; read for the log only) */
 static _Atomic uint64_t s_tasks, s_dropped_busy, s_no_slot, s_jobs, s_no_prev, s_cut, s_no_cam, s_diverged, s_declined, s_submitted,
-    s_gpu_fail, s_exact, s_mismatch, s_matched, s_unmatched, s_snapped, s_static, s_units, s_copy_bytes, s_job_ns, s_job_max_ns,
+    s_gpu_fail, s_exact, s_mismatch, s_matched, s_unmatched, s_snapped, s_loose, s_static, s_units, s_copy_bytes, s_job_ns, s_job_max_ns,
     s_wait_ns, s_resets, s_own_w;
 
 static uint64_t now_ns(void)
@@ -1104,6 +1104,28 @@ static uint64_t unit_key(const struct unit *u, int vsrc_shared, uint32_t cimg_or
     return h;
 }
 
+/* A sprite (one quad) turning to another texture has no unit of the same state in the previous frame: matched without it, the
+ * texture is the new one at the blended place. Left at its own pose under the blended camera, one that moves with the camera
+ * (Mario Kart 64's racers) shakes sideways in every turn. 0: not a sprite. */
+static uint64_t loose_key(const struct unit *u, int vsrc_shared, uint32_t cimg_ord)
+{
+    struct unit k = *u;
+    if (u->nv != 4 || u->tris != 2)
+        return 0;
+    k.state = 0;
+    return unit_key(&k, vsrc_shared, cimg_ord);
+}
+
+static int loose_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("N64_P2_SPRITE_TEX");
+        on = !(e && *e == '0');
+    }
+    return on;
+}
+
 static uint32_t cimg_ord(const struct rec *r, uint32_t cimg)
 {
     unsigned i;
@@ -1396,6 +1418,38 @@ static int plan(struct slot *s)
             atomic_fetch_add(&s_unmatched, 1);
         mmul(u->model, view_t, u->sub);         /* unmatched or snapped: its own pose under the blended camera */
     }
+    /* second pass, over what the first left: sprites with another texture than in the previous frame */
+    for (i = 0; loose_on() && i < pn; i++)
+        p[i].loose = p[i].ortho || p[i].used ? 0 : loose_key(&p[i], vsrc_in(c, n, p[i].vsrc), p[i].cimg);
+    for (i = 0; loose_on() && i < n; i++) {
+        struct unit *u = &c[i];
+        double cost[2] = { 1e30, 1e30 }, m[16];
+        int best = -1;
+        if (u->ortho || u->stat || batch_match[i] >= 0 ||
+            !(u->loose = loose_key(u, vsrc_in(p, pn, u->vsrc), cimg_ord(&s->r, u->cimg))))
+            continue;
+        for (j = 0; j < pn; j++) {
+            double k;
+            if (p[j].loose != u->loose)
+                continue;
+            k = pair_cost(&p[j], u);
+            if (k < cost[0]) {
+                cost[1] = cost[0];
+                cost[0] = k;
+                best = (int)j;
+            } else if (k < cost[1])
+                cost[1] = k;
+        }
+        if (best < 0 || cost[0] > 0.6 || cost[1] < (cost[0] > 0.02 ? cost[0] : 0.02) * 1.5 || (p[best].det > 0) != (u->det > 0) ||
+            rot_deg(p[best].model, u->model) > 90)
+            continue;
+        p[best].used = 1;
+        p[best].loose = 0;
+        batch_match[i] = best;
+        blend(p[best].model, u->model, g_t, m);
+        mmul(m, view_t, u->sub);
+        atomic_fetch_add(&s_loose, 1);
+    }
     atomic_fetch_add(&s_units, n);
     if (getenv("N64_P2_MTX_TRACE"))
         trace_matrices(c, n, view, view_t);
@@ -1605,13 +1659,13 @@ static void log_stats(void)
     uint64_t jobs = atomic_load(&s_jobs);
     snprintf(line, sizeof(line),
              "interp: %llu tasks, %llu jobs: %llu drawn, no history %llu, cut %llu, no camera %llu, diverged %llu, declined %llu, GPU busy/failed %llu, "
-             "worker behind %llu, no slot %llu, resets %llu; draws matched %llu, unmatched %llu, snapped %llu, level %llu of %llu; "
+             "worker behind %llu, no slot %llu, resets %llu; draws matched %llu, unmatched %llu, of them sprites by place %llu, snapped %llu, level %llu of %llu; "
              "%s%.1f KB copied a task, job %.3f ms avg (max %.3f), front-end lock wait %.3f ms avg",
              (unsigned long long)atomic_load(&s_tasks), (unsigned long long)jobs, (unsigned long long)atomic_load(&s_submitted),
              (unsigned long long)atomic_load(&s_no_prev), (unsigned long long)atomic_load(&s_cut), (unsigned long long)atomic_load(&s_no_cam),
              (unsigned long long)atomic_load(&s_diverged), (unsigned long long)atomic_load(&s_declined), (unsigned long long)atomic_load(&s_gpu_fail),
              (unsigned long long)atomic_load(&s_dropped_busy), (unsigned long long)atomic_load(&s_no_slot), (unsigned long long)atomic_load(&s_resets),
-             (unsigned long long)atomic_load(&s_matched), (unsigned long long)atomic_load(&s_unmatched), (unsigned long long)atomic_load(&s_snapped),
+             (unsigned long long)atomic_load(&s_matched), (unsigned long long)atomic_load(&s_unmatched), (unsigned long long)atomic_load(&s_loose), (unsigned long long)atomic_load(&s_snapped),
              (unsigned long long)atomic_load(&s_static), (unsigned long long)atomic_load(&s_units),
              "", atomic_load(&s_copy_bytes) / 1024.0 / (double)(atomic_load(&s_tasks) ? atomic_load(&s_tasks) : 1),
              atomic_load(&s_job_ns) / 1e6 / (double)(jobs ? jobs : 1), atomic_load(&s_job_max_ns) / 1e6,
