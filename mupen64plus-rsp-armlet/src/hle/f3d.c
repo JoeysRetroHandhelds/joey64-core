@@ -238,6 +238,7 @@ static int g_wide_dma16;                        /* armlet_wide_dma saw a 16:9 ca
  * WIDE_ALREADY camera is drawn as it is and only the 2D is squeezed (wide2d.h), with the game's 4:3 cameras the code leaves; nothing stands
  * down. Not for a code that corrects the 2D itself. */
 static int g_wide_code;
+int g_wide_wall;                                /* N64_WIDE_WALL=1 (set for a game): panels on a background belong to it (wide2d_wall) */
 int g_wide_bar;                                 /* N64_WIDE_BAR=1 (set for a game): its status bar moves as one item (wide2d_whole) */
 int g_wide_edge;                                /* N64_WIDE_EDGE=1 (set for a game): an item at the picture's side goes on to the wide picture's (wide2d_edge) */
 /* While a squeezed orthographic matrix is in use, point sampling is drawn bilinear: SM64's menu text is textured quads through it,
@@ -334,12 +335,14 @@ void armlet_wide_start(void)
     g_wide_edge = e && *e == '1';
     e = getenv("N64_WIDE_BAR");
     g_wide_bar = e && *e == '1';
+    e = getenv("N64_WIDE_WALL");
+    g_wide_wall = e && *e == '1';
     g_wide_down = g_wide_recheck = g_wide_dma16 = 0;
     g_wide2d_cur = g_ortho_pending = g_sq2d = g_om_restore = g_om_seen = g_cc_seen = g_wide_vt = 0;
     memset(&g_w2s, 0, sizeof(g_w2s));
     if (g_wide_k > 0)
         armlet_log(M64MSG_INFO, "wide: N64_WIDE on, a 4:3 perspective's clip X times %.4f%s%s", g_wide_k / 65536.0,
-                   g_wide_edge ? "; N64_WIDE_EDGE: a 2D item at the picture's side goes on to the wide picture's side" : "", g_wide_bar ? "; N64_WIDE_BAR" : "");
+                   g_wide_edge ? "; N64_WIDE_EDGE: a 2D item at the picture's side goes on to the wide picture's side" : "", g_wide_bar ? "; N64_WIDE_BAR" : g_wide_wall ? "; N64_WIDE_WALL" : "");
 }
 /* A save state was loaded. It may have the game's own 16:9 option the other way: a stand down is over when the next camera is a 4:3 one. */
 void armlet_wide_loaded(void)

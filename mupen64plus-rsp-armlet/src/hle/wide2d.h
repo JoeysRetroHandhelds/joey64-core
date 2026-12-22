@@ -132,6 +132,7 @@ struct wide2d_state {
 extern struct wide2d_state g_w2s;
 extern int g_wide_edge;                 /* N64_WIDE_EDGE=1, set for a game: wide2d_edge */
 extern int g_wide_bar;                  /* N64_WIDE_BAR=1, set for a game: a low band from side to side is its status bar and moves as one item with what is on it (Goemon) */
+extern int g_wide_wall;                 /* N64_WIDE_WALL=1, set for a game: what is hung on a background behind the scene belongs to it (Fighters Destiny: wide2d_wall) */
 extern int g_wide_vt;                   /* added to the viewport's x translation as the vertex code reads it (a small viewport moved with the squeeze) */
 
 #define W2_FW_MIN 256
@@ -459,6 +460,19 @@ static inline struct wide2d_piece wide2d_box(uint32_t w0, uint32_t w1, int excl,
     struct wide2d_piece p = { (int16_t)(w1 >> 12 & 0xfff), (int16_t)(w1 & 0xfff), (int16_t)((int)(w0 >> 12 & 0xfff) + excl), (int16_t)((int)(w0 & 0xfff) + excl), (uint16_t)id };
     return p;
 }
+/* N64_WIDE_WALL: the background is a wall of tiles, and the panels on it are drawn after it in the same run, over holes left for them. They
+ * stay where the wall is: what is as high as a tile (32 pixels; a line of text is lower), after the first piece of background. */
+static inline void wide2d_wall(struct wide2d_run *q)
+{
+    int on = 0;
+    for (int k = 0; k < q->np; k++) {
+        const struct wide2d_piece *p = &q->p[k];
+        if (q->keep[p->id >> 3] >> (p->id & 7) & 1)
+            on = 1;
+        else if (on && p->b - p->t >= 128)
+            wide2d_keep(q, p->id);
+    }
+}
 /* 1 when this rectangle is a piece of a background. The run is read ahead in the display list from the rectangle on, up to the first
  * command that draws or changes anything else. */
 static inline int wide2d_layer(const struct wide2d_src *s, uint32_t w0, uint32_t w1, int excl)
@@ -517,6 +531,8 @@ static inline int wide2d_layer(const struct wide2d_src *s, uint32_t w0, uint32_t
     q->np = q->n;
     q->i = 1;
     wide2d_judge(q, &w);
+    if (g_wide_wall)
+        wide2d_wall(q);
     return q->keep[0] & 1;
 }
 

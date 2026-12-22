@@ -10,7 +10,7 @@
 
 /* wide2d.h's state (f3d.c's in the core) */
 int32_t g_wide_k = 49152;
-int g_wide2d_cur, g_ortho_pending, g_cc_seen, g_om_seen, g_sq2d, g_om_restore, g_wide_down, g_wide_edge, g_wide_bar;
+int g_wide2d_cur, g_ortho_pending, g_cc_seen, g_om_seen, g_sq2d, g_om_restore, g_wide_down, g_wide_edge, g_wide_bar, g_wide_wall;
 uint32_t g_cc0, g_cc1, g_omh, g_oml;
 struct wide2d_counts g_w2;
 struct wide2d_state g_w2s;
@@ -236,6 +236,17 @@ static void layout(void)
         CHECK(k == (e ? 0 : 4), "status bar, N64_WIDE_BAR=%d: %d pieces kept", e, k);
     }
     g_wide_bar = 0;
+    /* Fighters Destiny's wall, with N64_WIDE_WALL: its tiles stay either way, the panels on it go with it, a line of text does not */
+    for (int e = 0; e < 2; e++) {
+        static const struct tr q[] = { { 0, 79, 64, 159 }, { 64, 79, 160, 159 }, { 160, 79, 224, 159 }, { 224, 79, 320, 159 }, { 0, 159, 64, 239 }, { 64, 159, 160, 239 },
+            { 160, 159, 224, 239 }, { 224, 159, 320, 239 }, { 9, 98, 57, 141 }, { 120, 99, 184, 163 }, { 100, 170, 108, 186 } };
+        int k;
+        game(320, 0, 0, 320, 240);
+        g_wide_wall = e;
+        k = run(q, 11, 1, 1024, 0xe7000000u);
+        CHECK(k == (e ? 10 : 8), "a wall, N64_WIDE_WALL=%d: %d pieces kept", e, k);
+    }
+    g_wide_wall = 0;
     /* Pokemon Snap's film counter, with N64_WIDE_EDGE: the strip and its digits move on to the side, the Z icon does not; off: as ever */
     { static const double f[7][4] = { { 268, 189, 296, 217 }, { 257, 22, 301, 40 }, { 301, 22, 320, 40 }, { 257, 40, 301, 42 }, { 301, 40, 320, 42 }, { 286, 24, 294, 40 }, { 278, 24, 286, 40 } };
     static const double wl[7] = { 241, 273, 306, 273, 306, 295, 289 }, wr[7] = { 262, 306, 320, 306, 320, 301, 295 };

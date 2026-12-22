@@ -34,6 +34,7 @@
 #include "cheat.h"
 #include "eventloop.h"
 #include "list.h"
+#include "main.h"
 
 #include "api/callbacks.h"
 #include "api/m64p_types.h"
@@ -122,6 +123,12 @@ static void cheat_stats_vi(void)
                  cheat_stat_invalidations, cheat_stat_inv_pages);
     cheat_stat_vis = cheat_stat_writes = cheat_stat_skipped = cheat_stat_skipped_code = 0;
     cheat_stat_invalidations = cheat_stat_inv_pages = 0;
+}
+
+/* for the app, between frames: it changed instructions in RDRAM at [address, address+size) (KSEG0 or physical). As after a cheat's write. */
+__attribute__((visibility("default"))) void joey64_code_changed(uint32_t address, unsigned size)
+{
+    invalidate_r4300_cached_code(&g_dev.r4300, 0x80000000u | (address & 0xffffff), size);
 }
 
 static void update_address_16bit(struct r4300_core* r4300, uint32_t address, uint16_t new_value)
