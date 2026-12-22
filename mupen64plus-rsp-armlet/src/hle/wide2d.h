@@ -722,7 +722,7 @@ static inline uint32_t wide2d_modxy(const struct wide2d_src *s, uint32_t w0, uin
                 if (!sp)
                     break;
                 pc = st[--sp];
-            } else if (op == 0xff || (ex2 ? op == 0xda || op == 0xd8 || op >= 0xdb && op <= 0xdd : op == 0x01 || op == 0x03 || op == 0xbd || op == 0xbc))
+            } else if (op == 0xff || (ex2 ? op == 0xd8 || (op >= 0xda && op <= 0xdd) : op == 0x01 || op == 0x03 || op == 0xbd || op == 0xbc))
                 break;
             for (int k = 0; k < nt; k++) {
                 unsigned p = (tw[k] >> 16 & 0xff) / 2, q = (tw[k] >> 8 & 0xff) / 2, u = (tw[k] & 0xff) / 2;

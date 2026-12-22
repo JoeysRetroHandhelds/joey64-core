@@ -15,6 +15,8 @@
 
 #include "hle_f3dex2_int.h"
 #include "rej_dmem.h"
+#include "wide.h"
+#include "wide2d.h"
 
 #ifdef ARMLET_NATIVE
 
