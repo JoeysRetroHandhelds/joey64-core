@@ -398,6 +398,7 @@ struct ws_state {
     uint32_t fa;                        /* the picture being drawn: its image, whether a camera was seen, how it is drawn, tasks with draws, its cameras */
     int have, fcam, fwide, ftasks, late;
     int p_late, p_cov;                  /* the picture before it: a 2D task came before the camera's; what its cameras covered */
+    int wait;                           /* a page whose camera has drawn nothing yet was given one picture to show its 3D */
     int play, page, idle;               /* play: the pictures since the last blank one were 3D, so a painted sky with little 3D before it is no page; page: the last was one; refreshes since the last task */
     int last;                           /* the last picture's shape (1 wide) */
     int sig_ok, hint;                   /* sig: the last wide picture looked at; hint: a loaded state was in a wide picture */
@@ -518,7 +519,7 @@ static inline int ws_task(struct ws_state *w, ws_rd_fn rd, void *t, uint32_t dl,
 {
     struct ws_scan *s = &w->s;
     struct ws_buf *b;
-    int in, is3d, page;
+    int in, is3d, page, wait;
     if (cam < 0)
         ws_scan(s, rd, t, dl, kind, &w->z);
     else
@@ -540,7 +541,9 @@ static inline int ws_task(struct ws_state *w, ws_rd_fn rd, void *t, uint32_t dl,
     if (w->play && s->ok && s->ncam && s->bgc >= 70 && s->geo < WS_GEO_IN && ws_faded(w, rd, t))
         w->play = 0;
     page = s->plane || (s->ok && s->ncam && s->bgc >= 70 && !w->play && s->geo < (w->page ? WS_GEO_OUT : WS_GEO_IN));
-    if (s->ncam) w->page = page;
+    wait = page && !s->plane && !w->page && !w->wait && !s->geo && w->last;     /* (the first picture of Super Mario 64's file select has its wood only) */
+    w->wait = wait;
+    if (s->ncam) w->page = page && !wait;
     memcpy(w->f.box, s->box, sizeof(s->box));
     for (int i = 0; i < s->ncam && !page && w->f.ncam < WS_CAMS; i++)
         memcpy(w->f.cams[w->f.ncam++], s->cams[i], sizeof(s->cams[i]));
@@ -552,7 +555,7 @@ static inline int ws_task(struct ws_state *w, ws_rd_fn rd, void *t, uint32_t dl,
     } else if (!w->fwide) {
         if (w->p_late)
             w->fwide = 1;                               /* (the camera's task comes after this one, as in the picture before) */
-        else if (!s->draws || !s->ok)
+        else if (!s->draws || !s->ok || wait)
             w->fwide = w->last;                         /* (a cleared or faded picture says nothing) */
         else
             w->fwide = ws_frozen(w, rd, t);

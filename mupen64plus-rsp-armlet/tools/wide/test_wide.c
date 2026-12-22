@@ -596,6 +596,12 @@ static void shapes(void)
     begin(A); fill(); CHECK(task() == 1 && ws_shown(&ws, A) == 1, "the blank picture after play");
     begin(B); image(P, 0, 0, 320, 240, 320); camera(0, 0, 320, 240); CHECK(task() == 0 && ws_shown(&ws, B) == 0, "a title after a blank picture is wide");
     far_ = -50; begin(C); image(P, 0, 0, 320, 240, 320); camera(0, 0, 320, 240); CHECK(task() == 1 && ws_shown(&ws, C) == 1, "play before a painted sky is not wide (2D %d%%, 3D %d%%)", ws.s.bgc, ws.s.geo); far_ = 0;
+    /* a scene's first picture has its background only, its 3D comes with the next: no single 4:3 picture between. Without 3D the next one is a page */
+    for (int i = 0; i < 2; i++) {
+        memset(&ws, 0, sizeof(ws)); begin(B); camera(0, 0, 320, 240); task(); ws_shown(&ws, B); begin(A); fill(); task(); ws_shown(&ws, A);
+        far_ = 4000; begin(B); image(P, 0, 0, 320, 240, 320); camera(0, 0, 320, 240); CHECK(task() == 1 && ws.s.geo == 0 && ws_shown(&ws, B) == 1, "a scene's first picture, 3D %d%%", ws.s.geo);
+        far_ = i ? 4000 : -50; begin(A); image(P, 0, 0, 320, 240, 320); camera(0, 0, 320, 240); { int k = task(); CHECK(k == !i, "the picture after it (%d) has shape %d", i, k); } far_ = 0;
+    }
     /* play painted over by an opaque rectangle, with 2D on it: a page. See-through, or not over the whole camera: play */
     for (int i = 0; i < 4; i++) {
         memset(&ws, 0, sizeof(ws)); begin(A); camera(0, 0, 320, 240); CHECK(task() == 1 && ws_shown(&ws, A) == 1, "play");
