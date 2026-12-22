@@ -20,6 +20,7 @@ void parallel_set_synchronous_rdp(bool enable);
 int parallel_pending_commands(void);
 void parallel_drop_pending_commands(void);
 void parallel_ra_state(int restore);
+void parallel_state_scissor(uint32_t *words, int restore);
 int parallel_smart_on(void);
 void parallel_smart_settle(void);
 void parallel_ra_settle(void);

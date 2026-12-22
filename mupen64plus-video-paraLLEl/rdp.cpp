@@ -5618,6 +5618,77 @@ int pending_commands()
 	return cmd_ptr - cmd_cur;
 }
 
+// Joey64 (2026-12-21): the game's last SetScissor, as sent. Space Invaders sends it once at boot and never again, and a
+// new CommandProcessor starts with an empty one, so after an upscaling change, or a state loaded into a fresh start,
+// everything it drew was clipped away and the picture stood still. It is sent again to each new CommandProcessor and
+// kept in savestates (since 1.11).
+// A state without one (made by an older core), loaded before the game sent any: a stand-in the size of the picture,
+// sent after each colour image until the game sends its own.
+static uint32_t scissor_cmd[2];
+static bool scissor_sent, scissor_stand_in;
+
+static void send_scissor(const uint32_t *words)
+{
+	if (!frontend)
+		return;
+	if (!AGuard::fwd_pending.empty())
+		AGuard::flush_forwards();
+	frontend->enqueue_command(2, words);
+	if (Smart::enabled && synchronous)
+	{
+		cpucopy_command(words, frontend->current_timeline());
+		Smart::track(RDP::Op::SetScissor, words[0], words[1]);
+	}
+	else if (AGuard::enabled && !synchronous)
+		AGuard::track(RDP::Op::SetScissor, words[0], words[1]);
+	if (Dup::enabled)
+		Dup::track(RDP::Op::SetScissor, words[0], words[1]);
+}
+
+// The colour image's width; its height isn't in the command: the lines the VI shows, rounded up to a whole mode (the
+// drawn picture is often a few lines taller than the shown part).
+static void send_stand_in_scissor(uint32_t color_image)
+{
+	const uint32_t v = *GET_GFX_INFO(VI_V_START_REG), scale = *GET_GFX_INFO(VI_Y_SCALE_REG) & 0xfff;
+	const uint32_t from = (v >> 16) & 0x3ff, to = v & 0x3ff;
+	const uint32_t shown = to > from ? ((to - from) / 2 * scale) >> 10 : 0;
+	const uint32_t lines = shown <= 240 ? 240 : shown <= 288 ? 288 : shown <= 480 ? 480 : 576;
+	const uint32_t width = (color_image & 0x3ff) + 1;
+	const uint32_t words[2] = { uint32_t(RDP::Op::SetScissor) << 24 | 0xc0000000u,
+	                            min(width << 2, 0xfffu) << 12 | lines << 2 };
+	send_scissor(words);
+}
+
+void state_scissor_save(uint32_t *words)
+{
+	words[0] = scissor_sent ? scissor_cmd[0] : scissor_stand_in ? 1u : 0u;
+	words[1] = scissor_sent ? scissor_cmd[1] : 0u;
+}
+
+void state_scissor_load(const uint32_t *words)
+{
+	if (!words) // an older state: what this play has already sent stays
+	{
+		scissor_stand_in = !scissor_sent;
+		if (scissor_stand_in && log_cb)
+			log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: the state has no scissor and the game hasn't sent one: the picture's size until it does.\n");
+		return;
+	}
+	scissor_sent = ((words[0] >> 24) & 63) == uint32_t(RDP::Op::SetScissor);
+	scissor_stand_in = !scissor_sent && words[0] == 1;
+	if (scissor_sent)
+	{
+		scissor_cmd[0] = words[0];
+		scissor_cmd[1] = words[1];
+		send_scissor(scissor_cmd);
+	}
+}
+
+void reset_scissor()
+{
+	scissor_sent = scissor_stand_in = false;
+}
+
 void drop_pending_commands()
 {
 	cmd_ptr = 0;
@@ -5710,6 +5781,14 @@ void process_commands()
 			return;
 		}
 
+		if (RDP::Op(command) == RDP::Op::SetScissor)
+		{
+			scissor_cmd[0] = w1;
+			scissor_cmd[1] = cmd_data[2 * cmd_cur + 1];
+			scissor_sent = true;
+			scissor_stand_in = false;
+		}
+
 		// before the command is queued: texture packs queue the draw's replacements ahead of it
 		if (TexKeys::enabled)
 			TexKeys::track(RDP::Op(command), &cmd_data[2 * cmd_cur]);
@@ -5748,6 +5827,9 @@ void process_commands()
 			AGuard::track(RDP::Op(command), w1, cmd_data[2 * cmd_cur + 1]);
 		if (Dup::enabled)
 			Dup::track(RDP::Op(command), w1, cmd_data[2 * cmd_cur + 1]);
+
+		if (scissor_stand_in && RDP::Op(command) == RDP::Op::SetColorImage)
+			send_stand_in_scissor(w1);
 
 		if (RDP::Op(command) == RDP::Op::SyncFull)
 		{
@@ -5919,6 +6001,8 @@ bool init()
 	Dup::enabled = !(dup && *dup == '0') && (!Smart::enabled || g_rdram_alias);
 	FSkip::init();
 	RaNative::init();
+	if (scissor_sent)
+		send_scissor(scissor_cmd); // a new context mid-game: the trackers and the CPU copy started over too
 	return true;
 }
 
@@ -5995,6 +6079,8 @@ static bool create_frontend()
     Smart::marked_end[1] = Smart::marked_end[2] = 0;
     AGuard::prefix_limit[0] = AGuard::prefix_limit[1] = 0;
 	frontend->set_quirks(quirks);
+	if (scissor_sent)
+		frontend->enqueue_command(2, scissor_cmd); // the trackers keep theirs
 	return true;
 }
 

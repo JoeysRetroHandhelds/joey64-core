@@ -2482,6 +2482,11 @@ static uint32_t ra_gen_next;
  * take and put back wait for the RDP first (savestates_rdp_settle): smart sync's settle, or on async parallel-RDP
  * (Mali's default) a wait for all queued work, so no copy-back of what an extra frame drew lands in RDRAM after the
  * put back (audit 3 M2, 2026-11-11: async had no wait at all, and once set the settle stayed set). */
+static void state_hooks(void)
+{
+   savestates_rdp_scissor = current_rdp_type == RDP_PLUGIN_PARALLEL ? parallel_state_scissor : NULL;
+}
+
 static int ra_cow_allowed(void)
 {
 #if !defined(_WIN32)
@@ -2559,6 +2564,7 @@ bool retro_serialize(void *data, size_t size)
 {
    if (initializing)
       return false;
+   state_hooks();
    /* both ways below write the whole state into data (audit 3 L3: a guard, the host always passes this size) */
    if (!data || size < retro_serialize_size())
       return false;
@@ -2682,6 +2688,7 @@ bool retro_unserialize(const void *data, size_t size)
 {
    if (initializing)
       return false;
+   state_hooks();
 
    /* the loader copies a 44-byte header (magic, version, ROM MD5) from data without knowing its size */
    if (!data || size < 44 || memcmp(data, "M64+SAVE", 8) != 0)
