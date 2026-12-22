@@ -5835,6 +5835,13 @@ extern "C" __attribute__((visibility("default"))) void joey64_interp_pair(unsign
 static uint64_t gpu_base;
 static unsigned gpu_samples;
 static unsigned busy_cap = 5;                  // generated pictures an interval the GPU keeps up with
+// Dev, N64_P2_HOLD_60=1: while the real picture waits at 120 Hz, one picture a VI as at 60. It then waits one VI (17 ms) in a 30 fps
+// game, not one and a half (25 ms).
+static bool hold_60()
+{
+	static const bool on = getenv("N64_P2_HOLD_60") != nullptr;
+	return on && double_refresh && !itp_nohold();
+}
 static void plan_interval(unsigned held)
 {
 	static const bool multi = getenv("N64_INTERP_TARGET") && !strcmp(getenv("N64_INTERP_TARGET"), "60");
@@ -5843,7 +5850,7 @@ static void plan_interval(unsigned held)
 	// long. What counts is whether it is busy all the time although its governor has had a second to raise the clock.
 	static std::chrono::steady_clock::time_point window, retry;
 	static unsigned hot, last_busy, peak;
-	unsigned wanted = held && held <= 3 ? held * (double_refresh ? 2 : 1) - 1 : 0;
+	unsigned wanted = held && held <= 3 ? held * (double_refresh && !hold_60() ? 2 : 1) - 1 : 0;
 	// A game between 30 and 60 fps (GoldenEye, 48) mixes pictures of one refresh and of two. Which kind the next one is shows too
 	// late for its replay, so it gets one point as long as one of the last eight was up for longer.
 	static uint8_t longer;
@@ -5877,7 +5884,7 @@ static void plan_interval(unsigned held)
 	}
 	unsigned points = std::min(wanted, busy_cap);
 	// The held display needs an integral number of real + intermediate pairs at 120 Hz.
-	if (double_refresh && !itp_nohold() && points && !(points & 1)) --points;
+	if (double_refresh && !itp_nohold() && !hold_60() && points && !(points & 1)) --points;
 	static const bool diagnose = getenv("N64_INTERP_CONTROL") != nullptr;
 	if (diagnose)
 	{
@@ -6171,7 +6178,7 @@ static int decide()
 		{
 			std::unique_lock<std::mutex> lk(mtx, std::try_to_lock);
 			if (lk.owns_lock() && selected_seq == pending_seq && pending_due < pending_total &&
-			    itp_real_seq_for(selected_addr) == selected_seq && itp_spare_vi(run_now, run_prev, double_refresh))
+			    itp_real_seq_for(selected_addr) == selected_seq && itp_spare_vi(run_now, run_prev, double_refresh && !hold_60()))
 			{
 				next_point = true;
 				hold_wait_us = wait_budget();
@@ -6186,7 +6193,7 @@ static int decide()
 		st_repeat++;
 		return 0;
 	}
-	if (run_prev < (double_refresh ? 1u : 2u))
+	if (run_prev < (double_refresh && !hold_60() ? 1u : 2u))
 	{
 		st_short++;
 		return 0;
@@ -7684,7 +7691,7 @@ void complete_frame()
 			return;
 		}
 	}
-	else if (generated && Itp::double_refresh)
+	else if (generated && Itp::double_refresh && !Itp::hold_60())
 	{
 		if (more)
 		{
