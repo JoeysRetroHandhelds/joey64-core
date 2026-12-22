@@ -5993,6 +5993,28 @@ static bool moved;                             // the VI's origin moved this ref
 static unsigned st_pic, st_ahead, st_none, st_locked, st_unready, st_wait_n;
 static uint64_t st_wait;
 
+// Interlaced: a scanout draws one field's lines and takes the others from the scanout before it, which can lend a line only
+// once (vi_blend_fields.frag). Pictures between the game's own come at other times than the fields do: the same field twice
+// in a row left every second line black (South Park at 120), and one field each of two pictures is a comb. So a picture is
+// scanned out twice, the other field first. Each field's registers as the game last set them. Dev N64_P2_FIELDS=0: once.
+struct Field { bool known; uint32_t offset, line, v_start, y_scale; };
+static Field fields[2];
+static uint64_t vi_n, real_vi;                 // refreshes so far; the last one the game's own picture was scanned out on
+static int real_field = -1;
+static bool both_fields(const ScanoutOptions &opts)
+{
+	static const bool on = !getenv("N64_P2_FIELDS") || *getenv("N64_P2_FIELDS") != '0';
+	return on && opts.blend_previous_frame && (*GET_GFX_INFO(VI_STATUS_REG) & 0x40) &&
+	       fields[!(*GET_GFX_INFO(VI_V_CURRENT_LINE_REG) & 1)].known;
+}
+static void set_field(CommandProcessor &to, const Field &f, uint32_t addr)
+{
+	to.set_vi_register(VIRegister::Origin, addr + f.offset);
+	to.set_vi_register(VIRegister::VCurrentLine, f.line);
+	to.set_vi_register(VIRegister::VStart, f.v_start);
+	to.set_vi_register(VIRegister::YScale, f.y_scale);
+}
+
 static bool load()                             // mtx held
 {
 	if (loaded_seq == shown_seq + 1) return true;
@@ -6061,6 +6083,13 @@ static Vulkan::ImageHandle point(unsigned slot, const ScanoutOptions &opts)
 	                          *GET_GFX_INFO(VI_X_SCALE_REG), *GET_GFX_INFO(VI_Y_SCALE_REG) };
 	for (unsigned k = 0; k < sizeof(vals) / sizeof(vals[0]); k++)
 		cp->set_vi_register(regs[k], vals[k]);
+	if (both_fields(opts))
+	{
+		const unsigned field = *GET_GFX_INFO(VI_V_CURRENT_LINE_REG) & 1;
+		set_field(*cp, fields[!field], active_addr);
+		cp->scanout(opts);
+		set_field(*cp, fields[field], active_addr);
+	}
 	auto image = cp->scanout(opts);
 	last_tl = cp->signal_timeline();
 	if (image) { st_shown++; st_ahead++; }
@@ -6094,6 +6123,15 @@ static bool tick()
 	}
 	else
 		run_now++;
+	++vi_n;
+	if (*GET_GFX_INFO(VI_STATUS_REG) & 0x40)
+	{
+		const uint32_t line = *GET_GFX_INFO(VI_V_CURRENT_LINE_REG);
+		// No picture of ours at this address: nothing to count the offset from.
+		fields[line & 1] = { addr != 0, origin - addr, line, *GET_GFX_INFO(VI_V_START_REG), *GET_GFX_INFO(VI_Y_SCALE_REG) };
+	}
+	else
+		fields[0].known = fields[1].known = false;
 	if (st_vis >= 600)
 	{
 		char line[320];
@@ -6108,9 +6146,25 @@ static bool tick()
 	return fresh;
 }
 
+// The game's own picture. Both fields unless the other one was scanned out on the refresh before.
+static Vulkan::ImageHandle real(const ScanoutOptions &opts)
+{
+	const int field = *GET_GFX_INFO(VI_V_CURRENT_LINE_REG) & 1;
+	if (shown_addr && both_fields(opts) && (real_field == field || real_vi + 1 != vi_n))
+	{
+		set_field(*frontend, fields[!field], shown_addr);
+		frontend->scanout(opts);
+		set_field(*frontend, fields[field], shown_addr);
+	}
+	real_field = field;
+	real_vi = vi_n;
+	return frontend->scanout(opts);
+}
+
 static void drop()
 {
 	active.release();
+	fields[0].known = fields[1].known = false;
 	loaded_seq = shown_seq = 0;
 	shown_addr = active_addr = 0;
 	last_point = -1;
@@ -7674,7 +7728,7 @@ void complete_frame()
 	{
 		const unsigned m = Itp::double_refresh ? 2 : 1, slot = (Itp::run_now - 1) * m;
 		if (ahead_fresh)
-			image = frontend->scanout(opts);
+			image = Itp::Ahead::real(opts);
 		else
 		{
 			image = Itp::Ahead::point(slot, opts);
@@ -7694,7 +7748,7 @@ void complete_frame()
 		}
 		// The other field of the picture on screen (480i: THPS2 lost half its fields here), no generated one shown since.
 		if (!image && Itp::Ahead::moved && Itp::Ahead::last_point < 0)
-			image = frontend->scanout(opts);
+			image = Itp::Ahead::real(opts);
 		// Nothing newer: what is on screen stays. Scanning the game's buffer again would step back behind a generated one.
 		if (!image)
 		{
