@@ -97,12 +97,13 @@ typedef int (*wide_emit_fn)(void *ctx, uint32_t w0, uint32_t w1);     /* returns
  * (Mario Tennis shows 304 of its 384 columns): the picture's image is the widest one of this task and the last, and the picture in it is
  * what the scissors used there cover. Positions in 10.2, as the RDP's. */
 /* A run of 2D read ahead in the display list: its pieces (10.2) in drawing order, and which rectangles or matrices (id) are background. */
-#define W2_PIECES 1024
+#define W2_PIECES 2048
 struct wide2d_piece { int16_t l, t, r, b; uint16_t id; };
 struct wide2d_run {
     int i, n, np;                       /* the next id, how many, how many pieces */
     uint8_t keep[W2_PIECES / 8];
     uint32_t at[W2_PIECES];             /* where each matrix's first G_VTX is */
+    int col[3];                         /* wide2d_column's last answer: the column's sides (right 0: none yet), and whether it is one */
     struct wide2d_piece p[W2_PIECES];
 };
 struct wide2d_state {
@@ -459,7 +460,7 @@ static inline int wide2d_layer(const struct wide2d_src *s, uint32_t w0, uint32_t
             return q->keep[n >> 3] >> (n & 7) & 1;
         }
     }
-    q->i = q->n = 0;
+    q->i = q->n = q->col[1] = 0;
     if (!s)
         return 0;
     w = wide2d_window();
@@ -1031,6 +1032,44 @@ static inline int wide2d_edge(const struct wide2d_win *w, int l, int t, int r, i
     return g_w2s.edx;
 }
 
+/* The rectangle last read (its sides l, r) is a tile of a panel at the picture's side: tiles of its column reach from the picture's top to its
+ * bottom, and the row it is in ends within 0.4 of the picture's width (Pokemon Snap's score pages: a shade of 8x8 tiles). */
+static inline int wide2d_column(const struct wide2d_win *w, int l, int r)
+{
+    struct wide2d_run *q = &g_w2s.rr;
+    int id = q->i - 1, W = w->r - w->l, H = w->b - w->t, left = l <= w->l + 4, x = left ? r : l;
+    uint64_t rows = 0;
+    if (id < 0 || id >= q->n || q->np != q->n)
+        return 0;
+    if (q->col[1] > 0 && q->col[0] == l && q->col[1] == r)
+        return q->col[2];
+    q->col[0] = l; q->col[1] = r; q->col[2] = 0;
+    for (int i = 0; i < q->n; i++) {
+        const struct wide2d_piece *o = &q->p[i];
+        if (o->l != l || o->r != r || o->b <= o->t || (q->keep[i >> 3] >> (i & 7) & 1))
+            continue;
+        for (int y = 0; y < 60; y++) {
+            int m = w->t + (2 * y + 1) * H / 120;
+            if (m >= o->t && m < o->b) rows |= (uint64_t)1 << y;
+        }
+    }
+    if (rows != ((uint64_t)1 << 60) - 1)
+        return 0;
+    for (int more = 1; more;) {                         /* the row goes on, tile by tile */
+        more = 0;
+        for (int i = 0; i < q->n; i++) {
+            const struct wide2d_piece *o = &q->p[i];
+            if (o->r <= o->l || o->t != q->p[id].t || o->b != q->p[id].b || (q->keep[i >> 3] >> (i & 7) & 1) || (left ? o->l != x : o->r != x))
+                continue;
+            x = left ? o->r : o->l;
+            more = 1;
+        }
+        if ((left ? x - w->l : w->r - x) * 5 > W * 2)
+            return 0;
+    }
+    return q->col[2] = 1;
+}
+
 /* The palette in use has a see-through entry in a marker colour (Quest 64's text: pure magenta). Point sampling never shows it; drawn bilinear it
  * bleeds into the letters' edges, so such a rectangle stays point sampled at 1x too. Only colours of full and empty channels count: other see-through
  * entries are near the image's own. The game's own bilinear is turned off for them (Quest 64: exact at one texel a pixel, not squeezed). */
@@ -1096,7 +1135,8 @@ static inline int wide2d_rect(void *ctx, wide_emit_fn emit, uint32_t w0, uint32_
         if (nd < -32768) nd = -32768;
         /* a panel at one side, as high as the picture: its outer side stays there (Pokemon Snap's score and album pages) */
         if (!copy && !((int)xl <= w.l + 4 && (int)xh >= w.r - 4) && ((int)xl <= w.l + 4 || (int)xh >= w.r - 4)
-            && (int)(w1 & 0xfff) <= w.t + 4 && (int)yh >= w.b - 8 && xh > xl && ((int)xh - (int)xl) * 5 <= W * 2) {
+            && xh > xl && ((int)xh - (int)xl) * 5 <= W * 2
+            && (((int)(w1 & 0xfff) <= w.t + 4 && (int)yh >= w.b - 8) || wide2d_column(&w, (int)xl, (int)xh))) {
             if ((int)xl <= w.l + 4) nxl = xl;
             else nxh = xh;
             nd = (int64_t)dsdx * (int64_t)((int32_t)xh - (int32_t)xl) / (nxh - nxl);

@@ -348,6 +348,14 @@ static void layout(void)
         for (; n < 15; n++) { q[n].l = 60 + (n - 12) * 64; q[n].r = q[n].l + 64; q[n].t = 40; q[n].b = 104; }
         game(320, 0, 0, 320, 240); d = flats(q, n, gbi, push, fan); CHECK(d == 12, "a flat title over tiles (gbi %d, push %d, fan %d): %d kept (want 12)", gbi, push, fan, d);
     }
+    /* a shade of tiles down the left side, 100 of 320 wide (Snap's score pages): its first column keeps the side; 200 wide, or not to the bottom: it moves */
+    for (int e = 0; e < 3; e++) {
+        int cols = e == 1 ? 13 : 7, rows = e == 2 ? 10 : 15;
+        for (n = 0; n < cols * rows; n++) { int k = n % cols; q[n].l = k ? k * 16 - 12 : 0; q[n].r = k * 16 + 4; q[n].t = n / cols * 16; q[n].b = q[n].t + 16; }
+        game(320, 0, 0, 320, 240); run(q, n, 1, 1024, 0x05000000u); g_w2s.rr.i = g_w2s.rr.n = 0; d = 0;
+        for (int i = 0; i < n; i++) { ncap = 0; trect(q[i].l, q[i].t, q[i].r, q[i].b, 0, 1024, (uint32_t)(2 + 10 * i + 10) * 4, 1); d += i % cols == 0 && CL(0) == 0; }
+        CHECK(d == (e ? 0 : rows), "a side panel of tiles, case %d: %d of %d rows at the side", e, d, rows);
+    }
     /* in copy mode (inclusive right edges) */
     for (n = 0; n < 35; n++) { q[n].l = n % 5 * 64; q[n].r = q[n].l + 63; q[n].t = n / 5 * 32; q[n].b = q[n].t + 31; }
     game(320, 0, 0, 320, 240); d = run(q, n, 1, 4096, 0x05000000u); CHECK(d == n, "a copied background: %d of %d kept", d, n);
