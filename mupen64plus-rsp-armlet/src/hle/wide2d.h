@@ -113,6 +113,7 @@ struct wide2d_state {
     int bar[2][2];                      /* the game's own bars at the sides (fills as high as the picture): the left one's right edge, the right one's left edge (0: none), this task and the last */
     uint32_t sc0, sc1, se0, se1;        /* the game's scissor, and the one the RDP has */
     int have_sc;
+    int sm[4], bx[4];                   /* this task's last squeezed scissor clear of both sides, and its last squeezed box of a fill (right 0: none) */
     int vw[4], scr;                     /* the viewport as loaded: its sides (right 0: not seen in this task); it is scratch memory (wide2d_scratch) */
     int vp_sx, vp_tx;                   /* the viewport's scale and translation, x (the last product's) */
     uint32_t ti_w0;                     /* the last G_SETTIMG's first word */
@@ -699,6 +700,7 @@ static inline void wide2d_task_begin(void)
     g_w2s.fw[0] = g_w2s.cw >= W2_FW_MIN && g_w2s.cw <= W2_FW_MAX ? g_w2s.cw : 0;
     g_w2s.rr.i = g_w2s.rr.n = g_w2s.fr.i = g_w2s.fr.n = 0;
     g_w2s.edx = 0;
+    g_w2s.sm[2] = g_w2s.bx[2] = 0;
     if (g_sq2d) {
         g_sq2d = 0;
         g_om_restore = 1;
@@ -886,7 +888,8 @@ static inline void wide2d_scissor_eff(uint32_t *e0, uint32_t *e1)
 static inline void wide2d_fill(uint32_t *w0, uint32_t *w1)
 {
     int xh = (int)(*w0 >> 12 & 0xfff), yh = (int)(*w0 & 0xfff), xl = (int)(*w1 >> 12 & 0xfff), yl = (int)(*w1 & 0xfff);
-    int cyc = (int)(g_omh >> 20 & 3), fill = cyc == 3, W, line;
+    int cyc = (int)(g_omh >> 20 & 3), fill = cyc == 3, W, line, ml, mr, yb;
+    const int *m = g_w2s.sm, *x = g_w2s.bx;
     struct wide2d_win w;
     if (!fill)                                          /* (a clear reaches past the picture: Mario Tennis's 384 columns for 304) */
         wide2d_commit();
@@ -902,9 +905,19 @@ static inline void wide2d_fill(uint32_t *w0, uint32_t *w1)
     }
     /* (a thin line clear of both sides is part of an outline: Smash's pause frame, whose four lines stay together) */
     line = fill && xl >= w.l + 8 && xh <= w.r - 8 && (yh + 4 - yl <= 16 || xh - xl <= 16);
+    yb = yh + (fill ? 4 : 0);
+    if (x[2] && xl >= x[0] - 4 && xh <= x[2] + 4 && yl >= x[1] - 4 && yb <= x[3] + 4)
+        line = 1;                                       /* (on a box that moved: Clay Fighter 63 1/3's frame around its text, whose right side is near the picture's) */
+    /* (from the picture's side to a small view, as high as it: what hides the rest around it, BattleTanx: Global Assault) */
+    ml = m[2] && xl <= w.l + 4 && abs(xh - m[0]) <= 4 && yl <= m[1] + 4 && yb >= m[3] - 4;
+    mr = m[2] && xh >= w.r - 4 && abs(xl - m[2]) <= 4 && yl <= m[1] + 4 && yb >= m[3] - 4;
+    if (ml || mr)
+        line = 1;
     if (!line && ((xh - xl) * 10 >= W * (fill ? 4 : 9) || wide2d_is_side(&w, xl, yl, xh, yh + (fill ? 4 : 0)))) { g_w2.fill_kept++; return; }
     if (fill && g_w2s.have_sc && abs(xl - (int)(g_w2s.sc0 >> 12 & 0xfff)) <= 4 && abs(xh - (int)(g_w2s.sc1 >> 12 & 0xfff)) <= 4) { g_w2.fill_kept++; return; }
-    xl = wide2d_x(xl, w.c); xh = wide2d_x(xh, w.c);
+    if (!ml && !mr && xh - xl > 32 && yb - yl > 32) { g_w2s.bx[0] = xl; g_w2s.bx[1] = yl; g_w2s.bx[2] = xh; g_w2s.bx[3] = yb; }
+    if (!ml) xl = wide2d_x(xl, w.c);
+    if (!mr) xh = wide2d_x(xh, w.c);
     if (fill) {                                         /* whole pixels, one at least */
         xl = (xl + 2) & ~3; xh = (xh + 2) & ~3;
         if (xh < xl + 4) xh = xl + 4;
@@ -942,6 +955,9 @@ static inline int wide2d_pass(void *ctx, wide_emit_fn emit, uint32_t w0, uint32_
         g_w2s.sc0 = w0; g_w2s.sc1 = w1; g_w2s.have_sc = 1;
         wide2d_scratch();
         wide2d_scissor_eff(&g_w2s.se0, &g_w2s.se1);
+        if (((g_w2s.se0 ^ w0) >> 12 & 0xfff) && ((g_w2s.se1 ^ w1) >> 12 & 0xfff) && !g_w2s.scr) {
+            g_w2s.sm[0] = (int)(w0 >> 12 & 0xfff); g_w2s.sm[1] = (int)(w0 & 0xfff); g_w2s.sm[2] = (int)(w1 >> 12 & 0xfff); g_w2s.sm[3] = (int)(w1 & 0xfff);
+        }
         return emit(ctx, g_w2s.se0, g_w2s.se1);
     }
     if (op == 0xff) {

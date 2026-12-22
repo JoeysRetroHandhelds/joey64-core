@@ -370,6 +370,14 @@ static void layout(void)
         for (int i = 0; i < n; i++) { ncap = 0; trect(q[i].l, q[i].t, q[i].r, q[i].b, 0, 1024, (uint32_t)(2 + 10 * i + 10) * 4, 1); d += i % cols == 0 && CL(0) == 0; }
         CHECK(d == (e ? 0 : rows), "a side panel of tiles, case %d: %d of %d rows at the side", e, d, rows);
     }
+    /* what hides the picture around a small view reaches the wide picture's sides (BattleTanx: Global Assault); the lines of a box's frame go with the box */
+    game(320, 0, 0, 320, 240); mode(3); fillrect(0, 0, 319, 239); mode(0); scissor(34, 19, 286, 134); mode(1); fillrect(60, 40, 90, 60); scissor(0, 0, 319, 239);
+    mode(3); ncap = 0; fillrect(286, 0, 319, 133); fillrect(0, 0, 33, 133);
+    CHECK(ncap == 2 && (cap[0][0] >> 12 & 0xfff) == 319 * 4 && abs((int)(cap[0][1] >> 12 & 0xfff) - 1018) <= 4, "right of a small view: %.2f..%.2f", (cap[0][1] >> 12 & 0xfff) / 4., (cap[0][0] >> 12 & 0xfff) / 4.);
+    CHECK((cap[1][1] >> 12 & 0xfff) == 0 && abs((int)(cap[1][0] >> 12 & 0xfff) - 258) <= 4, "left of a small view: %.2f..%.2f", (cap[1][1] >> 12 & 0xfff) / 4., (cap[1][0] >> 12 & 0xfff) / 4.);
+    ncap = 0; fillrect(286, 140, 319, 200); CHECK((cap[0][0] >> 12 & 0xfff) != 319 * 4 || (cap[0][1] >> 12 & 0xfff) == 286 * 4, "a box beside nothing taken for a mask");
+    game(320, 0, 0, 320, 240); scissor(0, 4, 320, 235); mode(1); ncap = 0; fillrect(120, 13, 298, 226); mode(3); fillrect(120, 13, 120, 225); fillrect(297, 13, 297, 225);
+    CHECK(ncap == 4 && (cap[2][1] >> 12 & 0xfff) == 130 * 4 && abs((int)(cap[3][1] >> 12 & 0xfff) - 1052) <= 4, "the frame's sides at %.2f and %.2f", (cap[2][1] >> 12 & 0xfff) / 4., (cap[3][1] >> 12 & 0xfff) / 4.);
     /* a player's sky fills their quarter of the picture, or their half (Mario Kart 64); an item in it is squeezed */
     for (int e = 0; e < 5; e++) {
         static const int vp[5][4] = { { 320, 320, 240, 240 }, { 320, 960, 240, 240 }, { 320, 960, 240, 720 }, { 320, 320, 480, 480 }, { 640, 640, 240, 720 } };
