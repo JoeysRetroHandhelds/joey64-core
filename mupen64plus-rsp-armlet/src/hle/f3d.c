@@ -213,7 +213,7 @@ static void load_overlay(struct f3d_task *f, int k)             /* the descripto
 /* ---- the commands ------------------------------------------------------------------------------------------------------------------------------------------------------------------ */
 /* Joey64 dev N64_WIDE (wide.h): 0 = off (the microcode's MP exactly), else the 0.16 squeeze of clip X for a 4:3 perspective projection. Read once. Counts logged every 4096 recomputes. */
 int32_t g_wide_k = -1;                          /* (with the 2D state below: shared with F3DEX / F3DEX2 through wide2d.h) */
-static struct { unsigned long n, widened, other_persp, flat; double last_other; } g_wide;
+static struct { unsigned long n, widened, other_persp, flat, by_code; double last_other; } g_wide;
 /* The 2D proportion correction (CX-1220-037, wide-proportions-1220): with the 3D widened, the frontend shows the frame at 16:9, so 2D
  * the game draws for a 4:3 frame comes out 1.33x wide. It is squeezed about the frame's centre by the same k, which keeps the game's own
  * layout (every element where it is against the 4:3 picture, alignment between elements kept) and the shapes. Only while this task or the
@@ -232,6 +232,10 @@ int g_om_seen;
  * the code's alone (Paper Mario's code widens its world but leaves its 4:3 menu perspectives, which N64_WIDE then squeezed). The
  * frames before the code's first projection (SM64: the first ~60 after a state load) are N64_WIDE's alone. */
 int g_wide_down;
+/* N64_WIDE_CODE=1 (dev, with N64_WIDE): played with a widescreen code, whose camera makes the game itself keep the scenery at the sides. A
+ * WIDE_ALREADY camera is drawn as it is and only the 2D is squeezed (wide2d.h), with the game's 4:3 cameras the code leaves; nothing stands
+ * down. Not for a code that corrects the 2D itself. */
+static int g_wide_code = -1;
 /* While a squeezed orthographic matrix is in use, point sampling is drawn bilinear: SM64's menu text is textured quads through it,
  * and squeezed to 3/4 point sampling drops every fourth texel column. g_sq2d: that matrix is current; g_om_restore: the game's own
  * othermode is to go back to the RDP before the next command (the matrix changed). */
@@ -319,6 +323,10 @@ void wide_mvp(const struct f3d_mtx *pj, struct f3d_mtx *mp, int sx, int sy, int 
             lo = 0; hi = 0;
         }
     }
+    if (g_wide_code < 0) {
+        const char *e = getenv("N64_WIDE_CODE");
+        g_wide_code = e && *e == '1';
+    }
     if (g_wide_down)
         return;
     enum wide_kind kind = WIDE_OTHER;
@@ -334,7 +342,11 @@ void wide_mvp(const struct f3d_mtx *pj, struct f3d_mtx *mp, int sx, int sy, int 
     }
     if (!persp)
         g_wide.flat++;
-    else if (kind == WIDE_ALREADY) {
+    else if (kind == WIDE_ALREADY && g_wide_code > 0) {
+        if (!g_wide.by_code++)
+            armlet_log(M64MSG_INFO, "wide: N64_WIDE_CODE: a widescreen projection (aspect %.4f in a viewport of %.4f) is left as it is, the 2D is squeezed", a, sy ? fabs((double)sx / sy) : 0.0);
+        g_wide2d_cur = 1;
+    } else if (kind == WIDE_ALREADY) {
         g_wide_down = 1;
         armlet_log(M64MSG_INFO, "wide: a widescreen projection (aspect %.4f in a viewport of %.4f): the picture is already wide (a code or the game's own option), N64_WIDE stands down for this run", a, sy ? fabs((double)sx / sy) : 0.0);
         return;
