@@ -263,7 +263,19 @@ static void layout(void)
         CHECK(k == (e ? 6 : 4), "a panel in two, N64_WIDE_WALL=%d: %d pieces kept", e, k);
     }
     g_wide_wall = 0;
-    /* N64_WIDE_INK: a letter goes out twice, the second half a pixel's step on and a pixel shorter; a wide piece and a stack of tiles once */
+    /* a low layer of tiles in two parts, either side of its image's seam, and one over it (Fighting Cup's title) */
+    for (int e = 0; e < 2; e++) {
+        struct tr q[40]; int n = 0, k;
+        for (int y = 0; y < 2; y++) for (int x = 196; x < 319; x += 64) { q[n].l = x; q[n].r = x + 64 > 319 ? 319 : x + 64; q[n].t = 34 + 32 * y; q[n].b = 66 + 32 * y; n++; }
+        for (int y = 0; y < 2; y++) for (int x = -60; x < 196; x += 64) { q[n].l = x < 0 ? 0 : x; q[n].r = x + 64; q[n].t = 34 + 32 * y; q[n].b = 66 + 32 * y; n++; }
+        q[n].l = 60; q[n].t = 50; q[n].r = 92; q[n].b = 98; n++;
+        game(320, 0, 0, 320, 240);
+        g_wide_wall = e;
+        k = run(q, n, 1, 1024, 0xe7000000u);
+        CHECK(!e || k == n, "a layer in two parts, N64_WIDE_WALL=%d: %d of %d kept", e, k, n);
+    }
+    g_wide_wall = 0;
+    /* N64_WIDE_INK: a letter goes out column by column, each a pixel wide with its own texel; a wide piece and a stack of tiles whole */
     for (int e = 0; e < 2; e++) {
         static const struct tr a[] = { { 58, 165, 65, 173 } }, b[] = { { 58, 165, 98, 173 } }, d[] = { { 58, 165, 66, 173 }, { 58, 173, 66, 181 } };
         int na, nb, nd;
@@ -273,22 +285,26 @@ static void layout(void)
         run(b, 1, 1, 1024, 0xe7000000u); nb = ncap;
         run(d, 2, 1, 1024, 0xe7000000u); nd = ncap;
         run(a, 1, 1, 1024, 0xe7000000u); na = ncap;
-        CHECK(na == (e ? 4 : 2) && nb == 2 && nd == 2, "letters twice, N64_WIDE_INK=%d: %d %d %d commands", e, na, nb, nd);
-        if (e) CHECK(CL(2) == CL(0) && CR(2) == CR(0) - 1 && (int)(cap[3][0] >> 16) - (int)(cap[1][0] >> 16) == 21, "the second: %.2f .. %.2f, S %+d", CL(2), CR(2), (int)(cap[3][0] >> 16) - (int)(cap[1][0] >> 16));
+        CHECK(na == (e ? 14 : 2) && nb == 2 && nd == 2, "letters by column, N64_WIDE_INK=%d: %d %d %d commands", e, na, nb, nd);
+        for (int i = 0; e && i < 7; i++) {
+            const int s0 = (int16_t)(cap[1][0] >> 16), sn = (int16_t)(cap[2 * i + 1][0] >> 16), x = (int)floor(160 + (58.5 + i - 160) * .75);
+            CHECK(CL(2 * i) == x && CR(2 * i) == x + 1 && sn - s0 == 32 * i, "column %d: %.2f .. %.2f, S %+d", i, CL(2 * i), CR(2 * i), sn - s0);
+        }
     }
     g_wide_ink = 0;
-    /* Snowboard Kids 2's title: a logo of tiles from side to side, by a task without a camera on the world the task before it drew; without that world it is a band like others */
-    for (int e = 0; e < 2; e++) {
+    /* Snowboard Kids 2's title: a logo of tiles from side to side, by a task without a camera on the world the task before it drew; without that world, or with the picture cleared first (Fighters Destiny's title), it is a band like others */
+    for (int e = 0; e < 3; e++) {
         struct tr q[30];
         int k;
         for (int i = 0; i < 30; i++) { q[i].l = i % 10 * 32; q[i].t = 16 + i / 10 * 32; q[i].r = i % 10 == 9 ? 318 : q[i].l + 32; q[i].b = q[i].t + 32; }
         game(320, 8, 8, 311, 231);
-        g_wide2d_cur = e;
+        g_wide2d_cur = e > 0;
         wide2d_task_begin();
         cimg(320); scissor(8, 8, 311, 231); mode(0);
         g_w2s.world = e ? g_w2s.ca : 0;
+        if (e == 2) { mode(3); fillrect(0, 0, 319, 239); mode(0); }
         k = run(q, 30, 1, 1024, 0xe7000000u);
-        CHECK(k == (e ? 0 : 30), "a logo, a world under it %d: %d tiles kept", e, k);
+        CHECK(k == (e == 1 ? 0 : 30), "a logo, a world under it %d: %d tiles kept", e, k);
     }
     /* Pokemon Snap's film counter, with N64_WIDE_EDGE: the strip and its digits move on to the side, the Z icon does not; off: as ever */
     { static const double f[7][4] = { { 268, 189, 296, 217 }, { 257, 22, 301, 40 }, { 301, 22, 320, 40 }, { 257, 40, 301, 42 }, { 301, 40, 320, 42 }, { 286, 24, 294, 40 }, { 278, 24, 286, 40 } };

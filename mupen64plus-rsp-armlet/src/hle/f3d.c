@@ -238,7 +238,7 @@ static int g_wide_dma16;                        /* armlet_wide_dma saw a 16:9 ca
  * WIDE_ALREADY camera is drawn as it is and only the 2D is squeezed (wide2d.h), with the game's 4:3 cameras the code leaves; nothing stands
  * down. Not for a code that corrects the 2D itself. */
 static int g_wide_code;
-int g_wide_ink;                                 /* N64_WIDE_INK=1 (set for a game): letters drawn twice at native 1x (wide2d_ink) */
+int g_wide_ink;                                 /* N64_WIDE_INK=1 (set for a game): letters drawn column by column at native 1x (wide2d_ink) */
 int g_wide_wall;                                /* N64_WIDE_WALL=1 (set for a game): panels on a background belong to it (wide2d_wall) */
 int g_wide_bar;                                 /* N64_WIDE_BAR=1 (set for a game): its status bar moves as one item (wide2d_whole) */
 int g_wide_edge;                                /* N64_WIDE_EDGE=1 (set for a game): an item at the picture's side goes on to the wide picture's (wide2d_edge) */

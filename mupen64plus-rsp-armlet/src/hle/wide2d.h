@@ -133,7 +133,7 @@ struct wide2d_state {
 extern struct wide2d_state g_w2s;
 extern int g_wide_edge;                 /* N64_WIDE_EDGE=1, set for a game: wide2d_edge */
 extern int g_wide_bar;                  /* N64_WIDE_BAR=1, set for a game: a low band from side to side is its status bar and moves as one item with what is on it (Goemon) */
-extern int g_wide_ink;                  /* N64_WIDE_INK=1, set for a game: its letters are drawn twice at native 1x (wide2d_ink) */
+extern int g_wide_ink;                  /* N64_WIDE_INK=1, set for a game: its letters are drawn column by column at native 1x (wide2d_ink) */
 extern int g_wide_wall;                 /* N64_WIDE_WALL=1, set for a game: what is hung on a background behind the scene belongs to it (Fighters Destiny: wide2d_wall) */
 extern int g_wide_vt;                   /* added to the viewport's x translation as the vertex code reads it (a small viewport moved with the squeeze) */
 
@@ -468,15 +468,30 @@ static inline struct wide2d_piece wide2d_box(uint32_t w0, uint32_t w1, int excl,
     return p;
 }
 /* N64_WIDE_WALL: the background is a wall of tiles, and the panels on it are drawn after it in the same run, over holes left for them. They
- * stay where the wall is: what is as high as a tile (32 pixels; a line of text is lower), after the first piece of background. */
+ * stay where the wall is: what is as high as a tile (32 pixels; a line of text is lower), or cut off by the picture's top and 48 wide, after the first piece of background. */
 static inline void wide2d_wall(struct wide2d_run *q)
 {
+    const struct wide2d_win v = wide2d_window();
     int on = 0;
+    for (int k = 0; k < q->np; k++) {                   /* a row of tiles that reaches from side to side, in whatever order they come (each layer goes out in two parts, either side of its image's seam) */
+        const struct wide2d_piece *p = &q->p[k];
+        int x = v.l, more = p->l <= v.l + 4 && p->r - p->l >= 4;
+        while (more && x < v.r - 72) {
+            more = 0;
+            for (int j = 0; j < q->np; j++) {
+                const struct wide2d_piece *o = &q->p[j];
+                if (o->t == p->t && o->b == p->b && o->l <= x + 4 && o->r > x) { x = o->r; more = 1; }
+            }
+        }
+        if (more && x >= v.r - 72)
+            for (int j = 0; j < q->np; j++)
+                if (q->p[j].t == p->t && q->p[j].b == p->b) wide2d_keep(q, q->p[j].id);
+    }
     for (int k = 0; k < q->np; k++) {
         const struct wide2d_piece *p = &q->p[k];
         if (q->keep[p->id >> 3] >> (p->id & 7) & 1)
             on = 1;
-        else if (on && p->b - p->t >= 128)
+        else if (on && (p->b - p->t >= 128 || (p->t <= 0 && p->r - p->l >= 192)))
             wide2d_keep(q, p->id);
     }
     for (int k = 0, e; k < q->np; k = e) {              /* a column of lower tiles, a third of the picture high: in a run of its own, after the lights between them and the wall */
@@ -1173,8 +1188,14 @@ static inline int wide2d_pass(void *ctx, wide_emit_fn emit, uint32_t w0, uint32_
         }
         return 0;
     }
-    if (op == 0xf6)
+    if (op == 0xf6) {
+        if (g_w2s.world && (g_omh >> 20 & 3) == 3) {    /* the picture cleared from side to side: a new one, in the image of the last (Fighters Destiny's title) */
+            const struct wide2d_win w = wide2d_window();
+            if ((int)(w1 >> 12 & 0xfff) <= w.l + 4 && (int)(w1 & 0xfff) <= w.t + 4 && (int)(w0 >> 12 & 0xfff) >= w.r - 8 && (int)(w0 & 0xfff) >= w.b - 8)
+                g_w2s.world = 0;
+        }
         wide2d_fill(&w0, &w1);
+    }
     else if (op == 0xfd) {
         g_w2s.ti_w0 = w0; g_w2s.ti_w1 = w1;
     } else if (op == 0xf0) {
@@ -1309,8 +1330,8 @@ static inline int wide2d_keyed(uint32_t omh, const struct wide2d_src *src)
 }
 
 /* N64_WIDE_INK: a letter with strokes one pixel wide, squeezed at native 1x: three pixels for four texels, so a stroke between two of them is
- * drawn at a third of its strength. Drawn again two thirds of a texel on, over itself, none is under three quarters. 1 when this rectangle
- * (10.2) is one: blended, 2 to 24 pixels wide, 16 high at most, and not one of tiles on top of each other. */
+ * drawn at a third of its strength or not at all. Such a letter goes out column by column, each where it belongs: two of every four share a
+ * pixel, none is lost. 1 when this rectangle (10.2) is one: blended, 2 to 24 pixels wide, 16 high at most, and not one of tiles on top of each other. */
 static inline int wide2d_ink(int l, int t, int r, int b, uint32_t oml, int copy)
 {
     const struct wide2d_run *q = &g_w2s.rr;
@@ -1357,6 +1378,8 @@ static inline int wide2d_rect(void *ctx, wide_emit_fn emit, uint32_t w0, uint32_
         int point = keyed || ((omh >> 12) & 3) == 0, repoint = !copy && keyed && ((omh >> 12) & 3) != 0;
         int relin = !copy && ((omh >> 12) & 3) != 2 && soft;
         int fine = nd > 0 && (copy || point) && !wide_soften();
+        const uint32_t s1 = h1;
+        int e_ = 0;
         uint32_t nw0, nw1, nh2;
         if (nxl < 0) nxl = 0;
         if (nxh > 0xfff) nxh = 0xfff;
@@ -1372,7 +1395,7 @@ static inline int wide2d_rect(void *ctx, wide_emit_fn emit, uint32_t w0, uint32_
         }
         if (g_wide_edge > 0 && g_wide2d_cur) {         /* (over a world this task drew: a menu without one stays together) */
             int e = wide2d_edge(&w, (int)xl, (int)(w1 & 0xfff), (int)xh, (int)yh);
-            nxl += e; nxh += e;
+            nxl += e; nxh += e; e_ = e;
             if (nxl < 0) nxl = 0;
         }
         if (!soft && !fine && (copy || point))
@@ -1399,14 +1422,16 @@ static inline int wide2d_rect(void *ctx, wide_emit_fn emit, uint32_t w0, uint32_
             if (emit(ctx, 0xe7000000u, 0) || emit(ctx, (omh & ~(3u << 12)) | (2u << 12), oml))
                 return 1;
         }
-        if (emit(ctx, nw0, nw1) || emit(ctx, h1, nh2))
-            return 1;
-        if (soft && nd > 0 && nxh - nxl >= 8 && wide2d_ink((int)xl, (int)(w1 & 0xfff), (int)xh, (int)yh, oml, copy)) {
-            const uint32_t s = wide2d_shift_s(h1, (int32_t)(nd * 2 / 128));      /* (half of the next pixel's step) */
-            if (emit(ctx, nw0 - (4u << 12), nw1) || emit(ctx, s, nh2))
-                return 1;
+        if (soft && nd > 0 && wide2d_ink((int)xl, (int)(w1 & 0xfff), (int)xh, (int)yh, oml, copy)) {
+            const int x0 = (int)xl >> 2, n = ((int)xh + 3) >> 2;
+            for (int x = x0; x < n; x++) {
+                const uint32_t p = (uint32_t)(c + e_ + ((int64_t)(x * 4 + 2 - c) * g_wide_k >> 16)) >> 2 & 0x3ff;
+                if (emit(ctx, (w0 & 0xff000000u) | (p + 1) << 14 | (yh & 0xfff), (w1 & 0xff000fffu) | p << 14) || emit(ctx, wide2d_shift_s(s1, (x - x0) * dsdx / 32), (uint32_t)(uint16_t)dsdx << 16 | (h2 & 0xffff)))
+                    return 1;
+            }
             g_w2.rect_ink++;
-        }
+        } else if (emit(ctx, nw0, nw1) || emit(ctx, h1, nh2))
+            return 1;
         if (g_om_seen)
             omh = om_h_eff();
         if (copy && (emit(ctx, 0xe7000000u, 0) || emit(ctx, omh, oml) || emit(ctx, g_cc0, g_cc1)))
