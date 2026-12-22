@@ -210,7 +210,7 @@ static void layout(void)
     game(320, 8, 8, 311, 231); d = run(q, n, 1, 1024, 0x05000000u); CHECK(d == 0, "a row of buttons: %d kept", d);
     /* Pokemon Snap's film counter, with N64_WIDE_EDGE: the strip and its digits move on to the side, the Z icon does not; off: as ever */
     { static const double f[7][4] = { { 268, 189, 296, 217 }, { 257, 22, 301, 40 }, { 301, 22, 320, 40 }, { 257, 40, 301, 42 }, { 301, 40, 320, 42 }, { 286, 24, 294, 40 }, { 278, 24, 286, 40 } };
-    static const double wl[7] = { 241, 272.75, 305.75, 272.75, 305.75, 294.5, 288.5 }, wr[7] = { 262, 305.75, 320, 305.75, 320, 300.5, 294.5 };
+    static const double wl[7] = { 241, 273, 306, 273, 306, 295, 289 }, wr[7] = { 262, 305.75, 320, 305.75, 320, 300.5, 294.5 };
     for (int e = 0; e < 2; e++) {
         g_wide_edge = e;
         for (n = 0; n < 7; n++) { q[n].l = f[n][0]; q[n].t = f[n][1]; q[n].r = f[n][2]; q[n].b = f[n][3]; }
@@ -221,6 +221,17 @@ static void layout(void)
         }
     }
     g_wide_edge = 0; }
+    /* a squeezed rectangle starts at a whole pixel, and that pixel reads the rectangle's own first texels, never one before them */
+    for (int64_t l = 400; l < 404; l++)
+        for (int wd = 4; wd <= 64; wd += 4) {
+            int64_t nd = 1024 * 4 / 3, nl = l, nr = l + wd * 3 / 4;
+            uint32_t h = wide2d_whole_px(0, &nl, nr, nd, 0);
+            double s0 = (int16_t)(h >> 16) / 32.0, want = (nl - l) / 4.0 * 4 / 3;
+            if (((l + 3) & ~3) >= nr) CHECK(nl == l && !h, "a rectangle inside one pixel moved");
+            else CHECK(!(nl & 3) && nl >= l && nl < l + 4 && s0 >= 0 && fabs(s0 - want) < 0.05, "start %d, %d wide: at %d, S %.3f (want %.3f)", (int)l, wd, (int)nl, s0, want);
+            nl = l; h = wide2d_whole_px(0, &nl, nr, nd, (int64_t)wd * 1024);
+            CHECK((int16_t)(h >> 16) >= 0 && (int16_t)(h >> 16) / 32.0 <= want + 0.05, "bilinear start %d, %d wide: S %.3f", (int)l, wd, (int16_t)(h >> 16) / 32.0);
+        }
     /* its fade: a 3D rectangle that fills the 4:3 picture to its sides; a smaller one, a turned one and one of a skybox's size are scenery */
     { struct f3d_mtx p, m = { { { 0 } } }, mp0;
     static const double z[4] = { 1.0, 0.9, 1.0, 1.4 };

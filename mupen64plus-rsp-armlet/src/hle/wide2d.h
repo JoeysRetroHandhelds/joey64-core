@@ -57,6 +57,24 @@ static inline uint32_t wide2d_shift_s(uint32_t h1, int32_t sh)
     return sh ? ((uint32_t)(uint16_t)((int16_t)(h1 >> 16) + sh) << 16) | (h1 & 0xffff) : h1;
 }
 
+/* a squeezed rectangle that starts inside a pixel: that pixel's S lies before the rectangle's own texels (a wrap into the tile's other
+ * edge: a line beside Paper Mario's icons). It starts at the next whole one, S moved on with it; a piece on its left covers the pixel.
+ * span: the texels it covers (quarters x 5.10) where the game's point sampling is drawn bilinear, so the last pixel, when there is room,
+ * doesn't blend with the texel after them. */
+static inline uint32_t wide2d_whole_px(uint32_t h1, int64_t *nxl, int64_t nxh, int64_t nd, int64_t span)
+{
+    int64_t up = (*nxl + 3) & ~(int64_t)3, s = (up - *nxl) * nd, over;
+    if (up >= nxh)                                      /* (all of it in one pixel) */
+        return h1;
+    if (span && nd > 0) {
+        over = (((nxh + 3) >> 2) - 1) * 4 - *nxl;
+        over = over * nd - (span - 4096);
+        if (over > 0) s -= over < s ? over : s;
+    }
+    *nxl = up;
+    return wide2d_shift_s(h1, (int32_t)(s / 128));
+}
+
 typedef int (*wide_emit_fn)(void *ctx, uint32_t w0, uint32_t w1);     /* returns 0 (HLE_OK) or nonzero */
 
 /* Where the picture is. The colour image is not always the picture (a 64x64 shadow, an 8x8 read-back) and not always as wide as it
@@ -972,13 +990,14 @@ static inline int wide2d_rect(void *ctx, wide_emit_fn emit, uint32_t w0, uint32_
         if (nxh > 0xfff) nxh = 0xfff;
         if (nd > 32767) nd = 32767;
         if (nd < -32768) nd = -32768;
-        if (!wide_soften() && (copy || ((omh >> 12) & 3) == 0))
-            h1 = wide2d_shift_s(h1, wide2d_s_shift((int32_t)xh, (int32_t)xl, dsdx, nxh, nxl, nd));
         if (g_wide_edge > 0) {
             int e = wide2d_edge(&w, (int)xl, (int)(w1 & 0xfff), (int)xh, (int)yh);
             nxl += e; nxh += e;
             if (nxl < 0) nxl = 0;
         }
+        if (!wide_soften() && (copy || ((omh >> 12) & 3) == 0))
+            h1 = wide2d_shift_s(h1, wide2d_s_shift((int32_t)xh, (int32_t)xl, dsdx, nxh, nxl, nd));
+        h1 = wide2d_whole_px(h1, &nxl, nxh, nd, wide_soften() && (copy || relin) ? (int64_t)((int32_t)xh - (int32_t)xl) * dsdx : 0);
         nw0 = (w0 & 0xff000000u) | ((uint32_t)nxh << 12) | (yh & 0xfff);
         nw1 = (w1 & 0xff000fffu) | ((uint32_t)nxl << 12);
         nh2 = ((uint32_t)(uint16_t)nd << 16) | (h2 & 0xffff);
