@@ -6,6 +6,7 @@
 #include <math.h>
 #include "wide.h"
 #include "wide2d.h"
+#include "wide_shape.h"
 
 /* wide2d.h's state (f3d.c's in the core) */
 int32_t g_wide_k = 49152;
@@ -543,6 +544,62 @@ static void layout(void)
     g_wide_down = 0;
 }
 
+/* wide_shape.h: the shape a picture is shown at, on F3DEX2 lists made here */
+static uint32_t ram[0x800000 / 4];
+static uint32_t ram_rd(void *t, uint32_t a) { (void)t; return ram[(a & 0x7ffffc) / 4]; }
+static uint32_t dlp;
+static void cmd(uint32_t a, uint32_t b) { ram[dlp / 4] = a; ram[dlp / 4 + 1] = b; dlp += 8; }
+static void half(uint32_t a, int v) { uint32_t *w = &ram[a / 4]; *w = a & 2 ? (*w & 0xffff0000u) | (v & 0xffff) : (*w & 0xffff) | (uint32_t)v << 16; }
+static void begin(uint32_t cimg) { dlp = 0x1000; cmd(0xff100000u | 319, cimg); cmd(0xed000000u, 320u << 14 | 240u << 2); }
+static void camera(int x, int y, int w, int h)
+{
+    struct f3d_mtx m; uint32_t at = 0x100000;
+    persp(&m, 60, 4.0f / 3, 10, 1000, 1);
+    for (int i = 0; i < 16; i++) { half(at + 2 * i, m.i[i / 4][i % 4]); half(at + 32 + 2 * i, m.f[i / 4][i % 4]); }
+    half(0x100100, w * 2); half(0x100102, h * 2); half(0x100108, x * 4 + w * 2); half(0x10010a, y * 4 + h * 2);
+    cmd(0xdc080008u, 0x100100); cmd(0xda380007u, at); cmd(0xd7000002u, 0); cmd(0x05000204u, 0);
+}
+static void image(uint32_t at, int l, int t, int r, int b, int w)       /* a 16-bit piece at 1:1, its first texel at l, t of the picture at 'at' */
+{
+    cmd(0xfd100000u | (w - 1), at); cmd(0xf5000000u, 0); cmd(0xf4000000u, 0); cmd(0xf2000000u, 0);
+    cmd(0xe4000000u | (uint32_t)r << 14 | b << 2, (uint32_t)l << 14 | t << 2); cmd(0xe1000000u, (uint32_t)(l * 32) << 16 | t * 32); cmd(0xf1000000u, 1024u << 16 | 1024);
+}
+static void fill(void) { cmd(0xf6000000u | 319u << 14 | 239u << 2, 0); }
+static void paint(uint32_t at, int k) { for (int y = 0; y < 240; y++) for (int x = 0; x < 320; x++) { int v = (x * 7 / (10 + 3 * k) + y * (3 + k) / 11) & 31; half(at + 2 * (y * 320 + x), v << 11 | v << 6 | v << 1 | 1); } }
+static struct ws_state ws;
+static int task(void) { cmd(0xdf000000u, 0); return ws_task(&ws, ram_rd, 0, 0x1000, WS_F3DEX2, -1); }
+static void shapes(void)
+{
+    const uint32_t A = 0x200000, B = 0x240000, C = 0x280000, P = 0x300000;
+    paint(P, 1);
+    begin(A); image(P, 0, 0, 320, 240, 320); CHECK(task() == 0 && ws_shown(&ws, A + 640) == 0, "a title screen is not 4:3");
+    begin(B); camera(0, 0, 320, 240); CHECK(task() == 1, "a full camera is not wide");
+    CHECK(ws_shown(&ws, A) == 0 && ws_shown(&ws, B) == 1, "the images do not keep their shapes");
+    begin(C); fill(); CHECK(task() == 1 && ws_shown(&ws, C) == 1, "a cleared picture after a wide one changed the shape");
+    begin(A); image(P, 0, 0, 320, 240, 320); camera(200, 60, 100, 100); CHECK(task() == 0 && ws_shown(&ws, A) == 0, "a small 3D view made a menu wide");
+    begin(B); fill(); CHECK(task() == 0 && ws_shown(&ws, B) == 0, "a cleared picture after a 4:3 one changed the shape");
+    begin(C); camera(20, 15, 280, 210); CHECK(task() == 1 && ws_shown(&ws, C) == 1, "a picture drawn smaller about its centre is not wide");
+    /* the 2D's task first, the camera's second: wide in both, from the second picture on before the camera is seen */
+    begin(A); image(P, 0, 0, 100, 40, 320); task(); begin(A); camera(0, 0, 320, 240); CHECK(task() == 1, "the camera's own task is not wide");
+    ws_shown(&ws, A);
+    begin(B); image(P, 0, 0, 100, 40, 320); CHECK(task() == 1, "the 2D before the camera was drawn 4:3 again"); ws_shown(&ws, B);
+    /* four quarters, a task each */
+    memset(&ws, 0, sizeof(ws));
+    for (int f = 0; f < 2; f++) {
+        for (int i = 0, w; i < 4; i++) { begin(f ? B : A); camera(i % 2 * 160, i / 2 * 120, 160, 120); w = task(); CHECK(w == (f || i >= 1), "quarter %d of picture %d: %d", i, f, w); }
+        ws_shown(&ws, f ? B : A);
+    }
+    /* a pause menu on the frozen scene: a copy of the last wide picture, smaller range (dimmed); then on another image */
+    paint(B, 2);
+    for (uint32_t i = 0; i < 320 * 240; i++) { int v = (ram[(B + 2 * i) / 4] >> (i & 1 ? 1 : 17) & 31) / 2; half(P + 2 * i, v << 11 | v << 6 | v << 1 | 1); }
+    for (int i = 0; i < 3; i++) { begin(i & 1 ? A : C); image(P, 0, 0, 320, 240, 320); CHECK(task() == 1 && ws_shown(&ws, i & 1 ? A : C) == 1, "frozen scene, picture %d: 4:3", i); }
+    paint(P, 6); begin(B); image(P, 0, 0, 320, 240, 320); CHECK(task() == 0, "another background after the frozen scene is wide");
+    /* a loaded state: the shape saved with it, until a task says otherwise */
+    memset(&ws, 0, sizeof(ws)); ws.last = 1; ws.hint = 1;
+    CHECK(ws_shown(&ws, A) == 1, "a loaded wide picture is shown 4:3");
+    begin(A); image(P, 0, 0, 320, 240, 320); CHECK(task() == 1, "the frozen scene of a loaded state is 4:3"); ws_shown(&ws, A);
+    CHECK(ws_kind_of("RSP Gfx ucode F3DEX       fifo 2.08  Yoshitaka") == WS_F3DEX2 && ws_kind_of("RSP Gfx ucode S2DEX  1.06 Yoshitaka") == WS_S2DEX1 && ws_kind_of("RSP Gfx ucode F3DEX.NoN 1.23") == WS_F3DEX && ws_kind_of("RSP SW Version: 2.0D, 04-01-96") == WS_F3D, "microcode names");
+}
 int main(void)
 {
     struct f3d_mtx p, q, id, mp, mp2, s;
@@ -794,6 +851,7 @@ int main(void)
         CHECK(!wide2d_pass(0, capture, 0xff100000u | 639u, 0) && g_w2s.cw == 640, "colour image width not tracked");
     }
     layout();
+    shapes();
     printf(fails ? "%d FAILED\n" : "all passed\n", fails);
     return fails != 0;
 }
