@@ -355,6 +355,9 @@ static void layout(void)
     fillrect(0, 0, 319, 239); CHECK(CL(0) == 0 && CR(0) == 319, "a clear moved");
     ncap = 0; fillrect(0, 0, 159, 119); CHECK(CL(0) == 0 && CR(0) == 159, "a player's clear moved");
     ncap = 0; fillrect(200, 30, 200, 40); CHECK(CL(0) == CR(0) && CL(0) == 190, "a one pixel column at %.2f .. %.2f", CL(0), CR(0));
+    game(320, 10, 10, 310, 230); mode(3); ncap = 0;     /* Smash's pause frame: four thin lines, moved together */
+    fillrect(17, 17, 302, 18); fillrect(17, 17, 18, 200); fillrect(17, 199, 192, 200); fillrect(286, 199, 302, 200); fillrect(301, 17, 302, 200);
+    CHECK(CL(0) == CL(1) && CL(1) == CL(2) && CR(0) == CR(3) && CR(3) == CR(4) && CL(0) > 50 && CR(0) < 270, "a thin frame's lines: %.2f %.2f %.2f, %.2f %.2f %.2f", CL(0), CL(1), CL(2), CR(0), CR(3), CR(4));
     /* scissors: the picture's stays, one inside moves; a split screen's halves stay */
     game(320, 0, 0, 320, 240); scissor(8, 8, 312, 232); CHECK(SL(0) == 8 && SR(0) == 312, "the picture's scissor moved");
     ncap = 0; scissor(0, 0, 160, 120); CHECK(SL(0) == 0 && SR(0) == 160, "player 1's scissor moved: %.2f .. %.2f", SL(0), SR(0));

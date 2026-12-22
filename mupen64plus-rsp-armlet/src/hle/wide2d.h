@@ -848,7 +848,7 @@ static inline void wide2d_scissor_eff(uint32_t *e0, uint32_t *e1)
 static inline void wide2d_fill(uint32_t *w0, uint32_t *w1)
 {
     int xh = (int)(*w0 >> 12 & 0xfff), yh = (int)(*w0 & 0xfff), xl = (int)(*w1 >> 12 & 0xfff), yl = (int)(*w1 & 0xfff);
-    int cyc = (int)(g_omh >> 20 & 3), fill = cyc == 3, W;
+    int cyc = (int)(g_omh >> 20 & 3), fill = cyc == 3, W, line;
     struct wide2d_win w;
     if (!fill)                                          /* (a clear reaches past the picture: Mario Tennis's 384 columns for 304) */
         wide2d_commit();
@@ -858,7 +858,9 @@ static inline void wide2d_fill(uint32_t *w0, uint32_t *w1)
     W = w.r - w.l;
     if (fill)
         xh += 4;                                        /* (its right edge is inclusive) */
-    if ((xh - xl) * 10 >= W * (fill ? 4 : 9) || wide2d_is_side(&w, xl, yl, xh, yh + (fill ? 4 : 0))) { g_w2.fill_kept++; return; }
+    /* (a thin line clear of both sides is part of an outline: Smash's pause frame, whose four lines stay together) */
+    line = fill && xl >= w.l + 8 && xh <= w.r - 8 && (yh + 4 - yl <= 16 || xh - xl <= 16);
+    if (!line && ((xh - xl) * 10 >= W * (fill ? 4 : 9) || wide2d_is_side(&w, xl, yl, xh, yh + (fill ? 4 : 0)))) { g_w2.fill_kept++; return; }
     if (fill && g_w2s.have_sc && abs(xl - (int)(g_w2s.sc0 >> 12 & 0xfff)) <= 4 && abs(xh - (int)(g_w2s.sc1 >> 12 & 0xfff)) <= 4) { g_w2.fill_kept++; return; }
     xl = wide2d_x(xl, w.c); xh = wide2d_x(xh, w.c);
     if (fill) {                                         /* whole pixels, one at least */
