@@ -9,7 +9,7 @@
 
 /* wide2d.h's state (f3d.c's in the core) */
 int32_t g_wide_k = 49152;
-int g_wide2d_cur, g_wide2d_prev, g_ortho_pending, g_cc_seen, g_om_seen, g_sq2d, g_om_restore, g_wide_down, g_wide_edge;
+int g_wide2d_cur, g_wide2d_prev, g_ortho_pending, g_cc_seen, g_om_seen, g_sq2d, g_om_restore, g_wide_down, g_wide_edge, g_wide_bar;
 uint32_t g_cc0, g_cc1, g_omh, g_oml;
 struct wide2d_counts g_w2;
 struct wide2d_state g_w2s;
@@ -208,6 +208,16 @@ static void layout(void)
     game(320, 0, 0, 320, 240); d = run(q, n, 1, 1024, 0x05000000u); CHECK(d == n, "two layers that make a picture: %d of %d kept", d, n);
     for (n = 0; n < 4; n++) { q[n].l = 20 + n * 72; q[n].r = q[n].l + 64; q[n].t = 196; q[n].b = 220; }
     game(320, 8, 8, 311, 231); d = run(q, n, 1, 1024, 0x05000000u); CHECK(d == 0, "a row of buttons: %d kept", d);
+    /* Goemon's status bar over tiles that fill the picture's lower part, with N64_WIDE_BAR: the four pieces move with what is on them; off: they stay */
+    for (int e = 0; e < 2; e++) {
+        static const struct tr q[] = { { 16, 198, 80, 230 }, { 80, 198, 144, 230 }, { 144, 198, 240, 230 }, { 240, 198, 304, 230 }, { 58, 200, 66, 213 }, { 68, 200, 76, 213 } };
+        int k;
+        game(320, 16, 8, 304, 232);
+        g_wide_bar = e;
+        k = run(q, 6, 1, 1024, 0xe7000000u);
+        CHECK(k == (e ? 0 : 4), "status bar, N64_WIDE_BAR=%d: %d pieces kept", e, k);
+    }
+    g_wide_bar = 0;
     /* Pokemon Snap's film counter, with N64_WIDE_EDGE: the strip and its digits move on to the side, the Z icon does not; off: as ever */
     { static const double f[7][4] = { { 268, 189, 296, 217 }, { 257, 22, 301, 40 }, { 301, 22, 320, 40 }, { 257, 40, 301, 42 }, { 301, 40, 320, 42 }, { 286, 24, 294, 40 }, { 278, 24, 286, 40 } };
     static const double wl[7] = { 241, 273, 306, 273, 306, 295, 289 }, wr[7] = { 262, 305.75, 320, 305.75, 320, 300.5, 294.5 };

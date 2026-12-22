@@ -107,6 +107,7 @@ struct wide2d_state {
 };
 extern struct wide2d_state g_w2s;
 extern int g_wide_edge;                 /* N64_WIDE_EDGE=1, set for a game: wide2d_edge */
+extern int g_wide_bar;                  /* N64_WIDE_BAR=1, set for a game: a low band from side to side is its status bar and moves as one item with what is on it (Goemon) */
 extern int g_wide_vt;                   /* added to the viewport's x translation as the vertex code reads it (a small viewport moved with the squeeze) */
 
 #define W2_FW_MIN 256
@@ -278,6 +279,8 @@ static inline int wide2d_whole(struct wide2d_run *q, struct wide2d_grid *g, cons
             if (o->r > br) br = o->r;
             if (o->r - o->l < minw && o->l >= w->l && o->r <= w->r) minw = o->r - o->l;
         }
+        if (low && g_wide_bar)
+            continue;
         if ((bl - w->l) * 24 > W || (w->r - br) * 24 > W)                           /* (a panel, not what is behind it: Paper Mario's pause menu) */
             continue;
         if (low && (minw < 64 || (bl - w->l) * 32 > W || (w->r - br) * 32 > W))     /* (a low one goes from side to side: a row of buttons does not) */
@@ -394,7 +397,7 @@ static inline void wide2d_judge(struct wide2d_run *q, const struct wide2d_win *w
             c0 = k; cl = p->l; cr = p->r;
             cw = p->l <= w->l || p->r >= w->r ? 0x7fff : p->r - p->l;       /* (one cut by the picture's edge can be any width) */
         }
-        if (((cr < w->r ? cr : w->r) - (cl > w->l ? cl : w->l)) * 10 >= W * 9 && cw >= 64 && (cl - w->l) * 24 <= W && (w->r - cr) * 24 <= W)
+        if (!(g_wide_bar && (p->b - p->t) * 2 < w->b - w->t) && ((cr < w->r ? cr : w->r) - (cl > w->l ? cl : w->l)) * 10 >= W * 9 && cw >= 64 && (cl - w->l) * 24 <= W && (w->r - cr) * 24 <= W)
             for (int j = c0; j <= k; j++) wide2d_keep(q, q->p[j].id);
     }
 }

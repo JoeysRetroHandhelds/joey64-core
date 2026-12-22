@@ -236,6 +236,7 @@ int g_wide_down;
  * WIDE_ALREADY camera is drawn as it is and only the 2D is squeezed (wide2d.h), with the game's 4:3 cameras the code leaves; nothing stands
  * down. Not for a code that corrects the 2D itself. */
 static int g_wide_code = -1;
+int g_wide_bar;                                 /* N64_WIDE_BAR=1 (set for a game): its status bar moves as one item (wide2d_whole) */
 int g_wide_edge;                                /* N64_WIDE_EDGE=1 (set for a game): an item at the picture's side goes on to the wide picture's (wide2d_edge) */
 /* While a squeezed orthographic matrix is in use, point sampling is drawn bilinear: SM64's menu text is textured quads through it,
  * and squeezed to 3/4 point sampling drops every fourth texel column. g_sq2d: that matrix is current; g_om_restore: the game's own
@@ -330,6 +331,8 @@ void wide_mvp(const struct f3d_mtx *pj, struct f3d_mtx *mp, int sx, int sy, int 
         g_wide_code = e && *e == '1';
         e = getenv("N64_WIDE_EDGE");
         g_wide_edge = e && *e == '1';
+        e = getenv("N64_WIDE_BAR");
+        g_wide_bar = e && *e == '1';
         if (g_wide_edge)
             armlet_log(M64MSG_INFO, "wide: N64_WIDE_EDGE: a 2D item at the picture's side goes on to the wide picture's side");
     }
