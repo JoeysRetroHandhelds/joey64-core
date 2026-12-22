@@ -192,6 +192,11 @@ static void layout(void)
         for (n = 0; n < 8; n++) { q[n] = bar[n]; if (n > 5) q[n].b = 53; }
         game(320, 12, 20, 308, 220); d = run(q, n, 1, 1024, 0x05000000u); CHECK(d == 8, "a bar of one height: %d of 8 kept", d);
     }
+    {   /* its pause menu: a panel almost as wide as the picture, in four pieces, with an item on it: all of it moves */
+        static const struct tr menu[5] = { { 15, 36, 159, 113 }, { 159, 36, 304, 113 }, { 15, 113, 159, 190 }, { 159, 113, 304, 190 }, { 150, 137, 166, 153 } };
+        for (n = 0; n < 5; n++) q[n] = menu[n];
+        game(320, 0, 0, 320, 240); d = run(q, n, 1, 1024, 0x05000000u); CHECK(d == 0, "Paper Mario's pause menu: %d of 5 kept", d);
+    }
     /* Road Rash 64's sky in five columns (the first row has no height), its text far below */
     for (n = 0; n < 20; n++) { static const int x[5] = { 76, 0, 316, 156, 236 }, y[5] = { 0, 0, 16, 80, 88 }; q[n].l = x[n / 4]; q[n].r = n / 4 == 1 ? 76 : x[n / 4] + 80; q[n].t = y[n % 4]; q[n].b = y[n % 4 + 1]; }
     for (; n < 30; n++) { q[n].l = 111 + (n - 20) * 7; q[n].r = q[n].l + 12; q[n].t = 201; q[n].b = 213; }
@@ -546,6 +551,9 @@ int main(void)
         g_wide2d_cur = g_wide2d_prev = 0;
         wide2d_recompute(&o);
         CHECK(!wide2d_batch(&o, hud, 4, 0), "squeezed with nothing widened");
+        g_wide2d_cur = 1;
+        for (int i = 0; i < 4; i++) wide2d_task_begin();
+        CHECK(wide2d_on(), "a screen without a camera, some tasks after a widened one, left stretched");
         g_wide2d_cur = 1;
         g_wide_down = 1;
         wide2d_recompute(&o);

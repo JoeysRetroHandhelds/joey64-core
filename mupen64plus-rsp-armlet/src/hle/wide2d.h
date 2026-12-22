@@ -2,7 +2,7 @@
  * Joey64 - wide2d.h: N64_WIDE's 2D proportion correction shared by the F3DEX and F3DEX2 paths (CX-1220-069; development prototype,
  * off unless N64_WIDE is set). The F3D path (f3d.c) has the same rules inline and owns the state; this header gives the other
  * microcodes the same behaviour through an emitter callback:
- *  - with a 4:3 perspective widened this task or the last one, an orthographic projection waits for its first G_VTX: a batch that
+ *  - once a 4:3 perspective has been widened, an orthographic projection waits for its first G_VTX: a batch that
  *    reaches both sides (full-screen fades) or past an edge (backgrounds) keeps the whole frame, else clip X is squeezed by k;
  *  - texture rectangles are squeezed about the colour image's centre, the step times 1/k (copy mode through 1-cycle and back);
  *  - point sampling under a squeezed matrix or in a squeezed rectangle is drawn bilinear at native 1x only (wide_soften);
@@ -258,6 +258,8 @@ static inline int wide2d_whole(struct wide2d_run *q, struct wide2d_grid *g, cons
             if (o->r > br) br = o->r;
             if (o->r - o->l < minw && o->l >= w->l && o->r <= w->r) minw = o->r - o->l;
         }
+        if ((bl - w->l) * 24 > W || (w->r - br) * 24 > W)                           /* (a panel, not what is behind it: Paper Mario's pause menu) */
+            continue;
         if (low && (minw < 64 || (bl - w->l) * 32 > W || (w->r - br) * 32 > W))     /* (a low one goes from side to side: a row of buttons does not) */
             continue;
         for (int k = 0; k < k1 && low; k++) {          /* (a wide piece on the band, or through it, that goes on past it) */
@@ -372,7 +374,7 @@ static inline void wide2d_judge(struct wide2d_run *q, const struct wide2d_win *w
             c0 = k; cl = p->l; cr = p->r;
             cw = p->l <= w->l || p->r >= w->r ? 0x7fff : p->r - p->l;       /* (one cut by the picture's edge can be any width) */
         }
-        if (((cr < w->r ? cr : w->r) - (cl > w->l ? cl : w->l)) * 10 >= W * 9 && cw >= 64)
+        if (((cr < w->r ? cr : w->r) - (cl > w->l ? cl : w->l)) * 10 >= W * 9 && cw >= 64 && (cl - w->l) * 24 <= W && (w->r - cr) * 24 <= W)
             for (int j = c0; j <= k; j++) wide2d_keep(q, q->p[j].id);
     }
 }
@@ -616,7 +618,7 @@ static inline void wide2d_task_begin(void)
 {
     if (!g_wide_k)                                      /* (off, or paused: armlet_wide_pause) */
         return;
-    g_wide2d_prev = g_wide2d_cur;
+    g_wide2d_prev |= g_wide2d_cur;                      /* (kept: a screen with no camera of its own, a pause menu over a frozen frame, has the shape of the one before it) */
     g_wide2d_cur = 0;
     g_w2s.fw[1] = g_w2s.fw[0];
     memcpy(g_w2s.win[1], g_w2s.win[0], sizeof(g_w2s.win[0]));
