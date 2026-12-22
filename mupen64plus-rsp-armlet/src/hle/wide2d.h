@@ -315,6 +315,9 @@ static inline int wide2d_whole(struct wide2d_run *q, struct wide2d_grid *g, cons
             continue;
         if ((bl - w->l) * 24 > W || (w->r - br) * 24 > W)                           /* (a panel, not what is behind it: Paper Mario's pause menu) */
             continue;
+        /* (small tiles from side to side, a fifth of its height: the band behind Pokemon Snap's scores) */
+        if (low && bl <= w->l && br >= w->r && (b - t) * 5 >= H)
+            minw = 64;
         if (low && (minw < 64 || (bl - w->l) * 32 > W || (w->r - br) * 32 > W))     /* (a low one goes from side to side: a row of buttons does not) */
             continue;
         for (int k = 0; k < k1 && low; k++) {          /* (a wide piece on the band, or through it, that goes on past it) */
@@ -1074,6 +1077,13 @@ static inline int wide2d_rect(void *ctx, wide_emit_fn emit, uint32_t w0, uint32_
         if (nxh > 0xfff) nxh = 0xfff;
         if (nd > 32767) nd = 32767;
         if (nd < -32768) nd = -32768;
+        /* a panel at one side, as high as the picture: its outer side stays there (Pokemon Snap's score and album pages) */
+        if (!copy && !((int)xl <= w.l + 4 && (int)xh >= w.r - 4) && ((int)xl <= w.l + 4 || (int)xh >= w.r - 4)
+            && (int)(w1 & 0xfff) <= w.t + 4 && (int)yh >= w.b - 8 && xh > xl && ((int)xh - (int)xl) * 5 <= W * 2) {
+            if ((int)xl <= w.l + 4) nxl = xl;
+            else nxh = xh;
+            nd = (int64_t)dsdx * (int64_t)((int32_t)xh - (int32_t)xl) / (nxh - nxl);
+        }
         if (g_wide_edge > 0 && g_wide2d_cur) {         /* (over a world this task drew: a menu without one stays together) */
             int e = wide2d_edge(&w, (int)xl, (int)(w1 & 0xfff), (int)xh, (int)yh);
             nxl += e; nxh += e;

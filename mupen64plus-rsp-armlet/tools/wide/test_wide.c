@@ -208,6 +208,14 @@ static void layout(void)
     game(320, 0, 0, 320, 240); d = run(q, n, 1, 1024, 0x05000000u); CHECK(d == n, "two layers that make a picture: %d of %d kept", d, n);
     for (n = 0; n < 4; n++) { q[n].l = 20 + n * 72; q[n].r = q[n].l + 64; q[n].t = 196; q[n].b = 220; }
     game(320, 8, 8, 311, 231); d = run(q, n, 1, 1024, 0x05000000u); CHECK(d == 0, "a row of buttons: %d kept", d);
+    /* a band of small tiles from side to side, over a fifth of the height (behind Pokemon Snap's scores): background; a low one is not */
+    { static struct tr z[400]; int m = 0;
+      for (int y = 0; y < 9; y++) for (int x = 0; x < 40; x++, m++) z[m] = (struct tr){ x * 8, 86 + y * 8, x * 8 + 8, 94 + y * 8 };
+      game(320, 0, 0, 320, 240); d = run(z, m, 1, 1024, 0x05000000u); CHECK(d == m, "a band of small tiles: %d of %d kept", d, m);
+      game(320, 0, 0, 320, 240); d = run(z, 80, 1, 1024, 0x05000000u); CHECK(d == 0, "a low row of small tiles: %d of 80 kept", d); }
+    /* a panel at the side as high as the picture keeps its outer side, a wider one does not */
+    game(320, 0, 0, 320, 240); ncap = 0; trect(0, 0, 92, 240, 0, 1024, 0, 0); CHECK(CL(0) == 0 && CR(0) == 109, "a side panel: %.2f .. %.2f", CL(0), CR(0));
+    game(320, 0, 0, 320, 240); ncap = 0; trect(0, 0, 200, 240, 0, 1024, 0, 0); CHECK(CL(0) == 40 && CR(0) == 190, "a panel over half the picture: %.2f .. %.2f", CL(0), CR(0));
     /* Goemon's status bar over tiles that fill the picture's lower part, with N64_WIDE_BAR: the four pieces move with what is on them; off: they stay */
     for (int e = 0; e < 2; e++) {
         static const struct tr q[] = { { 16, 198, 80, 230 }, { 80, 198, 144, 230 }, { 144, 198, 240, 230 }, { 240, 198, 304, 230 }, { 58, 200, 66, 213 }, { 68, 200, 76, 213 } };
