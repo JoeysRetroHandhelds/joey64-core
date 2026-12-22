@@ -36,12 +36,39 @@ struct FramegenHold {
 // one, over two windows of 300 refreshes in a row (one alone may be the start, or the hold being chosen); a game it cannot fill then runs
 // as without it, with no delay and no cost. Tried again after a minute, then 2, 4 and 8, and only while the game draws at a steady rate with
 // refreshes to fill, so a menu does not decide for the whole game.
+// Off too when the game itself falls behind (paced): on a weak GPU the generated pictures took so long that Cruis'n USA ran at a third of its
+// speed, every refresh filled. A new try there costs seconds of slow motion, so there is one, after eight minutes and only at full speed.
 struct FramegenFill {
     unsigned firstWait = 3600;
     bool off = false;
     unsigned up = 0, lastReal = 0, lastMade = 0, seen = 0, slots = 0, spare = 0, made = 0, bad = 0, wait = 0, tries = 0;
     uint32_t slow = 0;
+    bool behind = false, atSpeed = false;       // off because the game fell behind; the last stretch while off ran at full speed
+    unsigned frames = 0, late = 0, behinds = 0;
+    int64_t from = 0, last = 0;
 
+    // Every frame of normal play, at its time: 120 frames that took over 30% longer than the game's rate, three times in a row, are too slow; over 8% longer,
+    // six times; over 2.5%, which is still sound that breaks up, twelve. 120 at full speed take one of the twelve steps back.
+    // A gap over 250 ms (loading, a compile) starts the stretch over. True when it turned off.
+    bool paced(int64_t now, double hz) {
+        if (!last || now - last > 250000000 || hz < 1) { from = last = now; frames = 0; return false; }
+        last = now;
+        if (++frames < 120) return false;
+        const double took = double(now - from) * hz / (1e9 * frames);
+        const bool tooSlow = took > 1.025;
+        from = now; frames = 0;
+        atSpeed = !tooSlow;
+        if (off) late = 0;
+        else if (tooSlow) late += took > 1.3 ? 4 : took > 1.08 ? 2 : 1;
+        else if (late) --late;
+        if (late < 12) return false;
+        off = behind = true;
+        atSpeed = false;
+        wait = firstWait * 8;
+        ++behinds;
+        clear();
+        return true;
+    }
     // Every refresh of normal play: the pictures the screen takes a refresh (2 at 120), and the real and generated ones shown so far.
     // True when the choice changed.
     bool refresh(unsigned perRefresh, unsigned real, unsigned generated) {
@@ -53,8 +80,8 @@ struct FramegenFill {
         slow = slow << 1 | (u >= 2 && u <= 6);
         if (seen < 32) ++seen;
         if (off) {
-            if (wait || seen < 32 || __builtin_popcount(slow) < 24) return false;
-            off = false;
+            if (wait || seen < 32 || __builtin_popcount(slow) < 24 || (behind && (behinds > 1 || !atSpeed))) return false;
+            off = behind = false;
             clear();
             return true;
         }
@@ -77,6 +104,6 @@ struct FramegenFill {
         return true;
     }
     // Paused, fast-forward, slow motion: what was seen so far does not count.
-    void skip(unsigned real, unsigned generated) { up = slots = spare = made = 0; lastReal = real; lastMade = generated; }
-    void clear() { slots = spare = made = bad = seen = 0; slow = 0; }
+    void skip(unsigned real, unsigned generated) { up = slots = spare = made = frames = late = 0; last = 0; lastReal = real; lastMade = generated; }
+    void clear() { slots = spare = made = bad = seen = frames = late = 0; slow = 0; last = 0; }
 };
