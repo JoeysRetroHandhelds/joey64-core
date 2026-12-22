@@ -479,6 +479,12 @@ static inline void wide2d_wall(struct wide2d_run *q)
         else if (on && p->b - p->t >= 128)
             wide2d_keep(q, p->id);
     }
+    for (int k = 0, e; k < q->np; k = e) {              /* a column of lower tiles, a third of the picture high: in a run of its own, after the lights between them and the wall */
+        const struct wide2d_win w = wide2d_window();
+        for (e = k + 1; e < q->np && q->p[e].l == q->p[k].l && q->p[e].r == q->p[k].r && abs(q->p[e].t - q->p[e - 1].b) <= 1; e++) { }
+        if (e - k >= 4 && (q->p[e - 1].b - q->p[k].t) * 3 >= w.b - w.t)
+            for (; k < e; k++) wide2d_keep(q, q->p[k].id);
+    }
 }
 /* 1 when this rectangle is a piece of a background. The run is read ahead in the display list from the rectangle on, up to the first
  * command that draws or changes anything else. */

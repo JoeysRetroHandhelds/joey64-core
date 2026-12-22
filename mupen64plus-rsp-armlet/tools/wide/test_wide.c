@@ -246,6 +246,14 @@ static void layout(void)
         k = run(q, 11, 1, 1024, 0xe7000000u);
         CHECK(k == (e ? 10 : 8), "a wall, N64_WIDE_WALL=%d: %d pieces kept", e, k);
     }
+    for (int e = 0; e < 2; e++) {                       /* its side pieces, a column of five tiles, after the lights; a row of letters after them */
+        static const struct tr q[] = { { 304, 25, 319, 46 }, { 304, 46, 319, 67 }, { 304, 67, 319, 88 }, { 304, 88, 319, 109 }, { 304, 109, 319, 130 }, { 32, 22, 40, 30 }, { 40, 22, 48, 30 } };
+        int k;
+        game(320, 0, 0, 320, 240);
+        g_wide_wall = e;
+        k = run(q, 7, 1, 1024, 0xe7000000u);
+        CHECK(k == (e ? 5 : 0), "a wall's column, N64_WIDE_WALL=%d: %d pieces kept", e, k);
+    }
     g_wide_wall = 0;
     /* N64_WIDE_INK: a letter goes out twice, the second half a pixel's step on and a pixel shorter; a wide piece and a stack of tiles once */
     for (int e = 0; e < 2; e++) {
