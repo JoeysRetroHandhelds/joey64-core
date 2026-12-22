@@ -19,7 +19,9 @@
  * Copyright (C) 2026 arMLEt contributors
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
+#ifndef S2_SPRITE_2X                                            /* (s2dex2_sprite.c compiles this file on the 2.x layout) */
 #define S2_L1 1
+#endif
 #include <stdint.h>
 #include <string.h>
 
@@ -27,10 +29,15 @@
 #include "s2dex2_fx.h"
 #include "s2dex2_int.h"
 
+#ifdef S2_L1
+enum { OBJ = 0x530, MTX = 0x1d0, FLIP_TABLE = 0x2b0 };
+#else
+enum { OBJ = 0x3c0, MTX = 0x1e0, FLIP_TABLE = 0x2c0 };
+#endif
 enum {
-    OBJ = 0x530, O_STRIDE = 0x540, O_ADRS = 0x542, O_FMT = 0x544, O_SIZ = 0x545, O_PAL = 0x546, O_FLAGS = 0x547,
+    O_STRIDE = OBJ + 16, O_ADRS = OBJ + 18, O_FMT = OBJ + 20, O_SIZ = OBJ + 21, O_PAL = OBJ + 22, O_FLAGS = OBJ + 23,
     RM_WORDS = L_RM_WORDS, RM_PTR_A = L_RM_PTR_A, RM_PTR_B = L_RM_PTR_B, SCISSOR = L_SCISSOR, TILE_STATE = L_TILE_STATE, TILE_TOGGLE = L_TILE_TOGGLE, SCRATCH = L_SCRATCH,
-    MTX = 0x1d0, MTX_XY = 0x1e0, FLIP_TABLE = 0x2b0,
+    MTX_XY = MTX + 16,
 };
 enum { CMD_SYNC_TILE = 0x28, CMD_SET_TILE = 0x35, SET_TILE_SIZE_W0 = 0x32000000 };
 
@@ -176,7 +183,7 @@ static void triangle(const int16_t a[8], const int16_t b[8], const int16_t c[8],
     }
 }
 
-int s2dex1_obj_sprite(uint32_t *dm, unsigned *s7p)
+int S2FN(obj_sprite)(uint32_t *dm, unsigned *s7p)
 {
     unsigned s7 = *s7p, l, g;
     unsigned ptr_a = m16(dm, RM_PTR_A), ptr_b = m16(dm, RM_PTR_B);

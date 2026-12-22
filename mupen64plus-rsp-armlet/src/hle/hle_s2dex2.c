@@ -163,6 +163,57 @@ static int s2_rect(struct f3 *f, uint32_t w1, int fresh)
     return after_emit(f);
 }
 
+/* N64_WIDE: G_OBJ_SPRITE and LDTX_SPRITE (the sprite through the object matrix, two triangles; without N64_WIDE the task declines, as before). The matrix is squeezed while the kernel runs, on a copy of DMEM:
+ * the commands (up to 224 bytes) are longer than the output buffer's slack, so they go out piece by piece. */
+static int s2_sprite(struct f3 *f, uint32_t w1, int fresh)
+{
+    enum { AT = 0x4c0, TRI = 96, MX = 0x1e0 };
+    struct hle_task *t = f->t;
+    static uint32_t cp[1024];
+    unsigned s7 = AT, n, i, k;
+    int rc, c = 0;
+    if (f->ov == OV_UNKNOWN)
+        return hle_decline(t, "unknown overlay");
+    if (f->ov != S2_OV_A)
+        f3_overlay_load(f, S2_OV_A);
+    if (fresh)
+        f3_dma_rd(f, 0x3c0, seg_addr(t, w1), 23);
+    {
+        const double a = (int32_t)s2_lw(t, MX) / 65536., b = (int32_t)s2_lw(t, MX + 4) / 65536., x0 = s2_lh(t, 0x3c0), y0 = s2_lh(t, 0x3c8);
+        const double sx = s2_lhu(t, 0x3c2), sy = s2_lhu(t, 0x3ca), wd = sx > 0 ? s2_lhu(t, 0x3c4) * 128. / sx : 0, ht = sy > 0 ? s2_lhu(t, 0x3cc) * 128. / sy : 0;
+        const int X = s2_lh(t, MX + 16);
+        double l = 1e9, r = -1e9;
+        for (k = 0; k < 4; k++) {
+            const double v = X + a * (x0 + (k & 1 ? wd : 0)) + b * (y0 + (k & 2 ? ht : 0));
+            l = v < l ? v : l; r = v > r ? v : r;
+        }
+        memcpy(cp, t->dmem, sizeof cp);
+        if (wide2d_sprite((int)l, (int)r, &c)) {
+            const int nx = wide2d_x(X, c);
+            for (i = 0; i < 8; i += 4) {
+                const uint32_t v = (uint32_t)(((int64_t)(int32_t)s2_lw(t, MX + i) * g_wide_k) >> 16);
+                for (k = 0; k < 4; k++)
+                    ((uint8_t *)cp)[(MX + i + k) ^ 3] = (uint8_t)(v >> (24 - 8 * k));
+            }
+            ((uint8_t *)cp)[(MX + 16) ^ 3] = (uint8_t)(nx >> 8);
+            ((uint8_t *)cp)[(MX + 17) ^ 3] = (uint8_t)nx;
+        }
+    }
+    rc = s2dex2_obj_sprite(cp, &s7);
+    if (rc != S2_DONE)
+        return rc == S2_CLIPPED ? HLE_OK : hle_decline(t, "S2DEX sprite");
+    for (i = 0x2ac; i < 0x2b0; i += 4)                      /* (the tile state and toggle) */
+        hle_st32(t, i, cp[i / 4]);
+    for (i = AT, n = s7 - AT - 2 * TRI; i < s7; i += n, n = TRI) {
+        for (k = 0; k < n; k += 4)
+            hle_st32(t, f->s7 + k, cp[(i + k) / 4]);
+        f->s7 += n;
+        if (after_emit(f) != HLE_OK)
+            return HLE_DECLINE;
+    }
+    return HLE_OK;
+}
+
 /* the two pieces of the microcode that G_BG_1CYC calls: the segment address resolution (0x154) and the flush check of the RDP buffer (0x64c) */
 static uint32_t s2_cb_seg(void *ctx, uint32_t a)
 {
@@ -245,6 +296,10 @@ static int s2_ext_cmd(struct f3 *f, unsigned kind)
         unsigned cont, loop = MUT(258, f->b->head, 0x1ac), spr = MUT(258, f->b->ldtx_spr, 0x6e8), rct = MUT(258, f->b->ldtx_rect + MUT(304, 0, 8), 0xba8);
         int neg, rc;
         int32_t c = s2_lh(t, 0x202 + (w0 >> 23));
+        if (g_wide_k > 0 && ((unsigned)c & 0xffc) == spr) {
+            rc = s2_loadtxtr(f, &cont, &neg);
+            return rc != HLE_OK ? rc : s2_sprite(f, w1, 0);
+        }
         if (((unsigned)c & 0xffc) == spr || (((unsigned)c & 0xffc) == rct && c < 0))
             return hle_decline(t, "S2DEX LDTX_SPRITE / LDTX_RECT_R");
         rc = s2_loadtxtr(f, &cont, &neg);
@@ -254,6 +309,10 @@ static int s2_ext_cmd(struct f3 *f, unsigned kind)
             return hle_decline(t, "S2DEX LOADTXTR continuation");
         return s2_rect(f, w1, 0);
     }
+    case K_S2_SPRITE:
+        if (g_wide_k <= 0)
+            return hle_decline(t, "S2DEX command 02");
+        return s2_sprite(f, w1, 1);
     case K_S2_RECT:
         if ((int32_t)w0 < 0)
             return hle_decline(t, "S2DEX OBJ_RECTANGLE_R");

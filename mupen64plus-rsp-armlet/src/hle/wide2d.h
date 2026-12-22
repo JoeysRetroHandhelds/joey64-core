@@ -883,6 +883,17 @@ static inline void wide2d_scissor_eff(uint32_t *e0, uint32_t *e1)
     }
 }
 
+/* a turned or scaled sprite from l to r (quarter pixels): 1 it is squeezed, *c about this centre; 0 it stays, as it covers the picture from side to side (or the frame has no 2D rule) */
+static inline int wide2d_sprite(int l, int r, int *c)
+{
+    struct wide2d_win w;
+    if (!wide2d_on() || wide2d_offscreen())
+        return 0;
+    w = wide2d_window();
+    *c = w.c;
+    return w.r > w.l && !(l <= w.l + 4 && r >= w.r - 4);
+}
+
 /* a fill rectangle: drawn in 1- or 2-cycle mode it is part of the layout (a gauge, a box's shade); in fill mode only a narrow one is,
  * the others clear a view */
 static inline void wide2d_fill(uint32_t *w0, uint32_t *w1)
