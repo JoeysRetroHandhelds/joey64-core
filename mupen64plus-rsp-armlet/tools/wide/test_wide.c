@@ -180,6 +180,27 @@ static void layout(void)
     q[n].l = 40; q[n].t = 30; q[n].r = 56; q[n].b = 46; n++;
     game(320, 12, 20, 308, 220); d = run(q, n, 1, 1024, 0x05000000u); CHECK(d == 60, "Paper Mario's background: %d of 60 kept, the HUD on it squeezed", d);
     game(320, 12, 20, 308, 220); d = run(q, n, 0, 1024, 0xbf000000u); CHECK(d == 60, "the same with F3DEX commands: %d of 60", d);
+    {   /* its status bar: two blocks of four, the left one lower: one item, all of it moves; one height from side to side stays */
+        static const struct tr bar[8] = { { 12, 18, 99, 35 }, { 99, 18, 186, 35 }, { 12, 35, 99, 53 }, { 99, 35, 186, 53 },
+                                          { 186, 18, 247, 30 }, { 247, 18, 308, 30 }, { 186, 30, 247, 43 }, { 247, 30, 308, 43 } };
+        for (int slide = -30; slide <= 0; slide += 5) {
+            for (n = 0; n < 8; n++) { q[n] = bar[n]; q[n].t = bar[n].t + slide < 0 ? 0 : bar[n].t + slide; q[n].b = bar[n].b + slide < 0 ? 0 : bar[n].b + slide; }
+            game(320, 12, 20, 308, 220); d = run(q, n, 1, 1024, 0x05000000u); CHECK(d == 0, "Paper Mario's status bar, %d up: %d of 8 kept", -slide, d);
+        }
+        for (n = 0; n < 8; n++) { q[n] = bar[n]; if (n > 5) q[n].b = 53; }
+        game(320, 12, 20, 308, 220); d = run(q, n, 1, 1024, 0x05000000u); CHECK(d == 8, "a bar of one height: %d of 8 kept", d);
+    }
+    /* Road Rash 64's sky in five columns (the first row has no height), its text far below */
+    for (n = 0; n < 20; n++) { static const int x[5] = { 76, 0, 316, 156, 236 }, y[5] = { 0, 0, 16, 80, 88 }; q[n].l = x[n / 4]; q[n].r = n / 4 == 1 ? 76 : x[n / 4] + 80; q[n].t = y[n % 4]; q[n].b = y[n % 4 + 1]; }
+    for (; n < 30; n++) { q[n].l = 111 + (n - 20) * 7; q[n].r = q[n].l + 12; q[n].t = 201; q[n].b = 213; }
+    game(320, 0, 0, 320, 240); d = run(q, n, 1, 1024, 0x05000000u); CHECK(d == 20, "Road Rash 64's sky: %d kept (want 20)", d);
+    /* Shadows of the Empire's stars from the left (24 tiles) and the planet over them from the right (16); four buttons in a row */
+    { static const double x[4] = { 0, 18, 146, 210 }, y[6] = { 0, 14, 46, 78, 110, 158 }, x2[5] = { 106, 170, 234, 298, 319 }, y2[5] = { 1, 65, 129, 193, 239 };
+    for (n = 0; n < 15; n++) { q[n].l = x[n % 3]; q[n].r = x[n % 3 + 1]; q[n].t = y[n / 3]; q[n].b = y[n / 3 + 1]; }
+    for (int i = 0; i < 16; i++, n++) { q[n].l = x2[i % 4]; q[n].r = x2[i % 4 + 1]; q[n].t = y2[i / 4]; q[n].b = y2[i / 4 + 1]; } }
+    game(320, 0, 0, 320, 240); d = run(q, n, 1, 1024, 0x05000000u); CHECK(d == n, "two layers that make a picture: %d of %d kept", d, n);
+    for (n = 0; n < 4; n++) { q[n].l = 20 + n * 72; q[n].r = q[n].l + 64; q[n].t = 196; q[n].b = 220; }
+    game(320, 8, 8, 311, 231); d = run(q, n, 1, 1024, 0x05000000u); CHECK(d == 0, "a row of buttons: %d kept", d);
     /* each row in a list of its own, called one after the other */
     for (int gbi2 = 0; gbi2 < 2; gbi2++) {
         int kept = 0, sub[10];

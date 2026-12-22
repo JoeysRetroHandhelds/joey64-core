@@ -226,37 +226,119 @@ static inline int wide2d_cover(struct wide2d_grid *g, const struct wide2d_win *w
     return 1;
 }
 static inline void wide2d_keep(struct wide2d_run *q, int id) { q->keep[id >> 3] |= (uint8_t)(1 << (id & 7)); }
-/* The pieces k0..k1, which don't cover each other: background when they make one piece across the picture, that is 0.9 of its width, no
- * holes, and half its height or pieces 16 pixels wide at least (a line of text is neither). Of those the ones whose row goes from side
- * to side: text above or below is not background. 1 when there is one. */
+/* The pieces k0..k1, which don't cover each other: background are those that fill a band across the picture, rows covered over 0.9 of its
+ * width one after the other, half its height or pieces 16 pixels wide at least (a line of text is neither). Text above or below is not
+ * background; a low band with a step in it is one item and none is (Paper Mario's status bar: all of it moves). 1 when there is one. */
 static inline int wide2d_whole(struct wide2d_run *q, struct wide2d_grid *g, const struct wide2d_win *w, int k0, int k1)
+{
+    int W = w->r - w->l, H = w->b - w->t, l = g->l > w->l ? g->l : w->l, r = g->r < w->r ? g->r : w->r, found = 0;
+    wide2d_merge(g);
+    if (!g->n || (r - l) * 10 < W * 9)
+        return 0;
+#define W2_FULL(y) ((__builtin_popcountll(g->row[y][0]) + __builtin_popcountll(g->row[y][1]) + 1) * 10 * W >= 9 * W2_GX * (r - l))
+#define W2_ROW(o) (((o)->t + (o)->b) / 2 <= w->t ? 0 : ((o)->t + (o)->b) / 2 >= w->b ? W2_GY - 1 : (((o)->t + (o)->b) / 2 - w->t) * W2_GY / H)
+    for (int y0 = 0, y1; y0 < W2_GY; y0 = y1 + 1) {
+        int t = 0x7fff, b = -0x7fff, bl = 0x7fff, br = -0x7fff, minw = 0x7fff, low;
+        for (y1 = y0; y1 < W2_GY && W2_FULL(y1); y1++) { }
+        if (y1 == y0)
+            continue;
+        low = (y1 - y0) * 2 < W2_GY;
+        for (int k = k0; k < k1; k++) {
+            const struct wide2d_piece *o = &q->p[k];
+            int y = W2_ROW(o);
+            if (o->r <= o->l || o->b <= o->t || y < y0 || y >= y1)
+                continue;
+            if (o->t < t) t = o->t;
+            if (o->b > b) b = o->b;
+            if (o->l < bl) bl = o->l;
+            if (o->r > br) br = o->r;
+            if (o->r - o->l < minw && o->l >= w->l && o->r <= w->r) minw = o->r - o->l;
+        }
+        if (low && (minw < 64 || (bl - w->l) * 32 > W || (w->r - br) * 32 > W))     /* (a low one goes from side to side: a row of buttons does not) */
+            continue;
+        for (int k = 0; k < k1 && low; k++) {          /* (a wide piece on the band, or through it, that goes on past it) */
+            const struct wide2d_piece *o = &q->p[k];
+            int y = W2_ROW(o);
+            if (k < k0 && q->keep[o->id >> 3] >> (o->id & 7) & 1)
+                continue;
+            if (o->r - o->l >= 64 && o->b > o->t && (k < k0 || y < y0 || y >= y1) && o->t <= b + 4 && o->b >= t - 4 && (o->b > b + 16 || o->t < t - 16))
+                low = -1, k = k1;
+        }
+        if (low < 0)
+            continue;
+        for (int k = k0; k < k1; k++)
+            if (W2_ROW(&q->p[k]) >= y0 && W2_ROW(&q->p[k]) < y1) {
+                wide2d_keep(q, q->p[k].id);
+                found = 1;
+            }
+        for (int more = found; more;) {                 /* what is cut from the same picture above and below it: tiles that touch */
+            more = 0;
+            for (int k = k0; k < k1; k++) {
+                const struct wide2d_piece *o = &q->p[k];
+                if (o->r - o->l < 32 || o->b - o->t < 32 || q->keep[o->id >> 3] >> (o->id & 7) & 1)
+                    continue;
+                for (int j = k0; j < k1; j++) {
+                    const struct wide2d_piece *e = &q->p[j];
+                    if ((q->keep[e->id >> 3] >> (e->id & 7) & 1) && e->r - e->l >= 32 && e->b - e->t >= 32
+                        && ((o->l == e->l && o->r == e->r && (abs(o->t - e->b) <= 1 || abs(e->t - o->b) <= 1)) || (o->t == e->t && o->b == e->b && (abs(o->l - e->r) <= 1 || abs(e->l - o->r) <= 1)))) {
+                        wide2d_keep(q, o->id);
+                        more = 1;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+#undef W2_FULL
+#undef W2_ROW
+    return found;
+}
+/* Layers on top of each other that make a picture between them, each half as high as it at least, without holes and at one of its sides
+ * (Shadows of the Empire: the stars from the left, a planet over them from the right): background. x: where they reach, k: the first. */
+struct wide2d_side { int k, e, l, r; };
+static inline void wide2d_layers(struct wide2d_run *q, struct wide2d_grid *g, const struct wide2d_win *w, struct wide2d_side *s, int k0, int k1)
 {
     int W = w->r - w->l, H = w->b - w->t, l = g->l > w->l ? g->l : w->l, r = g->r < w->r ? g->r : w->r, t = g->t > w->t ? g->t : w->t, b = g->b < w->b ? g->b : w->b;
     wide2d_merge(g);
-    if (!g->n || (r - l) * 10 < W * 9 || b <= t || ((b - t) * 2 < H && g->minw < 64)
+    if (!g->n || (b - t) * 2 < H || (r - l) * 4 < W || g->minw < 16 || (l > w->l + 4 && r < w->r - 4)
         || (double)g->cells / (W2_GX * W2_GY) < 0.9 * (r - l) / W * (b - t) / H - 1.0 / W2_GY)
-        return 0;
-    for (int k = k0; k < k1; k++) {
-        int y = ((q->p[k].t + q->p[k].b) / 2 - w->t) * W2_GY / H;
-        y = y < 0 ? 0 : y >= W2_GY ? W2_GY - 1 : y;
-        if ((__builtin_popcountll(g->row[y][0]) + __builtin_popcountll(g->row[y][1]) + 1) * 10 * W >= 9 * W2_GX * (r - l))
-            wide2d_keep(q, q->p[k].id);
+        return;
+    if (s->k < 0 || l > s->r + 4 || r < s->l - 4) {
+        s->k = k0; s->e = k1; s->l = l; s->r = r;
+        return;
     }
-    return 1;
+    if (l < s->l) s->l = l;
+    if (r > s->r) s->r = r;
+    if ((s->r - s->l) * 100 >= W * 97) {
+        for (int k = s->k; k < s->e; k++) wide2d_keep(q, q->p[k].id);
+        for (int k = k0; k < k1; k++) wide2d_keep(q, q->p[k].id);
+    }
+}
+/* the same when the next one goes across alone: what it doesn't cover of them must stay under it */
+static inline void wide2d_under(struct wide2d_run *q, const struct wide2d_grid *g, const struct wide2d_win *w, struct wide2d_side *s)
+{
+    if (s->k >= 0 && (g->b - g->t) * 2 >= w->b - w->t)
+        for (int k = s->k; k < s->e; k++) wide2d_keep(q, q->p[k].id);
+    s->k = -1;
 }
 /* Which of a run's pieces are background. What is drawn on top of others starts anew: after the last of those, or after the background
  * when they are one. */
 static inline void wide2d_judge(struct wide2d_run *q, const struct wide2d_win *w)
 {
     struct wide2d_grid g;
+    struct wide2d_side side = { -1, 0, 0, 0 };
     int W = w->r - w->l, k0 = 0, left = 8192, c0 = 0, cl = 0, cr = 0, cw = 0;
     wide2d_grid0(&g);
     for (int k = 0; k < q->np; k++) {
         const struct wide2d_piece *p = &q->p[k];
         if (!wide2d_cover(&g, w, p, 0)) {
             int j = k - 1;
-            if (wide2d_whole(q, &g, w, k0, k))
+            if (wide2d_whole(q, &g, w, k0, k)) {
+                wide2d_under(q, &g, w, &side);
                 k0 = k;
+            }
+            else
+                wide2d_layers(q, &g, w, &side, k0, k);
             for (; j >= k0; j--) {                      /* the last one under it */
                 const struct wide2d_piece *o = &q->p[j];
                 int x = (o->r < p->r ? o->r : p->r) - (o->l > p->l ? o->l : p->l), y = (o->b < p->b ? o->b : p->b) - (o->t > p->t ? o->t : p->t);
@@ -271,7 +353,10 @@ static inline void wide2d_judge(struct wide2d_run *q, const struct wide2d_win *w
             for (j = k0; j <= k; j++) wide2d_cover(&g, w, &q->p[j], 1);
         }
     }
-    wide2d_whole(q, &g, w, k0, q->np);
+    if (wide2d_whole(q, &g, w, k0, q->np))
+        wide2d_under(q, &g, w, &side);
+    else
+        wide2d_layers(q, &g, w, &side, k0, q->np);
     for (int k = 0; k < q->np; k++) {                   /* strips: touching pieces of one height across the picture, 16 pixels wide at least */
         const struct wide2d_piece *p = &q->p[k], *o = k ? p - 1 : p;
         if (p->r <= p->l || p->b <= p->t)
@@ -514,6 +599,10 @@ static inline int wide2d_is_copy(uint32_t w1, uint32_t h1, int dsdx_px)
 static inline int wide2d_is_side(const struct wide2d_win *w, int xl, int yl, int xh, int yh)
 {
     int W = w->r - w->l;
+    if (yl > yh && yl >= 0xf00)                         /* (one that starts above the picture: the field has no sign) */
+        yl -= 0x1000;
+    if ((xl <= w->l || xh >= w->r) && (xh - xl) * 20 <= W && (yh - yl) * 2 >= w->b - w->t)      /* (a narrow one right at the edge can be shorter) */
+        return 1;
     return (yh - yl) * 10 >= (w->b - w->t) * 8 && (xh <= w->l + W * 12 / 100 || xl >= w->r - W * 12 / 100);
 }
 
