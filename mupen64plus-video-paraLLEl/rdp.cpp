@@ -5733,6 +5733,26 @@ struct ThreadIndex2
 	~ThreadIndex2() { Util::register_thread_index(0); }
 };
 static std::mutex mtx;                        // the second processor: the worker's submit and the present's scanout
+// Dev, N64_P2_WAIT_US=<us>: how long a refresh may wait for a replay (decide, Ahead::point). The worker holds the lock while it hands one
+// over, 1 ms and more, and a refresh in that moment lost its picture (Pokemon Snap 45%, Cruis'n USA 18% on the Odin 2 Portal), so the
+// wait covers the lock too. True with the lock taken; left: what is left of the wait.
+static bool lock_in_time(std::unique_lock<std::mutex> &lk, int &left)
+{
+	const auto t0 = std::chrono::steady_clock::now();
+	const int all = left;
+	while (!lk.try_lock())
+	{
+		if (left <= 0) return false;
+		std::this_thread::sleep_for(std::chrono::microseconds(100));
+		left = all - int(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+	}
+	return true;
+}
+static int wait_budget()
+{
+	static const int us = getenv("N64_P2_WAIT_US") ? atoi(getenv("N64_P2_WAIT_US")) : 0;
+	return us;
+}
 static unique_ptr<CommandProcessor> cp;
 static uint8_t *mem;                          // its RDRAM (host memory, imported where the GPU allows)
 static unsigned cp_upscale;
@@ -5778,6 +5798,7 @@ static bool selected_batch;
 static bool next_point;
 static bool force_next;
 using StagePair = void (*)(const retro_vulkan_image *, unsigned);
+static void drop_made();
 // Query the features actually enabled by Granite, never infer from the GPU name.
 extern "C" __attribute__((visibility("default"))) int joey64_ls_features(VkDevice logical, int fp16)
 {
@@ -5794,6 +5815,12 @@ static unsigned second_cursor;
 extern "C" __attribute__((visibility("default"))) void joey64_interp_pair(unsigned hz, StagePair stage)
 {
 	stage_pair = stage;
+	if (itp_started() && itp_on != (hz != 0))
+	{
+		// hz 0: the app stops interpolation in a game it cannot fill. Nothing made before comes on screen after.
+		itp_pause(hz == 0);
+		drop_made();
+	}
 	const bool enable = hz == 120 && stage;
 	if (enable != double_refresh)
 	{
@@ -5814,7 +5841,12 @@ static void plan_interval(unsigned held)
 	// long. What counts is whether it is busy all the time although its governor has had a second to raise the clock.
 	static std::chrono::steady_clock::time_point window, retry;
 	static unsigned hot, last_busy, peak;
-	const unsigned wanted = held && held <= 3 ? held * (double_refresh ? 2 : 1) - 1 : 0;
+	unsigned wanted = held && held <= 3 ? held * (double_refresh ? 2 : 1) - 1 : 0;
+	// A game between 30 and 60 fps (GoldenEye, 48) mixes pictures of one refresh and of two. Which kind the next one is shows too
+	// late for its replay, so it gets one point as long as one of the last eight was up for longer.
+	static uint8_t longer;
+	longer = uint8_t(longer << 1 | (held > 1 && held <= 3));
+	if (!wanted && held && longer && itp_nohold()) wanted = 1;
 	if (++gpu_samples >= 8)
 	{
 		const auto now = std::chrono::steady_clock::now();
@@ -5982,13 +6014,13 @@ static bool load()                             // mtx held
 static Vulkan::ImageHandle point(unsigned slot, const ScanoutOptions &opts)
 {
 	if (!shown_seq || !slot || !cp) return {};
-	std::unique_lock<std::mutex> lk(mtx, std::try_to_lock);
-	if (!lk.owns_lock()) { st_locked++; return {}; }
+	std::unique_lock<std::mutex> lk(mtx, std::defer_lock);
+	int wait_us = wait_budget();
+	if (!lock_in_time(lk, wait_us)) { st_locked++; return {}; }
 	ThreadIndex2 ti;
 	bool have = load();
 	// Dev, N64_P2_WAIT_US=<us>: a game that finishes its picture just before a refresh (Mario Kart 64: 0-4 ms) has its first
 	// generated one a moment too late for the slot after it. Wait that long at most, only while its replay is in work.
-	static const int wait_us = getenv("N64_P2_WAIT_US") ? atoi(getenv("N64_P2_WAIT_US")) : 0;
 	if (!have && wait_us > 0 && itp_in_work(shown_seq + 1))
 	{
 		const auto t0 = std::chrono::steady_clock::now();
@@ -5997,6 +6029,8 @@ static Vulkan::ImageHandle point(unsigned slot, const ScanoutOptions &opts)
 		st_held_n++;
 	}
 	if (!have) { st_none++; return {}; }
+	const unsigned per = double_refresh ? 2 : 1;
+	if (last_point < 0 && slots) slots = std::max(slots, (slot / per + 1) * per); // up longer than the one before it
 	const int due = itp_slot_point(slot, slots, active.count), i = std::min(due, int(active.ready) - 1); // the newest one replayed
 	if (i < due) st_unready++;
 	if (i <= last_point || itp_real_seq_for(active_addr) != loaded_seq) return {};
@@ -6156,8 +6190,9 @@ static int decide()
 	}
 	// The worker publishes Drawn and the replay batch together. Recheck after
 	// acquiring the scanout lock as another task can finish in between.
-	std::unique_lock<std::mutex> lk(mtx, std::try_to_lock);
-	if (!lk.owns_lock())
+	std::unique_lock<std::mutex> lk(mtx, std::defer_lock);
+	int wait_us = wait_budget();
+	if (!lock_in_time(lk, wait_us))
 	{
 		st_busy++;
 		return 0;
@@ -6203,7 +6238,6 @@ static int decide()
 	pick();
 	// Dev, N64_P2_WAIT_US=<us>: a game that finishes its picture just before the refresh (Pokemon Snap: under 2 ms) has its replay
 	// still in work here. Wait that long at most: without it such a game never gets a generated picture.
-	static const int wait_us = getenv("N64_P2_WAIT_US") ? atoi(getenv("N64_P2_WAIT_US")) : 0;
 	if (!mode && wait_us > 0 && !forecast)
 	{
 		uint32_t addr = 0;
@@ -6262,8 +6296,9 @@ static void follow_frame_context()
 
 static Vulkan::ImageHandle scanout(const ScanoutOptions &opts, bool *more = nullptr)
 {
-	std::unique_lock<std::mutex> lk(mtx, std::try_to_lock);
-	if (!lk.owns_lock() || !cp)
+	std::unique_lock<std::mutex> lk(mtx, std::defer_lock);
+	int wait_us = wait_budget() / 4;
+	if (!lock_in_time(lk, wait_us) || !cp)
 	{
 		st_busy++;
 		return {};
@@ -6602,6 +6637,23 @@ static void tick()
 		       (unsigned long long)vi, pics, origins, unknown, stale, resumed, hold[1], hold[2], hold[3], hold[4], hold[5], hold[6], hold[7],
 		       lead[0], lead[1], lead[2], lead[3], lead[4], lead[5], margin[0], margin[1], margin[2], margin[3], margin[4], margin[5],
 		       early2[0], early2[1], early2[2], early2[3], early2[4], early2[5]);
+}
+}
+
+namespace Itp
+{
+static void drop_made()
+{
+	Gap::choice.reset();
+	itp_choose_hold(0);
+	std::lock_guard<std::mutex> lk(mtx);
+	ThreadIndex2 ti;
+	Ahead::drop();
+	for (auto &b : batches) b.count = 0;
+	memset(drawn, 0, sizeof(drawn));
+	pending_count = pending_index = 0;
+	pending_seq = 0;
+	force_next = next_point = false;
 }
 }
 

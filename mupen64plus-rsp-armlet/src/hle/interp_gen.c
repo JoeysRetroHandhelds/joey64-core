@@ -424,6 +424,20 @@ void itp_init(void)
     armlet_log(ITP_INFO, "interp: on (P2 developer build): t %.2f%s", g_t, g_ident ? ", identity check (N64_INTERP_IDENT=1)" : "");
 }
 
+int itp_started(void)
+{
+    return g_init_ok;
+}
+
+void itp_pause(int pause)
+{
+    if (!g_init_ok || itp_on == !pause)
+        return;
+    itp_on = 1;
+    itp_reset(pause ? "paused by the display" : "taken up again by the display");
+    itp_on = !pause;
+}
+
 void itp_reset(const char *why)
 {
     if (!itp_on)

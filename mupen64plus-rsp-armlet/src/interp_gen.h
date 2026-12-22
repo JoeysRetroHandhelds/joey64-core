@@ -52,6 +52,9 @@ int itp_in_work(uint64_t seq);
 void itp_set_points(unsigned count);
 /* N64_INTERP_NOHOLD=1: every batch is queued, and shown before its real picture's swap (rdp.cpp Itp::ahead) */
 int itp_nohold(void);
+/* the display stops or takes up interpolation between two frames; the worker and its memory stay */
+void itp_pause(int pause);
+int itp_started(void);
 /* the display: this game never has a picture ready before its swap, so its real pictures wait for the generated ones (or not) */
 void itp_choose_hold(int hold);
 /* the newest colour image of a real task at or below `origin`: its address and sequence; 0 when none covers it */
