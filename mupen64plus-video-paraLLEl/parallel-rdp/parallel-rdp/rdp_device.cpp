@@ -230,7 +230,11 @@ void CommandProcessor::build_pipelines_ahead(const Vulkan::PipelineRecord *recor
 	if (joey_known_extended || known_full || vi_in_game)
 		vi.known_pipelines(renderer.joey_extra_known, renderer.get_scaling_factor());
 	renderer.build_pipelines_ahead(records, count, num_urgent, num_background);
-	renderer.wait_pipelines_ahead();
+	// The warm-up waits for every build itself (wait_all_pipelines, with its helper threads); a launch's bounded wait
+	// before that left the worker building alone for 1 s in each of its two phases. N64_WARM_AHEAD_WAIT=1: as before.
+	static const bool warm_waits = [] { const char *e = getenv("N64_WARM_AHEAD_WAIT"); return e && e[0] == '1'; }();
+	if (!joey_known_extended || warm_waits)
+		renderer.wait_pipelines_ahead();
 }
 
 unsigned CommandProcessor::wait_all_pipelines(unsigned helpers)
