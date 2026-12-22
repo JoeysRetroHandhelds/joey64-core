@@ -30,6 +30,7 @@
 
 #ifdef ARMLET_NATIVE
 #include "gate.h"
+#include "probe.h"
 #include "native/native.h"
 #include "native/native_internal.h"
 
@@ -1365,6 +1366,8 @@ static int hle_run_locked(struct armlet_ctx *c, const struct hle_ucode *uc)
         K.tasks++;
         if (!(K.tasks & 63))
             report(0);
+        if (!(armlet_dmem32(c, ARMLET_TASK_FLAGS) & 1))
+            armlet_wide_task(c, !strcmp(uc->fam->name, "rare") || !strcmp(uc->fam->name, "indy"));
     }
     /* the JIT's own preconditions (run_rsp_task), and the one thing the replay relies on: the video plugin is foir, behind the coalescing path.
      * Joey64: or parallel-RDP called directly (rdp_direct): it takes a list as foir does (end <= current ignored, then START = CURRENT = END), so the replay's DPC writes

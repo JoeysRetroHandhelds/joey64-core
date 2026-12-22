@@ -68,6 +68,8 @@ static inline void armlet_probe_declined(struct armlet_ctx *c, const struct arml
 /* N64_WIDE (f3d.c): off while a canned task runs; set in the environment */
 void armlet_wide_pause(int on);
 void armlet_wide_start(void);                           /* a game starts or is reset */
+struct armlet_ctx;
+void armlet_wide_task(const struct armlet_ctx *c, int own);     /* before a fresh graphics task: is its picture drawn wide? own: a microcode with commands of its own, its list is not read ahead */
 void armlet_wide_loaded(void);                          /* a save state was loaded (not run-ahead's own) */
 int armlet_wide_env(void);
 void armlet_wide_dma(uint32_t *w);

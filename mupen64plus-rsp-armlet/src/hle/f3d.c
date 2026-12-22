@@ -22,6 +22,7 @@
 #include "f3d_bld.h"
 #include "wide.h"
 #include "wide2d.h"
+#include "wide_shape.h"
 #include "armlet.h"
 
 /* test builds only (scripts/build.sh native --tools --hmut=N, tools/hle/mutcheck_fuzz.sh): a deliberate error N, to show that the tests catch it (docs/testing.md) */
@@ -260,11 +261,74 @@ void armlet_wide_pause(int on)
         g_wide_k = was.k; g_ortho_pending = was.pend; g_sq2d = was.sq; g_om_restore = was.om; g_wide_vt = was.vt;
     }
 }
+/* Which pictures are drawn wide (wide_shape.h). One without a 3D camera is drawn with g_wide_k 0, exactly as with N64_WIDE off, and shown at
+ * 4:3. N64_WIDE_FLAT=0: every picture wide, its 2D kept in proportion on stretched backgrounds. */
+static int32_t g_wide_on;                       /* the game's N64_WIDE, whatever the picture being drawn has */
+static struct ws_state g_ws;
+static int g_ws_off, g_ws_kind = WS_NONE, g_ws_cam, g_ws_shown, g_ws_load;
+static unsigned g_ws_said;
+static uint32_t ws_rdram(void *t, uint32_t a) { return *(const uint32_t *)((const uint8_t *)t + (a & 0x7ffffc)); }
+/* before a fresh graphics task (under the front-end lock: the validator pauses N64_WIDE for its own) */
+void armlet_wide_task(const struct armlet_ctx *c, int own)
+{
+    int w;
+    if (g_wide_on <= 0 || g_ws_off)
+        return;
+    g_ws_load = 0;
+    g_ws_kind = own ? WS_NONE : ws_kind_at(ws_rdram, c->rsp.RDRAM, armlet_dmem32(c, ARMLET_TASK_UCODE_DATA));
+    w = ws_task(&g_ws, ws_rdram, c->rsp.RDRAM, armlet_dmem32(c, ARMLET_TASK_DATA_PTR), g_ws_kind, g_ws_kind == WS_NONE ? g_ws_cam : -1);
+    g_ws_cam = 0;
+    if (w == (g_wide_k > 0))
+        return;
+    g_wide_k = w ? g_wide_on : 0;                       /* as when a game starts: nothing of the last wide picture is current */
+    g_wide2d_cur = g_ortho_pending = g_sq2d = g_om_restore = g_om_seen = g_cc_seen = g_wide_vt = 0;
+    memset(&g_w2s, 0, sizeof(g_w2s));
+    if (g_ws_said < 400) {
+        g_ws_said++;
+        armlet_log(M64MSG_INFO, "wide: pictures are drawn %s from here (image %06x, cameras cover %d%%, %d draws, %d commands read)", w ? "wide" : "at 4:3",
+                   g_ws.s.cimg, g_ws.s.cam, g_ws.s.draws, g_ws.s.n);
+    }
+}
+/* the VI is about to show the image at origin (video plugin) */
+void armlet_wide_scanout(uint32_t origin, const uint8_t *rdram, const uint8_t *dmem)
+{
+    if (g_wide_on <= 0 || g_ws_off)
+        return;
+    if (g_ws_load) {                                    /* a loaded state's picture, before the first task: its last task's list tells */
+        const uint32_t *d = (const uint32_t *)(dmem + 0xfc0);
+        g_ws_load = 0;
+        if (d[0] == 1 && d[3] <= 0x1000) {
+            int k = ws_kind_at(ws_rdram, (void *)(uintptr_t)rdram, d[6]);
+            if (k != WS_NONE) {
+                struct ws_rdp z = g_ws.z;
+                ws_scan(&g_ws.s, ws_rdram, (void *)(uintptr_t)rdram, d[12], k, &z);
+                if (g_ws.s.ok && (g_ws.s.draws || g_ws.s.ncam))
+                    g_ws.last = ws_is_3d(&g_ws.s);
+            }
+        }
+    }
+    g_ws_shown = ws_shown(&g_ws, origin);
+}
+/* for the app: 0 N64_WIDE is off, 1 the picture shown is a 4:3 one, 2 a wide one. It goes with a save state (joey64_wide_shape_set after the load). */
+__attribute__((visibility("default"))) int joey64_wide_shape(void) { return g_wide_on <= 0 ? 0 : g_ws_off || g_ws_shown ? 2 : 1; }
+__attribute__((visibility("default"))) void joey64_wide_shape_set(int shape)
+{
+    if (g_wide_on <= 0 || g_ws_off || (shape != 1 && shape != 2))
+        return;
+    g_ws_load = 0;
+    g_ws_shown = g_ws.last = shape == 2;
+    g_ws.hint = shape == 2;
+}
 /* A game starts (its N64_WIDE settings are read here: the process can have run another game with others), or is reset. */
 void armlet_wide_start(void)
 {
     const char *e = getenv("N64_WIDE_CODE");
-    g_wide_k = wide_parse_env(getenv("N64_WIDE"));
+    g_wide_on = g_wide_k = wide_parse_env(getenv("N64_WIDE"));
+    memset(&g_ws, 0, sizeof(g_ws));
+    g_ws_cam = g_ws_shown = g_ws_load = 0;
+    g_ws_said = 0;
+    g_ws_kind = WS_NONE;
+    { const char *f = getenv("N64_WIDE_FLAT"); g_ws_off = f && *f == '0'; }
     g_wide_code = e && *e == '1';
     e = getenv("N64_WIDE_EDGE");
     g_wide_edge = e && *e == '1';
@@ -282,6 +346,9 @@ void armlet_wide_loaded(void)
 {
     g_wide_recheck = 1;
     g_wide_dma16 = 0;
+    memset(g_ws.buf, 0, sizeof(g_ws.buf));
+    g_ws.have = g_ws.late = g_ws.sig_ok = g_ws.hint = 0;
+    g_ws_load = 1;
 }
 int armlet_wide_env(void) { return wide_parse_env(getenv("N64_WIDE")) > 0; }
 static void wide_note(void)
@@ -325,6 +392,8 @@ void wide_mvp(const struct f3d_mtx *pj, struct f3d_mtx *mp, int sx, int sy, int 
     g_w2s.vp_tx = tx;
     g_w2s.vp_sy = sy;
     g_w2s.vp_ty = ty;
+    if (g_ws_kind == WS_NONE && g_wide_on > 0 && !g_ws_cam && abs(sx) >= 400 && abs(sy) >= 200 && wide_is_perspective(pj))
+        g_ws_cam = 1;                                   /* (a list wide_shape.h doesn't read: the next picture goes by this one; half the picture or more) */
     if (g_wide_k <= 0)
         return;
     /* N64_WIDE_ASPECT=lo:hi (dev, the 23-game panel; later per verified title): the perspective aspects taken as the game's 4:3 picture.
