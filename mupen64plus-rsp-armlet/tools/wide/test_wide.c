@@ -275,7 +275,7 @@ static void layout(void)
         CHECK(!e || k == n, "a layer in two parts, N64_WIDE_WALL=%d: %d of %d kept", e, k, n);
     }
     g_wide_wall = 0;
-    /* N64_WIDE_INK: a letter goes out column by column, each a pixel wide with its own texel; a wide piece and a stack of tiles whole */
+    /* N64_WIDE_INK: a letter goes out in pieces of whole columns, each with its own texels, none left out; a wide piece and a stack of tiles whole */
     for (int e = 0; e < 2; e++) {
         static const struct tr a[] = { { 58, 165, 65, 173 } }, b[] = { { 58, 165, 98, 173 } }, d[] = { { 58, 165, 66, 173 }, { 58, 173, 66, 181 } };
         int na, nb, nd;
@@ -285,10 +285,24 @@ static void layout(void)
         run(b, 1, 1, 1024, 0xe7000000u); nb = ncap;
         run(d, 2, 1, 1024, 0xe7000000u); nd = ncap;
         run(a, 1, 1, 1024, 0xe7000000u); na = ncap;
-        CHECK(na == (e ? 14 : 2) && nb == 2 && nd == 2, "letters by column, N64_WIDE_INK=%d: %d %d %d commands", e, na, nb, nd);
-        for (int i = 0; e && i < 7; i++) {
-            const int s0 = (int16_t)(cap[1][0] >> 16), sn = (int16_t)(cap[2 * i + 1][0] >> 16), x = (int)floor(160 + (58.5 + i - 160) * .75);
-            CHECK(CL(2 * i) == x && CR(2 * i) == x + 1 && sn - s0 == 32 * i, "column %d: %.2f .. %.2f, S %+d", i, CL(2 * i), CR(2 * i), sn - s0);
+        CHECK((e ? na == 4 || na == 6 : na == 2) && nb == 2 && nd == 2, "letters by column, N64_WIDE_INK=%d: %d %d %d commands", e, na, nb, nd);
+        for (int i = 0, k = 0; e && k < na / 2; k++)
+            for (int x = (int)CL(2 * k); x < (int)CR(2 * k); x++, i++) {
+                const int s0 = (int16_t)(cap[1][0] >> 16), sn = (int16_t)(cap[2 * k + 1][0] >> 16), want = (int)floor(160 + (58.5 + i - 160) * .75);
+                CHECK(x == want && sn - s0 + 32 * (x - (int)CL(2 * k)) == 32 * i && i < 7, "column %d: at %d not %d, S %+d", i, x, want, sn - s0);
+            }
+    }
+    /* with the letter's texels at hand: a thick stroke's two columns share a pixel, not a stroke and the gap beside it; a thin stroke keeps a pixel */
+    for (int e = 0; e < 40; e++) {
+        static const char *g[2][4] = { { "11111.", "11.11.", "11.11.", "11.11." }, { "1.1.1.", "1.1.1.", "1.1.1.", "1.1.1." } };
+        uint16_t v[24][16]; int at[24], to[24], lost, x = 40 + e, n = 6, m = 0;
+        for (int i = 0; i < n; i++) { at[i] = (int)floor(160 + (x + i + .5 - 160) * .75); m = at[i] - at[0] + 1; }
+        for (int i = n - 1; i >= 0; i--) at[i] -= at[0];
+        for (int f = 0; f < 2; f++) {
+            for (int i = 0; i < n; i++) for (int y = 0; y < 4; y++) v[i][y] = g[f][y][i] == '1' ? 0x1ff : 0;
+            lost = wide2d_share(v, n, 4, m, at, to);
+            for (int i = 1; i < n; i++) CHECK(to[i] - to[i - 1] == 0 || to[i] - to[i - 1] == 1, "letter %d at %d: column %d", f, x, i);
+            CHECK(to[0] == 0 && to[n - 1] == m - 1 && (f || lost < 32), "letter %d at %d: %d pixels, lost %d", f, x, m, lost);
         }
     }
     g_wide_ink = 0;

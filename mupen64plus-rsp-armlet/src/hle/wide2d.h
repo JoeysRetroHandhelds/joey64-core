@@ -122,6 +122,7 @@ struct wide2d_state {
     uint32_t ti_w0;                     /* the last G_SETTIMG's first word */
     uint32_t ti_w1, tl_a;               /* its address; the last palette loaded: its address, entries, and whether it is keyed (-1: not looked at yet) */
     int tl_n, tl_key;
+    uint32_t td[8][2], tz[8], ld[5];    /* tiles (G_SETTILE), their upper left corners, and the last load: G_LOADBLOCK / TILE, its G_SETTIMG, its tile (N64_WIDE_INK) */
     int vp_sy, vp_ty;
     int psq;                            /* the last product was a camera's, and squeezed */
     int32_t bk;                         /* what the first batch's matrix is to be multiplied by (wide2d_batch) */
@@ -1198,6 +1199,13 @@ static inline int wide2d_pass(void *ctx, wide_emit_fn emit, uint32_t w0, uint32_
     }
     else if (op == 0xfd) {
         g_w2s.ti_w0 = w0; g_w2s.ti_w1 = w1;
+    } else if (op == 0xf5) {
+        g_w2s.td[w1 >> 24 & 7][0] = w0; g_w2s.td[w1 >> 24 & 7][1] = w1;
+    } else if (op == 0xf2) {
+        g_w2s.tz[w1 >> 24 & 7] = w0;
+    } else if (op == 0xf3 || op == 0xf4) {
+        g_w2s.ld[0] = w0; g_w2s.ld[1] = w1; g_w2s.ld[2] = g_w2s.ti_w0; g_w2s.ld[3] = g_w2s.ti_w1; g_w2s.ld[4] = g_w2s.td[w1 >> 24 & 7][0];
+        if (op == 0xf4) g_w2s.tz[w1 >> 24 & 7] = w0;
     } else if (op == 0xf0) {
         g_w2s.tl_a = g_w2s.ti_w1; g_w2s.tl_n = (int)(w1 >> 14 & 0x3ff) + 1; g_w2s.tl_key = -1;
     }
@@ -1330,17 +1338,112 @@ static inline int wide2d_keyed(uint32_t omh, const struct wide2d_src *src)
 }
 
 /* N64_WIDE_INK: a letter with strokes one pixel wide, squeezed at native 1x: three pixels for four texels, so a stroke between two of them is
- * drawn at a third of its strength or not at all. Such a letter goes out column by column, each where it belongs: two of every four share a
- * pixel, none is lost. 1 when this rectangle (10.2) is one: blended, 2 to 24 pixels wide, 16 high at most, and not one of tiles on top of each other. */
+ * drawn at a third of its strength or not at all. Such a letter goes out in pieces of whole columns, none left out: two of every four share a
+ * pixel. 1 when this rectangle (10.2) is one: blended, 1 (an i) to 24 pixels wide, 16 high at most, and not one of tiles on top of each other. */
 static inline int wide2d_ink(int l, int t, int r, int b, uint32_t oml, int copy)
 {
     const struct wide2d_run *q = &g_w2s.rr;
-    if (g_wide_ink <= 0 || !(copy || (oml & 0x5001)) || r - l < 8 || r - l > 96 || b - t > 64)
+    if (g_wide_ink <= 0 || !(copy || (oml & 0x5001)) || r - l < 4 || r - l > 96 || b - t > 64)
         return 0;
     for (int i = q->i - 5 < 0 ? 0 : q->i - 5; i < q->n && i < q->i + 4; i++)
         if (q->p[i].l == l && q->p[i].r == r && (q->p[i].t == b || q->p[i].b == t))
             return 0;
     return 1;
+}
+
+/* The letter's texels, from the last load: v[column][row], 0 where nothing is drawn, or a dark outline is. 0 when they can't be read (another load, a format or a
+ * shift not handled, every texel drawn). s1: its S T, n x h: its size at one texel a pixel. */
+static inline int wide2d_glyph(const struct wide2d_src *src, uint32_t w1, uint32_t s1, int dtdy, int n, int h, uint16_t v[24][16])
+{
+    uint8_t lit[24][16] = { { 0 } };
+    int bright = 0;
+    const uint32_t *d = g_w2s.td[w1 >> 24 & 7], *l = g_w2s.ld, z = g_w2s.tz[w1 >> 24 & 7];
+    const int fmt = (int)(d[0] >> 21 & 7), siz = (int)(d[0] >> 19 & 3), line = (int)(d[0] >> 9 & 0x1ff) * 8, block = l[0] >> 24 == 0xf3;
+    const int lsz = (int)(l[2] >> 19 & 3), ls = (int)(l[0] >> 12 & 0xfff), lt = (int)(l[0] & 0xfff), off = ((int)(d[0] & 0x1ff) - (int)(l[4] & 0x1ff)) * 8;
+    const int stride = (((int)(l[2] & 0xfff) + 1) << lsz) >> 1, tline = (int)(l[4] >> 9 & 0x1ff) * 8;
+    int blank = 0;
+    if (!src || !src->rd || !l[0] || siz > 2 || (d[1] & 0x3c0f) || off < 0 || line <= 0 || (block && !(l[1] & 0xfff)) || (!block && tline <= 0))
+        return 0;
+    for (int x = 0; x < n; x++)
+        for (int y = 0; y < h; y++) {
+            int s = ((int16_t)(s1 >> 16) >> 5) + x - (int)(z >> 14 & 0x3ff), t = (((int16_t)s1 + y * dtdy / 32) >> 5) - (int)(z >> 2 & 0x3ff), b, o;
+            uint32_t a, c;
+            if (d[1] >> 4 & 15) s &= (1 << (d[1] >> 4 & 15)) - 1;
+            if (d[1] >> 14 & 15) t &= (1 << (d[1] >> 14 & 15)) - 1;
+            if (s < 0 || t < 0) return 0;
+            o = off + t * line + ((s << siz) >> 1);     /* its byte in texture memory, from where the load went */
+            if (block) {
+                if (o >= ((int)(l[1] >> 12 & 0xfff) - ls + 1) << lsz >> 1) return 0;
+                a = l[3] + (uint32_t)(((ls << lsz) >> 1) + lt * stride + o);
+            } else {
+                b = o % tline; o /= tline;
+                if (o > ((int)(l[1] & 0xfff) - lt) >> 2 || b >= ((((int)(l[1] >> 12 & 0xfff) - ls) >> 2) + 1) << lsz >> 1) return 0;
+                a = l[3] + (uint32_t)(((ls >> 2) << lsz >> 1) + ((lt >> 2) + o) * stride + b);
+            }
+            a &= 0x7fffff;
+            c = src->rd(src->t, a & ~3u) >> (24 - 8 * (a & 3));
+            if (siz == 2) c = src->rd(src->t, a & ~3u) >> (a & 2 ? 0 : 16) & 0xffff;
+            else if (siz == 1) c &= 0xff;
+            else c = c >> (s & 1 ? 0 : 4) & 15;
+            if (fmt == 2) {                             /* by its palette */
+                uint32_t i = siz ? c : ((d[1] >> 20 & 15) * 16 + c < (uint32_t)g_w2s.tl_n ? (d[1] >> 20 & 15) * 16 + c : c), p = (g_w2s.tl_a & 0x7ffffe) + 2 * i;
+                if ((int)i >= g_w2s.tl_n) return 0;
+                c = src->rd(src->t, p & 0x7ffffc) >> (p & 2 ? 0 : 16) & 0xffff;
+            }
+            b = fmt == 3 ? (siz == 0 ? (c & 1) * 255 : siz == 1 ? (int)(c & 15) * 17 : (int)(c & 255)) : fmt == 4 ? (siz == 0 ? (int)c * 17 : (int)c) : (int)(c & 1) * 255;
+            if (fmt == 4 && b < 112) b = 0;             /* (a soft edge) */
+            v[x][y] = b < 64 ? 0 : fmt == 2 ? (uint16_t)(c | 1) : (uint16_t)(0x100 | b >> 6);
+            blank += b < 64;
+            if (fmt == 3 && b >= 64) bright += lit[x][y] = (siz == 0 ? (c >> 1) * 36 : siz == 1 ? (c >> 4) * 17 : c >> 8) >= 128;
+        }
+    for (int x = 0; bright && x < n; x++)               /* (a dark outline counts as space) */
+        for (int y = 0; y < h; y++)
+            if (!lit[x][y]) { blank += v[x][y] != 0; v[x][y] = 0; }
+    return blank > 0;
+}
+
+/* Which pixel (from the first) each of a letter's n columns goes to, m pixels: a pixel takes one column or two next to each other. Two alike lose
+ * nothing; a gap that strokes are drawn over from one side or both is lost, and so is the space beside the letter (with space on both sides the
+ * left one goes first). Returns what is lost, -1 when it doesn't fit. at: where a column would go by its place alone, for ties. */
+static inline int wide2d_share(uint16_t v[24][16], int n, int h, int m, const int *at, int *to)
+{
+    int f[25][13][2], from[25][13][2], sh = n - m, le = 1, re = 1, best;    /* f[i][k][s]: i columns placed, k shares, s: the last two share */
+    if (sh < 0 || sh > 12 || sh * 2 > n)
+        return -1;
+    for (int y = 0; y < h; y++) { le &= !v[0][y]; re &= !v[n - 1][y]; }
+    for (int i = 0; i <= n; i++) for (int k = 0; k <= sh; k++) f[i][k][0] = f[i][k][1] = 1 << 28;
+    f[0][0][0] = 0;
+    for (int i = 0; i < n; i++)
+        for (int k = 0; k <= sh; k++)
+            for (int p = 0; p < 2; p++) {
+                int c = f[i][k][p] + abs(i - k - at[i]);
+                if (c >= 1 << 28) continue;
+                if (c < f[i + 1][k][0]) { f[i + 1][k][0] = c; from[i + 1][k][0] = p; }
+                if (k == sh || i + 2 > n) continue;
+                int both = 0, one = 0, hook = 0;        /* a hook on a stem (r, t) would be drawn over by it */
+                for (int y = 0; y < h; y++) {
+                    const int a = v[i][y], b = v[i + 1][y], g = a ? i + 1 : i;
+                    one += !a != !b;
+                    if (a && b) { both++; hook += (!i || !v[i - 1][y]) && (i + 2 >= n || !v[i + 2][y]); }
+                    if (a == b) continue;
+                    if (a && b) c += 32;
+                    else if (g == 0 || g == n - 1) c += le && re && !g ? 8 : 32;
+                    else if (a ? !v[g + 1][y] : !v[g - 1][y] && !(p && i >= 2 && v[i - 2][y])) c += 8;
+                    else c += 128;
+                }
+                if (one > both) c += 48 * hook;
+                if (c < f[i + 2][k + 1][1]) { f[i + 2][k + 1][1] = c; from[i + 2][k + 1][1] = p; }
+            }
+    best = f[n][sh][1] < f[n][sh][0];
+    if (f[n][sh][best] >= 1 << 28)
+        return -1;
+    for (int i = n, k = sh, p = best; i > 0; ) {
+        const int q = from[i][k][p];
+        to[i - 1] = i - 1 - k;
+        if (p) { to[i - 2] = i - 1 - k; i -= 2; k--; } else i--;
+        p = q;
+    }
+    return f[n][sh][best];
 }
 
 /* a texture rectangle (w0 w1: G_TEXRECT / FLIP, h1: s t, h2: dsdx dtdy) while wide2d_on(): squeezed about the frame centre, or as it
@@ -1423,10 +1526,27 @@ static inline int wide2d_rect(void *ctx, wide_emit_fn emit, uint32_t w0, uint32_
                 return 1;
         }
         if (soft && nd > 0 && wide2d_ink((int)xl, (int)(w1 & 0xfff), (int)xh, (int)yh, oml, copy)) {
-            const int x0 = (int)xl >> 2, n = ((int)xh + 3) >> 2;
-            for (int x = x0; x < n; x++) {
-                const uint32_t p = (uint32_t)(c + e_ + ((int64_t)(x * 4 + 2 - c) * g_wide_k >> 16)) >> 2 & 0x3ff;
-                if (emit(ctx, (w0 & 0xff000000u) | (p + 1) << 14 | (yh & 0xfff), (w1 & 0xff000fffu) | p << 14) || emit(ctx, wide2d_shift_s(s1, (x - x0) * dsdx / 32), (uint32_t)(uint16_t)dsdx << 16 | (h2 & 0xffff)))
+            const int x0 = (int)xl >> 2, y0 = (int)(w1 & 0xfff) >> 2, h = (((int)yh + 3) >> 2) - y0;
+            int n = (((int)xh + 3) >> 2) - x0, at[25] = { 0 }, to[25] = { 0 }, t2[25] = { 0 };
+            uint16_t v[24][16];
+            if (n > 24) n = 24;
+            for (int i = -1; i < n; i++)
+                at[i + 1] = (int)(c + e_ + ((int64_t)((x0 + i) * 4 + 2 - c) * g_wide_k >> 16)) >> 2;
+            const int before = at[0], p0 = at[1], m = at[n] - p0 + 1;
+            for (int i = 0; i < n; i++) to[i] = at[i] = at[i + 1] - p0;
+            if (dsdx == 1024 && h <= 16 && wide2d_glyph(src, w1, s1, (int16_t)h2, n, h, v)) {
+                int a = wide2d_share(v, n, h, m, at, t2), b = -1;
+                if (a >= 0) memcpy(to, t2, sizeof(t2));
+                if (before == p0) {                     /* its first pixel is the letter's before it too: left to that one unless too much is lost */
+                    for (int i = 0; i < n; i++) at[i]--;
+                    b = wide2d_share(v, n, h, m - 1, at, t2);
+                    if (b >= 0 && (a < 0 || b <= a + 128)) for (int i = 0; i < n; i++) to[i] = t2[i] + 1;
+                }
+            }
+            for (int i = 0, k; i < n; i = k) {          /* columns on pixels next to each other go together */
+                const uint32_t p = (uint32_t)(p0 + to[i]) & 0x3ff;
+                for (k = i + 1; k < n && to[k] == to[k - 1] + 1; k++) { }
+                if (emit(ctx, (w0 & 0xff000000u) | (p + (uint32_t)(k - i)) << 14 | (yh & 0xfff), (w1 & 0xff000fffu) | p << 14) || emit(ctx, wide2d_shift_s(s1, i * dsdx / 32), (uint32_t)(uint16_t)dsdx << 16 | (h2 & 0xffff)))
                     return 1;
             }
             g_w2.rect_ink++;
