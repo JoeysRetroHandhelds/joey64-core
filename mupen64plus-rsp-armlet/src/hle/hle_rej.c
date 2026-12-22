@@ -114,6 +114,10 @@ static int rej_ext_cmd(struct f3 *f, unsigned kind)
         int rel = (int)((w0 >> 16) & 0xff) - MUT(362, 16, 0);
         if (MUT(393, rej_vidx_bad(w0 & 0xfff) || rel < 0 || rel > 16 || (rel & 3), 0))
             return hle_decline(t, "G_MODIFYVTX out of range");
+        if (g_wide_k > 0 && ((w0 >> 16) & 0xff) == 0x18 && wide2d_on()) {     /* (N64_WIDE 2D: a corner the game places on the screen) */
+            struct wide2d_src src = w2_src2(f);
+            w1 = wide2d_modxy(&src, w0, w1);
+        }
         at = (unsigned)rel + hle_dm16(t, F2_VTAB + (w0 & 0xfff));
         hle_st8(t, at, (uint8_t)(w1 >> 24));
         hle_st8(t, at + 1, (uint8_t)(w1 >> 16));

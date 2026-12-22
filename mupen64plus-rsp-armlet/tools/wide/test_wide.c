@@ -389,6 +389,34 @@ static void layout(void)
         CHECK(abs(e0 - 460) <= 4 && abs(e1 - 820) <= 4, "a scissor inside it %d..%d (want 460..820)", e0, e1);
         g_w2s.vp_sx = g_w2s.vp_sy = 200; { struct wide2d_win w = wide2d_window(); CHECK(!wide2d_inner(&w), "a square view in the middle taken for the whole one"); }
     }
+    /* corners the game places on the screen itself (G_MODIFYVTX): a gauge is squeezed about the centre, tiles over the whole picture stay */
+    for (int ex2 = 0; ex2 < 2; ex2++) {
+        struct wide2d_src src = { 0, 0x100, ex2 ? 2 : 1, 0, dl_rd, dl_seg, 0, 0, 0, 0, { 0 } };
+        const uint32_t mod = ex2 ? 0x02180000u : 0xb2180000u, end = ex2 ? 0xdf000000u : 0xb8000000u;
+        int x[3] = { 1000, 1100, 1100 }, y[3] = { 700, 700, 800 }, i, at = 0x100 / 4;
+        game(320, 0, 0, 320, 240); g_w2s.mv_n = 0;
+        memset(dl, 0, sizeof(dl));
+        for (i = 1; i < 3; i++) { dl[at++] = mod | (uint32_t)(2 * i); dl[at++] = (uint32_t)x[i] << 16 | (uint32_t)y[i]; }
+        dl[at++] = ex2 ? 0x05000204u : 0xbf000000u; dl[at++] = ex2 ? 0 : 0x00000204u;
+        dl[at++] = end; dl[at++] = 0;
+        for (i = 0; i < 3; i++) {
+            uint32_t o = wide2d_modxy(&src, mod | (uint32_t)(2 * i), (uint32_t)x[i] << 16 | (uint32_t)y[i]);
+            CHECK(abs((int)(o >> 16) - (640 + (x[i] - 640) * 3 / 4)) <= 1 && (o & 0xffff) == (uint32_t)y[i], "a placed corner at %u %u", o >> 16, o & 0xffff);
+        }
+        CHECK(!g_w2s.mv_n, "%d corners left over", g_w2s.mv_n);
+        memset(dl, 0, sizeof(dl)); at = 0x100 / 4;
+        for (int k = 0; k < 5; k++) {                   /* five tiles 64 pixels wide, side by side */
+            for (i = 0; i < 4; i++) { dl[at++] = mod | (uint32_t)(2 * i); dl[at++] = (uint32_t)((k + (i & 1)) * 256) << 16 | (uint32_t)(i & 2 ? 960 : 0); }
+            dl[at++] = ex2 ? 0x06000204u : 0xb1000204u; dl[at++] = 0x00020604u;
+        }
+        dl[at++] = end; dl[at++] = 0;
+        src.pc = 0x108;
+        for (int k = 0, a = 0x100 / 4; k < 5; k++, a += 2)
+            for (i = 0; i < 4; i++, a += 2, src.pc += 8) {
+                uint32_t o = wide2d_modxy(&src, dl[a], dl[a + 1]);
+                CHECK(o == dl[a + 1], "a page's corner moved from %u to %u", dl[a + 1] >> 16, o >> 16);
+            }
+    }
     /* a circle closing on the scene: 16 triangles from outside the picture to the hole, and its rim; the outside stays, the hole is squeezed */
     g_wide_edge = 0; game(320, 0, 0, 320, 240); {
         static struct wide2d_run m;

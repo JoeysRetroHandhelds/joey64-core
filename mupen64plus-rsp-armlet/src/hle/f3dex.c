@@ -1283,6 +1283,10 @@ static int f3dex_run(struct hle_task *t, const struct hle_ucode *u)
                     return HLE_DECLINE;
                 break;
             case K1_MODVTX: {
+                if (g_wide_k > 0 && ((w0 >> 16) & 0xff) == 0x18 && wide2d_on()) {     /* (N64_WIDE 2D: a corner the game places on the screen) */
+                    struct wide2d_src src = w2_src(&f, f.k0);
+                    w1 = wide2d_modxy(&src, w0, w1);
+                }
                 if (b->rej) {                           /* the field's offset ^ 0x18 into the record of w0 * 10 (F3DLP.Rej * 8; 0x10 colour -> +8, 0x14 st -> +12, 0x18 xy -> +0, 0x1c z -> +4) */
                     unsigned v2 = w0 & 0xfff, fo = (w0 >> 16) & 0xff;
                     if (MUT(621, (v2 & 1) || v2 >= 2 * rej1_nslots(b->rej) || fo < 0x10 || fo > 0x1c || (fo & 3), 0))

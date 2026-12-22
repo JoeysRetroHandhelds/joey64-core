@@ -126,6 +126,7 @@ struct wide2d_state {
     int32_t bk;                         /* what the first batch's matrix is to be multiplied by (wide2d_batch) */
     int mask;                           /* the current orthographic matrix's triangles are a mask over the whole picture with a hole in it (wide2d_is_mask) */
     int eb[4], edx;                     /* N64_WIDE_EDGE: the item at the picture's side, and how far it moves (0: none yet) */
+    int mv_n, mv_keep;                  /* wide2d_modxy: corners left of the run read ahead, and whether it stays as it is */
     struct wide2d_run rr, fr;           /* what was read ahead: rectangles, flat (orthographic) triangles by matrix */
 };
 extern struct wide2d_state g_w2s;
@@ -679,6 +680,64 @@ static inline int wide2d_flat(const struct wide2d_src *s)
     wide2d_judge(q, &w);
     return q->keep[0] & 1;
 }
+/* G_MODIFYVTX of a vertex's screen position (w1: x y in quarter pixels), wide2d_on(): the game places the corner itself, past every matrix
+ * (Rat Attack's gauge, WCW Backstage Assault's menus). s->pc: the command after it. The run is read ahead up to a matrix, a viewport or
+ * another colour image, and squeezed about the centre, but for corners at the picture's sides; one whose triangles cover most of the
+ * picture and reach both sides is a page, and stays as it is. */
+static inline uint32_t wide2d_modxy(const struct wide2d_src *s, uint32_t w0, uint32_t w1)
+{
+    struct wide2d_win w = wide2d_window();
+    int x = (int16_t)(w1 >> 16);
+    if (!s || wide2d_offscreen())
+        return w1;
+    if (g_w2s.mv_n > 0)
+        g_w2s.mv_n--;
+    else {
+        int vx[80], vy[80], sp, ex2 = s->gbi == 2, n = 0, l = 32767, r = -32768;
+        uint8_t ok[80] = { 0 };
+        uint32_t st[26], pc = s->pc, a = w0, b = w1;
+        double area = 0;
+        for (sp = 0; sp < s->depth && sp < 18; sp++) st[sp] = s->ret[sp];
+        for (int i = 0; i < 4000; i++) {
+            unsigned op = a >> 24;
+            uint32_t tw[2];
+            int nt = 0;
+            if (op == (ex2 ? 0x02u : 0xb2u)) {
+                unsigned v = (a & 0xffff) / 2;
+                if ((a >> 16 & 0xff) == 0x18 && v < 80) {
+                    vx[v] = (int16_t)(b >> 16); vy[v] = (int16_t)b; ok[v] = 1; n++;
+                    if (vx[v] < l) l = vx[v];
+                    if (vx[v] > r) r = vx[v];
+                }
+            } else if (op == (ex2 ? 0x05u : 0xbfu)) tw[nt++] = ex2 ? a : b;
+            else if (ex2 ? op == 0x06 || op == 0x07 : op == 0xb1) { tw[nt++] = a; tw[nt++] = b; }
+            else if (op == (ex2 ? 0xdeu : 0x06u)) {
+                if (!(a >> 16 & 0xff)) {
+                    if (sp == 26)
+                        break;
+                    st[sp++] = pc;
+                }
+                pc = s->seg(s->t, b);
+            } else if (op == (ex2 ? 0xdfu : 0xb8u)) {
+                if (!sp)
+                    break;
+                pc = st[--sp];
+            } else if (op == 0xff || (ex2 ? op == 0xda || op == 0xd8 || op >= 0xdb && op <= 0xdd : op == 0x01 || op == 0x03 || op == 0xbd || op == 0xbc))
+                break;
+            for (int k = 0; k < nt; k++) {
+                unsigned p = (tw[k] >> 16 & 0xff) / 2, q = (tw[k] >> 8 & 0xff) / 2, u = (tw[k] & 0xff) / 2;
+                if (p < 80 && q < 80 && u < 80 && ok[p] && ok[q] && ok[u])
+                    area += fabs((double)(vx[q] - vx[p]) * (vy[u] - vy[p]) - (double)(vx[u] - vx[p]) * (vy[q] - vy[p])) / 2;
+            }
+            a = s->rd(s->t, pc); b = s->rd(s->t, pc + 4); pc += 8;
+        }
+        g_w2s.mv_n = n - 1;
+        g_w2s.mv_keep = l <= w.l + 8 && r >= w.r - 8 && area * 10 >= 6.0 * (w.r - w.l) * (w.b - w.t);
+    }
+    if (g_w2s.mv_keep || x <= w.l + 4 || x >= w.r - 4)
+        return w1;
+    return (uint32_t)(uint16_t)wide2d_x(x, w.c) << 16 | (w1 & 0xffff);
+}
 /* A mask with a hole in it, over the whole picture (a circle that closes on the scene: Duck Dodgers, Sculptor's Cut), of one matrix: 8 or
  * more triangles from the picture's sides to the hole. What is clear of the sides (the hole's rim, what closes it) lies about the centre,
  * and every triangle at a side reaches it. Squeezed as a whole it leaves both sides open. */
@@ -758,7 +817,7 @@ static inline void wide2d_task_begin(void)
     memcpy(g_w2s.bar[1], g_w2s.bar[0], sizeof(g_w2s.bar[0]));
     memset(g_w2s.bar[0], 0, sizeof(g_w2s.bar[0]));
     g_w2s.fw[0] = g_w2s.cw >= W2_FW_MIN && g_w2s.cw <= W2_FW_MAX ? g_w2s.cw : 0;
-    g_w2s.rr.i = g_w2s.rr.n = g_w2s.fr.i = g_w2s.fr.n = 0;
+    g_w2s.rr.i = g_w2s.rr.n = g_w2s.fr.i = g_w2s.fr.n = g_w2s.mv_n = 0;
     g_w2s.edx = 0;
     g_w2s.sm[2] = g_w2s.bx[2] = 0;
     if (g_sq2d) {

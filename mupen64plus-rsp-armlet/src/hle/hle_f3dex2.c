@@ -1100,6 +1100,10 @@ static int run_loop(struct f3 *f, int *handover)
         case K_MODVTX:
             if (MUT(218, vidx_bad(w0) || ((w0 >> 16) & 0xff) >= 0x28 || ((w0 >> 16) & 3), 0))      /* a vertex outside the 32 slots, an odd number, or a field outside the record: a store anywhere in DMEM */
                 return hle_decline(t, "G_MODIFYVTX out of range");
+            if (g_wide_k > 0 && ((w0 >> 16) & 0xff) == 0x18 && wide2d_on()) {     /* (N64_WIDE 2D: a corner the game places on the screen) */
+                struct wide2d_src src = w2_src2(f);
+                w1 = wide2d_modxy(&src, w0, w1);
+            }
             at = ((w0 >> 16) & 0xff) + hle_dm16(t, F2_VTAB + (w0 & 0xfff));       /* (the slot address is the delay slot's lhu) */
             hle_st8(t, at, (uint8_t)(w1 >> 24));
             hle_st8(t, at + 1, (uint8_t)(w1 >> 16));
