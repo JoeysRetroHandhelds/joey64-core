@@ -204,6 +204,7 @@ static struct {
     uint64_t tasks, native, declined, verified, mismatches, ticks;
     /* streaming (stream_on): the lists the native run handed to the video plugin as it went, for a decline after them */
     int stream, stream_off, fed_dp;
+    int stream_wide_off;                /* N64_WIDE: a task declined after its squeezed lists went out: no streaming from there on */
     unsigned stream_test, stream_test_n;
     struct fed { uint32_t cur, end; } *fed;          /* DPC_CURRENT, DPC_END of a fed list (8-byte aligned, end > cur) */
     size_t n_fed, cap_fed, n_skip, skip_i;
@@ -410,6 +411,8 @@ void hle_dma_write(struct hle_task *t, unsigned mem_addr, unsigned dram_addr, ui
  * plugin's wrapper (armlet_hle_stream_skip) takes the JIT's lists over the fed bytes without the plugin, and a DP interrupt the fed lists raised is raised again after the restore. Verify mode and the offline harness keep the record and replay. ARMLET_HLE_STREAM=0: off. */
 void (*armlet_host_process_rdp_list)(void);
 
+extern int32_t g_wide_k;                                /* N64_WIDE's squeeze, 0 = off (f3d.c) */
+
 static void stream_feed(uint32_t cur, uint32_t value)
 {
     uint32_t irq0 = *K.v.irq, c8 = cur & 0xfffff8, e8 = *K.v.cr[9] & 0xfffff8;
@@ -480,6 +483,15 @@ static void stream_declined(void)
     if (!K.n_fed)
         return;
     K.s_declined_fed++;
+    if (g_wide_k > 0) {
+        /* N64_WIDE: the fed lists are not the JIT's (squeezed, and of another length), so nothing can be taken over them: the JIT's run is drawn whole, on top. Skipping the
+         * JIT's bytes by position cut its stream inside a command, the RDP lost the full sync behind it and the game waited for its interrupt for good (Fighter Destiny 2,
+         * Forsaken 64). Such a game's later tasks are recorded, and their lists go out when the task is complete. */
+        K.stream_wide_off = 1;
+        if (K.fed_dp)
+            *K.v.irq |= 0x20;
+        return;
+    }
     K.n_skip = K.n_fed;
     K.skip_i = 0;
     K.skip_pos = K.fed[0].cur;
@@ -1226,7 +1238,7 @@ static int native_run(struct armlet_ctx *c, const struct hle_ucode *uc, int reco
     }
     K.n_fed = 0;
     K.fed_dp = 0;
-    K.stream = !record && !interp && !K.interp && !K.stream_off && c && c->cfg.rdp_direct && !c->cfg.rdp_coalesce && armlet_host_process_rdp_list
+    K.stream = !record && !interp && !K.interp && !K.stream_off && !(K.stream_wide_off && g_wide_k > 0) && c && c->cfg.rdp_direct && !c->cfg.rdp_coalesce && armlet_host_process_rdp_list
                && K.v.rdram == armlet_host_rdram;
     prsp_poll_save(&K.poll0);
     prsp_poll_task_begin(t.start_pc);

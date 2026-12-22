@@ -586,6 +586,16 @@ int main(void)
         g_omh = 0xef000000u; ncap = 0;
         wide2d_rect(0, capture, 0xe4000000u | (240u << 12) | 80u, (80u << 12) | 40u, 0, (1024u << 16) | 1024u, 0, 0, 0);
         CHECK(ncap == 6 && ((cap[1][0] >> 12) & 3) == 2 && cap[5][0] == g_omh, "point rect: %d commands", ncap);
+        /* a palette with a see-through marker colour: point sampling stays at 1x; one with a plain see-through entry is drawn bilinear as before */
+        for (int key = 0; key < 2; key++) {
+            struct wide2d_src src = { 0, 0x7000, 1, 0, dl_rd, dl_seg, 0, 0, 0, 0, { 0 } };
+            memset(dl, 0, sizeof(dl));
+            dl[0x4000 / 4] = 0x84218421u; dl[0x4004 / 4] = key ? 0x8421f83eu : 0x8421a528u;
+            wide2d_pass(0, capture, 0xfd100000u, 0x4000); wide2d_pass(0, capture, 0xf0000000u, 0x07000000u | 15u << 14);
+            g_omh = 0xef008000u; ncap = 0;
+            wide2d_rect(0, capture, 0xe4000000u | (240u << 12) | 80u, (80u << 12) | 40u, 0, (1024u << 16) | 1024u, 0, 0, &src);
+            CHECK(ncap == (key ? 2 : 6), "palette, marker colour %d: %d commands", key, ncap);
+        }
         /* copy mode: through 1-cycle and back, combiner restored */
         g_omh = 0xef000000u | (2u << 20); g_cc_seen = 1; g_cc0 = 0xfc121824u; g_cc1 = 0xff33ffffu; ncap = 0;
         wide2d_rect(0, capture, 0xe4000000u | (240u << 12) | 80u, (80u << 12) | 40u, 0, (4096u << 16) | 1024u, 0, 0, 0);

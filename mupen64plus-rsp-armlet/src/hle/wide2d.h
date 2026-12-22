@@ -97,6 +97,8 @@ struct wide2d_state {
     int have_sc;
     int vp_sx, vp_tx;                   /* the viewport's scale and translation, x (the last product's) */
     uint32_t ti_w0;                     /* the last G_SETTIMG's first word */
+    uint32_t ti_w1, tl_a;               /* its address; the last palette loaded: its address, entries, and whether it is keyed (-1: not looked at yet) */
+    int tl_n, tl_key;
     int vp_sy, vp_ty;
     int psq;                            /* the last product was a camera's, and squeezed */
     int32_t bk;                         /* what the first batch's matrix is to be multiplied by (wide2d_batch) */
@@ -880,8 +882,11 @@ static inline int wide2d_pass(void *ctx, wide_emit_fn emit, uint32_t w0, uint32_
     }
     if (op == 0xf6)
         wide2d_fill(&w0, &w1);
-    else if (op == 0xfd)
-        g_w2s.ti_w0 = w0;
+    else if (op == 0xfd) {
+        g_w2s.ti_w0 = w0; g_w2s.ti_w1 = w1;
+    } else if (op == 0xf0) {
+        g_w2s.tl_a = g_w2s.ti_w1; g_w2s.tl_n = (int)(w1 >> 14 & 0x3ff) + 1; g_w2s.tl_key = -1;
+    }
     else if (op == 0xef) {
         g_omh = w0; g_oml = w1; g_om_seen = 1;
         w0 = om_h_eff();
@@ -953,6 +958,29 @@ static inline int wide2d_edge(const struct wide2d_win *w, int l, int t, int r, i
     return g_w2s.edx;
 }
 
+/* The palette in use has a see-through entry in a marker colour (Quest 64's text: pure magenta). Point sampling never shows it; drawn bilinear it
+ * bleeds into the letters' edges, so such a rectangle stays point sampled at 1x too. Only colours of full and empty channels count: other see-through
+ * entries are near the image's own. */
+static inline int wide2d_keyed(uint32_t omh, const struct wide2d_src *src)
+{
+    if (!(omh & 0x8000u) || !g_w2s.tl_n || !src || !src->rd)
+        return 0;
+    if (g_w2s.tl_key < 0) {
+        int n = g_w2s.tl_n < 256 ? g_w2s.tl_n : 256;
+        g_w2s.tl_key = 0;
+        for (int i = 0; i < n && !g_w2s.tl_key; i++) {
+            uint32_t a = (g_w2s.tl_a & 0x7ffffe) + 2u * (unsigned)i, v = src->rd(src->t, a & 0x7ffffc) >> (a & 2 ? 0 : 16) & 0xffff;
+            int full = 0, empty = 0;
+            for (int k = 1; k < 16; k += 5) {
+                full += (v >> k & 31) >= 30;
+                empty += (v >> k & 31) <= 1;
+            }
+            g_w2s.tl_key = !(v & 1) && full && empty && full + empty == 3;
+        }
+    }
+    return g_w2s.tl_key;
+}
+
 /* a texture rectangle (w0 w1: G_TEXRECT / FLIP, h1: s t, h2: dsdx dtdy) while wide2d_on(): squeezed about the frame centre, or as it
  * is (flipped, marked by a code's hook, fill mode, 90% of the frame wide, copy mode without a known combiner). dm_omh / dm_oml: the
  * microcode's othermode copy, used until a mode has been seen going to the RDP. src: the display list after it, or NULL. */
@@ -984,7 +1012,8 @@ static inline int wide2d_rect(void *ctx, wide_emit_fn emit, uint32_t w0, uint32_
     {
         int64_t nxl = c + ((int64_t)((int32_t)xl - c) * g_wide_k >> 16), nxh = c + ((int64_t)((int32_t)xh - c) * g_wide_k >> 16);
         int64_t nd = ((int64_t)dsdx << 16) / g_wide_k;
-        int relin = !copy && ((omh >> 12) & 3) != 2 && wide_soften();
+        int soft = wide_soften() && !wide2d_keyed(omh, src);
+        int relin = !copy && ((omh >> 12) & 3) != 2 && soft;
         uint32_t nw0, nw1, nh2;
         if (nxl < 0) nxl = 0;
         if (nxh > 0xfff) nxh = 0xfff;
@@ -995,14 +1024,14 @@ static inline int wide2d_rect(void *ctx, wide_emit_fn emit, uint32_t w0, uint32_
             nxl += e; nxh += e;
             if (nxl < 0) nxl = 0;
         }
-        if (!wide_soften() && (copy || ((omh >> 12) & 3) == 0))
+        if (!soft && (copy || ((omh >> 12) & 3) == 0))
             h1 = wide2d_shift_s(h1, wide2d_s_shift((int32_t)xh, (int32_t)xl, dsdx, nxh, nxl, nd));
-        h1 = wide2d_whole_px(h1, &nxl, nxh, nd, wide_soften() && (copy || relin) ? (int64_t)((int32_t)xh - (int32_t)xl) * dsdx : 0);
+        h1 = wide2d_whole_px(h1, &nxl, nxh, nd, soft && (copy || relin) ? (int64_t)((int32_t)xh - (int32_t)xl) * dsdx : 0);
         nw0 = (w0 & 0xff000000u) | ((uint32_t)nxh << 12) | (yh & 0xfff);
         nw1 = (w1 & 0xff000fffu) | ((uint32_t)nxl << 12);
         nh2 = ((uint32_t)(uint16_t)nd << 16) | (h2 & 0xffff);
         if (copy) {
-            uint32_t h = (omh & ~((3u << 20) | (3u << 12) | (1u << 19))) | (wide_soften() ? (2u << 12) : 0);
+            uint32_t h = (omh & ~((3u << 20) | (3u << 12) | (1u << 19))) | (soft ? (2u << 12) : 0);
             if (emit(ctx, 0xe7000000u, 0) || emit(ctx, h, 0x00504240u) || emit(ctx, 0xfcffffffu, 0xfffcf279u))
                 return 1;
         } else if (relin) {
