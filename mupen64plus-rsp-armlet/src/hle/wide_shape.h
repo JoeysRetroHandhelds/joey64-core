@@ -341,7 +341,7 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
                         float *o = vx[v0 + i];
                         o[0] = (float)(x * c[0][0] + y * c[1][0] + h * c[2][0] + c[3][0]); o[1] = (float)(x * c[0][1] + y * c[1][1] + h * c[2][1] + c[3][1]); o[2] = (float)w;
                     }
-                    if (!cam) continue;                         /* how deep the corners lie */
+                    if (!cam || fabs(w) < 0.001) continue;      /* how deep the corners lie (not one at the camera itself: the unused end of a load, all zeros) */
                     if (w < w0) w0 = w;
                     if (w > w1) w1 = w;
                 }
