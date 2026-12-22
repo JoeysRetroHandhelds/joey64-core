@@ -354,6 +354,8 @@ static void layout(void)
       CHECK(!wide2d_batch(&o, full, 4, 0) && !g_wide_vt, "a full orthographic view moved");
       cimg(64); g_ortho_pending = 1; { double v[1][3] = { { 100, 100, 0 } }; CHECK(!wide2d_batch(&o, v, 1, 0), "an orthographic draw off the picture squeezed"); } }
     /* off: everything through as it was */
+    game(384, 0, 0, 384, 224); scissor(28, 100, 156, 212);
+    CHECK(wide2d_inset(768, 368, &d) == 1 && d == 100, "Mario Tennis's close-up, a third of the picture near its side: moved by %d (want 100)", d);
     game(320, 0, 0, 320, 240); g_wide_down = 1; ncap = 0;
     scissor(186, 9, 231, 54); fillrect(194, 21, 297, 28);
     CHECK(ncap == 2 && SL(0) == 186 && CL(1) == 194, "moved after standing down");

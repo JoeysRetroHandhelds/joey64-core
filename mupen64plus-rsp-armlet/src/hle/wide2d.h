@@ -146,7 +146,7 @@ static inline int wide2d_inset(int sx, int tx, int *d)
         return 0;
     for (int i = 0; i < 2; i++) {
         if (l >= w.l - W / 50 && r <= w.r + W / 50) {
-            if ((r - l) * 4 >= W && (l <= w.l + W / 10 || r >= w.r - W / 10))
+            if ((r - l) * 5 >= W * 2 && (l <= w.l + W / 10 || r >= w.r - W / 10))
                 return 0;
             if (!i && (r - l) * 4 < W && (l <= w.l + 4 || r >= w.r - 4))
                 return -1;
