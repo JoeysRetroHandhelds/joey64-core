@@ -1510,8 +1510,11 @@ void CommandProcessor::op_texture_rectangle(const uint32_t *words)
 	// (Paper Mario's HUD and menu text: else the replacement is sampled once per N64 pixel and looks blocky).
 	const bool rect_replaced = renderer.tile_replaced(tile) ||
 	                           ((static_state.flags & RASTERIZATION_MULTI_CYCLE_BIT) != 0 && renderer.tile_replaced(tile + 1));
+	// Joey64 widescreen: a point sampled rectangle squeezed by arMLEt (WIDE2D_FINE in wide2d.h; the RDP ignores the bit) is
+	// sampled once per upscaled pixel: once per native pixel loses a texel in four.
+	const bool wide_fine = (words[1] & 0x40000000u) != 0 && renderer.get_scaling_factor() > 1;
 	setup.flags = TRIANGLE_SETUP_FLIP_BIT |
-	              (quirks.u.options.native_resolution_tex_rect && !rect_replaced ? TRIANGLE_SETUP_DISABLE_UPSCALING_BIT : 0) |
+	              (quirks.u.options.native_resolution_tex_rect && !rect_replaced && !wide_fine ? TRIANGLE_SETUP_DISABLE_UPSCALING_BIT : 0) |
 	              (quirks.u.options.native_texture_lod ? TRIANGLE_SETUP_NATIVE_LOD_BIT : 0);
 	setup.tile = tile;
 
@@ -1539,6 +1542,11 @@ void CommandProcessor::op_texture_rectangle(const uint32_t *words)
 		                 (static_state.flags & RASTERIZATION_SAMPLE_MODE_BIT) != 0;
 		attr.s += bil ? -int32_t((int64_t(attr.dsdx) * (sf - 1)) / int64_t(2 * sf)) : int32_t(int64_t(attr.dsdx) / int64_t(2 * sf));
 		attr.t += bil ? -int32_t((int64_t(attr.dtdy) * (sf - 1)) / int64_t(2 * sf)) : int32_t(int64_t(attr.dtdy) / int64_t(2 * sf));
+	}
+	else if (wide_fine && !rect_replaced)
+	{
+		attr.s += int32_t(int64_t(attr.dsdx) / int64_t(2 * sf));
+		attr.t += int32_t(int64_t(attr.dtdy) / int64_t(2 * sf));
 	}
 	// (copy mode: centred in shading.h, where the replacement is sampled, so the stock copy path keeps its rows)
 

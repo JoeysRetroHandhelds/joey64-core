@@ -5,7 +5,7 @@
  *  - once a 4:3 perspective has been widened, an orthographic projection waits for its first G_VTX: a batch that
  *    reaches both sides (full-screen fades) or past an edge (backgrounds) keeps the whole frame, else clip X is squeezed by k;
  *  - texture rectangles are squeezed about the colour image's centre, the step times 1/k (copy mode through 1-cycle and back);
- *  - point sampling under a squeezed matrix or in a squeezed rectangle is drawn bilinear at native 1x only (wide_soften);
+ *  - point sampling under a squeezed matrix or in a squeezed rectangle is drawn bilinear at native 1x only (wide_soften; upscaled, WIDE2D_FINE);
  *  - one layout: what reaches the picture's edge stays there, everything else moves with the squeeze about the picture's centre, so
  *    parts drawn in different ways keep their places against each other. That covers fill rectangles, scissors and small viewports too;
  *  - left alone: images drawn into something other than the picture (shadows, read-backs), copies of the picture itself, and rectangles
@@ -71,6 +71,22 @@ static inline uint32_t wide2d_whole_px(uint32_t h1, int64_t *nxl, int64_t nxh, i
         over = over * nd - (span - 4096);
         if (over > 0) s -= over < s ? over : s;
     }
+    *nxl = up;
+    return wide2d_shift_s(h1, (int32_t)(s / 128));
+}
+
+/* Upscaled, texture rectangles are still sampled once per N64 pixel (the native-tex-rect option), so point sampling loses a texel in four
+ * of a squeezed one. Those carry this bit of the second word, which the RDP ignores: rdp_device.cpp samples them once per upscaled pixel,
+ * at its centre. Such a rectangle starts at a whole upscaled pixel (q quarters), S moved on with it, and its last centre stays in its own
+ * texels. span: the texels it covers (quarters x 5.10). */
+#define WIDE2D_FINE 0x40000000u
+static inline uint32_t wide2d_fine_px(uint32_t h1, int64_t *nxl, int64_t nxh, int64_t nd, int64_t span, int q)
+{
+    int64_t up = (*nxl + q - 1) & ~(int64_t)(q - 1), s = (up - *nxl) * nd, over;
+    if (nd <= 0 || up >= nxh)
+        return h1;
+    over = ((((nxh + q - 1) & ~(int64_t)(q - 1)) - *nxl) * 2 - q) * nd / 2 - (span - 128);
+    if (over > 0) s -= over < s + q * nd / 2 ? over : s + q * nd / 2;
     *nxl = up;
     return wide2d_shift_s(h1, (int32_t)(s / 128));
 }
@@ -1017,6 +1033,7 @@ static inline int wide2d_rect(void *ctx, wide_emit_fn emit, uint32_t w0, uint32_
         int64_t nd = ((int64_t)dsdx << 16) / g_wide_k;
         int soft = wide_soften() && !wide2d_keyed(omh, src);
         int relin = !copy && ((omh >> 12) & 3) != 2 && soft;
+        int fine = nd > 0 && (copy || ((omh >> 12) & 3) == 0) && !wide_soften();
         uint32_t nw0, nw1, nh2;
         if (nxl < 0) nxl = 0;
         if (nxh > 0xfff) nxh = 0xfff;
@@ -1027,11 +1044,14 @@ static inline int wide2d_rect(void *ctx, wide_emit_fn emit, uint32_t w0, uint32_
             nxl += e; nxh += e;
             if (nxl < 0) nxl = 0;
         }
-        if (!soft && (copy || ((omh >> 12) & 3) == 0))
+        if (!soft && !fine && (copy || ((omh >> 12) & 3) == 0))
             h1 = wide2d_shift_s(h1, wide2d_s_shift((int32_t)xh, (int32_t)xl, dsdx, nxh, nxl, nd));
-        h1 = wide2d_whole_px(h1, &nxl, nxh, nd, soft && (copy || relin) ? (int64_t)((int32_t)xh - (int32_t)xl) * dsdx : 0);
+        if (fine)
+            h1 = wide2d_fine_px(h1, &nxl, nxh, nd, (int64_t)((int32_t)xh - (int32_t)xl) * dsdx, joey64_rdp_upscaling() >= 4 ? 1 : 2);
+        else
+            h1 = wide2d_whole_px(h1, &nxl, nxh, nd, soft && (copy || relin) ? (int64_t)((int32_t)xh - (int32_t)xl) * dsdx : 0);
         nw0 = (w0 & 0xff000000u) | ((uint32_t)nxh << 12) | (yh & 0xfff);
-        nw1 = (w1 & 0xff000fffu) | ((uint32_t)nxl << 12);
+        nw1 = (w1 & 0xff000fffu) | ((uint32_t)nxl << 12) | (fine ? WIDE2D_FINE : 0);
         nh2 = ((uint32_t)(uint16_t)nd << 16) | (h2 & 0xffff);
         if (copy) {
             uint32_t h = (omh & ~((3u << 20) | (3u << 12) | (1u << 19))) | (soft ? (2u << 12) : 0);

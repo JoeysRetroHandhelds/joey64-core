@@ -242,6 +242,20 @@ static void layout(void)
             nl = l; h = wide2d_whole_px(0, &nl, nr, nd, (int64_t)wd * 1024);
             CHECK((int16_t)(h >> 16) >= 0 && (int16_t)(h >> 16) / 32.0 <= want + 0.05, "bilinear start %d, %d wide: S %.3f", (int)l, wd, (int16_t)(h >> 16) / 32.0);
         }
+    /* upscaled: every texel of a point sampled rectangle is drawn, none from beside it, and neighbours leave no gap */
+    for (int q = 1; q <= 2; q++)
+        for (int64_t l = 400; l < 432; l++)
+            for (int wd = 4; wd <= 64; wd++) {
+                int64_t nl = 640 + (((l - 640) * 49152) >> 16), nr = 640 + (((l + wd * 4 - 640) * 49152) >> 16), s0 = nl, e = (nr + q - 1) / q * q;
+                uint32_t h = wide2d_fine_px(0, &nl, nr, 1365, (int64_t)wd * 4096, q), seen[2] = { 0, 0 };
+                CHECK(nl == (s0 + q - 1) / q * q, "fine start");
+                for (int64_t x = nl; x < e; x += q) {
+                    int t = (int)floor((int16_t)(h >> 16) / 32.0 + ((x - nl) + q / 2.0) / 4 * 1365 / 1024);
+                    CHECK(t >= 0 && t < wd, "q %d, start %d, %d wide: texel %d", q, (int)l, wd, t);
+                    if (t >= 0 && t < 64) seen[t >> 5] |= 1u << (t & 31);
+                }
+                for (int t = 0; t < wd; t++) CHECK(seen[t >> 5] >> (t & 31) & 1, "q %d, start %d, %d wide: texel %d not drawn", q, (int)l, wd, t);
+            }
     /* its fade: a 3D rectangle that fills the 4:3 picture to its sides; a smaller one, a turned one and one of a skybox's size are scenery */
     { struct f3d_mtx p, m = { { { 0 } } }, mp0;
     static const double z[4] = { 1.0, 0.9, 1.0, 1.4 };
