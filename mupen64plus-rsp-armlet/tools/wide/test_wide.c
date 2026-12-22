@@ -116,6 +116,7 @@ static int run(const struct tr *q, int n, int gbi2, unsigned step, uint32_t tail
 }
 /* flat tiles, each with a matrix of its own: loaded, or pushed and multiplied onto the last one and popped; four or five vertices, two
  * triangles, or four that meet in the middle. Sent through in order; how many kept their place. gbi 0 Fast3D, 1 F3DEX, 2 F3DEX2. */
+static int fvp[4] = { 640, 640, 480, 480 };
 static int flats(const struct tr *q, int n, int gbi, int push, int fan)
 {
     static const int two[2][3] = { { 0, 1, 2 }, { 1, 3, 2 } }, four[4][3] = { { 0, 1, 4 }, { 1, 3, 4 }, { 3, 2, 4 }, { 2, 0, 4 } };
@@ -144,7 +145,7 @@ static int flats(const struct tr *q, int n, int gbi, int push, int fan)
         if (push) put(gbi == 2 ? 0xd8380002u : 0xbd000000u, gbi == 2 ? 64 : 0);
     }
     put(gbi == 2 ? 0xdf000000u : 0xb8000000u, 0);
-    g_w2s.vp_sx = 640; g_w2s.vp_tx = 640; g_w2s.vp_sy = 480; g_w2s.vp_ty = 480;
+    g_w2s.vp_sx = fvp[0]; g_w2s.vp_tx = fvp[1]; g_w2s.vp_sy = fvp[2]; g_w2s.vp_ty = fvp[3];
     for (int i = 0; i < n; i++) {
         struct wide2d_src src = { 0, (uint32_t)pc[i], gbi, 0, dl_rd, dl_seg, &mv, &pj, 0x3000, 0, { 0 } };
         double w = q[i].r - q[i].l, h = q[i].b - q[i].t;
@@ -356,6 +357,16 @@ static void layout(void)
         for (int i = 0; i < n; i++) { ncap = 0; trect(q[i].l, q[i].t, q[i].r, q[i].b, 0, 1024, (uint32_t)(2 + 10 * i + 10) * 4, 1); d += i % cols == 0 && CL(0) == 0; }
         CHECK(d == (e ? 0 : rows), "a side panel of tiles, case %d: %d of %d rows at the side", e, d, rows);
     }
+    /* a player's sky fills their quarter of the picture, or their half (Mario Kart 64); an item in it is squeezed */
+    for (int e = 0; e < 5; e++) {
+        static const int vp[5][4] = { { 320, 320, 240, 240 }, { 320, 960, 240, 240 }, { 320, 960, 240, 720 }, { 320, 320, 480, 480 }, { 640, 640, 240, 720 } };
+        memcpy(fvp, vp[e], sizeof(fvp));
+        q[0].l = 0; q[0].r = 320; q[0].t = 0; q[0].b = 120; q[1] = q[0]; q[1].t = 120; q[1].b = 240;
+        game(320, 0, 0, 320, 240); d = flats(q, 2, 0, 1, 0); CHECK(d == 2, "a player's sky, view %d: %d of 2 kept", e, d);
+        q[0].l = 40; q[0].r = 104; q[0].t = 40; q[0].b = 104;
+        game(320, 0, 0, 320, 240); d = flats(q, 1, 0, 1, 0); CHECK(d == 0, "an item in a player's view %d kept", e);
+    }
+    fvp[0] = fvp[1] = 640; fvp[2] = fvp[3] = 480;
     /* in copy mode (inclusive right edges) */
     for (n = 0; n < 35; n++) { q[n].l = n % 5 * 64; q[n].r = q[n].l + 63; q[n].t = n / 5 * 32; q[n].b = q[n].t + 31; }
     game(320, 0, 0, 320, 240); d = run(q, n, 1, 4096, 0x05000000u); CHECK(d == n, "a copied background: %d of %d kept", d, n);

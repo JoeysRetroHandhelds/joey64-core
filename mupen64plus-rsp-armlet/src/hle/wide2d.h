@@ -545,6 +545,10 @@ static inline int wide2d_flat(const struct wide2d_src *s)
     for (sp = 0; sp < s->depth && sp < 18; sp++) st[sp] = s->ret[sp];
     msp = s->msp;
     w = wide2d_window();
+    if (abs(g_w2s.vp_tx - w.c) * 100 > 3 * (w.r - w.l) && !wide2d_inset(g_w2s.vp_sx, g_w2s.vp_tx, &W)) {   /* (a player's part of the picture: Mario Kart 64's sky, one in each of 4) */
+        w.l = g_w2s.vp_tx - abs(g_w2s.vp_sx); w.r = g_w2s.vp_tx + abs(g_w2s.vp_sx); w.c = g_w2s.vp_tx;
+        w.t = g_w2s.vp_ty - abs(g_w2s.vp_sy); w.b = g_w2s.vp_ty + abs(g_w2s.vp_sy);
+    }
     W = w.r - w.l;
     wide2d_fmtx(s->mv, mv);
     wide2d_fmtx(s->pj, pj);
