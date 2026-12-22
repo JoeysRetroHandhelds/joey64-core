@@ -98,7 +98,9 @@ static inline int wide_matches(const struct f3d_mtx *p, double native)
  * a split screen 2.667 in 320x120), so the camera is compared with that viewport, d = a / (sx / sy):
  *  - an aspect of 4:3 is WIDE_NORMAL whatever the viewport (512x240, 640x240, 384x224: the pixels are not square there);
  *  - d near 16:9 / 4:3: a widescreen camera drawn in a 4:3 viewport (a widescreen code, or the game's own option): WIDE_ALREADY;
- *    also an aspect of 1.70-1.85 from d 1.15 up: codes put 16:9 whatever the viewport (GoldenEye 1.773 in 320x220 is d 1.22);
+ *    also an aspect of 1.70-1.85 from d 1.15 up: codes put 16:9 whatever the viewport (GoldenEye 1.773 in 320x220 is d 1.22), and
+ *    one of 1.74-1.82 from d 1.02 up (Mario Tennis 1.784 in 384x224 is d 1.04; a game's own wide view, a letterbox such as 320x180,
+ *    is made from its viewport: d within 0.001 of 1 in every one of the ROM set's);
  *  - d 0.74-1.29 otherwise: made for this viewport, the game's own 4:3 picture, WIDE_NORMAL. Above 1.10: PAL builds that keep the NTSC
  *    picture's shape in more lines (Mario Kart 64 1.6 in 320x240, Pilotwings 64 1.694 in 310x224), Hexen 1.63. Down to 0.75: Shadowgate 64,
  *    1.0 in 320x240.
@@ -109,7 +111,10 @@ static inline int wide_matches(const struct f3d_mtx *p, double native)
 enum wide_kind { WIDE_OTHER, WIDE_NORMAL, WIDE_ALREADY };
 #define WIDE_VP_LO 0.74
 #define WIDE_VP_HI 1.29
-static inline int wide_d_wide(double a, double d) { return (d >= 1.30 && d <= 1.37) || (a >= 1.70 && a <= 1.85 && d >= 1.15); }
+static inline int wide_d_wide(double a, double d)
+{
+    return (d >= 1.30 && d <= 1.37) || (a >= 1.70 && a <= 1.85 && d >= 1.15) || (a >= 1.74 && a <= 1.82 && d >= 1.02);
+}
 static inline int wide_d_normal(double d) { return d >= WIDE_VP_LO && d <= WIDE_VP_HI; }
 static inline enum wide_kind wide_classify(double a, int sx, int sy)
 {

@@ -269,6 +269,9 @@ static void layout(void)
     g_w2s.vp_sx = 320; g_w2s.vp_tx = 960;               /* player 2's quarter: a door in it goes about 240 */
     ncap = 0; scissor(200, 20, 280, 100); CHECK(SL(0) == 210 && SR(0) == 270, "a door in player 2's view: %.2f .. %.2f", SL(0), SR(0));
     ncap = 0; scissor(160, 0, 320, 120); CHECK(SL(0) == 160 && SR(0) == 320, "player 2's scissor moved: %.2f .. %.2f", SL(0), SR(0));
+    /* Mario Tennis's close-up, a view placed near the picture's left side: both its sides move; one at the edge keeps that side */
+    game(384, 0, 8, 304, 232); ncap = 0; scissor(22, 104, 124, 216); CHECK(SL(0) == 54 && SR(0) == 131, "a close-up near the left side: %.2f .. %.2f", SL(0), SR(0));
+    ncap = 0; scissor(0, 104, 124, 216); CHECK(SL(0) == 0 && SR(0) == 131, "a view at the left edge: %.2f .. %.2f", SL(0), SR(0));
     /* a scissor set before its image is judged again */
     game(320, 0, 0, 320, 240); cimg(64); scissor(40, 0, 60, 64); CHECK(SL(1) == 40, "a scissor off the picture moved");
     ncap = 0; cimg(320); CHECK(ncap == 2 && SL(1) == 70, "a scissor before its image: %d commands", ncap);
@@ -445,6 +448,7 @@ int main(void)
             { "Banjo-Kazooie", 1.3519, 292, 216, WIDE_NORMAL }, { "Banjo-Kazooie, code", 1.7971, 292, 216, WIDE_ALREADY },
             { "Super Smash Bros.", 1.3636, 300, 220, WIDE_NORMAL }, { "Super Smash Bros., 4:3 stage", 1.3333, 300, 220, WIDE_NORMAL },
             { "Donkey Kong 64", 1.3653, 299, 219, WIDE_NORMAL }, { "GoldenEye 007", 1.4545, 320, 220, WIDE_NORMAL },
+            { "Mario Tennis, code", 1.7845, 384, 224, WIDE_ALREADY },
             { "GoldenEye 007, code", 1.7734, 320, 220, WIDE_ALREADY }, { "GoldenEye 007, letterbox", 1.7778, 320, 180, WIDE_NORMAL },
             { "Cruis'n USA", 1.2788, 320, 240, WIDE_NORMAL }, { "Paper Mario", 1.48, 296, 200, WIDE_NORMAL },
             { "Paper Mario, code", 1.7792, 320, 240, WIDE_ALREADY }, { "Mario Tennis", 1.3393, 384, 224, WIDE_NORMAL },

@@ -650,11 +650,13 @@ static inline void wide2d_scissor_eff(uint32_t *e0, uint32_t *e1)
             w.l = pl; w.r = pr; w.c = g_w2s.vp_tx;      /* (a player's part of the picture: its 3D is squeezed about its own centre) */
         }
         W = w.r - w.l;
-        if (l > w.l + W / 10) {                         /* (outwards to a whole pixel) */
+        /* (a narrow one is a view placed in the picture: both its sides move, unless one lies at the picture's edge) */
+        d = (r - l) * 10 < W * 6 ? 50 : 10;
+        if (l > w.l + W / d) {                          /* (outwards to a whole pixel) */
             int n = wide2d_x(l, w.c) & ~3;
             *e0 = (*e0 & 0xff000fffu) | (uint32_t)(n < 0 ? 0 : n) << 12;
         }
-        if (r < w.r - W / 10) {
+        if (r < w.r - W / d) {
             int n = (wide2d_x(r, w.c) + 3) & ~3;
             *e1 = (*e1 & 0xff000fffu) | (uint32_t)(n > 0xfff ? 0xfff : n) << 12;
         }
