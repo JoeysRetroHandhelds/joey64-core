@@ -6751,7 +6751,19 @@ extern "C" __attribute__((visibility("default"))) int joey64_rdp_warmup(PFN_vkGe
 			// 8 MB of RDRAM, aligned for host import as mupen64plus' own is (64 KiB).
 			const unsigned rdram_size = 8 * 1024 * 1024;
 			void *rdram = nullptr;
-			if (posix_memalign(&rdram, 64 * 1024, rdram_size) != 0)
+			// Joey64 (shader-prep 1221, idea 2): mapped, as mupen64plus' own is, not from the heap: Android 11+ tags heap
+			// pointers, a tagged one doesn't import, and the warm-up then built the not-imported variants a game that does
+			// import (our Turnip) never binds. N64_WARM_MMAP=0: from the heap, as before.
+			static const bool warm_mmap = !(getenv("N64_WARM_MMAP") && getenv("N64_WARM_MMAP")[0] == '0');
+			const size_t map_size = rdram_size + 64 * 1024;
+			void *map = MAP_FAILED;
+			if (warm_mmap)
+			{
+				map = mmap(nullptr, map_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+				if (map != MAP_FAILED)
+					rdram = reinterpret_cast<void *>((reinterpret_cast<uintptr_t>(map) + 0xffff) & ~uintptr_t(0xffff));
+			}
+			else if (posix_memalign(&rdram, 64 * 1024, rdram_size) != 0)
 				rdram = nullptr;
 			unsigned built = 0, urgent = 0, background = 0;
 			vector<PipelineRecord> records;
@@ -6797,6 +6809,9 @@ extern "C" __attribute__((visibility("default"))) int joey64_rdp_warmup(PFN_vkGe
 				RDP::joey_known_extended = ssrb_as_app;
 				{
 					unique_ptr<CommandProcessor> proc(new CommandProcessor(*device, rdram, 0, rdram_size, rdram_size / 2, flags));
+					// Warning level: the Duo's log filter drops info lines.
+					log_cb(RETRO_LOG_WARN, "paraLLEl-RDP: warm-up RDRAM %s, %s.\n", warm_mmap ? "mapped" : "from the heap",
+					       proc->forwarding_possible() ? "copied (not imported)" : "imported");
 					if (proc->device_is_supported())
 					{
 						RDP::Quirks quirks;
@@ -6907,7 +6922,10 @@ extern "C" __attribute__((visibility("default"))) int joey64_rdp_warmup(PFN_vkGe
 				log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: warm-up %s: %u pipelines (%u listed), %u bytes, %.0f ms.\n", hex, built,
 				       unsigned(records.size()), unsigned(size), ms);
 			}
-			free(rdram);
+			if (map != MAP_FAILED)
+				munmap(map, map_size);
+			else
+				free(rdram);
 		}
 	}
 	device.reset();
