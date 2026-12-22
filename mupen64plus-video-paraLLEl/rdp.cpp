@@ -6168,8 +6168,13 @@ static int decide()
 	static const bool near_origin = getenv("N64_INTERP_CONTROL") && getenv("N64_P2_NEAR_ORIGIN");
 	unsigned skipped = 0;
 	const auto pick = [&] {
+	// The buffer the origin is in: the nearest one below it. 240-line buffers lie back to back, so the next ones are inside 480
+	// rows of the first too, and its replay was made while the screen's own buffer was scanned out: a picture from its last use.
+	uint32_t shown = 0;
+	itp_real_at(origin, &shown);
 	for (auto &d : drawn)
 	{
+		if (d.addr != shown) continue;
 		uint32_t bytes = (d.width << d.siz) >> 1;
 		if (d.seq && origin >= d.addr && origin < d.addr + bytes * 480)
 		{
@@ -7435,6 +7440,9 @@ void complete_frame()
 			Next::images[Next::cursor++ % 8] = picture;
 			Next::handed = next_addr;
 			Next::st_offered++;
+			// The app reads it on this refresh. One with nothing new for the screen returns below without a submit, and an
+			// image not drawn yet still holds an old picture (World Driver, Jet Force Gemini).
+			device->flush_frame();
 		}
 		Next::offer(picture ? &early : nullptr, next_state);
 	}
