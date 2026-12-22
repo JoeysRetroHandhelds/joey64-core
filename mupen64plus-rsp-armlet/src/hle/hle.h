@@ -260,6 +260,7 @@ bool armlet_hle_task_begin(struct armlet_ctx *c);
 /* After the JIT ran the task (not called when the native path handled it): finishes a capture or a verify. */
 void armlet_hle_task_end(struct armlet_ctx *c);
 void armlet_hle_reset(void);
+void armlet_hle_core_start(void);                  /* InitiateRSP: where the memory of this game is */
 void armlet_hle_core_reset(void);                  /* RomClosed: the statistics go to the log */
 
 #ifdef __cplusplus

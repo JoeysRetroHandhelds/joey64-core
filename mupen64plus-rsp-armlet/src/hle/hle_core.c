@@ -2279,6 +2279,13 @@ unsigned armlet_hle_dx_compare(const struct hle_dx *x, const struct hle_ucode *u
     return r.count;
 }
 
+/* a game starts: the core's memory is another block than the last game's, in the same process */
+void armlet_hle_core_start(void)
+{
+    if (K.init)
+        prsp_native_view(&K.v);
+}
+
 void armlet_hle_core_reset(void)
 {
     report(1);
@@ -2290,5 +2297,6 @@ void armlet_hle_core_reset(void)
 const struct hle_ucode *armlet_hle_find(uint64_t id) { (void)id; return NULL; }
 const struct hle_ucode *armlet_hle_next(const struct hle_ucode *prev) { (void)prev; return NULL; }
 int armlet_hle_run(struct armlet_ctx *c, const struct armlet_ucode_id *u) { (void)c; (void)u; return 0; }
+void armlet_hle_core_start(void) {}
 void armlet_hle_core_reset(void) {}
 #endif

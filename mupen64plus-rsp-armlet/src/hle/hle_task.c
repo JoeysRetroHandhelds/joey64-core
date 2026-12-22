@@ -168,6 +168,7 @@ void armlet_hle_init(struct armlet_ctx *c)
     const char *e;
     (void)c;
     memset(&H, 0, sizeof(H));
+    armlet_hle_core_start();
     armlet_probe_init(c);
     H.poison_seed = 0x2545f491u;
     if ((e = getenv("ARMLET_DMEM_POISON")) && *e) {
