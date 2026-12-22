@@ -587,6 +587,7 @@ private:
 	Vulkan::Program *quad_program = nullptr;
     Vulkan::Program *snap_r = nullptr, *snap_d = nullptr, *snap_p = nullptr, *snap_count = nullptr;
     Vulkan::BufferHandle snap_args;
+    uint32_t snap_slot = 0; // vec4s from one snap_args slot to the next (0: the packed old layout, N64_SNAP_SLOTS=0)
     Vulkan::Program *snap_single = nullptr, *plain_single = nullptr;
     bool adaptive = false, pass_snap = false, pass_single = false;
     bool warm_demand = false;

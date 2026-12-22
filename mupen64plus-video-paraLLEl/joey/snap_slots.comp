@@ -1,0 +1,19 @@
+#version 450
+/* Joey64: the grouped (snap) rasterizer's indirect arguments and tile counts, one aligned slot pair a raster state.
+ * Slot 2i holds the dispatch arguments (tiles / tiles a workgroup, rounded up), slot 2i + 1 the exact tile count at .x.
+ * The rasterizer gets slot 2i + 1 as its count buffer, so no push constant has to change between its dispatches: with a
+ * new index before each one, back-to-back dispatches on the Adreno 722 left most of a state's tiles unshaded.
+ * GPL-3.0-or-later. Rebuild: glslc -O --target-env=vulkan1.1 -mfmt=num snap_slots.comp -o snap_slots.inc */
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) readonly buffer Counts { uvec4 elems[]; } counts;
+layout(set = 0, binding = 1, std430) writeonly buffer Slots { uvec4 elems[]; } slots;
+layout(push_constant, std430) uniform Registers { uint states, per_group, slot_stride; } regs;
+void main()
+{
+	uint i = gl_GlobalInvocationID.x;
+	if (i >= regs.states)
+		return;
+	uint n = counts.elems[i].x;
+	slots.elems[2u * i * regs.slot_stride] = uvec4((n + regs.per_group - 1u) / regs.per_group, 1u, 1u, 0u);
+	slots.elems[(2u * i + 1u) * regs.slot_stride] = uvec4(n, 1u, 1u, 0u);
+}

@@ -3239,11 +3239,25 @@ void Renderer::init_snap()
         Vulkan::ResourceLayout cl = {};
         cl.sets[0].storage_buffer_mask = 3;
         cl.sets[0].array_size[0] = cl.sets[0].array_size[1] = 1;
-        cl.push_constant_size = 8;
-        snap_count = device->request_program(counts[0].data,counts[0].size,&cl);
+        // Joey64 (2026-12-21): each state's count in its own aligned slot, bound as the packed rasterizer's count buffer, so
+        // its push constant (the index) stays 0. With a new index before each dispatch, back-to-back dispatches on the
+        // Adreno 722 left most of a state's tiles unshaded (New Tetris at 4x, every other frame).
+        // N64_SNAP_SLOTS=0: the old way.
+        {
+            const char *e = getenv("N64_SNAP_SLOTS");
+            const VkDeviceSize a = device->get_gpu_properties().limits.minStorageBufferOffsetAlignment;
+            snap_slot = e && *e == '0' ? 0 : uint32_t(std::max<VkDeviceSize>(1,(a + 15) / 16));
+            LOGI("Snap counts: %s\n",snap_slot ? "a slot a state" : "indexed by push constant");
+        }
+        cl.push_constant_size = snap_slot ? 12 : 8;
+        static const uint32_t slot_code[] = {
+#include "../../joey/snap_slots.inc"
+        };
+        snap_count = snap_slot ? device->request_program(slot_code,sizeof(slot_code),&cl)
+                               : device->request_program(counts[0].data,counts[0].size,&cl);
         Vulkan::BufferCreateInfo info = {};
         info.domain = Vulkan::BufferDomain::Device;
-        info.size = 16 * Limits::MaxStaticRasterizationStates;
+        info.size = 16 * Limits::MaxStaticRasterizationStates * VkDeviceSize(snap_slot ? 2 * snap_slot : 1);
         info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
         snap_args = device->create_buffer(info);
         if (!snap_p || !snap_count || !snap_args) { snap_p = snap_r = snap_d = nullptr; return; }
@@ -3415,11 +3429,12 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
             cmd.set_program(snap_count);
             cmd.set_storage_buffer(0,0,*indirect_dispatch_buffer);
             cmd.set_storage_buffer(0,1,*snap_args);
-            const uint32_t args[] = {uint32_t(num_raster_states()),uint32_t(caps.upscaling * caps.upscaling)};
-            cmd.push_constants(args,0,sizeof(args));
+            const uint32_t args[] = {uint32_t(num_raster_states()),uint32_t(caps.upscaling * caps.upscaling),snap_slot};
+            cmd.push_constants(args,0,snap_slot ? 12 : 8);
             cmd.dispatch(1,1,1);
             cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-                        VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
+                        VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | (snap_slot ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : 0),
+                        VK_ACCESS_INDIRECT_COMMAND_READ_BIT | (snap_slot ? VK_ACCESS_2_SHADER_STORAGE_READ_BIT : 0));
         }
     }
     if (snapped && snap_audit) {
@@ -3533,8 +3548,11 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
         if (use_pack) {
             cmd.set_program(grouped ? snap_p : snap_r);
             if (grouped) {
-                const uint32_t state_index = uint32_t(i);
-                cmd.set_storage_buffer(1,1,*indirect_dispatch_buffer);
+                const uint32_t state_index = snap_slot ? 0 : uint32_t(i);
+                if (snap_slot)
+                    cmd.set_storage_buffer(1,1,*snap_args,VkDeviceSize(2 * i + 1) * snap_slot * 16,16);
+                else
+                    cmd.set_storage_buffer(1,1,*indirect_dispatch_buffer);
                 cmd.push_constants(&state_index,0,sizeof(state_index));
                 static bool reported = false;
                 if (!reported && i) {
@@ -3677,7 +3695,8 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
             }
 		}
 
-		cmd.dispatch_indirect(grouped ? *snap_args : quad ? *quad_indirect : *indirect_dispatch_buffer, 4 * sizeof(uint32_t) * i);
+		cmd.dispatch_indirect(grouped ? *snap_args : quad ? *quad_indirect : *indirect_dispatch_buffer,
+		                      4 * sizeof(uint32_t) * i * (grouped && snap_slot ? 2 * snap_slot : 1));
         if (use_texel || use_lod) cmd.set_program(shader_bank->rasterizer);
 	}
 
