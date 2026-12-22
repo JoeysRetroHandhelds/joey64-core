@@ -579,6 +579,11 @@ static int cmd_vtx(struct f3dex_task *f, uint32_t w0, uint32_t w1)
                 return HLE_DECLINE;
         }
     }
+    if (g_w2s.mask && g_sq2d) {
+        struct f3dex_mtx mp;
+        f3dex_load_mtx(&mp, t->dmem, f->L->mvp, 0);
+        wide2d_mask_in(&mp, in, cnt);
+    }
     if (fx_vtx(&ctx, in, cnt, out))
         return hle_decline(t, "G_VTX: state outside what the native code supports");
     if (t->gate || t->cmds) {                           /* (the latch policy's data situations) */

@@ -211,19 +211,18 @@ static void load_overlay(struct f3d_task *f, int k)             /* the descripto
 }
 
 /* ---- the commands ------------------------------------------------------------------------------------------------------------------------------------------------------------------ */
-/* Joey64 dev N64_WIDE (wide.h): 0 = off (the microcode's MP exactly), else the 0.16 squeeze of clip X for a 4:3 perspective projection. Read once. Counts logged every 4096 recomputes. */
-int32_t g_wide_k = -1;                          /* (with the 2D state below: shared with F3DEX / F3DEX2 through wide2d.h) */
+/* Joey64 dev N64_WIDE (wide.h): 0 = off (the microcode's MP exactly), else the 0.16 squeeze of clip X for a 4:3 perspective projection. Read when a game starts (armlet_wide_start). Counts logged every 4096 recomputes. */
+int32_t g_wide_k;                               /* (with the 2D state below: shared with F3DEX / F3DEX2 through wide2d.h) */
 static struct { unsigned long n, widened, other_persp, flat, by_code; double last_other; } g_wide;
 /* The 2D proportion correction (CX-1220-037, wide-proportions-1220): with the 3D widened, the frontend shows the frame at 16:9, so 2D
  * the game draws for a 4:3 frame comes out 1.33x wide. It is squeezed about the frame's centre by the same k, which keeps the game's own
- * layout (every element where it is against the 4:3 picture, alignment between elements kept) and the shapes. Only while this task or the
- * one before widened a 4:3 perspective: with a widescreen code the game's projection is already 16:9, nothing is widened and no 2D is
- * touched (no double correction). Orthographic draws: decided at the first G_VTX after the projection changes, from that batch's place:
+ * layout (every element where it is against the 4:3 picture, alignment between elements kept) and the shapes. Not once a widescreen
+ * code's projection was seen (g_wide_down): nothing is widened then and no 2D is touched (no double correction). Orthographic draws: decided at the first G_VTX after the projection changes, from that batch's place:
  * one that reaches both sides (full-screen fades and shading) or past an edge (backgrounds, the skybox) keeps the whole frame; else clip X
  * times k. Texture rectangles: x about the centre, the step times 1/k; copy mode (which cannot scale) goes through 1-cycle with TEXEL0 and
  * a translucent blend, then the game's mode and combiner are put back; rectangles 90% of the frame wide or more keep it, and ones a code's
  * hook marked as done (bit 31 of the second word) are left alone. */
-int g_wide2d_cur, g_wide2d_prev, g_ortho_pending, g_cc_seen;
+int g_wide2d_cur, g_ortho_pending, g_cc_seen;
 uint32_t g_cc0, g_cc1;
 uint32_t g_omh, g_oml;                          /* the othermode the RDP was last given (a raw G_RDPSETOTHERMODE leaves DMEM's copy alone) */
 int g_om_seen;
@@ -232,10 +231,12 @@ int g_om_seen;
  * the code's alone (Paper Mario's code widens its world but leaves its 4:3 menu perspectives, which N64_WIDE then squeezed). The
  * frames before the code's first projection (SM64: the first ~60 after a state load) are N64_WIDE's alone. */
 int g_wide_down;
+static int g_wide_recheck;                      /* a state was loaded since the last camera (armlet_wide_loaded) */
+static int g_wide_dma16;                        /* armlet_wide_dma saw a 16:9 camera */
 /* N64_WIDE_CODE=1 (dev, with N64_WIDE): played with a widescreen code, whose camera makes the game itself keep the scenery at the sides. A
  * WIDE_ALREADY camera is drawn as it is and only the 2D is squeezed (wide2d.h), with the game's 4:3 cameras the code leaves; nothing stands
  * down. Not for a code that corrects the 2D itself. */
-static int g_wide_code = -1;
+static int g_wide_code;
 int g_wide_bar;                                 /* N64_WIDE_BAR=1 (set for a game): its status bar moves as one item (wide2d_whole) */
 int g_wide_edge;                                /* N64_WIDE_EDGE=1 (set for a game): an item at the picture's side goes on to the wide picture's (wide2d_edge) */
 /* While a squeezed orthographic matrix is in use, point sampling is drawn bilinear: SM64's menu text is textured quads through it,
@@ -259,6 +260,29 @@ void armlet_wide_pause(int on)
         g_wide_k = was.k; g_ortho_pending = was.pend; g_sq2d = was.sq; g_om_restore = was.om; g_wide_vt = was.vt;
     }
 }
+/* A game starts (its N64_WIDE settings are read here: the process can have run another game with others), or is reset. */
+void armlet_wide_start(void)
+{
+    const char *e = getenv("N64_WIDE_CODE");
+    g_wide_k = wide_parse_env(getenv("N64_WIDE"));
+    g_wide_code = e && *e == '1';
+    e = getenv("N64_WIDE_EDGE");
+    g_wide_edge = e && *e == '1';
+    e = getenv("N64_WIDE_BAR");
+    g_wide_bar = e && *e == '1';
+    g_wide_down = g_wide_recheck = g_wide_dma16 = 0;
+    g_wide2d_cur = g_ortho_pending = g_sq2d = g_om_restore = g_om_seen = g_cc_seen = g_wide_vt = 0;
+    memset(&g_w2s, 0, sizeof(g_w2s));
+    if (g_wide_k > 0)
+        armlet_log(M64MSG_INFO, "wide: N64_WIDE on, a 4:3 perspective's clip X times %.4f%s%s", g_wide_k / 65536.0,
+                   g_wide_edge ? "; N64_WIDE_EDGE: a 2D item at the picture's side goes on to the wide picture's side" : "", g_wide_bar ? "; N64_WIDE_BAR" : "");
+}
+/* A save state was loaded. It may have the game's own 16:9 option the other way: a stand down is over when the next camera is a 4:3 one. */
+void armlet_wide_loaded(void)
+{
+    g_wide_recheck = 1;
+    g_wide_dma16 = 0;
+}
 int armlet_wide_env(void) { return wide_parse_env(getenv("N64_WIDE")) > 0; }
 static void wide_note(void)
 {
@@ -278,14 +302,11 @@ static void wide_note(void)
 void armlet_wide_dma(uint32_t *w)
 {
     static unsigned long n;
-    static int wide16;
-    if (g_wide_k < 0)
-        g_wide_k = wide_parse_env(getenv("N64_WIDE"));
-    if (g_wide_k <= 0 || g_wide_down || wide16)
+    if (g_wide_k <= 0 || g_wide_down || g_wide_dma16)
         return;
     int r = wide_words_squeeze(w, g_wide_k);
     if (r == 2) {
-        wide16 = 1;
+        g_wide_dma16 = 1;
         armlet_log(M64MSG_INFO, "wide: a microcode without a native build loads a widescreen camera: its matrices are left alone for this run");
     } else if (r == 1) {
         g_wide2d_cur = 1;
@@ -304,12 +325,7 @@ void wide_mvp(const struct f3d_mtx *pj, struct f3d_mtx *mp, int sx, int sy, int 
     g_w2s.vp_tx = tx;
     g_w2s.vp_sy = sy;
     g_w2s.vp_ty = ty;
-    if (g_wide_k < 0) {
-        g_wide_k = wide_parse_env(getenv("N64_WIDE"));
-        if (g_wide_k)
-            armlet_log(M64MSG_INFO, "wide: N64_WIDE on, a 4:3 perspective's clip X times %.4f (dev prototype)", g_wide_k / 65536.0);
-    }
-    if (!g_wide_k)
+    if (g_wide_k <= 0)
         return;
     /* N64_WIDE_ASPECT=lo:hi (dev, the 23-game panel; later per verified title): the perspective aspects taken as the game's 4:3 picture.
      * Games build theirs from their own viewport (Banjo-Kazooie 1.352, DK64 1.365, Cruis'n USA 1.279, GoldenEye 1.455): shown on a 4:3
@@ -326,17 +342,7 @@ void wide_mvp(const struct f3d_mtx *pj, struct f3d_mtx *mp, int sx, int sy, int 
             lo = 0; hi = 0;
         }
     }
-    if (g_wide_code < 0) {
-        const char *e = getenv("N64_WIDE_CODE");
-        g_wide_code = e && *e == '1';
-        e = getenv("N64_WIDE_EDGE");
-        g_wide_edge = e && *e == '1';
-        e = getenv("N64_WIDE_BAR");
-        g_wide_bar = e && *e == '1';
-        if (g_wide_edge)
-            armlet_log(M64MSG_INFO, "wide: N64_WIDE_EDGE: a 2D item at the picture's side goes on to the wide picture's side");
-    }
-    if (g_wide_down)
+    if (g_wide_down && !(g_wide_recheck && wide_persp_aspect(pj, &a)))
         return;
     enum wide_kind kind = WIDE_OTHER;
     int persp = wide_persp_aspect(pj, &a);
@@ -348,6 +354,14 @@ void wide_mvp(const struct f3d_mtx *pj, struct f3d_mtx *mp, int sx, int sy, int 
         kind = wide_classify(a, sx, sy);
         if (hi > 0 && kind != WIDE_ALREADY)
             kind = a >= lo && a <= hi ? WIDE_NORMAL : WIDE_OTHER;
+        if (kind != WIDE_OTHER) {
+            if (g_wide_down && kind == WIDE_NORMAL)
+                armlet_log(M64MSG_INFO, "wide: the loaded state has a 4:3 camera (aspect %.4f): N64_WIDE is on again", a);
+            g_wide_down = g_wide_down && kind == WIDE_ALREADY;
+            g_wide_recheck = 0;
+        }
+        if (g_wide_down)
+            return;
     }
     if (!persp)
         g_wide.flat++;
@@ -383,12 +397,7 @@ static void mtx_recompute(struct hle_task *t, const struct f3d_layout *lay)
     f3d_load_mtx(&pj, t->dmem, lay->mv + 0x40, 0);
     f3d_mtx_mul(&mv, &pj, &mp);
     wide_forced = 0;
-    if (g_wide_k < 0) {
-        g_wide_k = wide_parse_env(getenv("N64_WIDE"));
-        if (g_wide_k)
-            armlet_log(M64MSG_INFO, "wide: N64_WIDE=%s: a 4:3 perspective projection's clip X is squeezed by %.4f on the native F3D path (dev prototype)", getenv("N64_WIDE"), g_wide_k / 65536.0);
-    }
-    if (g_wide_k) {
+    if (g_wide_k > 0) {
         g_ortho_pending = 0;
         if (g_sq2d) {
             g_sq2d = 0;

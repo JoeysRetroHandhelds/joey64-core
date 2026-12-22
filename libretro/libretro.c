@@ -2336,6 +2336,10 @@ void retro_run (void)
     }
 }
 
+/* N64_WIDE (mupen64plus-rsp-armlet/src/hle/f3d.c): what it knows of the game starts over, or is looked at again */
+extern void armlet_wide_start(void);
+extern void armlet_wide_loaded(void);
+
 void retro_reset (void)
 {
     /* Joey64 (2026-11-16): a hard reset (power off and on), not the Reset button's soft one. The soft reset raises the
@@ -2346,6 +2350,7 @@ void retro_reset (void)
      * sonninnos proposed this change). Cartridge saves stay (flash, SRAM, EEPROM aren't cleared by poweron).
      * Dev env N64_SOFT_RESET=1: the soft reset as before. */
     const char *soft = getenv("N64_SOFT_RESET");
+    armlet_wide_start();
     CoreDoCommand(M64CMD_RESET, soft && *soft == '1' ? 0 : 1, (void*)0);
 }
 
@@ -2717,6 +2722,8 @@ bool retro_unserialize(const void *data, size_t size)
       savestates_ra_context = 0;
       /* ra_side and ra_hle only with the run-ahead state they were taken with (audit 3 L2) */
       gen = ret ? savestates_loaded_gen : 0;
+      if (ret && !ra_same_instance() && !rb_context())
+         armlet_wide_loaded();
       /* the run-ahead state just taken: its RSP registers and task flags (the loader clears the flags) */
       if (ret && gen && ra_side.valid && ra_side.gen == gen && ra_same_instance())
       {

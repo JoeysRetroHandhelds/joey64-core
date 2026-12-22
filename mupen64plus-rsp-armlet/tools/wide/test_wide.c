@@ -9,7 +9,7 @@
 
 /* wide2d.h's state (f3d.c's in the core) */
 int32_t g_wide_k = 49152;
-int g_wide2d_cur, g_wide2d_prev, g_ortho_pending, g_cc_seen, g_om_seen, g_sq2d, g_om_restore, g_wide_down, g_wide_edge, g_wide_bar;
+int g_wide2d_cur, g_ortho_pending, g_cc_seen, g_om_seen, g_sq2d, g_om_restore, g_wide_down, g_wide_edge, g_wide_bar;
 uint32_t g_cc0, g_cc1, g_omh, g_oml;
 struct wide2d_counts g_w2;
 struct wide2d_state g_w2s;
@@ -237,7 +237,7 @@ static void layout(void)
     g_wide_bar = 0;
     /* Pokemon Snap's film counter, with N64_WIDE_EDGE: the strip and its digits move on to the side, the Z icon does not; off: as ever */
     { static const double f[7][4] = { { 268, 189, 296, 217 }, { 257, 22, 301, 40 }, { 301, 22, 320, 40 }, { 257, 40, 301, 42 }, { 301, 40, 320, 42 }, { 286, 24, 294, 40 }, { 278, 24, 286, 40 } };
-    static const double wl[7] = { 241, 273, 306, 273, 306, 295, 289 }, wr[7] = { 262, 305.75, 320, 305.75, 320, 300.5, 294.5 };
+    static const double wl[7] = { 241, 273, 306, 273, 306, 295, 289 }, wr[7] = { 262, 306, 320, 306, 320, 301, 295 };
     for (int e = 0; e < 2; e++) {
         g_wide_edge = e;
         for (n = 0; n < 7; n++) { q[n].l = f[n][0]; q[n].t = f[n][1]; q[n].r = f[n][2]; q[n].b = f[n][3]; }
@@ -378,6 +378,55 @@ static void layout(void)
     ncap = 0; fillrect(286, 140, 319, 200); CHECK((cap[0][0] >> 12 & 0xfff) != 319 * 4 || (cap[0][1] >> 12 & 0xfff) == 286 * 4, "a box beside nothing taken for a mask");
     game(320, 0, 0, 320, 240); scissor(0, 4, 320, 235); mode(1); ncap = 0; fillrect(120, 13, 298, 226); mode(3); fillrect(120, 13, 120, 225); fillrect(297, 13, 297, 225);
     CHECK(ncap == 4 && (cap[2][1] >> 12 & 0xfff) == 130 * 4 && abs((int)(cap[3][1] >> 12 & 0xfff) - 1052) <= 4, "the frame's sides at %.2f and %.2f", (cap[2][1] >> 12 & 0xfff) / 4., (cap[3][1] >> 12 & 0xfff) / 4.);
+    /* the whole view drawn smaller about the centre (Mario Kart 64's race as it closes): a scissor at its sides stays; one inside it, or a view of another shape, is squeezed */
+    g_wide_edge = 0; game(320, 0, 0, 320, 240); {
+        int e0, e1;
+        wide2d_view(0, capture, 420, 316, 640, 480); ncap = 0; wide2d_pass(0, capture, 0xed000000u, (1060u << 12) | 796u);
+        e0 = cap[0][0] >> 12 & 0xfff; e1 = cap[0][1] >> 12 & 0xfff;
+        CHECK(e0 == 0 && e1 == 1060, "a closing view's scissor %d..%d (want 0..1060)", e0, e1);
+        ncap = 0; wide2d_pass(0, capture, 0xed000000u | (400u << 12) | 240u, (880u << 12) | 720u);
+        e0 = cap[0][0] >> 12 & 0xfff; e1 = cap[0][1] >> 12 & 0xfff;
+        CHECK(abs(e0 - 460) <= 4 && abs(e1 - 820) <= 4, "a scissor inside it %d..%d (want 460..820)", e0, e1);
+        g_w2s.vp_sx = g_w2s.vp_sy = 200; { struct wide2d_win w = wide2d_window(); CHECK(!wide2d_inner(&w), "a square view in the middle taken for the whole one"); }
+    }
+    /* a circle closing on the scene: 16 triangles from outside the picture to the hole, and its rim; the outside stays, the hole is squeezed */
+    g_wide_edge = 0; game(320, 0, 0, 320, 240); {
+        static struct wide2d_run m;
+        struct f3d_mtx mp;
+        m.np = 0;
+        for (int i = 0; i < 32; i++) {
+            double x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9;
+            for (int k = 0; k < 3; k++) {
+                double an = (i / 2 + (k & 1)) * 3.14159265 / 8, ra = i & 1 ? (k == 2 ? 40 : 44) : (k == 2 ? 44 : 210), x = 160 + ra * cos(an), y = 120 + ra * sin(an);
+                x0 = fmin(x0, x); x1 = fmax(x1, x); y0 = fmin(y0, y); y1 = fmax(y1, y);
+            }
+            m.p[m.np++] = (struct wide2d_piece){ (int16_t)(x0 * 4), (int16_t)(y0 * 4), (int16_t)(x1 * 4), (int16_t)(y1 * 4), 0 };
+        }
+        CHECK(wide2d_is_mask(&m, 0), "a closing circle is not taken for a mask");
+        m.p[1].l -= 640; m.p[1].r -= 640;               /* (something beside the hole: a menu) */
+        CHECK(!wide2d_is_mask(&m, 0), "pieces beside the middle are taken for a mask");
+        CHECK(!wide2d_is_mask(&m, 1), "nothing of this matrix, and a mask");
+        ortho(&mp, 0, 320, 0, 240, -10, 10, 1); wide_squeeze_x(&mp, g_wide_k);
+        g_w2s.vp_sx = g_w2s.vp_tx = 640; g_w2s.vp_sy = g_w2s.vp_ty = 480;
+        { static const int in[6][2] = { { -50, 120 }, { 0, 120 }, { 160, 120 }, { 120, 120 }, { 370, 100 }, { 100, 250 } }, want[6] = { -50, 0, 160, 130, 370, 100 };
+          for (int i = 0; i < 6; i++) {
+            double at = 160 + (wide2d_mask_x(&mp, (int16_t)in[i][0], (int16_t)in[i][1], 0) - 160) * .75;
+            CHECK(fabs(at - want[i]) <= 1, "a mask's vertex at %d %d: %.1f (want %d)", in[i][0], in[i][1], at, want[i]);
+          }
+          for (int x = 1, last = 0; x < 160; x++) {
+            int at = wide2d_mask_x(&mp, (int16_t)x, 120, 0);
+            CHECK(x == 1 || (at >= last && at - last <= 5), "a mask's edge jumps at %d: %d to %d", x, last, at);
+            last = at;
+          } }
+    }
+    /* a shade over one player's quarter of the picture stays, one that stops short of the side does not */
+    game(320, 0, 0, 320, 240); mode(0);
+    ncap = 0; fillrect(160, 0, 320, 120); CHECK(CL(0) == 160 && CR(0) == 320, "a quarter's shade: %.2f..%.2f", CL(0), CR(0));
+    ncap = 0; fillrect(0, 120, 159, 240); CHECK(CL(0) == 0 && CR(0) == 159, "a quarter's shade, left: %.2f..%.2f", CL(0), CR(0));
+    ncap = 0; fillrect(160, 0, 300, 120); CHECK(CL(0) == 160 && CR(0) == 265, "a box from the middle: %.2f..%.2f", CL(0), CR(0));
+    /* two halves of a portrait meet at a whole pixel, no part-covered pixel between them (Mario Kart 64's player select) */
+    g_wide_edge = 0; game(320, 0, 0, 320, 240); { static const double x[3] = { 231, 263, 295 }; for (int i = 0; i < 2; i++) { q[i].l = x[i]; q[i].r = x[i + 1]; q[i].t = 63; q[i].b = 95; } }
+    run(q, 2, 1, 1024, 0x05000000u); CHECK(sent[0][1] == sent[1][0] && sent[1][0] == 238, "a portrait's halves: %.2f and %.2f", sent[0][1], sent[1][0]);
     /* a player's sky fills their quarter of the picture, or their half (Mario Kart 64); an item in it is squeezed */
     for (int e = 0; e < 5; e++) {
         static const int vp[5][4] = { { 320, 320, 240, 240 }, { 320, 960, 240, 240 }, { 320, 960, 240, 720 }, { 320, 320, 480, 480 }, { 640, 640, 240, 720 } };
@@ -654,12 +703,11 @@ int main(void)
         CHECK(!wide2d_batch(&o, full, 4, 0) && !g_sq2d, "a full-screen batch squeezed");
         wide2d_recompute(&o);
         CHECK(!wide2d_batch(&o, past, 2, 0), "a batch past the edge squeezed");
-        g_wide2d_cur = g_wide2d_prev = 0;
+        g_wide2d_cur = 0;                               /* (a screen a save state brought up: no camera seen in this run) */
         wide2d_recompute(&o);
-        CHECK(!wide2d_batch(&o, hud, 4, 0), "squeezed with nothing widened");
-        g_wide2d_cur = 1;
-        for (int i = 0; i < 4; i++) wide2d_task_begin();
-        CHECK(wide2d_on(), "a screen without a camera, some tasks after a widened one, left stretched");
+        CHECK(wide2d_batch(&o, hud, 4, 0) && g_sq2d, "a screen before the first camera left stretched");
+        wide2d_recompute(&o);
+        g_om_restore = 0;
         g_wide2d_cur = 1;
         g_wide_down = 1;
         wide2d_recompute(&o);
@@ -675,6 +723,14 @@ int main(void)
         CHECK(ncap == 2, "bilinear rect: %d commands", ncap);
         CHECK(((cap[0][1] >> 12) & 0xfff) == 220 && ((cap[0][0] >> 12) & 0xfff) == 340, "rect x %u .. %u (want 220 .. 340)", (cap[0][1] >> 12) & 0xfff, (cap[0][0] >> 12) & 0xfff);
         CHECK((cap[1][1] >> 16) == 1365, "rect step %u (want 1365)", cap[1][1] >> 16);
+        /* the game's own bilinear: the last pixel stays inside the piece's own texels (Mario Kart 64's portraits, two halves of 32) */
+        for (uint32_t l = 364; l < 368; l++) {
+            uint32_t n; double s;
+            ncap = 0;
+            wide2d_rect(0, capture, 0xe4000000u | ((l + 128) << 12) | 200u, (l << 12) | 72u, 0x04000000u, (1024u << 16) | 1024u, 0, 0, 0);
+            n = (((cap[0][0] >> 12) & 0xfff) - ((cap[0][1] >> 12) & 0xfff)) / 4; s = (cap[1][0] >> 16) / 32.0;
+            CHECK(ncap == 2 && s >= 32 && s + (n - 1) * (double)(cap[1][1] >> 16) / 1024 <= 63.05, "bilinear half at %.2f: S %.2f, %u pixels", l / 4.0, s, n);
+        }
         /* point-sampled at 1x: drawn bilinear, the mode put back */
         g_omh = 0xef000000u; ncap = 0;
         wide2d_rect(0, capture, 0xe4000000u | (240u << 12) | 80u, (80u << 12) | 40u, 0, (1024u << 16) | 1024u, 0, 0, 0);

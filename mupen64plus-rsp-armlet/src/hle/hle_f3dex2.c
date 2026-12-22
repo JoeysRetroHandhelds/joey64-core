@@ -389,6 +389,11 @@ static int cmd_vtx(struct f3 *f)
                 f2_ld_lights(t, hle_dm8(t, F2_LIGHTS_SIZE) / F2_LIGHT_STRIDE, &c.L);
         }
     }
+    if (g_w2s.mask && g_sq2d) {
+        struct fx2_mtx mp;
+        f2_ld_mtx(t, F2_MVP, &mp);
+        wide2d_mask_in(&mp, in, n);
+    }
     fx2_vtx_xform(&c, in, n, out);
     if (t->gate || t->cmds) {                           /* (the latch policy's data situations) */
         uint32_t fo = 0;

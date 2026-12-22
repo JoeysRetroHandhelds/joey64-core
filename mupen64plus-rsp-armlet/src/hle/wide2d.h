@@ -21,7 +21,7 @@
 
 /* the state, defined in f3d.c */
 extern int32_t g_wide_k;
-extern int g_wide2d_cur, g_wide2d_prev, g_ortho_pending, g_cc_seen, g_om_seen, g_sq2d, g_om_restore, g_wide_down;
+extern int g_wide2d_cur, g_ortho_pending, g_cc_seen, g_om_seen, g_sq2d, g_om_restore, g_wide_down;
 extern uint32_t g_cc0, g_cc1, g_omh, g_oml;
 struct wide2d_counts { unsigned long ortho_sq, ortho_full, rect_sq, rect_copy, rect_full, rect_marked, rect_flip, rect_nocc, rect_relin, ortho_relin, rect_off, rect_layer, rect_frame, rect_side, fill_sq, fill_kept, scissor_sq, vp_moved, cover3d, edge; };
 extern struct wide2d_counts g_w2;
@@ -33,7 +33,9 @@ static inline uint32_t om_h_eff(void)
 {
     return (g_sq2d && wide_soften() && ((g_omh >> 12) & 3) == 0 && ((g_omh >> 20) & 3) < 2) ? (g_omh | (2u << 12)) : g_omh;
 }
-static inline int wide2d_on(void) { return g_wide_k > 0 && !g_wide_down && (g_wide2d_cur || g_wide2d_prev); }
+/* From the first frame on, with or without a camera so far: the picture is shown at 16:9 either way, and a screen has to look the same when a
+ * save state brings it up as when it was played to (nothing of this is in a state: Mario Kart 64's player select). */
+static inline int wide2d_on(void) { return g_wide_k > 0 && !g_wide_down; }
 
 /* a point-sampled squeezed rectangle at 2x and up (native-resolution rectangles: one sample per N64 pixel, at its left corner) reads
  * texel floor(S + (x - xh) * nd): squeezed to 3/4 its samples sit half a pixel right of where the 1x bilinear draw (and the 4:3 picture
@@ -59,7 +61,7 @@ static inline uint32_t wide2d_shift_s(uint32_t h1, int32_t sh)
 
 /* a squeezed rectangle that starts inside a pixel: that pixel's S lies before the rectangle's own texels (a wrap into the tile's other
  * edge: a line beside Paper Mario's icons). It starts at the next whole one, S moved on with it; a piece on its left covers the pixel.
- * span: the texels it covers (quarters x 5.10) where the game's point sampling is drawn bilinear, so the last pixel, when there is room,
+ * span: the texels it covers (quarters x 5.10) where it is drawn bilinear, so the last pixel, when there is room,
  * doesn't blend with the texel after them. */
 static inline uint32_t wide2d_whole_px(uint32_t h1, int64_t *nxl, int64_t nxh, int64_t nd, int64_t span)
 {
@@ -122,6 +124,7 @@ struct wide2d_state {
     int vp_sy, vp_ty;
     int psq;                            /* the last product was a camera's, and squeezed */
     int32_t bk;                         /* what the first batch's matrix is to be multiplied by (wide2d_batch) */
+    int mask;                           /* the current orthographic matrix's triangles are a mask over the whole picture with a hole in it (wide2d_is_mask) */
     int eb[4], edx;                     /* N64_WIDE_EDGE: the item at the picture's side, and how far it moves (0: none yet) */
     struct wide2d_run rr, fr;           /* what was read ahead: rectangles, flat (orthographic) triangles by matrix */
 };
@@ -202,6 +205,15 @@ static inline int wide2d_inset(int sx, int tx, int *d)
     }
     *d = wide2d_x(tx, w.c) - tx;
     return 1;
+}
+
+/* The viewport is the whole picture drawn smaller, about the same centre and in the same shape (Mario Kart 64's race view as it closes): its
+ * 3D is squeezed inside it, and what reaches its sides is as wide as it is. */
+static inline int wide2d_inner(const struct wide2d_win *w)
+{
+    int W = w->r - w->l, H = w->b - w->t, vw = abs(g_w2s.vp_sx) * 2, vh = abs(g_w2s.vp_sy) * 2;
+    return vw > 0 && vh > 0 && vw * 100 < W * 97 && abs(g_w2s.vp_tx - w->c) * 100 <= 3 * W && abs(g_w2s.vp_ty * 2 - w->t - w->b) * 100 <= 6 * H
+        && abs(vw * H - vh * W) * 20 <= vw * H;
 }
 
 /* The viewport lies at the picture's upper left corner, neither as wide as it nor half (a player's part), and the scissor is inside it: an
@@ -546,7 +558,7 @@ static inline int wide2d_flat(const struct wide2d_src *s)
     for (sp = 0; sp < s->depth && sp < 18; sp++) st[sp] = s->ret[sp];
     msp = s->msp;
     w = wide2d_window();
-    if (abs(g_w2s.vp_tx - w.c) * 100 > 3 * (w.r - w.l) && !wide2d_inset(g_w2s.vp_sx, g_w2s.vp_tx, &W)) {   /* (a player's part of the picture: Mario Kart 64's sky, one in each of 4) */
+    if (wide2d_inner(&w) || (abs(g_w2s.vp_tx - w.c) * 100 > 3 * (w.r - w.l) && !wide2d_inset(g_w2s.vp_sx, g_w2s.vp_tx, &W))) {   /* (a player's part of the picture: Mario Kart 64's sky, one in each of 4) */
         w.l = g_w2s.vp_tx - abs(g_w2s.vp_sx); w.r = g_w2s.vp_tx + abs(g_w2s.vp_sx); w.c = g_w2s.vp_tx;
         w.t = g_w2s.vp_ty - abs(g_w2s.vp_sy); w.b = g_w2s.vp_ty + abs(g_w2s.vp_sy);
     }
@@ -667,6 +679,54 @@ static inline int wide2d_flat(const struct wide2d_src *s)
     wide2d_judge(q, &w);
     return q->keep[0] & 1;
 }
+/* A mask with a hole in it, over the whole picture (a circle that closes on the scene: Duck Dodgers, Sculptor's Cut), of one matrix: 8 or
+ * more triangles from the picture's sides to the hole. What is clear of the sides (the hole's rim, what closes it) lies about the centre,
+ * and every triangle at a side reaches it. Squeezed as a whole it leaves both sides open. */
+static inline int wide2d_is_mask(const struct wide2d_run *q, int id)
+{
+    struct wide2d_win w = wide2d_window();
+    int n = 0, all = 0, in[4] = { 32767, 32767, -32768, -32768 };
+    for (int pass = 0; pass < 2; pass++)
+        for (int i = 0; i < q->np; i++) {
+            const struct wide2d_piece *p = &q->p[i];
+            int at = (p->l <= w.l + 4) | (p->r >= w.r - 4) << 1 | (p->t <= w.t + 4) << 2 | (p->b >= w.b - 4) << 3;
+            if (p->id != id)
+                continue;
+            if (!pass && !at) {
+                if (p->l < in[0]) in[0] = p->l;
+                if (p->t < in[1]) in[1] = p->t;
+                if (p->r > in[2]) in[2] = p->r;
+                if (p->b > in[3]) in[3] = p->b;
+            } else if (pass && at) {
+                if (in[2] > in[0] && (p->l > in[2] + 8 || p->r < in[0] - 8 || p->t > in[3] + 8 || p->b < in[1] - 8))
+                    return 0;
+                all |= at; n++;
+            }
+        }
+    return n >= 8 && (all & 3) == 3 && (in[2] <= in[0] || abs(in[0] + in[2] - w.l - w.r) * 10 <= w.r - w.l);
+}
+/* its vertices, mp being squeezed: one at or outside the picture's sides stays where it was, the hole's (inside) are squeezed, less and less
+ * from 0.6 of the way to the side on, so that the hole's edge doesn't jump. The new model X. */
+static inline int16_t wide2d_mask_x(const struct f3d_mtx *mp, int16_t x, int16_t y, int16_t z)
+{
+    struct wide2d_win w = wide2d_window();
+    double o[4], k = g_wide_k / 65536.0, sx = abs(g_w2s.vp_sx), a, py, half, to, nx;
+    for (int c = 0; c < 4; c++)
+        o[c] = (x * (double)wide_mtx_get(mp, 0, c) + y * (double)wide_mtx_get(mp, 1, c) + z * (double)wide_mtx_get(mp, 2, c) + wide_mtx_get(mp, 3, c)) / 65536.0;
+    if (o[3] <= 0 || sx < 1 || !wide_mtx_get(mp, 0, 0) || abs(wide_mtx_get(mp, 0, 1)) > abs(wide_mtx_get(mp, 0, 0)) / 64)
+        return x;
+    a = o[0] / o[3] * sx / k;                           /* (from the viewport's centre, as the game has it) */
+    py = g_w2s.vp_ty - o[1] / o[3] * g_w2s.vp_sy;
+    half = a < 0 ? g_w2s.vp_tx - w.l : w.r - g_w2s.vp_tx;
+    nx = fabs(a);
+    if (half < 1 || nx >= half - 4 || py <= w.t + 4 || py >= w.b - 4)
+        to = nx;
+    else
+        to = nx <= 0.6 * half ? k * nx : k * 0.6 * half + (nx - 0.6 * half) * (1 - 0.6 * k) / 0.4;
+    nx = x + (a < 0 ? -1 : 1) * (to - k * nx) / sx * o[3] / (wide_mtx_get(mp, 0, 0) / 65536.0);
+    return nx > 32767 ? 32767 : nx < -32768 ? -32768 : (int16_t)lrint(nx);
+}
+#define wide2d_mask_in(mp, in, n) do { for (unsigned i_ = 0; i_ < (n); i_++) (in)[i_].x = wide2d_mask_x((const struct f3d_mtx *)(const void *)(mp), (in)[i_].x, (in)[i_].y, (in)[i_].z); } while (0)
 /* a rectangle that copies the picture (or an image as wide as it) to where it already is: S follows X, one texel a pixel */
 static inline int wide2d_is_copy(uint32_t w1, uint32_t h1, int dsdx_px)
 {
@@ -690,7 +750,6 @@ static inline void wide2d_task_begin(void)
 {
     if (!g_wide_k)                                      /* (off, or paused: armlet_wide_pause) */
         return;
-    g_wide2d_prev |= g_wide2d_cur;                      /* (kept: a screen with no camera of its own, a pause menu over a frozen frame, has the shape of the one before it) */
     g_wide2d_cur = 0;
     g_w2s.fw[1] = g_w2s.fw[0];
     memcpy(g_w2s.win[1], g_w2s.win[0], sizeof(g_w2s.win[0]));
@@ -712,7 +771,7 @@ static inline void wide2d_recompute_(int persp)
 {
     if (g_wide_k <= 0)
         return;
-    g_ortho_pending = 0;
+    g_ortho_pending = g_w2s.mask = 0;
     if (g_sq2d) {
         g_sq2d = 0;
         g_om_restore = 1;
@@ -795,6 +854,8 @@ static inline int wide2d_batch_(const struct f3d_mtx *mp, const double (*v)[3], 
     if (!in || big) {                                   /* (all of it seen: what slides in from the side is squeezed on its way too) */
         if (big)
             g_wide_vt = d;
+        else
+            g_w2s.mask = wide2d_is_mask(&g_w2s.fr, g_w2s.fr.i - 1);
         g_w2.ortho_sq++;
         g_sq2d = 1;
         return 1;
@@ -867,6 +928,8 @@ static inline void wide2d_scissor_eff(uint32_t *e0, uint32_t *e1)
         if (abs(g_w2s.vp_tx - w.c) * 100 > 3 * (w.r - w.l) && !wide2d_inset(g_w2s.vp_sx, g_w2s.vp_tx, &d) && l >= pl - 8 && r <= pr + 8) {
             w.l = pl; w.r = pr; w.c = g_w2s.vp_tx;      /* (a player's part of the picture: its 3D is squeezed about its own centre) */
         }
+        if (wide2d_inner(&w) && l <= pl + 8 && r >= pr - 8)
+            return;
         W = w.r - w.l;
         /* (a narrow one is a view placed in the picture: both its sides move, unless one lies at the picture's edge) */
         d = (r - l) * 10 < W * 6 ? 50 : 10;
@@ -924,6 +987,8 @@ static inline void wide2d_fill(uint32_t *w0, uint32_t *w1)
     mr = m[2] && xh >= w.r - 4 && abs(xl - m[2]) <= 4 && yl <= m[1] + 4 && yb >= m[3] - 4;
     if (ml || mr)
         line = 1;
+    /* (over a player's part of the picture, from the middle to the side: the shade of Mario Kart 64's pause menu with 3 or 4 players) */
+    if (((xl <= w.l + 4 && abs(xh - w.c) <= 12) || (xh >= w.r - 4 && abs(xl - w.c) <= 12)) && (yb - yl) * 10 >= (w.b - w.t) * 4) { g_w2.fill_kept++; return; }
     if (!line && ((xh - xl) * 10 >= W * (fill ? 4 : 9) || wide2d_is_side(&w, xl, yl, xh, yh + (fill ? 4 : 0)))) { g_w2.fill_kept++; return; }
     if (fill && g_w2s.have_sc && abs(xl - (int)(g_w2s.sc0 >> 12 & 0xfff)) <= 4 && abs(xh - (int)(g_w2s.sc1 >> 12 & 0xfff)) <= 4) { g_w2.fill_kept++; return; }
     if (!ml && !mr && xh - xl > 32 && yb - yl > 32) { g_w2s.bx[0] = xl; g_w2s.bx[1] = yl; g_w2s.bx[2] = xh; g_w2s.bx[3] = yb; }
@@ -944,10 +1009,19 @@ static inline void wide2d_fill(uint32_t *w0, uint32_t *w1)
 /* a viewport is loaded (scale and translation, 10.2): the scissor before it is judged again when the view is scratch memory, or no more */
 static inline int wide2d_view(void *ctx, wide_emit_fn emit, int sx, int sy, int tx, int ty)
 {
-    int *v = g_w2s.vw, was = g_w2s.scr;
+    int *v = g_w2s.vw, was = g_w2s.scr, inner = 0;
     v[0] = tx - abs(sx); v[1] = ty - abs(sy); v[2] = tx + abs(sx); v[3] = ty + abs(sy);
     wide2d_scratch();
-    if (was != g_w2s.scr && g_w2s.have_sc) {
+    if (g_w2s.have_sc && !g_w2s.scr && !wide2d_offscreen()) {
+        struct wide2d_win w = wide2d_window();
+        const int o[4] = { g_w2s.vp_sx, g_w2s.vp_tx, g_w2s.vp_sy, g_w2s.vp_ty };
+        g_w2s.vp_sx = sx; g_w2s.vp_tx = tx; g_w2s.vp_sy = sy; g_w2s.vp_ty = ty;
+        inner = wide2d_inner(&w);
+        if (!inner) {                                   /* (the others as before: from the next matrix on) */
+            g_w2s.vp_sx = o[0]; g_w2s.vp_tx = o[1]; g_w2s.vp_sy = o[2]; g_w2s.vp_ty = o[3];
+        }
+    }
+    if ((was != g_w2s.scr || inner) && g_w2s.have_sc) {
         uint32_t e0, e1;
         wide2d_scissor_eff(&e0, &e1);
         if (e0 != g_w2s.se0 || e1 != g_w2s.se1) {
@@ -1182,7 +1256,11 @@ static inline int wide2d_rect(void *ctx, wide_emit_fn emit, uint32_t w0, uint32_
         if (fine)
             h1 = wide2d_fine_px(h1, &nxl, nxh, nd, (int64_t)((int32_t)xh - (int32_t)xl) * dsdx, joey64_rdp_upscaling() >= 4 ? 1 : 2);
         else
-            h1 = wide2d_whole_px(h1, &nxl, nxh, nd, soft && (copy || relin) ? (int64_t)((int32_t)xh - (int32_t)xl) * dsdx : 0);
+            h1 = wide2d_whole_px(h1, &nxl, nxh, nd, (soft && (copy || relin)) || (!copy && !point) ? (int64_t)((int32_t)xh - (int32_t)xl) * dsdx : 0);
+        {   /* it ends at a whole (upscaled) pixel too: that pixel is drawn anyway, but covered in part it let what is behind through between two pieces (Mario Kart 64's portraits) */
+            const int64_t q = fine && joey64_rdp_upscaling() < 4 ? 2 : fine ? 1 : 4, e = (nxh + q - 1) & ~(q - 1);
+            if (nxh != xh && nxh > nxl && e <= 0xfff) nxh = e;
+        }
         nw0 = (w0 & 0xff000000u) | ((uint32_t)nxh << 12) | (yh & 0xfff);
         nw1 = (w1 & 0xff000fffu) | ((uint32_t)nxl << 12) | (fine ? WIDE2D_FINE : 0);
         nh2 = ((uint32_t)(uint16_t)nd << 16) | (h2 & 0xffff);

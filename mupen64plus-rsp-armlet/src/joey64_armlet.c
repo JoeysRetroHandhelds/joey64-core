@@ -126,6 +126,7 @@ int joey64_armlet_pre_init(RSP_INFO *info)
         l_open = 0;
     }
     joey64_armlet_active = 0;
+    armlet_wide_start();
     if (!env_on("N64_RSP_NATIVE"))
         return 0;
     if (!env_on("N64_RSP_BJIT")) {
