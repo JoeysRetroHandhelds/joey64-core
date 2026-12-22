@@ -698,7 +698,8 @@ static inline int wide2d_is_mask(const struct wide2d_run *q, int id)
                 if (p->r > in[2]) in[2] = p->r;
                 if (p->b > in[3]) in[3] = p->b;
             } else if (pass && at) {
-                if (in[2] > in[0] && (p->l > in[2] + 8 || p->r < in[0] - 8 || p->t > in[3] + 8 || p->b < in[1] - 8))
+                if (in[2] > in[0] && p->b > w.t && p->t < w.b && p->r > w.l && p->l < w.r     /* (outside the picture nothing of it shows: a hole larger than it) */
+                    && (p->l > in[2] + 48 || p->r < in[0] - 48 || p->t > in[3] + 48 || p->b < in[1] - 48))
                     return 0;
                 all |= at; n++;
             }
