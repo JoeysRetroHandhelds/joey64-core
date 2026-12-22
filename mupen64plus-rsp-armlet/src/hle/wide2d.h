@@ -730,7 +730,7 @@ static inline int wide2d_pending(unsigned n)
     return g_ortho_pending;
 }
 /* A rectangle placed in the 3D scene so that it fills the 4:3 picture to its sides (Pokemon Snap's fade to black): it fills the wide one
- * too. mp is squeezed. */
+ * too, also when it goes on past the top or the bottom (Perfect Dark's blurred picture behind its menus). mp is squeezed. */
 static inline int wide2d_cover3d(const struct f3d_mtx *mp, const double (*v)[3], unsigned n)
 {
     double k = g_wide_k / 65536.0, w0 = 0;
@@ -747,7 +747,7 @@ static inline int wide2d_cover3d(const struct f3d_mtx *mp, const double (*v)[3],
             return 0;
         w0 = o[3];
         o[0] /= o[3] * k; o[1] /= o[3];
-        if (fabs(o[0]) < 0.98 || fabs(o[0]) > 1.04 || fabs(o[1]) < 0.98 || fabs(o[1]) > 1.04)
+        if (fabs(o[0]) < 0.98 || fabs(o[0]) > 1.05 || fabs(o[1]) < 0.97 || fabs(o[1]) > 1.3)
             return 0;
         seen |= 1 << ((o[0] > 0) * 2 + (o[1] > 0));
     }

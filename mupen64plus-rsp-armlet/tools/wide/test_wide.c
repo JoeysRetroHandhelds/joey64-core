@@ -290,6 +290,19 @@ static void layout(void)
         if (d) { wide_squeeze_x(&mp, g_w2s.bk); for (int r = 0; r < 4; r++) CHECK(abs(wide_mtx_get(&mp, r, 0) - wide_mtx_get(&mp0, r, 0)) <= 2, "the squeeze taken back, row %d", r); }
         CHECK(!g_ortho_pending, "still pending");
     }
+    /* Perfect Dark's blurred picture behind its menus, three quads each a few pixels off, past the bottom of the 220 lines; its menu's own quad */
+    for (int i = 0; i < 4; i++) {
+        static const int o[4][4] = { { 0, 0, 3240, 2450 }, { -30, -30, 3210, 2420 }, { 30, 30, 3270, 2480 }, { 400, 950, 2800, 1460 } };
+        struct f3d_mtx pp = { { { 0 } } }, mm = { { { 0 } } }, mp;
+        double v[4][3];
+        pp.f[0][0] = 4096; pp.f[1][1] = 5958; pp.i[2][2] = pp.i[2][3] = -1; pp.i[3][2] = -20;
+        mm.f[0][0] = 6554; mm.i[1][1] = -1; mm.f[1][1] = 58982; mm.i[2][2] = 1; mm.i[3][0] = -160; mm.i[3][1] = 110; mm.i[3][3] = 1;
+        f3d_mtx_mul_scalar(&mm, &pp, &mp);
+        for (int j = 0; j < 4; j++) { v[j][0] = o[i][j == 0 || j == 3 ? 0 : 2]; v[j][1] = o[i][j < 2 ? 1 : 3]; v[j][2] = -10; }
+        game(320, 0, 0, 320, 220); wide_squeeze_x(&mp, g_wide_k); g_w2s.vp_sx = 640; g_w2s.vp_tx = 640; g_ortho_pending = 2;
+        d = wide2d_pending(4) && wide2d_batch(&mp, v, 4, 0);
+        CHECK(d == (i < 3), "Perfect Dark's backdrop, quad %d: %d", i, d);
+    }
     g_ortho_pending = 2; CHECK(!wide2d_pending(8) && !g_ortho_pending, "8 vertices are no cover"); }
     /* each row in a list of its own, called one after the other */
     for (int gbi2 = 0; gbi2 < 2; gbi2++) {
