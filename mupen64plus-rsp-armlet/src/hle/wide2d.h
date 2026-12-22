@@ -110,6 +110,7 @@ struct wide2d_run {
 };
 struct wide2d_state {
     int cw;                             /* the colour image's width, 0 before the first G_SETCIMG */
+    uint32_t ca, world;                 /* its address; the image the last camera's view was drawn into, in an earlier task (0: none) */
     int fw[2];                          /* the widest colour image a picture can have: this task, the last one */
     int win[2][4];                      /* the scissors drawn under in it, their union: left, top, right, bottom (right 0: none) */
     int bar[2][2];                      /* the game's own bars at the sides (fills as high as the picture): the left one's right edge, the right one's left edge (0: none), this task and the last */
@@ -300,6 +301,8 @@ static inline int wide2d_cover(struct wide2d_grid *g, const struct wide2d_win *w
     return 1;
 }
 static inline void wide2d_keep(struct wide2d_run *q, int id) { q->keep[id >> 3] |= (uint8_t)(1 << (id & 7)); }
+/* a camera's view is already in the picture being drawn, and this task, which has none, draws on it */
+static inline int wide2d_over(void) { return !g_wide2d_cur && g_w2s.world && g_w2s.world == g_w2s.ca; }
 /* The pieces k0..k1, which don't cover each other: background are those that fill a band across the picture, rows covered over 0.9 of its
  * width one after the other, half its height or pieces 16 pixels wide at least (a line of text is neither). Text above or below is not
  * background; a low band with a step in it is one item and none is (Paper Mario's status bar: all of it moves). 1 when there is one. */
@@ -348,6 +351,8 @@ static inline int wide2d_whole(struct wide2d_run *q, struct wide2d_grid *g, cons
                 low = -1, k = k1;
         }
         if (low < 0)
+            continue;
+        if (low && t > w->t + 16 && b < w->b - 16 && wide2d_over())                 /* (a banner over the world, clear of the top and the bottom: Snowboard Kids 2's logo) */
             continue;
         for (int k = k0; k < k1; k++)
             if (W2_ROW(&q->p[k]) >= y0 && W2_ROW(&q->p[k]) < y1) {
@@ -451,7 +456,8 @@ static inline void wide2d_judge(struct wide2d_run *q, const struct wide2d_win *w
             c0 = k; cl = p->l; cr = p->r;
             cw = p->l <= w->l || p->r >= w->r ? 0x7fff : p->r - p->l;       /* (one cut by the picture's edge can be any width) */
         }
-        if (!(g_wide_bar && (p->b - p->t) * 2 < w->b - w->t) && ((cr < w->r ? cr : w->r) - (cl > w->l ? cl : w->l)) * 10 >= W * 9 && cw >= 64 && (cl - w->l) * 24 <= W && (w->r - cr) * 24 <= W)
+        if (!(g_wide_bar && (p->b - p->t) * 2 < w->b - w->t) && ((cr < w->r ? cr : w->r) - (cl > w->l ? cl : w->l)) * 10 >= W * 9 && cw >= 64 && (cl - w->l) * 24 <= W && (w->r - cr) * 24 <= W
+            && !(p->t > w->t + 16 && p->b < w->b - 16 && (p->b - p->t) * 2 < w->b - w->t && wide2d_over()))
             for (int j = c0; j <= k; j++) wide2d_keep(q, q->p[j].id);
     }
 }
@@ -826,6 +832,8 @@ static inline void wide2d_task_begin(void)
 {
     if (!g_wide_k)                                      /* (off, or paused: armlet_wide_pause) */
         return;
+    if (g_wide2d_cur)
+        g_w2s.world = g_w2s.ca;
     g_wide2d_cur = 0;
     g_w2s.fw[1] = g_w2s.fw[0];
     memcpy(g_w2s.win[1], g_w2s.win[0], sizeof(g_w2s.win[0]));
@@ -1124,6 +1132,9 @@ static inline int wide2d_pass(void *ctx, wide_emit_fn emit, uint32_t w0, uint32_
     if (op == 0xff) {
         int n = (int)(w0 & 0xfff) + 1;
         g_w2s.cw = n;
+        g_w2s.ca = w1 & 0xffffff;
+        if (g_w2s.ca != g_w2s.world)                    /* (another picture, or its depth cleared: a new one) */
+            g_w2s.world = 0;
         if (n >= W2_FW_MIN && n <= W2_FW_MAX && n > g_w2s.fw[0])
             g_w2s.fw[0] = n;
         if (emit(ctx, w0, w1))

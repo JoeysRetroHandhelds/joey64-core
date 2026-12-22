@@ -247,6 +247,19 @@ static void layout(void)
         CHECK(k == (e ? 10 : 8), "a wall, N64_WIDE_WALL=%d: %d pieces kept", e, k);
     }
     g_wide_wall = 0;
+    /* Snowboard Kids 2's title: a logo of tiles from side to side, by a task without a camera on the world the task before it drew; without that world it is a band like others */
+    for (int e = 0; e < 2; e++) {
+        struct tr q[30];
+        int k;
+        for (int i = 0; i < 30; i++) { q[i].l = i % 10 * 32; q[i].t = 16 + i / 10 * 32; q[i].r = i % 10 == 9 ? 318 : q[i].l + 32; q[i].b = q[i].t + 32; }
+        game(320, 8, 8, 311, 231);
+        g_wide2d_cur = e;
+        wide2d_task_begin();
+        cimg(320); scissor(8, 8, 311, 231); mode(0);
+        g_w2s.world = e ? g_w2s.ca : 0;
+        k = run(q, 30, 1, 1024, 0xe7000000u);
+        CHECK(k == (e ? 0 : 30), "a logo, a world under it %d: %d tiles kept", e, k);
+    }
     /* Pokemon Snap's film counter, with N64_WIDE_EDGE: the strip and its digits move on to the side, the Z icon does not; off: as ever */
     { static const double f[7][4] = { { 268, 189, 296, 217 }, { 257, 22, 301, 40 }, { 301, 22, 320, 40 }, { 257, 40, 301, 42 }, { 301, 40, 320, 42 }, { 286, 24, 294, 40 }, { 278, 24, 286, 40 } };
     static const double wl[7] = { 241, 273, 306, 273, 306, 295, 289 }, wr[7] = { 262, 306, 320, 306, 320, 301, 295 };
