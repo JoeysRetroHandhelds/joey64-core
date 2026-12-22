@@ -2,7 +2,7 @@
  * Joey64 - wide_shape.h: which shape a picture is shown at with N64_WIDE on
  *
  * A picture with a 3D camera over most of it is drawn wide and shown at 16:9. One without (title screens, logos, menus, a menu with a small
- * 3D view) is drawn exactly as with N64_WIDE off and shown at 4:3, so its backgrounds are not stretched and nothing is left in the bars.
+ * 3D view, a flat page a camera looks at squarely) is drawn exactly as with N64_WIDE off and shown at 4:3, so its backgrounds are not stretched and nothing is left in the bars.
  * The display list is read ahead of the task, so a picture's shape is known before its first command: no picture is drawn one way and shown
  * the other. Pure functions on big-endian words read through a callback; tested on the PC on save states (sweep) and by tools/wide.
  *
@@ -25,6 +25,10 @@ typedef uint32_t (*ws_rd_fn)(void *t, uint32_t a);              /* the big-endia
 struct ws_tex { int l, t, r, b; int32_t s, tt, ds, dt; uint32_t a; int w; };    /* a 16-bit image's piece: whole pixels, S/T in 10.5 at its corner, steps 5.10, the image's address and width */
 #define WS_TEX 1024
 #define WS_CAMS 16
+#define WS_MTX 11
+#define WS_GEO_IN 15                    /* a 2D page has less 3D than this on it (percent), and stays one below WS_GEO_OUT */
+#define WS_GEO_OUT 22
+#define WS_IDLE 12                      /* so many refreshes without a task: another scene */
 struct ws_rdp { uint32_t cimg; int cw, cur, sc[4]; };    /* what the RDP keeps from task to task: a picture can be made of several */
 struct ws_scan {
     int ok;                             /* the list was read to its end, or to a camera over the whole picture */
@@ -34,6 +38,10 @@ struct ws_scan {
     int cam, inner;                     /* the cells the cameras cover (percent); 1: the whole picture drawn smaller about its centre */
     int full;                           /* something is drawn over the whole picture (a fill, one rectangle), 2: a fill */
     int draws;                          /* textured draws into the picture (a fill or an untextured fade is none) */
+    int bgc, geo;                       /* percent of the picture: 2D images drawn before any camera's triangle; the cameras' triangles */
+    uint8_t gb[WS_CELLS], gg[WS_CELLS];
+    int plane;                          /* the cameras show one plane that faces them: a 2D page drawn in 3D (Kirby 64's pause) */
+    double w0, w1;                      /* the least and most depth (clip W) of the vertices loaded under a camera */
     int ncam, cams[WS_CAMS][4], ntex;
     struct ws_tex tex[WS_TEX];
 };
@@ -105,13 +113,54 @@ static inline int ws_cover(const struct ws_scan *s, int *inner)
     return n * 100 / WS_CELLS;
 }
 
+/* the cells a rectangle or a triangle covers (their middles). A triangle's corners are clip X Y W; no clipping needed: homogeneous edges */
+static inline void ws_mark(const struct ws_scan *s, uint8_t *g, int *n, int l, int t, int r, int b)
+{
+    int L = s->box[0], T = s->box[1], W = s->box[2] - L, H = s->box[3] - T, k = 0;
+    if (W <= 0 || H <= 0) { L = T = 0; W = s->cw; H = s->cw * 3 / 4; }
+    for (int i = 0; i < WS_CELLS; i++) {
+        int x = L + W * (2 * (i % WS_GX) + 1) / (2 * WS_GX), y = T + H * (2 * (i / WS_GX) + 1) / (2 * WS_GY);
+        if (x >= l && x < r && y >= t && y < b) g[i] = 1;
+        k += g[i];
+    }
+    *n = k * 100 / WS_CELLS;
+}
+static inline void ws_marktri(const struct ws_scan *s, uint8_t *g, int *n, const float *a, const float *b, const float *c, const int *vp, const int *sc)
+{
+    float m[3][3], d, px[3], py[3], pw[3];
+    int L = s->box[0], T = s->box[1], W = s->box[2] - L, H = s->box[3] - T, k = 0;
+    float hx = (vp[2] - vp[0]) * 0.5f, hy = (vp[3] - vp[1]) * 0.5f;
+    if (W <= 0 || H <= 0) { L = T = 0; W = s->cw; H = s->cw * 3 / 4; }
+    if (hx <= 0 || hy <= 0) return;
+    px[0] = a[0]; py[0] = a[1]; pw[0] = a[2]; px[1] = b[0]; py[1] = b[1]; pw[1] = b[2]; px[2] = c[0]; py[2] = c[1]; pw[2] = c[2];
+    if (pw[0] <= 0 && pw[1] <= 0 && pw[2] <= 0) return;
+    for (int i = 0; i < 3; i++) {
+        int u = (i + 1) % 3, v = (i + 2) % 3;
+        m[i][0] = py[u] * pw[v] - pw[u] * py[v]; m[i][1] = pw[u] * px[v] - px[u] * pw[v]; m[i][2] = px[u] * py[v] - py[u] * px[v];
+    }
+    d = px[0] * m[0][0] + py[0] * m[0][1] + pw[0] * m[0][2];
+    if (d == 0) return;
+    for (int i = 0; i < WS_CELLS; i++) {
+        int x = L + W * (2 * (i % WS_GX) + 1) / (2 * WS_GX), y = T + H * (2 * (i / WS_GX) + 1) / (2 * WS_GY), in = !g[i] && x >= sc[0] && y >= sc[1] && x < sc[2] && y < sc[3] && x >= vp[0] && x < vp[2] && y >= vp[1] && y < vp[3];
+        float nx = (x - vp[0]) / hx - 1, ny = 1 - (y - vp[1]) / hy, w = 0;
+        for (int j = 0; j < 3 && in; j++) { float q = (m[j][0] * nx + m[j][1] * ny + m[j][2]) / d; if (q < 0) in = 0; w += q; }
+        if (in && w > 0) g[i] = 1;
+        k += g[i];
+    }
+    *n = k * 100 / WS_CELLS;
+}
+
 static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc, int kind, struct ws_rdp *z)
 {
     uint32_t seg[16] = { 0 }, ret[18], timg = 0, zimg = 0xffffffffu, la = 0, half1 = 0;
     int sp = 0, *sc = z->sc, vp[4] = { 0, 0, 0, 0 }, have_pj = 0, cam = 0, added = 0, texon = 0, copy = 0;
     int tw = 0, tsz = 0, tfm = 0, lw = 0, lblock = 0, lus = 0, lut = 0, l16 = 0, tus[8] = { 0 }, tut[8] = { 0 }, tl[8] = { 0 };
-    struct f3d_mtx pj, m, r;
+    struct f3d_mtx pj, m, r, mv[WS_MTX];
+    int mi = 0, mvok = 0, nin = 0, cov = 0;
+    float vx[128][3];
+    memset(vx, 0, sizeof(vx));
     memset(s, 0, offsetof(struct ws_scan, tex));
+    s->w0 = 1e30; s->w1 = -1e30;
     if (kind >= WS_NONE)
         return;
     if (!sc[2]) sc[2] = sc[3] = 1024;
@@ -149,6 +198,7 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
                 pc = (pc + 16) & 0x7ffff8;
                 if (!z->cur) continue;
                 s->draws++;
+                if (op == 0xe4 && !s->geo) ws_mark(s, s->gb, &s->bgc, (int)(b >> 14 & 0x3ff), (int)(b >> 2 & 0x3ff), (int)(a >> 14 & 0x3ff) + copy, (int)(a >> 2 & 0x3ff) + copy);
                 if (op == 0xe4 && l16 && s->ntex < WS_TEX && (!lblock || tl[k])) {
                     struct ws_tex *x = &s->tex[s->ntex++];
                     x->l = (int)(b >> 14 & 0x3ff); x->t = (int)(b >> 2 & 0x3ff); x->r = (int)(a >> 14 & 0x3ff) + copy; x->b = (int)(a >> 2 & 0x3ff) + copy;
@@ -196,6 +246,7 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
                 int iy = ws_h(rd, t, p + 8) & 0xffff, fy = ws_h(rd, t, p + 12), fh = ws_h(rd, t, p + 14) & 0xffff, fs = ws_h(rd, t, p + 22) & 0xffff;
                 s->draws++;
                 ws_box(s, sc);
+                if (!s->geo) ws_mark(s, s->gb, &s->bgc, fx / 4, fy / 4, (fx + fw) / 4, (fy + fh) / 4);
                 if (fs == 0x0002 && s->ntex < WS_TEX) {
                     struct ws_tex *x = &s->tex[s->ntex++];
                     x->l = fx / 4; x->t = fy / 4; x->r = (fx + fw) / 4; x->b = (fy + fh) / 4; x->s = ix; x->tt = iy; x->ds = x->dt = 1024;
@@ -212,6 +263,37 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
                 else { f3d_mtx_mul_scalar(&m, &pj, &r); pj = r; }
                 have_pj = 1; added = 0;
                 cam = wide_is_perspective(&pj);
+            } else {
+                ws_mtx(rd, t, ws_seg(seg, b), &m);
+                if ((fl & (ex2 ? 1 : 4)) && mi + 1 < WS_MTX) { mv[mi + 1] = mv[mi]; mi++; }
+                if ((fl & 2) || !mvok) mv[mi] = m;
+                else { f3d_mtx_mul_scalar(&m, &mv[mi], &r); mv[mi] = r; }
+                mvok = 1;
+            }
+        } else if (kind != WS_F3D && op == (ex2 ? 0x02u : 0xb2u)) {        /* G_MODIFYVTX: corners placed one by one (Toy Story 2's play), not where they were loaded */
+            if (cam && z->cur) s->w0 = -1e30;
+        } else if (op == (ex2 ? 0xd8u : 0xbdu)) {
+            mi -= ex2 ? (int)(b / 64) : 1;
+            if (mi < 0) mi = 0;
+        } else if (op == (ex2 ? 0x01u : 0x04u)) {
+            if (z->cur && have_pj) {
+                int nv = ex2 ? (int)(a >> 12 & 0xff) : kind == WS_F3D ? (int)(a >> 20 & 15) + 1 : (int)(a >> 10 & 0x3f);
+                int v0 = ex2 ? (int)(a >> 1 & 0x7f) - nv : kind == WS_F3D ? (int)(a >> 16 & 15) : (int)(a >> 17 & 0x7f);
+                uint32_t p = ws_seg(seg, b);
+                double c[4][4];
+                if (!mvok) { if (cam) s->w0 = -1e30; continue; }
+                f3d_mtx_mul_scalar(&mv[mi], &pj, &r);
+                for (int i = 0; i < 4; i++) for (int k = 0; k < 4; k++) c[i][k] = r.i[i][k] + r.f[i][k] / 65536.0;
+                for (int i = 0; i < nv; i++, p += 16) {
+                    double x = ws_h(rd, t, p), y = ws_h(rd, t, p + 2), h = ws_h(rd, t, p + 4), w = x * c[0][3] + y * c[1][3] + h * c[2][3] + c[3][3];
+                    if (v0 + i >= 0 && v0 + i < 128) {
+                        float *o = vx[v0 + i];
+                        o[0] = (float)(x * c[0][0] + y * c[1][0] + h * c[2][0] + c[3][0]); o[1] = (float)(x * c[0][1] + y * c[1][1] + h * c[2][1] + c[3][1]); o[2] = (float)w;
+                    }
+                    if (!cam) continue;                         /* how deep the corners lie: all in one plane? */
+                    if (w < s->w0) s->w0 = w;
+                    if (w > s->w1) s->w1 = w;
+                }
             }
         } else if (op == (ex2 ? 0xdcu : 0x03u)) {
             if (((ex2 ? a : a >> 16) & 0xff) == (ex2 ? 8u : 0x80u)) {
@@ -222,22 +304,34 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
         } else if (op == (ex2 ? 0xd7u : 0xbbu)) { texon = ex2 ? (a >> 1 & 0x7f) != 0 : (a & 0xff) != 0;
         } else if (z->cur && (ex2 ? op >= 5 && op <= 7 : op == 0xbf || (kind == WS_F3DEX && (op == 0xb1 || op == 0xb5)))) {
             if (texon) s->draws++;
+            if (cam || (texon && !s->geo)) {
+                uint32_t e[2] = { ex2 || op == 0xb1 ? a : b, b };
+                for (int i = 0; i < ((ex2 && op > 5) || op == 0xb1 ? 2 : 1); i++) {
+                    unsigned q = kind == WS_F3D ? 10 : 2, i0 = (e[i] >> 16 & 0xff) / q, i1 = (e[i] >> 8 & 0xff) / q, i2 = (e[i] & 0xff) / q;
+                    if (i0 < 128 && i1 < 128 && i2 < 128) ws_marktri(s, cam ? s->gg : s->gb, cam ? &s->geo : &s->bgc, vx[i0], vx[i1], vx[i2], vp, sc);
+                }
+            }
             if (!cam || added || vp[2] <= vp[0]) continue;
             added = 1;
             if (s->ncam < WS_CAMS) {
-                int *c = s->cams[s->ncam], in;
+                int *c = s->cams[s->ncam];
                 for (int i = 0; i < 2; i++) { c[i] = vp[i] > sc[i] ? vp[i] : sc[i]; c[2 + i] = vp[2 + i] < sc[2 + i] ? vp[2 + i] : sc[2 + i]; }
                 if (c[2] <= c[0] || c[3] <= c[1]) continue;
                 s->ncam++;
                 ws_box(s, sc);
-                if ((s->box[2] - s->box[0]) * 10 >= s->cw * 8 && ws_cover(s, &in) >= 90) { s->ok = 1; break; }
             }
+        }
+        if (s->ncam && s->w1 - s->w0 > 0.01 * s->w1 && (s->bgc < 70 || s->geo >= WS_GEO_OUT)) {
+            int in;
+            if (nin != s->ncam) { nin = s->ncam; cov = ws_cover(s, &in); }
+            if ((s->box[2] - s->box[0]) * 10 >= s->cw * 8 && cov >= 90) { s->ok = 1; break; }
         }
     }
     if (s->cw && ((s->box[2] - s->box[0]) * 10 < s->cw * 6 || s->box[3] - s->box[1] < 100)) {   /* (only a small part's scissor: the whole image) */
         s->box[0] = s->box[1] = 0; s->box[2] = s->cw; s->box[3] = s->cw * 3 / 4;
     }
     s->cam = ws_cover(s, &s->inner);
+    s->plane = s->ncam && s->ok && s->w1 > 0 && s->w1 - s->w0 <= 0.01 * s->w1;
 }
 /* the pictures of the last few colour images, and the one being drawn */
 #define WS_BUFS 8
@@ -249,6 +343,7 @@ struct ws_state {
     uint32_t fa;                        /* the picture being drawn: its image, whether a camera was seen, how it is drawn, tasks with draws, its cameras */
     int have, fcam, fwide, ftasks, late;
     int p_late, p_cov;                  /* the picture before it: a 2D task came before the camera's; what its cameras covered */
+    int play, page, idle;               /* play: the pictures since the last blank one were 3D, so a painted sky with little 3D before it is no page; page: the last was one; refreshes since the last task */
     int last;                           /* the last picture's shape (1 wide) */
     int sig_ok, hint;                   /* sig: the last wide picture looked at; hint: a loaded state was in a wide picture */
     int16_t sig[WS_CELLS];
@@ -266,7 +361,9 @@ static inline struct ws_buf *ws_find(struct ws_state *w, uint32_t a)
     o->a = a;
     return o;
 }
-static inline int ws_is_3d(const struct ws_scan *s) { return s->cam >= 50 || (s->ncam && s->inner); }
+/* a camera's few triangles on a full 2D page: a title with a 3D model (Mario Kart 64's flag), a room that is one painted picture */
+static inline int ws_page(const struct ws_scan *s) { return s->ok && s->ncam && s->bgc >= 70 && s->geo < WS_GEO_IN; }
+static inline int ws_is_3d(const struct ws_scan *s) { return !s->plane && !ws_page(s) && (s->cam >= 50 || (s->ncam && s->inner)); }
 
 /* Backgrounds that are a picture drawn before (a frozen scene behind a pause menu): brightness on a grid, compared by correlation, so a
  * dimmed, grey or smaller copy matches too. */
@@ -349,7 +446,7 @@ static inline int ws_task(struct ws_state *w, ws_rd_fn rd, void *t, uint32_t dl,
 {
     struct ws_scan *s = &w->s;
     struct ws_buf *b;
-    int in, is3d;
+    int in, is3d, page;
     if (cam < 0)
         ws_scan(s, rd, t, dl, kind, &w->z);
     else
@@ -365,13 +462,18 @@ static inline int ws_task(struct ws_state *w, ws_rd_fn rd, void *t, uint32_t dl,
         w->age++;
         b->shown = 0;
     }
+    if (w->idle >= WS_IDLE || (s->ok && !s->ncam && !s->draws))
+        w->play = 0;
+    w->idle = 0;
+    page = s->plane || (s->ok && s->ncam && s->bgc >= 70 && !w->play && s->geo < (w->page ? WS_GEO_OUT : WS_GEO_IN));
+    if (s->ncam) w->page = page;
     memcpy(w->f.box, s->box, sizeof(s->box));
-    for (int i = 0; i < s->ncam && w->f.ncam < WS_CAMS; i++)
+    for (int i = 0; i < s->ncam && !page && w->f.ncam < WS_CAMS; i++)
         memcpy(w->f.cams[w->f.ncam++], s->cams[i], sizeof(s->cams[i]));
-    is3d = ws_is_3d(s) || w->fcam || ws_cover(&w->f, &in) >= 50 || (s->ncam && w->p_cov >= 50);
+    is3d = w->fcam || (!page && (s->cam >= 50 || (s->ncam && s->inner))) || ws_cover(&w->f, &in) >= 50 || (s->ncam && !page && w->p_cov >= 50);
     if (is3d) {
         if (!w->fcam && w->ftasks) w->late = 1;
-        w->fcam = w->fwide = 1;
+        w->fcam = w->fwide = w->play = 1;
         w->hint = w->sig_ok = 0;
     } else if (!w->fwide) {
         if (w->p_late)
@@ -380,6 +482,7 @@ static inline int ws_task(struct ws_state *w, ws_rd_fn rd, void *t, uint32_t dl,
             w->fwide = w->last;                         /* (a cleared or faded picture says nothing) */
         else
             w->fwide = ws_frozen(w, rd, t);
+        if (!w->fwide) w->play = 0;
     }
     if (s->draws) w->ftasks++;
     b->cw = s->cw;
@@ -393,6 +496,7 @@ static inline int ws_shown(struct ws_state *w, uint32_t origin)
 {
     struct ws_buf *o = 0;
     origin &= 0x7fffff;
+    w->idle++;
     for (int i = 0; i < WS_BUFS; i++) {
         struct ws_buf *b = &w->buf[i];
         if (b->cw && b->a && b->a <= origin && origin - b->a < (uint32_t)b->cw * 4 * 300 && (!o || b->a > o->a)) o = b;

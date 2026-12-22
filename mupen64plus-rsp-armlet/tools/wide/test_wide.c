@@ -551,13 +551,17 @@ static uint32_t dlp;
 static void cmd(uint32_t a, uint32_t b) { ram[dlp / 4] = a; ram[dlp / 4 + 1] = b; dlp += 8; }
 static void half(uint32_t a, int v) { uint32_t *w = &ram[a / 4]; *w = a & 2 ? (*w & 0xffff0000u) | (v & 0xffff) : (*w & 0xffff) | (uint32_t)v << 16; }
 static void begin(uint32_t cimg) { dlp = 0x1000; cmd(0xff100000u | 319, cimg); cmd(0xed000000u, 320u << 14 | 240u << 2); }
+static int far_;                                /* the camera's corners this much further away: a small model */
+static int page;                                /* the camera's four corners in one plane */
 static void camera(int x, int y, int w, int h)
 {
     struct f3d_mtx m; uint32_t at = 0x100000;
     persp(&m, 60, 4.0f / 3, 10, 1000, 1);
     for (int i = 0; i < 16; i++) { half(at + 2 * i, m.i[i / 4][i % 4]); half(at + 32 + 2 * i, m.f[i / 4][i % 4]); }
     half(0x100100, w * 2); half(0x100102, h * 2); half(0x100108, x * 4 + w * 2); half(0x10010a, y * 4 + h * 2);
-    cmd(0xdc080008u, 0x100100); cmd(0xda380007u, at); cmd(0xd7000002u, 0); cmd(0x05000204u, 0);
+    for (int i = 0; i < 16; i++) { half(0x100200 + 2 * i, i % 5 == 0); half(0x100220 + 2 * i, 0); }
+    for (int i = 0; i < 4; i++) { half(0x100300 + 16 * i, i & 1 ? 50 : -50); half(0x100302 + 16 * i, i & 2 ? 50 : -50); half(0x100304 + 16 * i, page ? -100 : -100 - far_ - 40 * i); }
+    cmd(0xdc080008u, 0x100100); cmd(0xda380007u, at); cmd(0xda380003u, 0x100200); cmd(0xd7000002u, 0); cmd(0x01004008u, 0x100300); cmd(0x05000204u, 0);
 }
 static void image(uint32_t at, int l, int t, int r, int b, int w)       /* a 16-bit piece at 1:1, its first texel at l, t of the picture at 'at' */
 {
@@ -579,6 +583,17 @@ static void shapes(void)
     begin(A); image(P, 0, 0, 320, 240, 320); camera(200, 60, 100, 100); CHECK(task() == 0 && ws_shown(&ws, A) == 0, "a small 3D view made a menu wide");
     begin(B); fill(); CHECK(task() == 0 && ws_shown(&ws, B) == 0, "a cleared picture after a 4:3 one changed the shape");
     begin(C); camera(20, 15, 280, 210); CHECK(task() == 1 && ws_shown(&ws, C) == 1, "a picture drawn smaller about its centre is not wide");
+    page = 1; begin(A); camera(0, 0, 320, 240); CHECK(task() == 0 && ws_shown(&ws, A) == 0, "a page of one plane facing the camera is wide");
+    begin(B); camera(0, 0, 320, 240); cmd(0x02180000u, 0); CHECK(task() == 1 && ws_shown(&ws, B) == 1, "corners placed one by one were taken for a page");
+    page = 0; begin(C); camera(0, 0, 320, 240); CHECK(task() == 1 && ws_shown(&ws, C) == 1, "3D after a page is not wide");
+    /* a title: a full 2D page with a small model by a full camera; then play, then a painted sky with the same little 3D before it */
+    memset(&ws, 0, sizeof(ws)); far_ = 400; paint(P, 4);
+    begin(A); image(P, 0, 0, 320, 240, 320); camera(0, 0, 320, 240); CHECK(task() == 0 && ws_shown(&ws, A) == 0, "a title with a small model is wide (2D %d%%, 3D %d%%)", ws.s.bgc, ws.s.geo);
+    begin(B); camera(0, 0, 320, 240); CHECK(task() == 1 && ws_shown(&ws, B) == 1, "a small model without a page is not wide");
+    begin(C); image(P, 0, 0, 320, 240, 320); camera(0, 0, 320, 240); CHECK(task() == 1 && ws_shown(&ws, C) == 1, "a painted sky in play changed the shape");
+    begin(A); fill(); CHECK(task() == 1 && ws_shown(&ws, A) == 1, "the blank picture after play");
+    begin(B); image(P, 0, 0, 320, 240, 320); camera(0, 0, 320, 240); CHECK(task() == 0 && ws_shown(&ws, B) == 0, "a title after a blank picture is wide");
+    far_ = -50; begin(C); image(P, 0, 0, 320, 240, 320); camera(0, 0, 320, 240); CHECK(task() == 1 && ws_shown(&ws, C) == 1, "play before a painted sky is not wide (2D %d%%, 3D %d%%)", ws.s.bgc, ws.s.geo); far_ = 0;
     /* the 2D's task first, the camera's second: wide in both, from the second picture on before the camera is seen */
     begin(A); image(P, 0, 0, 100, 40, 320); task(); begin(A); camera(0, 0, 320, 240); CHECK(task() == 1, "the camera's own task is not wide");
     ws_shown(&ws, A);

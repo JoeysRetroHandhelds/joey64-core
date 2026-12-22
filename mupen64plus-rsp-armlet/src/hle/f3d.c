@@ -285,8 +285,8 @@ void armlet_wide_task(const struct armlet_ctx *c, int own)
     memset(&g_w2s, 0, sizeof(g_w2s));
     if (g_ws_said < 400) {
         g_ws_said++;
-        armlet_log(M64MSG_INFO, "wide: pictures are drawn %s from here (image %06x, cameras cover %d%%, %d draws, %d commands read)", w ? "wide" : "at 4:3",
-                   g_ws.s.cimg, g_ws.s.cam, g_ws.s.draws, g_ws.s.n);
+        armlet_log(M64MSG_INFO, "wide: pictures are drawn %s from here (image %06x, cameras cover %d%%, 2D before them %d%%, 3D %d%%, %d draws, %d commands read)", w ? "wide" : "at 4:3",
+                   g_ws.s.cimg, g_ws.s.cam, g_ws.s.bgc, g_ws.s.geo, g_ws.s.draws, g_ws.s.n);
     }
 }
 /* the VI is about to show the image at origin (video plugin) */
