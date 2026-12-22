@@ -111,6 +111,7 @@ struct wide2d_state {
     int win[2][4];                      /* the scissors drawn under in it, their union: left, top, right, bottom (right 0: none) */
     uint32_t sc0, sc1, se0, se1;        /* the game's scissor, and the one the RDP has */
     int have_sc;
+    int vw[4], scr;                     /* the viewport as loaded: its sides (right 0: not seen in this task); it is scratch memory (wide2d_scratch) */
     int vp_sx, vp_tx;                   /* the viewport's scale and translation, x (the last product's) */
     uint32_t ti_w0;                     /* the last G_SETTIMG's first word */
     uint32_t ti_w1, tl_a;               /* its address; the last palette loaded: its address, entries, and whether it is keyed (-1: not looked at yet) */
@@ -130,7 +131,7 @@ extern int g_wide_vt;                   /* added to the viewport's x translation
 #define W2_FW_MAX 640
 static inline int wide2d_fw(void) { return g_w2s.fw[0] > g_w2s.fw[1] ? g_w2s.fw[0] : g_w2s.fw[1]; }
 /* drawing into something other than the picture */
-static inline int wide2d_offscreen(void) { return g_w2s.cw && (g_w2s.cw * 10 < wide2d_fw() * 9 || g_w2s.cw > W2_FW_MAX); }
+static inline int wide2d_offscreen(void) { return g_w2s.scr || (g_w2s.cw && (g_w2s.cw * 10 < wide2d_fw() * 9 || g_w2s.cw > W2_FW_MAX)); }
 struct wide2d_win { int l, t, r, b, c; };
 static inline struct wide2d_win wide2d_window(void)
 {
@@ -198,6 +199,21 @@ static inline int wide2d_inset(int sx, int tx, int *d)
     }
     *d = wide2d_x(tx, w.c) - tx;
     return 1;
+}
+
+/* The viewport lies at the picture's upper left corner, neither as wide as it nor half (a player's part), and the scissor is inside it: an
+ * image drawn there to be read back (Pokemon Snap's photos, 280x210 and 104x78 in an image as wide as the picture). It is shown later as a
+ * piece of 2D, and squeezed there. */
+static inline void wide2d_scratch(void)
+{
+    const int *v = g_w2s.vw;
+    struct wide2d_win w;
+    g_w2s.scr = 0;
+    if (v[2] <= 0 || abs(v[0]) > 2 || abs(v[1]) > 2 || !g_w2s.have_sc
+        || (int)(g_w2s.sc1 >> 12 & 0xfff) > v[2] + 4 || (int)(g_w2s.sc1 & 0xfff) > v[3] + 4)
+        return;
+    w = wide2d_window();
+    g_w2s.scr = v[2] * 20 < w.r * 19 && abs(v[2] * 2 - w.r) > 8 && v[3] * 20 < w.b * 19;
 }
 
 /* The display list, read ahead: pc is the next command's address, gbi the commands (0 Fast3D, 1 F3DEX, 2 F3DEX2). */
@@ -811,6 +827,7 @@ static inline void wide2d_task_end(void *ctx, wide_emit_fn emit)
         emit(ctx, g_omh, g_oml);
     }
     g_sq2d = g_om_restore = 0;
+    g_w2s.vw[2] = 0; g_w2s.scr = 0;
 }
 
 /* the scissor for the RDP: an edge inside the picture moves with the squeeze (a 3D scissor too: GoldenEye clips each room to its door),
@@ -875,12 +892,30 @@ static inline void wide2d_fill(uint32_t *w0, uint32_t *w1)
     g_w2.fill_sq++;
 }
 
+/* a viewport is loaded (scale and translation, 10.2): the scissor before it is judged again when the view is scratch memory, or no more */
+static inline int wide2d_view(void *ctx, wide_emit_fn emit, int sx, int sy, int tx, int ty)
+{
+    int *v = g_w2s.vw, was = g_w2s.scr;
+    v[0] = tx - abs(sx); v[1] = ty - abs(sy); v[2] = tx + abs(sx); v[3] = ty + abs(sy);
+    wide2d_scratch();
+    if (was != g_w2s.scr && g_w2s.have_sc) {
+        uint32_t e0, e1;
+        wide2d_scissor_eff(&e0, &e1);
+        if (e0 != g_w2s.se0 || e1 != g_w2s.se1) {
+            g_w2s.se0 = e0; g_w2s.se1 = e1;
+            return emit(ctx, e0, e1);
+        }
+    }
+    return 0;
+}
+
 /* an RDP command passed through (not a texture rectangle) while N64_WIDE is set: tracked, and sent */
 static inline int wide2d_pass(void *ctx, wide_emit_fn emit, uint32_t w0, uint32_t w1)
 {
     unsigned op = w0 >> 24;
     if (op == 0xed) {
         g_w2s.sc0 = w0; g_w2s.sc1 = w1; g_w2s.have_sc = 1;
+        wide2d_scratch();
         wide2d_scissor_eff(&g_w2s.se0, &g_w2s.se1);
         return emit(ctx, g_w2s.se0, g_w2s.se1);
     }
@@ -893,6 +928,7 @@ static inline int wide2d_pass(void *ctx, wide_emit_fn emit, uint32_t w0, uint32_
             return 1;
         if (g_w2s.have_sc) {                            /* (a scissor set before its image: judged again) */
             uint32_t e0, e1;
+            wide2d_scratch();
             wide2d_scissor_eff(&e0, &e1);
             if (e0 != g_w2s.se0 || e1 != g_w2s.se1) {
                 g_w2s.se0 = e0; g_w2s.se1 = e1;
@@ -934,44 +970,40 @@ static inline int wide2d_edge(const struct wide2d_win *w, int l, int t, int r, i
 {
     const struct wide2d_run *q = &g_w2s.rr;
     uint8_t in[W2_PIECES / 8] = { 0 };
-    int *e = g_w2s.eb, id = q->i - 1, W = w->r - w->l, side = 0;
+    uint16_t m[64];                                     /* the item, grown from this piece: a tiled background is given up on early */
+    int *e = g_w2s.eb, id = q->i - 1, W = w->r - w->l, H = w->b - w->t, side = 0, n = 0, first = W2_PIECES;
     if (g_w2s.edx && l >= e[0] - 4 && t >= e[1] - 4 && r <= e[2] + 4 && b <= e[3] + 4)
         return g_w2s.edx;
-    if (id < 0 || id >= q->n || q->np != q->n)
+    if (id < 0 || id >= q->n || q->np != q->n || q->p[id].r <= q->p[id].l || q->p[id].b <= q->p[id].t)
         return 0;
-    for (int s = id; s < q->n && !side; s++) {
-        const struct wide2d_piece *p = &q->p[s];
-        int bx[4] = { p->l, p->t, p->r, p->b }, more = 1;
-        if (p->r <= p->l || p->b <= p->t || (abs(p->r - w->r) > 4 && abs(p->l - w->l) > 4))
-            continue;
-        memset(in, 0, sizeof(in));
-        in[s >> 3] = (uint8_t)(1 << (s & 7));
-        while (more) {
-            more = 0;
-            for (int i = id; i < q->n; i++) {
-                const struct wide2d_piece *o = &q->p[i];
-                if ((in[i >> 3] >> (i & 7) & 1) || o->r <= o->l || o->b <= o->t)
-                    continue;
-                for (int j = id; j < q->n; j++) {
-                    const struct wide2d_piece *a = &q->p[j];
-                    if ((in[j >> 3] >> (j & 7) & 1)
-                        && ((o->t == a->t && o->b == a->b && (o->l == a->r || o->r == a->l)) || (o->l == a->l && o->r == a->r && (o->t == a->b || o->b == a->t)))) {
-                        in[i >> 3] |= (uint8_t)(1 << (i & 7));
-                        if (o->l < bx[0]) bx[0] = o->l;
-                        if (o->t < bx[1]) bx[1] = o->t;
-                        if (o->r > bx[2]) bx[2] = o->r;
-                        if (o->b > bx[3]) bx[3] = o->b;
-                        more = 1;
-                        break;
-                    }
-                }
-            }
+    int bx[4] = { q->p[id].l, q->p[id].t, q->p[id].r, q->p[id].b };
+    in[id >> 3] = (uint8_t)(1 << (id & 7));
+    m[n++] = (uint16_t)id;
+    for (int k = 0; k < n; k++) {
+        const struct wide2d_piece *a = &q->p[m[k]];
+        if ((bx[2] - bx[0]) * 2 > W || (bx[3] - bx[1]) * 4 > H)
+            return 0;
+        if (m[k] < first && (abs(a->r - w->r) <= 4 || abs(a->l - w->l) <= 4)) {
+            first = m[k];
+            side = abs(a->r - w->r) <= 4 ? 1 : -1;
         }
-        if (!(in[id >> 3] >> (id & 7) & 1) || (bx[2] - bx[0]) * 2 > W || (bx[3] - bx[1]) * 4 > w->b - w->t)
-            continue;
-        side = abs(p->r - w->r) <= 4 ? 1 : -1;
-        memcpy(e, bx, sizeof(bx));
+        for (int i = id; i < q->n; i++) {
+            const struct wide2d_piece *o = &q->p[i];
+            if ((in[i >> 3] >> (i & 7) & 1) || o->r <= o->l || o->b <= o->t
+                || !((o->t == a->t && o->b == a->b && (o->l == a->r || o->r == a->l)) || (o->l == a->l && o->r == a->r && (o->t == a->b || o->b == a->t))))
+                continue;
+            if (n == 64)
+                return 0;
+            in[i >> 3] |= (uint8_t)(1 << (i & 7));
+            m[n++] = (uint16_t)i;
+            if (o->l < bx[0]) bx[0] = o->l;
+            if (o->t < bx[1]) bx[1] = o->t;
+            if (o->r > bx[2]) bx[2] = o->r;
+            if (o->b > bx[3]) bx[3] = o->b;
+        }
     }
+    if (side)
+        memcpy(e, bx, sizeof(bx));
     if (!side)
         return 0;
     g_w2s.edx = side > 0 ? (w->r - wide2d_x(w->r, w->c) + 2) & ~3 : -((wide2d_x(w->l, w->c) - w->l + 2) & ~3);
@@ -1042,7 +1074,7 @@ static inline int wide2d_rect(void *ctx, wide_emit_fn emit, uint32_t w0, uint32_
         if (nxh > 0xfff) nxh = 0xfff;
         if (nd > 32767) nd = 32767;
         if (nd < -32768) nd = -32768;
-        if (g_wide_edge > 0) {
+        if (g_wide_edge > 0 && g_wide2d_cur) {         /* (over a world this task drew: a menu without one stays together) */
             int e = wide2d_edge(&w, (int)xl, (int)(w1 & 0xfff), (int)xh, (int)yh);
             nxl += e; nxh += e;
             if (nxl < 0) nxl = 0;

@@ -383,6 +383,16 @@ static void layout(void)
     scissor(0, 0, 160, 240); CHECK(wide2d_inset(640, 320, &d) == 0, "a full view cut to the left half by the scissor taken for a small one");
     scissor(0, 0, 320, 240);
     cimg(1024); CHECK(wide2d_offscreen(), "an image 1024 wide taken for the picture"); cimg(320);
+    /* a view at the upper left corner that is no player's: an image drawn there to be read back (Pokemon Snap's photos), left as it is */
+    wide2d_view(0, capture, 208, 156, 208, 156); ncap = 0; scissor(0, 0, 104, 78); CHECK(SL(0) == 0 && SR(0) == 104 && wide2d_offscreen(), "a thumbnail's scissor: %.2f .. %.2f", SL(0), SR(0));
+    ncap = 0; scissor(0, 0, 320, 240); CHECK(!wide2d_offscreen(), "the picture's scissor after it: still scratch memory");
+    ncap = 0; scissor(0, 0, 280, 210); CHECK(SR(0) != 280, "a scissor before its view stays");
+    ncap = 0; wide2d_view(0, capture, 560, 420, 560, 420); CHECK(ncap == 1 && SR(0) == 280, "a scissor before a photo's view: %d commands", ncap);
+    ncap = 0; wide2d_view(0, capture, 640, 480, 640, 480); CHECK(ncap == 1 && SR(0) == 250 && !wide2d_offscreen(), "the full view after it: %d commands", ncap);
+    wide2d_view(0, capture, 320, 240, 320, 240); scissor(0, 0, 160, 120); CHECK(!wide2d_offscreen(), "player 1's view taken for scratch memory");
+    wide2d_view(0, capture, 640, 240, 640, 240); scissor(0, 0, 320, 120); CHECK(!wide2d_offscreen(), "the upper player's view taken for scratch memory");
+    wide2d_view(0, capture, 640, 480, 640, 480); scissor(0, 0, 100, 80); CHECK(!wide2d_offscreen(), "a door at the corner taken for scratch memory");
+    scissor(0, 0, 320, 240);
     /* an orthographic batch through a small view: all of it */
     { struct f3d_mtx o; double full[4][3] = { { 0, 0, 0 }, { 320, 0, 0 }, { 0, 240, 0 }, { 320, 240, 0 } };
       ortho(&o, 0, 320, 0, 240, -10, 10, 1);

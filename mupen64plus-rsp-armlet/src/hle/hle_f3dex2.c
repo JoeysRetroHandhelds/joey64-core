@@ -1010,6 +1010,8 @@ static int run_loop(struct f3 *f, int *handover)
                 return hle_decline(t, "G_MOVEMEM into the microcode's own buffers");
             uint32_t vp = hle_dm32(t, F2_VIEWPORT_SCALE), vt = hle_dm32(t, F2_VIEWPORT_TRANS);
             f3_dma_rd(f, dst, seg_addr(t, w1), (w0 >> 16) & 0xff);
+            if (g_wide_k > 0 && dst == F2_VIEWPORT_SCALE && wide2d_view(f, w2e2, (int16_t)hle_dm16(t, dst), (int16_t)hle_dm16(t, dst + 2), (int16_t)hle_dm16(t, dst + 8), (int16_t)hle_dm16(t, dst + 10)))
+                return HLE_DECLINE;
             if (g_wide_k > 0 && g_wide_mvp && dst != F2_MVP && (hle_dm32(t, F2_VIEWPORT_SCALE) != vp || hle_dm32(t, F2_VIEWPORT_TRANS) != vt))
                 hle_st8(t, F2_MVP_VALID, 0);            /* (the camera is judged against its viewport: the next G_VTX makes MVP again) */
             if (dst >= F2_MVP && dst < F2_MVP + 64)
