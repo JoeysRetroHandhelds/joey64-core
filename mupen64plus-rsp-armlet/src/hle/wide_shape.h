@@ -40,8 +40,8 @@ struct ws_scan {
     int draws;                          /* textured draws into the picture (a fill or an untextured fade is none) */
     int bgc, geo;                       /* percent of the picture: 2D images drawn before any camera's triangle; the cameras' triangles */
     uint8_t gb[WS_CELLS], gg[WS_CELLS];
-    int plane;                          /* the cameras show one plane that faces them: a 2D page drawn in 3D (Kirby 64's pause) */
-    double w0, w1;                      /* the least and most depth (clip W) of the vertices loaded under a camera */
+    int plane;                          /* the cameras show only planes that face them: a 2D page drawn in 3D (Kirby 64's pause; Toy Story 2's logos and title, its corners placed by hand; WCW Backstage Assault's title, in layers) */
+    int deep;                           /* corners loaded together under a camera lie at different depths (clip W): it shows more than pages that face it */
     int ncam, cams[WS_CAMS][4], ntex;
     struct ws_tex tex[WS_TEX];
 };
@@ -197,7 +197,6 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
     float vx[128][3];
     memset(vx, 0, sizeof(vx));
     memset(s, 0, offsetof(struct ws_scan, tex));
-    s->w0 = 1e30; s->w1 = -1e30;
     if (kind >= WS_NONE)
         return;
     if (!sc[2]) sc[2] = sc[3] = 1024;
@@ -253,7 +252,7 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
             }
             if (op == 0xf6 && z->cur && s->ncam && ws_covered(s, sc, a, b, cyc, oml)) {    /* the picture starts again here */
                 s->ncam = s->draws = s->ntex = s->bgc = s->geo = 0;
-                s->w0 = 1e30; s->w1 = -1e30;
+                s->deep = 0;
                 memset(s->gb, 0, sizeof(s->gb)); memset(s->gg, 0, sizeof(s->gg));
                 s->ok = s->full = lite = ct = added = nin = mi = mvok = 0;
             }
@@ -322,20 +321,18 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
                 else { f3d_mtx_mul_scalar(&m, &mv[mi], &r); mv[mi] = r; }
                 mvok = 1;
             }
-        } else if (kind != WS_F3D && op == (ex2 ? 0x02u : 0xb2u)) {        /* G_MODIFYVTX: corners placed one by one (Toy Story 2's play), not where they were loaded */
-            if (cam && z->cur) s->w0 = -1e30;
         } else if (op == (ex2 ? 0xd8u : 0xbdu)) {
             mi -= ex2 ? (int)(b / 64) : 1;
             if (mi < 0) mi = 0;
         } else if (op == (ex2 ? 0x01u : 0x04u)) {
-            /* only while it can change the answer: the 2D behind the cameras, the 3D on a full page, and whether the cameras' corners lie in one plane */
-            int xy = cam ? s->bgc >= 70 && s->geo < WS_GEO_OUT : !ct && s->bgc < 70, dw = cam && !(s->w1 - s->w0 > 0.01 * s->w1);
+            /* only while it can change the answer: the 2D behind the cameras, the 3D on a full page, and whether the cameras show more than pages */
+            int xy = cam ? s->bgc >= 70 && s->geo < WS_GEO_OUT : !ct && s->bgc < 70, dw = cam && !s->deep;
             if (z->cur && have_pj && (xy || dw)) {
                 int nv = ex2 ? (int)(a >> 12 & 0xff) : kind == WS_F3D ? (int)(a >> 20 & 15) + 1 : (int)(a >> 10 & 0x3f);
                 int v0 = ex2 ? (int)(a >> 1 & 0x7f) - nv : kind == WS_F3D ? (int)(a >> 16 & 15) : (int)(a >> 17 & 0x7f);
                 uint32_t p = ws_seg(seg, b);
-                double c[4][4];
-                if (!mvok) { if (cam) s->w0 = -1e30; continue; }
+                double c[4][4], w0 = 1e30, w1 = -1e30;
+                if (!mvok) { if (cam) s->deep = 1; continue; }
                 f3d_mtx_mul_scalar(&mv[mi], &pj, &r);
                 for (int i = 0; i < 4; i++) for (int k = 0; k < 4; k++) c[i][k] = r.i[i][k] + r.f[i][k] / 65536.0;
                 for (int i = 0; i < nv; i++, p += 16) {
@@ -344,10 +341,11 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
                         float *o = vx[v0 + i];
                         o[0] = (float)(x * c[0][0] + y * c[1][0] + h * c[2][0] + c[3][0]); o[1] = (float)(x * c[0][1] + y * c[1][1] + h * c[2][1] + c[3][1]); o[2] = (float)w;
                     }
-                    if (!cam) continue;                         /* how deep the corners lie: all in one plane? */
-                    if (w < s->w0) s->w0 = w;
-                    if (w > s->w1) s->w1 = w;
+                    if (!cam) continue;                         /* how deep the corners lie */
+                    if (w < w0) w0 = w;
+                    if (w > w1) w1 = w;
                 }
+                if (cam && w1 - w0 > 0.01 * w1) s->deep = 1;
             }
         } else if (op == (ex2 ? 0xdcu : 0x03u)) {
             if (((ex2 ? a : a >> 16) & 0xff) == (ex2 ? 8u : 0x80u)) {
@@ -376,7 +374,7 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
                 ws_box(s, sc);
             }
         }
-        if (!lite && s->ncam && s->w1 - s->w0 > 0.01 * s->w1 && (s->bgc < 70 || s->geo >= WS_GEO_OUT)) {
+        if (!lite && s->ncam && s->deep && (s->bgc < 70 || s->geo >= WS_GEO_OUT)) {
             int in;
             if (nin != s->ncam) { nin = s->ncam; cov = ws_cover(s, &in); }
             if ((s->box[2] - s->box[0]) * 10 >= s->cw * 8 && cov >= 90) s->ok = lite = 1;
@@ -386,7 +384,7 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
         s->box[0] = s->box[1] = 0; s->box[2] = s->cw; s->box[3] = s->cw * 3 / 4;
     }
     s->cam = ws_cover(s, &s->inner);
-    s->plane = s->ncam && s->ok && s->w1 > 0 && s->w1 - s->w0 <= 0.01 * s->w1;
+    s->plane = s->ncam && s->ok && !s->deep;
 }
 /* the pictures of the last few colour images, and the one being drawn */
 #define WS_BUFS 8
