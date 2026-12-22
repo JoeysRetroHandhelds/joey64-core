@@ -7449,7 +7449,10 @@ void complete_frame()
 #ifdef JOEY64_INTERP_TRACE
 	if (Gap::on())
 		Gap::tick();
-	if (Gap::choose() && Gap::new_up && Gap::choice.picture(Gap::new_up * (Itp::double_refresh ? 2 : 1), Gap::new_lead >= 2))
+	// Early: finished by the middle of the time the one before it is up. GoldenEye mixes pictures of one and two refreshes and finishes all
+	// one before their swap: asking two of the longer ones turned the hold on and off, for one of their three generated pictures at 120.
+	if (Gap::choose() && Gap::new_up &&
+	    Gap::choice.picture(Gap::new_up * (Itp::double_refresh ? 2 : 1), Gap::new_lead && Gap::new_lead * 2 >= Gap::new_up))
 	{
 		log_cb(RETRO_LOG_INFO, "interp: real pictures %s\n", Gap::choice.hold ? "wait for the generated ones (none is ready before its swap)"
 		                                                                       : "on their own refresh again");
