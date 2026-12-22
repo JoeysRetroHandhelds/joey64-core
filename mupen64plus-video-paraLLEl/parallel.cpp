@@ -110,12 +110,22 @@ extern "C" void parallel_ra_state(int restore)
 	RDP::ra_state(restore != 0);
 }
 
+// savestates_rdp_scissor: a savestate's two words for the game's last SetScissor (null at a load: a state without them)
+extern "C" void parallel_state_scissor(uint32_t *words, int restore)
+{
+	if (restore)
+		RDP::state_scissor_load(words);
+	else
+		RDP::state_scissor_save(words);
+}
+
 void parallelRomClosed(void)
 {
 }
 
 int parallelRomOpen(void)
 {
+	RDP::reset_scissor();
 	return parallel_init();
 }
 

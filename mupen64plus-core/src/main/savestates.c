@@ -74,7 +74,7 @@ enum { GB_CART_FINGERPRINT_OFFSET = 0x134 };
 enum { DD_DISK_ID_OFFSET = 0x43670 };
 
 static const char* savestate_magic = "M64+SAVE";
-static const int savestate_latest_version = 0x00010A00;  /* 1.10 */
+static const int savestate_latest_version = 0x00010B00;  /* 1.11 */
 static const unsigned char pj64_magic[4] = { 0xC8, 0xA6, 0xD8, 0x23 };
 
 static savestates_job job = savestates_job_nothing;
@@ -269,6 +269,7 @@ static unsigned ss_tlb_saves_skipped, ss_tlb_loads_skipped;
  * copies back only those pages. The state's RDRAM is then whole only for those pages: it's run-ahead's alone, put
  * back once. N64_STATE_COW=0: the full copy. */
 void (*savestates_rdp_settle)(void);
+void (*savestates_rdp_scissor)(uint32_t *words, int restore);
 #ifdef SS_COW
 static struct
 {
@@ -657,6 +658,7 @@ int savestates_load_m64p(struct device* dev, const void *data)
     char queue[1024];
     unsigned char using_tlb_data[4];
     unsigned char data_0001_0200[4096]; // 4k for extra state from v1.2
+    uint32_t rdp_scissor[2] = { 0, 0 };
 
     uint32_t* cp0_regs = r4300_cp0_regs(&dev->r4300.cp0);
 
@@ -1509,6 +1511,14 @@ int savestates_load_m64p(struct device* dev, const void *data)
             dev->ai.fifo[0].address = GETDATA(curr, uint32_t);
             dev->ai.fifo[1].address = GETDATA(curr, uint32_t);
         }
+
+        /* Joey64 (2026-12-21): the RDP's scissor. A game that sends it once at boot (Space Invaders) drew nothing after
+         * a load into a fresh start. */
+        if (version >= 0x00010B00)
+        {
+            rdp_scissor[0] = GETDATA(curr, uint32_t);
+            rdp_scissor[1] = GETDATA(curr, uint32_t);
+        }
     }
     else
     {
@@ -1579,6 +1589,9 @@ int savestates_load_m64p(struct device* dev, const void *data)
 
     /* reset fb state */
     poweron_fb(&dev->dp.fb);
+
+    if (savestates_rdp_scissor)
+        savestates_rdp_scissor(version >= 0x00010B00 ? rdp_scissor : NULL, 1);
 
     /* Joey64: this play's VI refresh, not the one the state was made with */
     vi_refresh_after_state(&dev->vi);
@@ -2702,6 +2715,14 @@ int savestates_save_m64p(const struct device* dev, void *data)
     /* addresses of the two queued AI DMAs (since 1.10, mupen64plus-core PR 1210) */
     PUTDATA(curr, uint32_t, dev->ai.fifo[0].address);
     PUTDATA(curr, uint32_t, dev->ai.fifo[1].address);
+
+    /* the RDP's scissor (since 1.11); zeros with another RDP plugin */
+    {
+        uint32_t rdp_scissor[2] = { 0, 0 };
+        if (savestates_rdp_scissor)
+            savestates_rdp_scissor(rdp_scissor, 0);
+        PUTARRAY(rdp_scissor, curr, uint32_t, 2);
+    }
 
     init_work(&save->work, savestates_save_m64p_work);
     queue_work(&save->work);
