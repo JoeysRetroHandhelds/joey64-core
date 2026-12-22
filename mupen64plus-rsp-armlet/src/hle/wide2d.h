@@ -23,7 +23,7 @@
 extern int32_t g_wide_k;
 extern int g_wide2d_cur, g_wide2d_prev, g_ortho_pending, g_cc_seen, g_om_seen, g_sq2d, g_om_restore, g_wide_down;
 extern uint32_t g_cc0, g_cc1, g_omh, g_oml;
-struct wide2d_counts { unsigned long ortho_sq, ortho_full, rect_sq, rect_copy, rect_full, rect_marked, rect_flip, rect_nocc, rect_relin, ortho_relin, rect_off, rect_layer, rect_frame, rect_side, fill_sq, fill_kept, scissor_sq, vp_moved; };
+struct wide2d_counts { unsigned long ortho_sq, ortho_full, rect_sq, rect_copy, rect_full, rect_marked, rect_flip, rect_nocc, rect_relin, ortho_relin, rect_off, rect_layer, rect_frame, rect_side, fill_sq, fill_kept, scissor_sq, vp_moved, cover3d, edge; };
 extern struct wide2d_counts g_w2;
 
 unsigned joey64_rdp_upscaling(void);
@@ -80,9 +80,13 @@ struct wide2d_state {
     int vp_sx, vp_tx;                   /* the viewport's scale and translation, x (the last product's) */
     uint32_t ti_w0;                     /* the last G_SETTIMG's first word */
     int vp_sy, vp_ty;
+    int psq;                            /* the last product was a camera's, and squeezed */
+    int32_t bk;                         /* what the first batch's matrix is to be multiplied by (wide2d_batch) */
+    int eb[4], edx;                     /* N64_WIDE_EDGE: the item at the picture's side, and how far it moves (0: none yet) */
     struct wide2d_run rr, fr;           /* what was read ahead: rectangles, flat (orthographic) triangles by matrix */
 };
 extern struct wide2d_state g_w2s;
+extern int g_wide_edge;                 /* N64_WIDE_EDGE=1, set for a game: wide2d_edge */
 extern int g_wide_vt;                   /* added to the viewport's x translation as the vertex code reads it (a small viewport moved with the squeeze) */
 
 #define W2_FW_MIN 256
@@ -619,6 +623,7 @@ static inline void wide2d_task_begin(void)
     memset(g_w2s.win[0], 0, sizeof(g_w2s.win[0]));
     g_w2s.fw[0] = g_w2s.cw >= W2_FW_MIN && g_w2s.cw <= W2_FW_MAX ? g_w2s.cw : 0;
     g_w2s.rr.i = g_w2s.rr.n = g_w2s.fr.i = g_w2s.fr.n = 0;
+    g_w2s.edx = 0;
     if (g_sq2d) {
         g_sq2d = 0;
         g_om_restore = 1;
@@ -637,8 +642,42 @@ static inline void wide2d_recompute_(int persp)
     }
     if (!persp)
         g_ortho_pending = 1;
+    else if (g_w2s.psq)
+        g_ortho_pending = 2;
 }
 #define wide2d_recompute(pj) wide2d_recompute_(wide_is_perspective((const struct f3d_mtx *)(const void *)(pj)))
+
+/* a batch comes: 1 when it must be looked at (the first one after an orthographic recompute, or of 4 vertices after a squeezed camera's) */
+static inline int wide2d_pending(unsigned n)
+{
+    if (g_ortho_pending == 2 && n != 4)
+        g_ortho_pending = 0;
+    return g_ortho_pending;
+}
+/* A rectangle placed in the 3D scene so that it fills the 4:3 picture to its sides (Pokemon Snap's fade to black): it fills the wide one
+ * too. mp is squeezed. */
+static inline int wide2d_cover3d(const struct f3d_mtx *mp, const double (*v)[3], unsigned n)
+{
+    double k = g_wide_k / 65536.0, w0 = 0;
+    int seen = 0;
+    if (n != 4)
+        return 0;
+    for (unsigned i = 0; i < 4; i++) {
+        double o[4];
+        for (int c = 0; c < 4; c++) {
+            o[c] = wide_mtx_get(mp, 3, c) / 65536.0;
+            for (int r = 0; r < 3; r++) o[c] += v[i][r] * wide_mtx_get(mp, r, c) / 65536.0;
+        }
+        if (o[3] <= 0 || (i && fabs(o[3] - w0) > 0.005 * w0))
+            return 0;
+        w0 = o[3];
+        o[0] /= o[3] * k; o[1] /= o[3];
+        if (fabs(o[0]) < 0.98 || fabs(o[0]) > 1.04 || fabs(o[1]) < 0.98 || fabs(o[1]) > 1.04)
+            return 0;
+        seen |= 1 << ((o[0] > 0) * 2 + (o[1] > 0));
+    }
+    return seen == 15;
+}
 
 /* the first batch after an orthographic recompute: 1 when the product mp is to be squeezed (then g_sq2d is set); v = model x y z */
 static inline int wide2d_batch_(const struct f3d_mtx *mp, const double (*v)[3], unsigned n, const struct wide2d_src *src)
@@ -648,6 +687,15 @@ static inline int wide2d_batch_(const struct f3d_mtx *mp, const double (*v)[3], 
     unsigned i;
     if (!g_ortho_pending)
         return 0;
+    g_w2s.bk = g_wide_k;
+    if (g_ortho_pending == 2) {
+        g_ortho_pending = 0;
+        if (g_wide_vt || !wide2d_cover3d(mp, v, n))
+            return 0;
+        g_w2s.bk = (int32_t)(((int64_t)65536 * 65536 + g_wide_k - 1) / g_wide_k);       /* (the squeeze taken back) */
+        g_w2.cover3d++;
+        return 1;
+    }
     g_ortho_pending = 0;
     if (!wide2d_on() || wide2d_offscreen())
         return 0;
@@ -832,6 +880,59 @@ static inline uint32_t wide2d_om(uint32_t omh, uint32_t oml)
     return om_h_eff();
 }
 
+/* N64_WIDE_EDGE: an item that touches the picture's left or right side (Pokemon Snap's film counter) goes on to the wide picture's side, in
+ * its shape. The item: the pieces of the run that share a whole side with the one that touches, at most half the picture wide and a quarter
+ * high; and what is drawn on it after. Set per game: elsewhere sprites that move past the side, or one of a pair of gauges, would jump.
+ * Returns how far this piece moves on, 10.2. */
+static inline int wide2d_edge(const struct wide2d_win *w, int l, int t, int r, int b)
+{
+    const struct wide2d_run *q = &g_w2s.rr;
+    uint8_t in[W2_PIECES / 8] = { 0 };
+    int *e = g_w2s.eb, id = q->i - 1, W = w->r - w->l, side = 0;
+    if (g_w2s.edx && l >= e[0] - 4 && t >= e[1] - 4 && r <= e[2] + 4 && b <= e[3] + 4)
+        return g_w2s.edx;
+    if (id < 0 || id >= q->n || q->np != q->n)
+        return 0;
+    for (int s = id; s < q->n && !side; s++) {
+        const struct wide2d_piece *p = &q->p[s];
+        int bx[4] = { p->l, p->t, p->r, p->b }, more = 1;
+        if (p->r <= p->l || p->b <= p->t || (abs(p->r - w->r) > 4 && abs(p->l - w->l) > 4))
+            continue;
+        memset(in, 0, sizeof(in));
+        in[s >> 3] = (uint8_t)(1 << (s & 7));
+        while (more) {
+            more = 0;
+            for (int i = id; i < q->n; i++) {
+                const struct wide2d_piece *o = &q->p[i];
+                if ((in[i >> 3] >> (i & 7) & 1) || o->r <= o->l || o->b <= o->t)
+                    continue;
+                for (int j = id; j < q->n; j++) {
+                    const struct wide2d_piece *a = &q->p[j];
+                    if ((in[j >> 3] >> (j & 7) & 1)
+                        && ((o->t == a->t && o->b == a->b && (o->l == a->r || o->r == a->l)) || (o->l == a->l && o->r == a->r && (o->t == a->b || o->b == a->t)))) {
+                        in[i >> 3] |= (uint8_t)(1 << (i & 7));
+                        if (o->l < bx[0]) bx[0] = o->l;
+                        if (o->t < bx[1]) bx[1] = o->t;
+                        if (o->r > bx[2]) bx[2] = o->r;
+                        if (o->b > bx[3]) bx[3] = o->b;
+                        more = 1;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!(in[id >> 3] >> (id & 7) & 1) || (bx[2] - bx[0]) * 2 > W || (bx[3] - bx[1]) * 4 > w->b - w->t)
+            continue;
+        side = abs(p->r - w->r) <= 4 ? 1 : -1;
+        memcpy(e, bx, sizeof(bx));
+    }
+    if (!side)
+        return 0;
+    g_w2s.edx = side > 0 ? (w->r - wide2d_x(w->r, w->c) + 2) & ~3 : -((wide2d_x(w->l, w->c) - w->l + 2) & ~3);
+    g_w2.edge++;
+    return g_w2s.edx;
+}
+
 /* a texture rectangle (w0 w1: G_TEXRECT / FLIP, h1: s t, h2: dsdx dtdy) while wide2d_on(): squeezed about the frame centre, or as it
  * is (flipped, marked by a code's hook, fill mode, 90% of the frame wide, copy mode without a known combiner). dm_omh / dm_oml: the
  * microcode's othermode copy, used until a mode has been seen going to the RDP. src: the display list after it, or NULL. */
@@ -869,11 +970,16 @@ static inline int wide2d_rect(void *ctx, wide_emit_fn emit, uint32_t w0, uint32_
         if (nxh > 0xfff) nxh = 0xfff;
         if (nd > 32767) nd = 32767;
         if (nd < -32768) nd = -32768;
+        if (!wide_soften() && (copy || ((omh >> 12) & 3) == 0))
+            h1 = wide2d_shift_s(h1, wide2d_s_shift((int32_t)xh, (int32_t)xl, dsdx, nxh, nxl, nd));
+        if (g_wide_edge > 0) {
+            int e = wide2d_edge(&w, (int)xl, (int)(w1 & 0xfff), (int)xh, (int)yh);
+            nxl += e; nxh += e;
+            if (nxl < 0) nxl = 0;
+        }
         nw0 = (w0 & 0xff000000u) | ((uint32_t)nxh << 12) | (yh & 0xfff);
         nw1 = (w1 & 0xff000fffu) | ((uint32_t)nxl << 12);
         nh2 = ((uint32_t)(uint16_t)nd << 16) | (h2 & 0xffff);
-        if (!wide_soften() && (copy || ((omh >> 12) & 3) == 0))
-            h1 = wide2d_shift_s(h1, wide2d_s_shift((int32_t)xh, (int32_t)xl, dsdx, nxh, nxl, nd));
         if (copy) {
             uint32_t h = (omh & ~((3u << 20) | (3u << 12) | (1u << 19))) | (wide_soften() ? (2u << 12) : 0);
             if (emit(ctx, 0xe7000000u, 0) || emit(ctx, h, 0x00504240u) || emit(ctx, 0xfcffffffu, 0xfffcf279u))

@@ -236,6 +236,7 @@ int g_wide_down;
  * WIDE_ALREADY camera is drawn as it is and only the 2D is squeezed (wide2d.h), with the game's 4:3 cameras the code leaves; nothing stands
  * down. Not for a code that corrects the 2D itself. */
 static int g_wide_code = -1;
+int g_wide_edge;                                /* N64_WIDE_EDGE=1 (set for a game): an item at the picture's side goes on to the wide picture's (wide2d_edge) */
 /* While a squeezed orthographic matrix is in use, point sampling is drawn bilinear: SM64's menu text is textured quads through it,
  * and squeezed to 3/4 point sampling drops every fourth texel column. g_sq2d: that matrix is current; g_om_restore: the game's own
  * othermode is to go back to the RDP before the next command (the matrix changed). */
@@ -263,9 +264,9 @@ static void wide_note(void)
     if (++g_wide.n % 4096 == 0) {
         armlet_log(M64MSG_INFO, "wide: of the last 4096 MP recomputes %lu had the game's own perspective and were widened (k %.4f), %lu a perspective of another aspect (last %.4f) left as it is, %lu no perspective (orthographic, left as it is)",
                    g_wide.widened, g_wide_k / 65536.0, g_wide.other_persp, g_wide.last_other, g_wide.flat);
-        armlet_log(M64MSG_INFO, "wide 2D: orthographic draws squeezed %lu, kept full (full width or past an edge) %lu; texture rectangles squeezed %lu (of them copy mode %lu), kept full %lu, marked by a code %lu, flipped (left) %lu, copy mode without a known combiner (left) %lu, point-sampled made bilinear %lu; squeezed orthographic draws made bilinear %lu; rectangles left: off the picture %lu, tiling the whole picture %lu, copies of it %lu, side borders %lu; fills squeezed %lu, kept %lu; scissors moved %lu, small views moved %lu",
+        armlet_log(M64MSG_INFO, "wide 2D: orthographic draws squeezed %lu, kept full (full width or past an edge) %lu; texture rectangles squeezed %lu (of them copy mode %lu), kept full %lu, marked by a code %lu, flipped (left) %lu, copy mode without a known combiner (left) %lu, point-sampled made bilinear %lu; squeezed orthographic draws made bilinear %lu; rectangles left: off the picture %lu, tiling the whole picture %lu, copies of it %lu, side borders %lu; fills squeezed %lu, kept %lu; scissors moved %lu, small views moved %lu; covers placed in 3D left full %lu, items moved to the side %lu",
                    g_w2.ortho_sq, g_w2.ortho_full, g_w2.rect_sq, g_w2.rect_copy, g_w2.rect_full, g_w2.rect_marked, g_w2.rect_flip, g_w2.rect_nocc, g_w2.rect_relin, g_w2.ortho_relin,
-                   g_w2.rect_off, g_w2.rect_layer, g_w2.rect_frame, g_w2.rect_side, g_w2.fill_sq, g_w2.fill_kept, g_w2.scissor_sq, g_w2.vp_moved);
+                   g_w2.rect_off, g_w2.rect_layer, g_w2.rect_frame, g_w2.rect_side, g_w2.fill_sq, g_w2.fill_kept, g_w2.scissor_sq, g_w2.vp_moved, g_w2.cover3d, g_w2.edge);
         g_wide.widened = g_wide.other_persp = g_wide.flat = 0;
         memset(&g_w2, 0, sizeof(g_w2));
     }
@@ -297,6 +298,7 @@ void wide_mvp(const struct f3d_mtx *pj, struct f3d_mtx *mp, int sx, int sy, int 
     double a;
     int in, d = 0;
     g_wide_vt = 0;
+    g_w2s.psq = 0;
     g_w2s.vp_sx = sx;
     g_w2s.vp_tx = tx;
     g_w2s.vp_sy = sy;
@@ -326,6 +328,10 @@ void wide_mvp(const struct f3d_mtx *pj, struct f3d_mtx *mp, int sx, int sy, int 
     if (g_wide_code < 0) {
         const char *e = getenv("N64_WIDE_CODE");
         g_wide_code = e && *e == '1';
+        e = getenv("N64_WIDE_EDGE");
+        g_wide_edge = e && *e == '1';
+        if (g_wide_edge)
+            armlet_log(M64MSG_INFO, "wide: N64_WIDE_EDGE: a 2D item at the picture's side goes on to the wide picture's side");
     }
     if (g_wide_down)
         return;
@@ -356,6 +362,7 @@ void wide_mvp(const struct f3d_mtx *pj, struct f3d_mtx *mp, int sx, int sy, int 
             g_wide_vt = d;
             g_w2.vp_moved++;
         }
+        g_w2s.psq = 1;
         g_wide.widened++;
         g_wide2d_cur = 1;
     } else {
@@ -386,7 +393,9 @@ static void mtx_recompute(struct hle_task *t, const struct f3d_layout *lay)
         }
         wide_mvp(&pj, &mp, (int16_t)hle_dm16(t, lay->viewport), (int16_t)hle_dm16(t, lay->viewport + 2), (int16_t)hle_dm16(t, lay->viewport + 8), (int16_t)hle_dm16(t, lay->viewport + 10));
         if (!wide_is_perspective(&pj))
-            g_ortho_pending = 1;                        /* decided at the next G_VTX (wide2d_on, the batch's place) */
+            g_ortho_pending = 1;
+        else if (g_w2s.psq)
+            g_ortho_pending = 2;                        /* decided at the next G_VTX (wide2d_on, the batch's place) */
     }
     f3d_store_mtx(&mp, t->dmem, lay->mp);
 }
@@ -569,7 +578,7 @@ static int cmd_vtx(struct f3d_task *f, uint32_t w0, uint32_t w1)
             f3d_load_vin12(&in[i], s.img, s.base + MUT(497, off, 0) + 12 * i, s.ram, t->dmem, f->b->pal);
         else
             f3d_load_vin(&in[i], s.img, s.base + 16 * i, s.ram);
-    if (g_ortho_pending) {                              /* (N64_WIDE 2D: the first batch through an orthographic projection, wide2d.h) */
+    if (g_ortho_pending && wide2d_pending(n)) {         /* (N64_WIDE 2D: the first batch through an orthographic projection, wide2d.h) */
         struct f3d_mtx mp;
         double v[32][3];
         f3d_load_mtx(&mp, t->dmem, lay->mp, 0);
@@ -580,7 +589,7 @@ static int cmd_vtx(struct f3d_task *f, uint32_t w0, uint32_t w1)
         f3d_load_mtx(&pj, t->dmem, lay->mv + 0x40, 0);
         src.mv = &mv; src.pj = &pj;
         if (wide2d_batch(&mp, v, i, f->b->vtx12 || f->b->tri_wr ? NULL : &src)) {
-            wide_squeeze_x(&mp, g_wide_k);
+            wide_squeeze_x(&mp, g_w2s.bk);
             f3d_store_mtx(&mp, t->dmem, lay->mp);
             f->ctx_bad = f3d_load_vctx(&f->ctx, t->dmem, lay);
             if (f->ctx_bad)

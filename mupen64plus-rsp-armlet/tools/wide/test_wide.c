@@ -9,7 +9,7 @@
 
 /* wide2d.h's state (f3d.c's in the core) */
 int32_t g_wide_k = 49152;
-int g_wide2d_cur, g_wide2d_prev, g_ortho_pending, g_cc_seen, g_om_seen, g_sq2d, g_om_restore, g_wide_down;
+int g_wide2d_cur, g_wide2d_prev, g_ortho_pending, g_cc_seen, g_om_seen, g_sq2d, g_om_restore, g_wide_down, g_wide_edge;
 uint32_t g_cc0, g_cc1, g_omh, g_oml;
 struct wide2d_counts g_w2;
 struct wide2d_state g_w2s;
@@ -95,6 +95,7 @@ static void trect(double l, double t, double r, double b, uint32_t st, unsigned 
 }
 struct tr { double l, t, r, b; };
 /* a list of rectangles as a game writes it (load, rectangle, halves), then each sent through in order; how many kept their place */
+static double sent[200][2];                         /* run: where each rectangle went */
 static int run(const struct tr *q, int n, int gbi2, unsigned step, uint32_t tail)
 {
     int kept = 0, copy = step == 4096;
@@ -109,6 +110,7 @@ static int run(const struct tr *q, int n, int gbi2, unsigned step, uint32_t tail
         ncap = 0;
         trect(q[i].l, q[i].t, q[i].r, q[i].b, 0, step, (uint32_t)(2 + 10 * i + 10) * 4, gbi2);
         kept += ncap == 2 && CL(0) == q[i].l && CR(0) == q[i].r;
+        for (int j = 0; j < ncap; j++) if (cap[j][0] >> 24 == 0xe4) { sent[i][0] = CL(j); sent[i][1] = CR(j); }
     }
     return kept;
 }
@@ -201,6 +203,37 @@ static void layout(void)
     game(320, 0, 0, 320, 240); d = run(q, n, 1, 1024, 0x05000000u); CHECK(d == n, "two layers that make a picture: %d of %d kept", d, n);
     for (n = 0; n < 4; n++) { q[n].l = 20 + n * 72; q[n].r = q[n].l + 64; q[n].t = 196; q[n].b = 220; }
     game(320, 8, 8, 311, 231); d = run(q, n, 1, 1024, 0x05000000u); CHECK(d == 0, "a row of buttons: %d kept", d);
+    /* Pokemon Snap's film counter, with N64_WIDE_EDGE: the strip and its digits move on to the side, the Z icon does not; off: as ever */
+    { static const double f[7][4] = { { 268, 189, 296, 217 }, { 257, 22, 301, 40 }, { 301, 22, 320, 40 }, { 257, 40, 301, 42 }, { 301, 40, 320, 42 }, { 286, 24, 294, 40 }, { 278, 24, 286, 40 } };
+    static const double wl[7] = { 241, 272.75, 305.75, 272.75, 305.75, 294.5, 288.5 }, wr[7] = { 262, 305.75, 320, 305.75, 320, 300.5, 294.5 };
+    for (int e = 0; e < 2; e++) {
+        g_wide_edge = e;
+        for (n = 0; n < 7; n++) { q[n].l = f[n][0]; q[n].t = f[n][1]; q[n].r = f[n][2]; q[n].b = f[n][3]; }
+        game(320, 0, 0, 320, 240); run(q, n, 1, 1024, 0x05000000u);
+        for (int i = 0; i < 7; i++) {
+            double o = e || !i ? 0 : 40;
+            CHECK(sent[i][0] == wl[i] - o && sent[i][1] == wr[i] - o, "film counter, edge %d, piece %d: %.2f..%.2f (want %.2f..%.2f)", e, i, sent[i][0], sent[i][1], wl[i] - o, wr[i] - o);
+        }
+    }
+    g_wide_edge = 0; }
+    /* its fade: a 3D rectangle that fills the 4:3 picture to its sides; a smaller one, a turned one and one of a skybox's size are scenery */
+    { struct f3d_mtx p, m = { { { 0 } } }, mp0;
+    static const double z[4] = { 1.0, 0.9, 1.0, 1.4 };
+    persp(&p, 45, 4 / 3.f, 8, 1000, 1);
+    for (int r = 0; r < 4; r++) m.i[r][r] = 1;
+    m.i[3][2] = -290;
+    f3d_mtx_mul_scalar(&m, &p, &mp0);
+    for (int i = 0; i < 4; i++) {
+        double h = 290 * tan(22.5 * M_PI / 180) * z[i], w = h * 4 / 3, v[4][3];
+        struct f3d_mtx mp = mp0;
+        for (int j = 0; j < 4; j++) { v[j][0] = j == 0 || j == 3 ? -w : w; v[j][1] = j < 2 ? -h : h; v[j][2] = i == 2 && j < 2 ? 30 : 0; }
+        game(320, 0, 0, 320, 240); wide_squeeze_x(&mp, g_wide_k); g_w2s.vp_sx = 640; g_w2s.vp_tx = 640; g_ortho_pending = 2;
+        d = wide2d_pending(4) && wide2d_batch(&mp, v, 4, 0);
+        CHECK(d == (i == 0), "3D rectangle %d: taken for a cover: %d", i, d);
+        if (d) { wide_squeeze_x(&mp, g_w2s.bk); for (int r = 0; r < 4; r++) CHECK(abs(wide_mtx_get(&mp, r, 0) - wide_mtx_get(&mp0, r, 0)) <= 2, "the squeeze taken back, row %d", r); }
+        CHECK(!g_ortho_pending, "still pending");
+    }
+    g_ortho_pending = 2; CHECK(!wide2d_pending(8) && !g_ortho_pending, "8 vertices are no cover"); }
     /* each row in a list of its own, called one after the other */
     for (int gbi2 = 0; gbi2 < 2; gbi2++) {
         int kept = 0, sub[10];

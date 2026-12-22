@@ -232,7 +232,7 @@ static int wide_ortho_batch(struct f3 *f, const struct fx2_vin *in, unsigned n)
     if (!wide2d_batch(&mp, v, n, &src))
         return 0;
     _Static_assert(sizeof(mp) == sizeof(struct f3d_mtx), "matrix layout");
-    wide_squeeze_x((struct f3d_mtx *)(void *)&mp, g_wide_k);
+    wide_squeeze_x((struct f3d_mtx *)(void *)&mp, g_w2s.bk);
     f2_st_mtx(t, F2_MVP, &mp);
     return wide2d_after_squeeze(f, w2e2) ? -1 : 1;
 }
@@ -242,7 +242,7 @@ int f3_wide_vtx(struct f3 *f, const struct fx2_vin *in, unsigned n)
 {
     if (!hle_dm8(f->t, F2_MVP_VALID))
         do_mtx_mul_mvp(f, f->w0);
-    return g_ortho_pending && wide_ortho_batch(f, in, n) < 0 ? HLE_DECLINE : HLE_OK;
+    return g_ortho_pending && wide2d_pending(n) && wide_ortho_batch(f, in, n) < 0 ? HLE_DECLINE : HLE_OK;
 }
 
 static inline unsigned first_slot(unsigned first, unsigned i) { return (first + F2_VSTRIDE * i - 0x420) / F2_VSTRIDE; }
@@ -378,7 +378,7 @@ static int cmd_vtx(struct f3 *f)
     } else
         for (i = 0; i < n + (n & 1); i++)
             f2_ld_vin(t, s4 + 16 * i, &in[i]);
-    if (g_ortho_pending) {                              /* (N64_WIDE 2D: the first batch through an orthographic projection) */
+    if (g_ortho_pending && wide2d_pending(n)) {                              /* (N64_WIDE 2D: the first batch through an orthographic projection) */
         int sq = wide_ortho_batch(f, in, n);
         if (sq < 0)
             return HLE_DECLINE;

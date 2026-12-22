@@ -359,7 +359,7 @@ static struct wide2d_src w2_src(struct f3dex_task *f, uint32_t pc)
 }
 static int w2_held;
 static uint32_t w2_hw0, w2_hw1;
-#define W2_SQUEEZE(mp) do { _Static_assert(sizeof(*(mp)) == sizeof(struct f3d_mtx), "matrix layout"); wide_squeeze_x((struct f3d_mtx *)(void *)(mp), g_wide_k); } while (0)
+#define W2_SQUEEZE(mp) do { _Static_assert(sizeof(*(mp)) == sizeof(struct f3d_mtx), "matrix layout"); wide_squeeze_x((struct f3d_mtx *)(void *)(mp), g_w2s.bk); } while (0)
 
 /* ---- overlays ------------------------------------------------------------------------------------------------------------------------------------------------------------------- */
 static void load_overlay(struct f3dex_task *f, int k)           /* the DMA table entry at DMEM 8 + 8k: dram word, length-1 halfword, memory address halfword */
@@ -558,7 +558,7 @@ static int cmd_vtx(struct f3dex_task *f, uint32_t w0, uint32_t w1)
         return hle_decline(t, "G_VTX: light state unusual");
     for (i = 0; i < cnt; i++)
         f3dex_load_vin(&in[i], s.img, s.base + 16 * i, s.ram);
-    if (g_ortho_pending && !f->b->l3brk) {              /* (N64_WIDE 2D: the first batch through an orthographic projection) */
+    if (g_ortho_pending && wide2d_pending(cnt) && !f->b->l3brk) {              /* (N64_WIDE 2D: the first batch through an orthographic projection) */
         struct f3dex_mtx mp;
         double v[32][3];
         f3dex_load_mtx(&mp, t->dmem, f->L->mvp, 0);
