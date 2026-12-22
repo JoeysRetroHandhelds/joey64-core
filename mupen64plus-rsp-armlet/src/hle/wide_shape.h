@@ -174,6 +174,17 @@ static inline void ws_marktri(const struct ws_scan *s, uint8_t *g, int *n, const
     *n = k * 100 / WS_CELLS;
 }
 
+/* the list draws an opaque single-colour rectangle over all the cameras seen so far: what they drew is gone (Kirby 64's pause page) */
+static inline int ws_covered(const struct ws_scan *s, const int *sc, uint32_t a, uint32_t b, int cyc, uint32_t oml)
+{
+    int r[4] = { (int)(b >> 14 & 0x3ff), (int)(b >> 2 & 0x3ff), (int)(a >> 14 & 0x3ff) + (cyc >= 2), (int)(a >> 2 & 0x3ff) + (cyc >= 2) };
+    int k = cyc == 1 ? 2 : 0;                           /* the last cycle's blender: colour in * 0 + colour in * 1 is opaque too */
+    if (cyc < 2 && (oml & 0x4000) && !((oml >> (26 - k) & 3) == 3 && (oml >> (18 - k) & 3) == 2)) return 0;
+    for (int i = 0; i < 2; i++) { if (r[i] < sc[i]) r[i] = sc[i]; if (r[2 + i] > sc[2 + i]) r[2 + i] = sc[2 + i]; }
+    for (int i = 0; i < s->ncam; i++)
+        if (r[0] > s->cams[i][0] + 1 || r[1] > s->cams[i][1] + 1 || r[2] < s->cams[i][2] - 1 || r[3] < s->cams[i][3] - 1) return 0;
+    return s->ncam > 0;
+}
 static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc, int kind, struct ws_rdp *z)
 {
     uint32_t seg[16] = { 0 }, ret[18], timg = 0, zimg = 0xffffffffu, la = 0, half1 = 0;
@@ -181,6 +192,8 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
     int tw = 0, tsz = 0, tfm = 0, lw = 0, lblock = 0, lus = 0, lut = 0, l16 = 0, tus[8] = { 0 }, tut[8] = { 0 }, tl[8] = { 0 };
     struct f3d_mtx pj, m, r, mv[WS_MTX];
     int mi = 0, mvok = 0, nin = 0, cov = 0, ct = 0;       /* ct: a camera's triangle was seen, so what comes now is not behind the 3D */
+    int lite = 0, cyc = 0;                              /* lite: the shape is clear unless something covers it, so only that is looked for */
+    uint32_t oml = 0x4000;
     float vx[128][3];
     memset(vx, 0, sizeof(vx));
     memset(s, 0, offsetof(struct ws_scan, tex));
@@ -198,6 +211,12 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
         int ex2 = kind == WS_F3DEX2 || kind == WS_S2DEX2, spr = kind == WS_S2DEX1 || kind == WS_S2DEX2;
         s->n++;
         pc = (pc + 8) & 0x7ffff8;
+        if (lite) {
+            if (op == 0xe4 || op == 0xe5) { pc = (pc + 16) & 0x7ffff8; continue; }
+            if (spr ? op < 0xaf || op == 0xda || op == 0xdc : ex2 ? op < 0xd7 || op == 0xd8 || (op == 0xda && ((a ^ 1) & 5) != 5 && !(a & 4)) : (op < 0xaf && op != 0x01 && op != 0x03 && op != 0x06) || (op >= 0xb1 && op <= 0xb3) || op == 0xb5 || op == 0xb6 || op == 0xbd || op == 0xbf || (op == 0x01 && !(a >> 16 & 1)))
+                if (op != (ex2 ? 0xdeu : 0x06u)) continue;
+            if (op > 0xef && op != 0xf6 && op != 0xfe && op != 0xff) continue;
+        }
         if (op >= 0xe4 && op != 0xe8 && op != 0xe7 && op != 0xe6 && op != 0xe9) {       /* the RDP's own */
             if (op == 0xff) {
                 int w = (int)(a & 0xfff) + 1;
@@ -215,7 +234,7 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
             } else if (op == 0xf5) { int k = b >> 24 & 7; tl[k] = a >> 9 & 0x1ff;
             } else if (op == 0xf2) { int k = b >> 24 & 7; tus[k] = a >> 12 & 0xfff; tut[k] = a & 0xfff;
             } else if (op == 0xf4 || op == 0xf3) { la = timg; lw = tw; lblock = op == 0xf3; lus = a >> 12 & 0xfff; lut = a & 0xfff; l16 = tsz == 2 && !tfm;
-            } else if (op == 0xef) { copy = (a >> 20 & 3) == 2;
+            } else if (op == 0xef) { cyc = a >> 20 & 3; copy = cyc == 2; oml = b;
             } else if (op == 0xe4 || op == 0xe5) {
                 uint32_t h1 = rd(t, pc + 4), h2 = rd(t, pc + 12);
                 int k = b >> 24 & 7;
@@ -232,6 +251,12 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
                     x->a = la; x->w = lblock ? tl[k] * 4 : lw;
                 }
             }
+            if (op == 0xf6 && z->cur && s->ncam && ws_covered(s, sc, a, b, cyc, oml)) {    /* the picture starts again here */
+                s->ncam = s->draws = s->ntex = s->bgc = s->geo = 0;
+                s->w0 = 1e30; s->w1 = -1e30;
+                memset(s->gb, 0, sizeof(s->gb)); memset(s->gg, 0, sizeof(s->gg));
+                s->ok = s->full = lite = ct = added = nin = mi = mvok = 0;
+            }
             if ((op == 0xe4 || op == 0xf6) && z->cur) {
                 int W, H, l = (int)(b >> 14 & 0x3ff), u = (int)(b >> 2 & 0x3ff), e = (int)(a >> 14 & 0x3ff), d = (int)(a >> 2 & 0x3ff);
                 ws_box(s, sc);
@@ -246,7 +271,7 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
             continue;
         }
         if (op == (ex2 ? 0xdeu : 0x06u)) {
-            if (!(a >> 16 & 0xff)) { if (sp == 18) return; ret[sp++] = pc; }
+            if (!(a >> 16 & 0xff)) { if (sp == 18) { if (lite) break; return; } ret[sp++] = pc; }
             pc = ws_seg(seg, b) & 0x7ffff8;
         } else if (op == (ex2 ? 0xdfu : 0xb8u)) {
             if (!sp) { s->ok = 1; break; }
@@ -257,11 +282,14 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
         } else if (op == (ex2 ? 0xe1u : 0xb4u)) { half1 = b;
         } else if (op == (ex2 ? 0xddu : 0xafu)) {               /* another microcode from here */
             int k = ws_kind_at(rd, t, ws_seg(seg, half1));
-            if (k == WS_NONE) return;
+            if (k == WS_NONE) { if (lite) break; return; }
             kind = k; have_pj = cam = 0;
         } else if (op == (ex2 ? 0xe3u : 0xbau)) {
             int len = ex2 ? (int)(a & 0xff) + 1 : (int)(a & 0xff), sh = ex2 ? 32 - len - (int)(a >> 8 & 0xff) : (int)(a >> 8 & 0xff);
-            if (sh <= 20 && sh + len >= 22) copy = (b >> 20 & 3) == 2;
+            if (sh <= 20 && sh + len >= 22) { cyc = b >> 20 & 3; copy = cyc == 2; }
+        } else if (op == (ex2 ? 0xe2u : 0xb9u)) {
+            int len = ex2 ? (int)(a & 0xff) + 1 : (int)(a & 0xff), sh = ex2 ? 32 - len - (int)(a >> 8 & 0xff) : (int)(a >> 8 & 0xff);
+            if (sh >= 0 && len > 0 && sh + len <= 32) { uint32_t k = (len == 32 ? 0xffffffffu : (1u << len) - 1) << sh; oml = (oml & ~k) | (b & k); }
         } else if (spr) {
             int bg = kind == WS_S2DEX2 ? op == 0x09 ? 1 : op == 0x0a ? 2 : 0 : op == 0x01 ? 1 : op == 0x02 ? 2 : 0;
             if (bg && z->cur) {
@@ -348,10 +376,10 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
                 ws_box(s, sc);
             }
         }
-        if (s->ncam && s->w1 - s->w0 > 0.01 * s->w1 && (s->bgc < 70 || s->geo >= WS_GEO_OUT)) {
+        if (!lite && s->ncam && s->w1 - s->w0 > 0.01 * s->w1 && (s->bgc < 70 || s->geo >= WS_GEO_OUT)) {
             int in;
             if (nin != s->ncam) { nin = s->ncam; cov = ws_cover(s, &in); }
-            if ((s->box[2] - s->box[0]) * 10 >= s->cw * 8 && cov >= 90) { s->ok = 1; break; }
+            if ((s->box[2] - s->box[0]) * 10 >= s->cw * 8 && cov >= 90) s->ok = lite = 1;
         }
     }
     if (s->cw && ((s->box[2] - s->box[0]) * 10 < s->cw * 6 || s->box[3] - s->box[1] < 100)) {   /* (only a small part's scissor: the whole image) */

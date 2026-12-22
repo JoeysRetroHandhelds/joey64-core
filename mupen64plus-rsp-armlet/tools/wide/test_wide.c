@@ -596,6 +596,13 @@ static void shapes(void)
     begin(A); fill(); CHECK(task() == 1 && ws_shown(&ws, A) == 1, "the blank picture after play");
     begin(B); image(P, 0, 0, 320, 240, 320); camera(0, 0, 320, 240); CHECK(task() == 0 && ws_shown(&ws, B) == 0, "a title after a blank picture is wide");
     far_ = -50; begin(C); image(P, 0, 0, 320, 240, 320); camera(0, 0, 320, 240); CHECK(task() == 1 && ws_shown(&ws, C) == 1, "play before a painted sky is not wide (2D %d%%, 3D %d%%)", ws.s.bgc, ws.s.geo); far_ = 0;
+    /* play painted over by an opaque rectangle, with 2D on it: a page. See-through, or not over the whole camera: play */
+    for (int i = 0; i < 4; i++) {
+        memset(&ws, 0, sizeof(ws)); begin(A); camera(0, 0, 320, 240); CHECK(task() == 1 && ws_shown(&ws, A) == 1, "play");
+        begin(B); camera(0, 0, 320, 240); cmd(0xe3000a01u, 0); cmd(0xe200001cu, i == 1 ? 0x00504240 : i == 3 ? 0x0f0a4000 : 0x0c084000);
+        cmd(0xf6000000u | (i == 2 ? 200u : 320u) << 14 | 240u << 2, 0); image(P, 0, 0, 100, 40, 320);
+        { int k = task(); CHECK(k == (i == 1 || i == 2), "a picture painted over (%d) has shape %d", i, k); }
+    }
     /* the 2D's task first, the camera's second: wide in both, from the second picture on before the camera is seen */
     begin(A); image(P, 0, 0, 100, 40, 320); task(); begin(A); camera(0, 0, 320, 240); CHECK(task() == 1, "the camera's own task is not wide");
     ws_shown(&ws, A);
