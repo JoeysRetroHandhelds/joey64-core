@@ -485,6 +485,22 @@ static inline void wide2d_wall(struct wide2d_run *q)
         if (e - k >= 4 && (q->p[e - 1].b - q->p[k].t) * 3 >= w.b - w.t)
             for (; k < e; k++) wide2d_keep(q, q->p[k].id);
     }
+    for (int again = 1; again; ) {                      /* a lower tile right over or under one of the wall's, as wide (a row cut off by the picture's edge) */
+        again = 0;
+        for (int k = 0; k < q->np; k++) {
+            const struct wide2d_piece *p = &q->p[k];
+            if (q->keep[p->id >> 3] >> (p->id & 7) & 1)
+                continue;
+            for (int j = 0; j < q->np; j++) {
+                const struct wide2d_piece *o = &q->p[j];
+                if (o->l == p->l && o->r == p->r && (abs(o->t - p->b) <= 1 || abs(p->t - o->b) <= 1) && (q->keep[o->id >> 3] >> (o->id & 7) & 1)) {
+                    wide2d_keep(q, p->id);
+                    again = 1;
+                    break;
+                }
+            }
+        }
+    }
 }
 /* 1 when this rectangle is a piece of a background. The run is read ahead in the display list from the rectangle on, up to the first
  * command that draws or changes anything else. */
