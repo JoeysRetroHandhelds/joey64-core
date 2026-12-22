@@ -979,7 +979,7 @@ static inline int wide2d_edge(const struct wide2d_win *w, int l, int t, int r, i
 
 /* The palette in use has a see-through entry in a marker colour (Quest 64's text: pure magenta). Point sampling never shows it; drawn bilinear it
  * bleeds into the letters' edges, so such a rectangle stays point sampled at 1x too. Only colours of full and empty channels count: other see-through
- * entries are near the image's own. */
+ * entries are near the image's own. The game's own bilinear is turned off for them (Quest 64: exact at one texel a pixel, not squeezed). */
 static inline int wide2d_keyed(uint32_t omh, const struct wide2d_src *src)
 {
     if (!(omh & 0x8000u) || !g_w2s.tl_n || !src || !src->rd)
@@ -1031,9 +1031,10 @@ static inline int wide2d_rect(void *ctx, wide_emit_fn emit, uint32_t w0, uint32_
     {
         int64_t nxl = c + ((int64_t)((int32_t)xl - c) * g_wide_k >> 16), nxh = c + ((int64_t)((int32_t)xh - c) * g_wide_k >> 16);
         int64_t nd = ((int64_t)dsdx << 16) / g_wide_k;
-        int soft = wide_soften() && !wide2d_keyed(omh, src);
+        int keyed = wide2d_keyed(omh, src), soft = wide_soften() && !keyed;
+        int point = keyed || ((omh >> 12) & 3) == 0, repoint = !copy && keyed && ((omh >> 12) & 3) != 0;
         int relin = !copy && ((omh >> 12) & 3) != 2 && soft;
-        int fine = nd > 0 && (copy || ((omh >> 12) & 3) == 0) && !wide_soften();
+        int fine = nd > 0 && (copy || point) && !wide_soften();
         uint32_t nw0, nw1, nh2;
         if (nxl < 0) nxl = 0;
         if (nxh > 0xfff) nxh = 0xfff;
@@ -1044,7 +1045,7 @@ static inline int wide2d_rect(void *ctx, wide_emit_fn emit, uint32_t w0, uint32_
             nxl += e; nxh += e;
             if (nxl < 0) nxl = 0;
         }
-        if (!soft && !fine && (copy || ((omh >> 12) & 3) == 0))
+        if (!soft && !fine && (copy || point))
             h1 = wide2d_shift_s(h1, wide2d_s_shift((int32_t)xh, (int32_t)xl, dsdx, nxh, nxl, nd));
         if (fine)
             h1 = wide2d_fine_px(h1, &nxl, nxh, nd, (int64_t)((int32_t)xh - (int32_t)xl) * dsdx, joey64_rdp_upscaling() >= 4 ? 1 : 2);
@@ -1057,6 +1058,9 @@ static inline int wide2d_rect(void *ctx, wide_emit_fn emit, uint32_t w0, uint32_
             uint32_t h = (omh & ~((3u << 20) | (3u << 12) | (1u << 19))) | (soft ? (2u << 12) : 0);
             if (emit(ctx, 0xe7000000u, 0) || emit(ctx, h, 0x00504240u) || emit(ctx, 0xfcffffffu, 0xfffcf279u))
                 return 1;
+        } else if (repoint) {
+            if (emit(ctx, 0xe7000000u, 0) || emit(ctx, omh & ~(3u << 12), oml))
+                return 1;
         } else if (relin) {
             if (emit(ctx, 0xe7000000u, 0) || emit(ctx, (omh & ~(3u << 12)) | (2u << 12), oml))
                 return 1;
@@ -1067,7 +1071,7 @@ static inline int wide2d_rect(void *ctx, wide_emit_fn emit, uint32_t w0, uint32_
             omh = om_h_eff();
         if (copy && (emit(ctx, 0xe7000000u, 0) || emit(ctx, omh, oml) || emit(ctx, g_cc0, g_cc1)))
             return 1;
-        if (relin && (emit(ctx, 0xe7000000u, 0) || emit(ctx, omh, oml)))
+        if ((relin || repoint) && (emit(ctx, 0xe7000000u, 0) || emit(ctx, omh, oml)))
             return 1;
         if (relin) g_w2.rect_relin++;
         g_w2.rect_sq++;

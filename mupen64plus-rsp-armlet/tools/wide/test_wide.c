@@ -619,6 +619,9 @@ int main(void)
             g_omh = 0xef008000u; ncap = 0;
             wide2d_rect(0, capture, 0xe4000000u | (240u << 12) | 80u, (80u << 12) | 40u, 0, (1024u << 16) | 1024u, 0, 0, &src);
             CHECK(ncap == (key ? 2 : 6), "palette, marker colour %d: %d commands", key, ncap);
+            g_omh = 0xef00a000u; ncap = 0;                /* the game's own bilinear: off for the marker colour, put back after */
+            wide2d_rect(0, capture, 0xe4000000u | (240u << 12) | 80u, (80u << 12) | 40u, 0, (1024u << 16) | 1024u, 0, 0, &src);
+            CHECK(ncap == (key ? 6 : 2) && (!key || (((cap[1][0] >> 12) & 3) == 0 && cap[5][0] == g_omh)), "bilinear, marker colour %d: %d commands", key, ncap);
         }
         /* copy mode: through 1-cycle and back, combiner restored */
         g_omh = 0xef000000u | (2u << 20); g_cc_seen = 1; g_cc0 = 0xfc121824u; g_cc1 = 0xff33ffffu; ncap = 0;
