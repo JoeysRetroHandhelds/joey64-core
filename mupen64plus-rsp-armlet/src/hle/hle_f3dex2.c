@@ -181,7 +181,7 @@ void f3_overlay_load(struct f3 *f, int which)
 }
 
 /* N64_WIDE 2D (wide2d.h): the emitter, a command into the output buffer and the build's flush entry */
-static int w2e2(void *c, uint32_t w0, uint32_t w1)
+int w2e2(void *c, uint32_t w0, uint32_t w1)
 {
     struct f3 *f = (struct f3 *)c;
     hle_st32(f->t, f->s7, w0);
@@ -193,7 +193,7 @@ static int w2e2(void *c, uint32_t w0, uint32_t w1)
 /* ---- the commands ------------------------------------------------------------------------------------------------------------------------------------------------------------- */
 static uint32_t w2_rd2(void *c, uint32_t a) { return hle_rd32(((struct f3 *)c)->t, a); }
 static uint32_t w2_seg2(void *c, uint32_t a) { return seg_addr(((struct f3 *)c)->t, a); }
-static struct wide2d_src w2_src2(struct f3 *f)
+struct wide2d_src w2_src2(struct f3 *f)
 {
     struct wide2d_src s = { f, f->k0 + f->k1, 2, 0, w2_rd2, w2_seg2, NULL, NULL, hle_dm32(f->t, 0xf4) & 0xffffff, hle_dm8(f->t, DL_DEPTH) / 4, { 0 } };
     for (int i = 0; i < s.depth && i < 18; i++) s.ret[i] = hle_dm32(f->t, DL_STACK + 4 * (unsigned)i);

@@ -109,6 +109,7 @@ struct wide2d_state {
     int cw;                             /* the colour image's width, 0 before the first G_SETCIMG */
     int fw[2];                          /* the widest colour image a picture can have: this task, the last one */
     int win[2][4];                      /* the scissors drawn under in it, their union: left, top, right, bottom (right 0: none) */
+    int bar[2][2];                      /* the game's own bars at the sides (fills as high as the picture): the left one's right edge, the right one's left edge (0: none), this task and the last */
     uint32_t sc0, sc1, se0, se1;        /* the game's scissor, and the one the RDP has */
     int have_sc;
     int vw[4], scr;                     /* the viewport as loaded: its sides (right 0: not seen in this task); it is scratch memory (wide2d_scratch) */
@@ -325,6 +326,8 @@ static inline int wide2d_whole(struct wide2d_run *q, struct wide2d_grid *g, cons
             int y = W2_ROW(o);
             if (k < k0 && q->keep[o->id >> 3] >> (o->id & 7) & 1)
                 continue;
+            if (o->l <= w->l && o->r >= w->r)           /* (one from side to side is no step: the ground under Cruis'n USA's sky) */
+                continue;
             if (o->r - o->l >= 64 && o->b > o->t && (k < k0 || y < y0 || y >= y1) && o->t <= b + 4 && o->b >= t - 4 && (o->b > b + 16 || o->t < t - 16))
                 low = -1, k = k1;
         }
@@ -460,6 +463,11 @@ static inline int wide2d_layer(const struct wide2d_src *s, uint32_t w0, uint32_t
     if (!s)
         return 0;
     w = wide2d_window();
+    {                                                   /* (between the game's own bars: Mischief Makers' pages, 14 .. 302) */
+        int l = g_w2s.bar[0][0] ? g_w2s.bar[0][0] : g_w2s.bar[1][0], r = g_w2s.bar[0][1] ? g_w2s.bar[0][1] : g_w2s.bar[1][1];
+        if (l > w.l) w.l = l;
+        if (r && r < w.r) w.r = r;
+    }
     ex2 = s->gbi == 2;
     for (sp = 0; sp < s->depth && sp < 18; sp++) st[sp] = s->ret[sp];
     memset(q->keep, 0, sizeof(q->keep));
@@ -681,6 +689,8 @@ static inline void wide2d_task_begin(void)
     g_w2s.fw[1] = g_w2s.fw[0];
     memcpy(g_w2s.win[1], g_w2s.win[0], sizeof(g_w2s.win[0]));
     memset(g_w2s.win[0], 0, sizeof(g_w2s.win[0]));
+    memcpy(g_w2s.bar[1], g_w2s.bar[0], sizeof(g_w2s.bar[0]));
+    memset(g_w2s.bar[0], 0, sizeof(g_w2s.bar[0]));
     g_w2s.fw[0] = g_w2s.cw >= W2_FW_MIN && g_w2s.cw <= W2_FW_MAX ? g_w2s.cw : 0;
     g_w2s.rr.i = g_w2s.rr.n = g_w2s.fr.i = g_w2s.fr.n = 0;
     g_w2s.edx = 0;
@@ -743,7 +753,7 @@ static inline int wide2d_cover3d(const struct f3d_mtx *mp, const double (*v)[3],
 static inline int wide2d_batch_(const struct f3d_mtx *mp, const double (*v)[3], unsigned n, const struct wide2d_src *src)
 {
     double mn = 1e30, mx = -1e30;
-    int past = 0, in, d = 0;
+    int past = 0, in, big, d = 0;
     unsigned i;
     if (!g_ortho_pending)
         return 0;
@@ -763,7 +773,8 @@ static inline int wide2d_batch_(const struct f3d_mtx *mp, const double (*v)[3], 
     in = wide2d_inset(g_w2s.vp_sx, g_w2s.vp_tx, &d);
     if (in < 0)
         return 0;
-    if (in) {                                           /* (a small view: all of it goes with the squeeze) */
+    big = in && g_w2s.vp_sx > 660;                      /* (a view wider than the picture, its centre elsewhere: Cruis'n USA's 2D, 1024 wide about x = 20) */
+    if (in && !big) {                                   /* (a small view: all of it goes with the squeeze) */
         g_wide_vt = d;
         g_w2.ortho_sq++;
         g_sq2d = 1;
@@ -774,7 +785,9 @@ static inline int wide2d_batch_(const struct f3d_mtx *mp, const double (*v)[3], 
         g_w2.ortho_full++;
         return 0;
     }
-    if (!in) {                                          /* (all of it seen: what slides in from the side is squeezed on its way too) */
+    if (!in || big) {                                   /* (all of it seen: what slides in from the side is squeezed on its way too) */
+        if (big)
+            g_wide_vt = d;
         g_w2.ortho_sq++;
         g_sq2d = 1;
         return 1;
@@ -878,6 +891,10 @@ static inline void wide2d_fill(uint32_t *w0, uint32_t *w1)
     W = w.r - w.l;
     if (fill)
         xh += 4;                                        /* (its right edge is inclusive) */
+    if (fill && yl <= w.t + 16 && yh + 4 >= w.b) {
+        if (xl <= w.l && xh > w.l && (xh - w.l) * 100 <= W * 12) g_w2s.bar[0][0] = xh;
+        if (xh >= w.r && xl < w.r && (w.r - xl) * 100 <= W * 12) g_w2s.bar[0][1] = xl;
+    }
     /* (a thin line clear of both sides is part of an outline: Smash's pause frame, whose four lines stay together) */
     line = fill && xl >= w.l + 8 && xh <= w.r - 8 && (yh + 4 - yl <= 16 || xh - xl <= 16);
     if (!line && ((xh - xl) * 10 >= W * (fill ? 4 : 9) || wide2d_is_side(&w, xl, yl, xh, yh + (fill ? 4 : 0)))) { g_w2.fill_kept++; return; }

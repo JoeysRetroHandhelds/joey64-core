@@ -14,6 +14,8 @@
 
 #include "hle_f3dex2_int.h"
 #include "s2dex2_fx.h"
+#include "wide.h"
+#include "wide2d.h"
 
 #ifdef ARMLET_NATIVE
 
@@ -112,6 +114,30 @@ static int s2_loadtxtr(struct f3 *f, unsigned *cont, int *neg)
     return after_emit(f);
 }
 
+/* N64_WIDE 2D: the commands a sprite or background routine wrote at [from, s7) go out again one by one, its rectangles by wide2d.h's rule */
+static unsigned g_s2_from;
+static int s2_wide(struct f3 *f, unsigned from)
+{
+    struct hle_task *t = f->t;
+    uint32_t c[1024];
+    unsigned n = (f->s7 - from) / 4, i;
+    if (f->s7 < from || n > 1024)
+        return hle_decline(t, "S2DEX output range");
+    for (i = 0; i < n; i++)
+        c[i] = hle_dm32(t, from + 4 * i);
+    f->s7 = from;
+    for (i = 0; i + 1 < n; i += 2) {
+        unsigned op = c[i] >> 24 & 0x3f;
+        if ((op == 0x24 || op == 0x25) && i + 3 < n) {
+            if (wide2d_rect(f, w2e2, c[i] | 0xc0000000u, c[i + 1], c[i + 2], c[i + 3], hle_dm32(t, 0xc8), hle_dm32(t, 0xcc), NULL))
+                return HLE_DECLINE;
+            i += 2;
+        } else if (wide2d_pass(f, w2e2, op >= 0x24 ? c[i] | 0xc0000000u : c[i], c[i + 1]))
+            return HLE_DECLINE;
+    }
+    return HLE_OK;
+}
+
 /* G_OBJ_RECTANGLE (and the rectangle part of LDTX_RECT): the 24-byte uObjSprite at w1 is read to DMEM 0x3c0 (LDTX_RECT: after the load; `fresh`: the object address still has to be resolved) */
 static int s2_rect(struct f3 *f, uint32_t w1, int fresh)
 {
@@ -128,6 +154,11 @@ static int s2_rect(struct f3 *f, uint32_t w1, int fresh)
     rc = s2dex2_obj_rect(t->dmem, &s7);
     if (rc != S2_DONE)
         return rc == S2_CLIPPED ? MUT(308, HLE_OK, after_emit(f)) : hle_decline(t, "S2DEX rectangle");
+    if (g_wide_k > 0 && wide2d_on()) {
+        unsigned from = f->s7;
+        f->s7 = s7;
+        return s2_wide(f, from);
+    }
     f->s7 = s7;
     return after_emit(f);
 }
@@ -144,7 +175,8 @@ static int s2_cb_flush(void *ctx, uint32_t *s7, uint32_t *s6)
     int rc;
     f->s7 = *s7;
     f->s6 = *s6;
-    rc = after_emit(f);
+    rc = g_wide_k > 0 && wide2d_on() ? s2_wide(f, g_s2_from) : after_emit(f);
+    g_s2_from = f->s7;
     *s7 = f->s7;
     *s6 = f->s6;
     return rc != HLE_OK;
@@ -162,11 +194,18 @@ static int s2_ext_cmd(struct f3 *f, unsigned kind)
         hle_st16(t, 0x204, (uint16_t)((w0 >> MUT(44, 12, 13)) & 0xfff));
         hle_st16(t, 0x20a, (uint16_t)(w1 & 0xfff));
         hle_st16(t, 0x206, (uint16_t)((w1 >> 12) & 0xfff));
+        if (g_wide_k > 0)
+            return wide2d_pass(f, w2e2, w0, w1) ? HLE_DECLINE : HLE_OK;
         hle_st32(t, f->s7 + 4, w1);
         hle_st32(t, f->s7, w0);
         f->s7 += 8;
         return s2_emit_done(f);
     case K_S2_HALF2:                                    /* G_RDPHALF_2 completes a texture rectangle: the remembered scissor (0xc0), then the rectangle words (0xd0, 0xd4, 0xd8, w1): 24 bytes */
+        if (g_wide_k > 0 && wide2d_on()) {
+            struct wide2d_src src = w2_src2(f);
+            return wide2d_pass(f, w2e2, hle_dm32(t, 0xc0), hle_dm32(t, 0xc4))
+                   || wide2d_rect(f, w2e2, hle_dm32(t, 0xd0), hle_dm32(t, 0xd4), hle_dm32(t, 0xd8), w1, hle_dm32(t, 0xc8), hle_dm32(t, 0xcc), &src) ? HLE_DECLINE : HLE_OK;
+        }
         hle_st32(t, f->s7, hle_dm32(t, 0xc0));
         hle_st32(t, f->s7 + 4, hle_dm32(t, 0xc4));
         hle_st32(t, f->s7 + 8, hle_dm32(t, 0xd0));
@@ -222,6 +261,7 @@ static int s2_ext_cmd(struct f3 *f, unsigned kind)
     case K_S2_BG1CYC: {
         struct s2_ctx c = { f, s2_cb_seg, s2_cb_flush };
         uint32_t s7 = f->s7, s6 = f->s6;
+        g_s2_from = s7;
         if (f->ov == OV_UNKNOWN)
             return hle_decline(t, "unknown overlay");
         if (f->ov != S2_OV_B)
@@ -240,11 +280,14 @@ static int s2_ext_cmd(struct f3 *f, unsigned kind)
             return hle_decline(t, "S2DEX BG_1CYC routine");
         f->s7 = s7;
         f->s6 = s6;
+        if (g_wide_k > 0 && wide2d_on() && s7 != g_s2_from)
+            return s2_wide(f, g_s2_from);
         return HLE_OK;
     }
     case K_S2_BGCOPY: {                                 /* G_BG_COPY: the uObjBg (40 bytes) to DMEM 0x3b0, then the background is drawn as strips of texture rectangles (the code is in the resident part: no overlay) */
         struct s2_ctx c = { f, s2_cb_seg, s2_cb_flush };
         uint32_t s7 = f->s7, s6 = f->s6;
+        g_s2_from = s7;
         int rc;
         f3_dma_rd(f, 0x3b0, seg_addr(t, w1), 39);
         if (getenv("S2_DUMP_BGC")) {
@@ -261,6 +304,8 @@ static int s2_ext_cmd(struct f3 *f, unsigned kind)
             return hle_decline(t, "S2DEX BG_COPY routine");
         f->s7 = s7;
         f->s6 = s6;
+        if (g_wide_k > 0 && wide2d_on() && s7 != g_s2_from)
+            return s2_wide(f, g_s2_from);
         return HLE_OK;
     }
     case K_S2_MOVEMEM: {                                /* G_OBJ_MOVEMEM: size from bits 16..23, the DMEM address from the table at 0x388 indexed by the low bits of w0 */

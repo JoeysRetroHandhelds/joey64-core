@@ -122,6 +122,11 @@ void f3_do_dl(struct f3 *f, uint32_t w0, uint32_t w1);
 int f3_enddl(struct f3 *f);                         /* G_ENDDL's effect for a dialect's command (f->ho_req set when it was the outermost list's) */
 int f3_branch(struct f3 *f, uint32_t addr);         /* a branch to the segment address `addr`, no stack */
 
+/* N64_WIDE 2D (wide2d.h): a command into the output buffer, and the display list after the current command */
+int w2e2(void *c, uint32_t w0, uint32_t w1);
+struct wide2d_src;
+struct wide2d_src w2_src2(struct f3 *f);
+
 /* after a command that wrote to the buffer (the build's flush entry: a "safe" build writes a pipe sync first) */
 static inline int after_emit(struct f3 *f)
 {

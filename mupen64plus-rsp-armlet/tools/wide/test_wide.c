@@ -213,6 +213,14 @@ static void layout(void)
       for (int y = 0; y < 9; y++) for (int x = 0; x < 40; x++, m++) z[m] = (struct tr){ x * 8, 86 + y * 8, x * 8 + 8, 94 + y * 8 };
       game(320, 0, 0, 320, 240); d = run(z, m, 1, 1024, 0x05000000u); CHECK(d == m, "a band of small tiles: %d of %d kept", d, m);
       game(320, 0, 0, 320, 240); d = run(z, 80, 1, 1024, 0x05000000u); CHECK(d == 0, "a low row of small tiles: %d of 80 kept", d); }
+    /* a page of tiles between the game's own bars (Mischief Makers, 14 .. 302 of 320): background; without the bars a panel */
+    { static struct tr z[54]; int m = 0; uint32_t f0, f1;
+      for (int y = 0; y < 6; y++) for (int x = 0; x < 9; x++, m++) z[m] = (struct tr){ 14 + x * 32, 21 + y * 32, 46 + x * 32, 53 + y * 32 };
+      game(320, 0, 0, 320, 240); d = run(z, m, 1, 1024, 0x05000000u); CHECK(d == 0, "tiles 14 .. 302 without bars: %d kept", d);
+      game(320, 0, 0, 320, 240);
+      mode(3); f0 = 0xf6000000u | (14 * 4) << 12 | 248 * 4; f1 = 4 * 4; wide2d_fill(&f0, &f1);
+      f0 = 0xf6000000u | (320 * 4) << 12 | 248 * 4; f1 = (302 * 4) << 12 | 4 * 4; wide2d_fill(&f0, &f1); mode(0);
+      d = run(z, m, 1, 1024, 0x05000000u); CHECK(d == m, "tiles between the bars: %d of %d kept", d, m); memset(g_w2s.bar, 0, sizeof(g_w2s.bar)); }
     /* a panel at the side as high as the picture keeps its outer side, a wider one does not */
     game(320, 0, 0, 320, 240); ncap = 0; trect(0, 0, 92, 240, 0, 1024, 0, 0); CHECK(CL(0) == 0 && CR(0) == 109, "a side panel: %.2f .. %.2f", CL(0), CR(0));
     game(320, 0, 0, 320, 240); ncap = 0; trect(0, 0, 200, 240, 0, 1024, 0, 0); CHECK(CL(0) == 40 && CR(0) == 190, "a panel over half the picture: %.2f .. %.2f", CL(0), CR(0));
