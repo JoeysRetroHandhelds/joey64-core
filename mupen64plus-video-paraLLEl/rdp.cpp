@@ -5790,7 +5790,9 @@ static void retire_spare()
 }
 static unsigned next_batch;
 static std::atomic<unsigned> st_queued{0}, st_taken{0}, st_missed{0};
-static unsigned pending_count, pending_index;
+static unsigned pending_count, pending_index;   // the points replayed so far; the next one not shown yet
+static unsigned pending_due, pending_total;     // the point the next slot is for; how many there will be
+static int hold_wait_us;                        // what is left of this refresh's wait for them
 static uint64_t pending_seq;
 static uint64_t selected_seq;
 static uint32_t selected_addr;
@@ -5938,7 +5940,7 @@ static void create()
 	last_tl = 0;
 	memset(drawn, 0, sizeof(drawn));
 	for (auto &b : batches) b.release();
-	pending_count = pending_index = 0;
+	pending_count = pending_index = pending_due = pending_total = 0;
 	pending_seq = 0;
 	log_cb(RETRO_LOG_INFO, "interp: second parallel-RDP made (%ux).\n", active_upscaling);
 }
@@ -6168,10 +6170,11 @@ static int decide()
 		if (!newimg)
 		{
 			std::unique_lock<std::mutex> lk(mtx, std::try_to_lock);
-			if (lk.owns_lock() && selected_seq == pending_seq && pending_index < pending_count &&
+			if (lk.owns_lock() && selected_seq == pending_seq && pending_due < pending_total &&
 			    itp_real_seq_for(selected_addr) == selected_seq && itp_spare_vi(run_now, run_prev, double_refresh))
 			{
 				next_point = true;
+				hold_wait_us = wait_budget();
 				return 1;
 			}
 			st_forced++;
@@ -6248,8 +6251,10 @@ static int decide()
 			Ahead::queued_cv.wait_for(lk, std::chrono::microseconds(wait_us), [&] { return pick() || !itp_in_work(seq); });
 			Ahead::st_held_us += unsigned(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
 			Ahead::st_held_n++;
+			wait_us -= int(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
 		}
 	}
+	hold_wait_us = std::max(wait_us, 0);
 	if (near_origin)
 	{
 		static unsigned checks, bypassed, replaced;
@@ -6315,12 +6320,13 @@ static Vulkan::ImageHandle scanout(const ScanoutOptions &opts, bool *more = null
 			if (last_tl) cp->wait_for_timeline(last_tl);
 			for (unsigned i = 0; i < b.block_count; ++i)
 				memcpy(mem + size_t(b.blocks[i].index) * 64, b.blocks[i].bytes, 64);
-			pending_count = pending_index = 0;
+			pending_count = pending_index = pending_due = pending_total = 0;
 			if (!enqueue_point(b.points[0])) return {};
 			for (unsigned i = 1; i < b.ready; ++i)
 				std::swap(pending[i], b.points[i]);
 			pending_count = b.ready;
-			pending_index = 1;
+			pending_total = b.count;
+			pending_index = pending_due = 1;
 			pending_seq = b.seq;
 			b.count = 0;
 			++st_taken;
@@ -6328,13 +6334,24 @@ static Vulkan::ImageHandle scanout(const ScanoutOptions &opts, bool *more = null
 		}
 		if (getenv("N64_INTERP_CONTROL") && getenv("N64_P2_NEAR_ORIGIN") && pending_seq != selected_seq)
 			return {};
-		if (selected_batch ? (pending_count <= 1 || pending_seq != selected_seq) : pending_count != 1)
+		if (selected_batch ? (pending_total <= 1 || pending_seq != selected_seq) : pending_count != 1)
 			return {};
 	}
 	if (next_point)
 	{
-		if (pending_index >= pending_count || !enqueue_point(pending[pending_index++]))
+		// The points come one by one: the one this slot is for, or the newest replayed that has not been shown.
+		const unsigned due = pending_due++;
+		if (due >= pending_count && hold_wait_us > 0 && itp_in_work(selected_seq))
+		{
+			const auto t0 = std::chrono::steady_clock::now();
+			Ahead::queued_cv.wait_for(lk, std::chrono::microseconds(hold_wait_us), [&] { return due < pending_count || pending_seq != selected_seq || !itp_in_work(selected_seq); });
+			hold_wait_us -= int(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+		}
+		if (pending_seq != selected_seq || !pending_count) return {};
+		const unsigned i = std::min(due, pending_count - 1);
+		if (i < pending_index || !enqueue_point(pending[i]))
 			return {};
+		pending_index = i + 1;
 	}
 	static const VIRegister regs[] = { VIRegister::Control, VIRegister::Origin, VIRegister::Width, VIRegister::Intr,
 	                                   VIRegister::VCurrentLine, VIRegister::Timing, VIRegister::VSync, VIRegister::HSync,
@@ -6356,7 +6373,7 @@ static Vulkan::ImageHandle scanout(const ScanoutOptions &opts, bool *more = null
 			log_cb(RETRO_LOG_INFO, "interp: link scan seq=%llu point=%u\n",
 			       (unsigned long long)selected_seq, next_point ? unsigned(pending_index - 1) : 0u);
 		force_next = true;
-		if (more) *more = pending_index < pending_count;
+		if (more) *more = pending_due < pending_total;
 	}
 	return image;
 }
@@ -6466,13 +6483,13 @@ extern "C" int itp_gpu_submit(itp_stream *points, unsigned count, const uint8_t 
 		cp->wait_for_timeline(last_tl);
 	for (unsigned i = 0; i < nblocks; i++)
 		memcpy(mem + size_t(blocks[i]) * 64, src + size_t(blocks[i]) * 64, 64);
-	pending_count = pending_index = 0;
+	pending_count = pending_index = pending_due = pending_total = 0;
 	if (!enqueue_point(points[0]))
 		return 0;
 	for (unsigned i = 1; i < count; ++i)
 		std::swap(pending[i], points[i]);
-	pending_count = count;
-	pending_index = 1;
+	pending_count = pending_total = count;
+	pending_index = pending_due = 1;
 	pending_seq = seq;
 	}
 	for (unsigned c = 0; c < ncimg; c++)
@@ -6505,6 +6522,13 @@ extern "C" void itp_gpu_append(itp_stream *point, unsigned index, uint64_t seq)
 	ReplayBatch *to = Ahead::loaded_seq == seq && Ahead::active.count ? &Ahead::active : nullptr;
 	for (auto &b : batches)
 		if (b.count && b.seq == seq) to = &b;
+	if (!to && pending_seq == seq && index < pending_total && index == pending_count) // on screen already, the real one waiting
+	{
+		std::swap(pending[index], *point);
+		pending_count = index + 1;
+		Ahead::queued_cv.notify_all();
+		return;
+	}
 	if (!to || index >= to->count || index != to->ready) return;
 	std::swap(to->points[index], *point);
 	to->ready = index + 1;
@@ -6651,7 +6675,7 @@ static void drop_made()
 	Ahead::drop();
 	for (auto &b : batches) b.count = 0;
 	memset(drawn, 0, sizeof(drawn));
-	pending_count = pending_index = 0;
+	pending_count = pending_index = pending_due = pending_total = 0;
 	pending_seq = 0;
 	force_next = next_point = false;
 }
@@ -7147,7 +7171,7 @@ void deinit()
 			free(p.data);
 			p = {};
 		}
-		Itp::pending_count = Itp::pending_index = 0;
+		Itp::pending_count = Itp::pending_index = Itp::pending_due = Itp::pending_total = 0;
 		Itp::pending_seq = Itp::selected_seq = 0;
 		Itp::gpu_base = Itp::gpu_samples = 0;
 		Itp::busy_cap = 5;
@@ -7462,7 +7486,7 @@ void complete_frame()
 		Itp::Ahead::drop();
 		for (auto &b : Itp::batches) b.count = 0;
 		memset(Itp::drawn, 0, sizeof(Itp::drawn));
-		Itp::pending_count = Itp::pending_index = 0;
+		Itp::pending_count = Itp::pending_index = Itp::pending_due = Itp::pending_total = 0;
 		Itp::pending_seq = 0;
 		Itp::force_next = Itp::next_point = false;
 	}
@@ -7668,7 +7692,8 @@ void complete_frame()
 			second = Itp::scanout(opts);
 			second_generated = bool(second);
 		}
-		if (!second)
+		// One not replayed yet, with others to come: the first stays up. The real picture now would be followed by an older one.
+		if (!second && !(more && Itp::pending_due < Itp::pending_total))
 		{
 			second = frontend->scanout(opts);
 			Itp::force_next = false;

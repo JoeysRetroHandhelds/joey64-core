@@ -409,6 +409,7 @@ void itp_init(void)
     w_dx.dmem = (uint32_t *)calloc(1024, 4);
     w_dx.imem = (uint32_t *)calloc(1024, 4);
     w_dx.st.keep = 8u << 20;
+    w_dx.st.plain = !g_ident;    /* the identity check compares it */
     w_prev = (struct unit *)malloc(MAXU * sizeof(struct unit));
     w_cur_units = NULL;
     if (!w_dx.cpu || !w_dx.dmem || !w_dx.imem || !w_prev || pthread_create(&w_th, NULL, worker, NULL)) {
@@ -1735,6 +1736,7 @@ static int replay_point(struct slot *s, unsigned index, unsigned count)
         w_dx.rdram = s->rdram;
         w_dx.cand = s->uc;
         w_dx.st.keep = 8u << 20;
+        w_dx.st.plain = !g_ident;    /* the identity check compares it */
         t1 = now_ns();
         armlet_hle_fe_lock();
         atomic_fetch_add(&s_wait_ns, now_ns() - t1);
@@ -1801,7 +1803,10 @@ static int replay_point(struct slot *s, unsigned index, unsigned count)
                 return 0;
             p->size = (size_t)w_dx.st.len;
             static int early;           /* the display can change its mind during a job */
-            if (!index) early = itp_nohold();
+            /* Also when the real picture waits: its first swap needs one point, not all three or five of them. */
+            static int all = -1;
+            if (all < 0) all = getenv("N64_P2_HOLD_ALL") != NULL; /* dev: the hold gets them all at once, as before */
+            if (!index) early = itp_nohold() || (count > 1 && !all);
             const int own = count > 1 || early;
             if (own) {
                 if (p->capacity < p->size) {
