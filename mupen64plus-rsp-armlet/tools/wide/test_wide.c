@@ -10,7 +10,7 @@
 
 /* wide2d.h's state (f3d.c's in the core) */
 int32_t g_wide_k = 49152;
-int g_wide2d_cur, g_ortho_pending, g_cc_seen, g_om_seen, g_sq2d, g_om_restore, g_wide_down, g_wide_edge, g_wide_bar, g_wide_wall;
+int g_wide2d_cur, g_ortho_pending, g_cc_seen, g_om_seen, g_sq2d, g_om_restore, g_wide_down, g_wide_edge, g_wide_bar, g_wide_wall, g_wide_ink;
 uint32_t g_cc0, g_cc1, g_omh, g_oml;
 struct wide2d_counts g_w2;
 struct wide2d_state g_w2s;
@@ -247,6 +247,20 @@ static void layout(void)
         CHECK(k == (e ? 10 : 8), "a wall, N64_WIDE_WALL=%d: %d pieces kept", e, k);
     }
     g_wide_wall = 0;
+    /* N64_WIDE_INK: a letter goes out twice, the second half a pixel's step on and a pixel shorter; a wide piece and a stack of tiles once */
+    for (int e = 0; e < 2; e++) {
+        static const struct tr a[] = { { 58, 165, 65, 173 } }, b[] = { { 58, 165, 98, 173 } }, d[] = { { 58, 165, 66, 173 }, { 58, 173, 66, 181 } };
+        int na, nb, nd;
+        game(320, 0, 0, 320, 240);
+        g_wide_ink = e;
+        wide2d_pass(0, capture, 0xef000000u | 2u << 12, 0x4000);
+        run(b, 1, 1, 1024, 0xe7000000u); nb = ncap;
+        run(d, 2, 1, 1024, 0xe7000000u); nd = ncap;
+        run(a, 1, 1, 1024, 0xe7000000u); na = ncap;
+        CHECK(na == (e ? 4 : 2) && nb == 2 && nd == 2, "letters twice, N64_WIDE_INK=%d: %d %d %d commands", e, na, nb, nd);
+        if (e) CHECK(CL(2) == CL(0) && CR(2) == CR(0) - 1 && (int)(cap[3][0] >> 16) - (int)(cap[1][0] >> 16) == 21, "the second: %.2f .. %.2f, S %+d", CL(2), CR(2), (int)(cap[3][0] >> 16) - (int)(cap[1][0] >> 16));
+    }
+    g_wide_ink = 0;
     /* Snowboard Kids 2's title: a logo of tiles from side to side, by a task without a camera on the world the task before it drew; without that world it is a band like others */
     for (int e = 0; e < 2; e++) {
         struct tr q[30];

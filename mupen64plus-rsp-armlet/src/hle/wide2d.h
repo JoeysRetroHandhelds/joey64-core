@@ -23,7 +23,7 @@
 extern int32_t g_wide_k;
 extern int g_wide2d_cur, g_ortho_pending, g_cc_seen, g_om_seen, g_sq2d, g_om_restore, g_wide_down;
 extern uint32_t g_cc0, g_cc1, g_omh, g_oml;
-struct wide2d_counts { unsigned long ortho_sq, ortho_full, rect_sq, rect_copy, rect_full, rect_marked, rect_flip, rect_nocc, rect_relin, ortho_relin, rect_off, rect_layer, rect_frame, rect_side, fill_sq, fill_kept, scissor_sq, vp_moved, cover3d, edge; };
+struct wide2d_counts { unsigned long ortho_sq, ortho_full, rect_sq, rect_copy, rect_full, rect_marked, rect_flip, rect_nocc, rect_relin, rect_ink, ortho_relin, rect_off, rect_layer, rect_frame, rect_side, fill_sq, fill_kept, scissor_sq, vp_moved, cover3d, edge; };
 extern struct wide2d_counts g_w2;
 
 unsigned joey64_rdp_upscaling(void);
@@ -133,6 +133,7 @@ struct wide2d_state {
 extern struct wide2d_state g_w2s;
 extern int g_wide_edge;                 /* N64_WIDE_EDGE=1, set for a game: wide2d_edge */
 extern int g_wide_bar;                  /* N64_WIDE_BAR=1, set for a game: a low band from side to side is its status bar and moves as one item with what is on it (Goemon) */
+extern int g_wide_ink;                  /* N64_WIDE_INK=1, set for a game: its letters are drawn twice at native 1x (wide2d_ink) */
 extern int g_wide_wall;                 /* N64_WIDE_WALL=1, set for a game: what is hung on a background behind the scene belongs to it (Fighters Destiny: wide2d_wall) */
 extern int g_wide_vt;                   /* added to the viewport's x translation as the vertex code reads it (a small viewport moved with the squeeze) */
 
@@ -1285,6 +1286,20 @@ static inline int wide2d_keyed(uint32_t omh, const struct wide2d_src *src)
     return g_w2s.tl_key;
 }
 
+/* N64_WIDE_INK: a letter with strokes one pixel wide, squeezed at native 1x: three pixels for four texels, so a stroke between two of them is
+ * drawn at a third of its strength. Drawn again two thirds of a texel on, over itself, none is under three quarters. 1 when this rectangle
+ * (10.2) is one: blended, 2 to 24 pixels wide, 16 high at most, and not one of tiles on top of each other. */
+static inline int wide2d_ink(int l, int t, int r, int b, uint32_t oml, int copy)
+{
+    const struct wide2d_run *q = &g_w2s.rr;
+    if (g_wide_ink <= 0 || !(copy || (oml & 0x5001)) || r - l < 8 || r - l > 96 || b - t > 64)
+        return 0;
+    for (int i = q->i - 5 < 0 ? 0 : q->i - 5; i < q->n && i < q->i + 4; i++)
+        if (q->p[i].l == l && q->p[i].r == r && (q->p[i].t == b || q->p[i].b == t))
+            return 0;
+    return 1;
+}
+
 /* a texture rectangle (w0 w1: G_TEXRECT / FLIP, h1: s t, h2: dsdx dtdy) while wide2d_on(): squeezed about the frame centre, or as it
  * is (flipped, marked by a code's hook, fill mode, 90% of the frame wide, copy mode without a known combiner). dm_omh / dm_oml: the
  * microcode's othermode copy, used until a mode has been seen going to the RDP. src: the display list after it, or NULL. */
@@ -1364,6 +1379,12 @@ static inline int wide2d_rect(void *ctx, wide_emit_fn emit, uint32_t w0, uint32_
         }
         if (emit(ctx, nw0, nw1) || emit(ctx, h1, nh2))
             return 1;
+        if (soft && nd > 0 && nxh - nxl >= 8 && wide2d_ink((int)xl, (int)(w1 & 0xfff), (int)xh, (int)yh, oml, copy)) {
+            const uint32_t s = wide2d_shift_s(h1, (int32_t)(nd * 2 / 128));      /* (half of the next pixel's step) */
+            if (emit(ctx, nw0 - (4u << 12), nw1) || emit(ctx, s, nh2))
+                return 1;
+            g_w2.rect_ink++;
+        }
         if (g_om_seen)
             omh = om_h_eff();
         if (copy && (emit(ctx, 0xe7000000u, 0) || emit(ctx, omh, oml) || emit(ctx, g_cc0, g_cc1)))
