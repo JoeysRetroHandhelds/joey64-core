@@ -671,6 +671,8 @@ static void shapes(void)
     begin(B); camera(0, 0, 320, 240); cmd(0x02180000u, 0); CHECK(task() == 0 && ws_shown(&ws, B) == 0, "a page's corners placed on the picture one by one: wide");
     begin(A); camera(0, 0, 320, 240); for (int i = 0; i < 4; i++) { half(0x100400 + 16 * i, i & 1 ? 20 : -20); half(0x100402 + 16 * i, i & 2 ? 20 : -20); half(0x100404 + 16 * i, -60); }
     cmd(0x01004008u, 0x100400); cmd(0x05000204u, 0); CHECK(task() == 0 && ws_shown(&ws, A) == 0, "a page in two layers is wide");
+    begin(B); camera(0, 0, 320, 240); half(0x100434, -2400); cmd(0x01004008u, 0x100400); cmd(0x05000204u, 0); CHECK(task() == 0 && ws_shown(&ws, B) == 0, "a page is wide for a corner that is loaded and not used");
+    begin(A); camera(0, 0, 320, 240); cmd(0x01004008u, 0x100400); cmd(0x05000206u, 0); CHECK(task() == 1 && ws_shown(&ws, A) == 1, "the same corner in use is not 3D");
     page = 0; begin(C); camera(0, 0, 320, 240); CHECK(task() == 1 && ws_shown(&ws, C) == 1, "3D after a page is not wide");
     /* a title: a full 2D page with a small model by a full camera; then play, then a painted sky with the same little 3D before it */
     memset(&ws, 0, sizeof(ws)); far_ = 400; paint(P, 4); paint(A, 2); paint(B, 3); paint(C, 5);

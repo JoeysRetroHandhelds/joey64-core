@@ -194,7 +194,8 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
     int mi = 0, mvok = 0, nin = 0, cov = 0, ct = 0;       /* ct: a camera's triangle was seen, so what comes now is not behind the 3D */
     int lite = 0, cyc = 0;                              /* lite: the shape is clear unless something covers it, so only that is looked for */
     uint32_t oml = 0x4000;
-    float vx[128][3];
+    float vx[128][3], vw[128], lw0[256], lw1[256];      /* how deep each corner lies, and the corners in use of each load */
+    uint8_t vl[128] = { 0 }, load = 0;                  /* the load a corner came with (0: not under a camera) */
     memset(vx, 0, sizeof(vx));
     memset(s, 0, offsetof(struct ws_scan, tex));
     if (kind >= WS_NONE)
@@ -327,11 +328,13 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
         } else if (op == (ex2 ? 0x01u : 0x04u)) {
             /* only while it can change the answer: the 2D behind the cameras, the 3D on a full page, and whether the cameras show more than pages */
             int xy = cam ? s->bgc >= 70 && s->geo < WS_GEO_OUT : !ct && s->bgc < 70, dw = cam && !s->deep;
-            if (z->cur && have_pj && (xy || dw)) {
+            if (z->cur) {
                 int nv = ex2 ? (int)(a >> 12 & 0xff) : kind == WS_F3D ? (int)(a >> 20 & 15) + 1 : (int)(a >> 10 & 0x3f);
                 int v0 = ex2 ? (int)(a >> 1 & 0x7f) - nv : kind == WS_F3D ? (int)(a >> 16 & 15) : (int)(a >> 17 & 0x7f);
                 uint32_t p = ws_seg(seg, b);
-                double c[4][4], w0 = 1e30, w1 = -1e30;
+                double c[4][4];
+                if (!(have_pj && (xy || dw))) { for (int i = 0; i < nv && !s->deep; i++) if (v0 + i >= 0 && v0 + i < 128) vl[v0 + i] = 0; continue; }
+                if (cam) { if (!++load) load = 1; lw0[load] = 1e30f; lw1[load] = -1e30f; }
                 if (!mvok) { if (cam) s->deep = 1; continue; }
                 f3d_mtx_mul_scalar(&mv[mi], &pj, &r);
                 for (int i = 0; i < 4; i++) for (int k = 0; k < 4; k++) c[i][k] = r.i[i][k] + r.f[i][k] / 65536.0;
@@ -341,11 +344,8 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
                         float *o = vx[v0 + i];
                         o[0] = (float)(x * c[0][0] + y * c[1][0] + h * c[2][0] + c[3][0]); o[1] = (float)(x * c[0][1] + y * c[1][1] + h * c[2][1] + c[3][1]); o[2] = (float)w;
                     }
-                    if (!cam || fabs(w) < 0.001) continue;      /* how deep the corners lie (not one at the camera itself: the unused end of a load, all zeros) */
-                    if (w < w0) w0 = w;
-                    if (w > w1) w1 = w;
+                    if (v0 + i >= 0 && v0 + i < 128) { vw[v0 + i] = (float)w; vl[v0 + i] = cam ? load : 0; }
                 }
-                if (cam && w1 - w0 > 0.01 * w1) s->deep = 1;
             }
         } else if (op == (ex2 ? 0xdcu : 0x03u)) {
             if (((ex2 ? a : a >> 16) & 0xff) == (ex2 ? 8u : 0x80u)) {
@@ -357,11 +357,21 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
         } else if (z->cur && (ex2 ? op >= 5 && op <= 7 : op == 0xbf || (kind == WS_F3DEX && (op == 0xb1 || op == 0xb5)))) {
             if (texon) s->draws++;
             if (cam) ct = 1;
-            if (cam ? s->bgc >= 70 && s->geo < WS_GEO_OUT : texon && !ct && s->bgc < 70) {
+            int mk = cam ? s->bgc >= 70 && s->geo < WS_GEO_OUT : texon && !ct && s->bgc < 70;
+            if (mk || (cam && !s->deep)) {
                 uint32_t e[2] = { ex2 || op == 0xb1 ? a : b, b };
                 for (int i = 0; i < ((ex2 && op > 5) || op == 0xb1 ? 2 : 1); i++) {
                     unsigned q = kind == WS_F3D ? 10 : 2, i0 = (e[i] >> 16 & 0xff) / q, i1 = (e[i] >> 8 & 0xff) / q, i2 = (e[i] & 0xff) / q;
-                    if (i0 < 128 && i1 < 128 && i2 < 128) ws_marktri(s, cam ? s->gg : s->gb, cam ? &s->geo : &s->bgc, vx[i0], vx[i1], vx[i2], vp, sc);
+                    /* only the corners in use: the end of a load can be anything (A Bug's Life: zeros, or the last scene's) */
+                    const unsigned ix[3] = { i0, i1, i2 };
+                    for (int k = 0; cam && !s->deep && k < 3; k++) {
+                        const unsigned v = ix[k];
+                        if (v > 127 || !vl[v]) continue;
+                        if (vw[v] < lw0[vl[v]]) lw0[vl[v]] = vw[v];
+                        if (vw[v] > lw1[vl[v]]) lw1[vl[v]] = vw[v];
+                        if (lw1[vl[v]] - lw0[vl[v]] > 0.01f * lw1[vl[v]]) s->deep = 1;
+                    }
+                    if (mk && i0 < 128 && i1 < 128 && i2 < 128) ws_marktri(s, cam ? s->gg : s->gb, cam ? &s->geo : &s->bgc, vx[i0], vx[i1], vx[i2], vp, sc);
                 }
             }
             if (!cam || added || vp[2] <= vp[0]) continue;
