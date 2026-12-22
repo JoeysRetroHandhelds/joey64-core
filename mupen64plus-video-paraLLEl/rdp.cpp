@@ -5814,8 +5814,14 @@ static StagePair stage_pair;
 static bool double_refresh;
 static Vulkan::ImageHandle second_images[8];
 static unsigned second_cursor;
-extern "C" __attribute__((visibility("default"))) void joey64_interp_pair(unsigned hz, StagePair stage)
+// Pictures since the real ones began to wait for the generated ones at 120 Hz in a game whose pictures stay up two refreshes or more; 0: they don't.
+static unsigned waiting;
+// Returns the rate for the app to use: 60 of 120 once the real pictures wait. They then wait one VI (17 ms) in a 30 fps game, not one and a half
+// (25 ms). A game at the screen's own rate would get nothing at 60 and stays. Dev N64_P2_HOLD_60=0: 120 there too.
+extern "C" __attribute__((visibility("default"))) unsigned joey64_interp_pair(unsigned hz, StagePair stage)
 {
+	static const bool drop = !getenv("N64_P2_HOLD_60") || *getenv("N64_P2_HOLD_60") != '0';
+	if (hz == 120 && drop && waiting >= 64) hz = 60;
 	stage_pair = stage;
 	if (itp_started() && itp_on != (hz != 0))
 	{
@@ -5830,18 +5836,15 @@ extern "C" __attribute__((visibility("default"))) void joey64_interp_pair(unsign
 		itp_set_points(enable ? 0 : 1);
 		itp_reset("presentation rate");
 		force_next = false;
+		waiting = 0;
 	}
+	return hz;
 }
 static uint64_t gpu_base;
 static unsigned gpu_samples;
 static unsigned busy_cap = 5;                  // generated pictures an interval the GPU keeps up with
-// Dev, N64_P2_HOLD_60=1: while the real picture waits at 120 Hz, one picture a VI as at 60. It then waits one VI (17 ms) in a 30 fps
-// game, not one and a half (25 ms).
-static bool hold_60()
-{
-	static const bool on = getenv("N64_P2_HOLD_60") != nullptr;
-	return on && double_refresh && !itp_nohold();
-}
+static bool gpu_full;                          // it was lowered in this game: what isn't filled may be the device's doing, not the game's
+extern "C" __attribute__((visibility("default"))) int joey64_interp_gpu_full(void) { return gpu_full; }
 static void plan_interval(unsigned held)
 {
 	static const bool multi = getenv("N64_INTERP_TARGET") && !strcmp(getenv("N64_INTERP_TARGET"), "60");
@@ -5850,7 +5853,7 @@ static void plan_interval(unsigned held)
 	// long. What counts is whether it is busy all the time although its governor has had a second to raise the clock.
 	static std::chrono::steady_clock::time_point window, retry;
 	static unsigned hot, last_busy, peak;
-	unsigned wanted = held && held <= 3 ? held * (double_refresh && !hold_60() ? 2 : 1) - 1 : 0;
+	unsigned wanted = held && held <= 3 ? held * (double_refresh ? 2 : 1) - 1 : 0;
 	// A game between 30 and 60 fps (GoldenEye, 48) mixes pictures of one refresh and of two. Which kind the next one is shows too
 	// late for its replay, so it gets one point as long as one of the last eight was up for longer.
 	static uint8_t longer;
@@ -5869,6 +5872,7 @@ static void plan_interval(unsigned held)
 			if (hot >= 4 && std::min(busy_cap, wanted))
 			{
 				busy_cap = std::min(busy_cap, wanted) - 1;
+				gpu_full = true;
 				hot = 0;
 				retry = now + std::chrono::seconds(5);
 			}
@@ -5884,7 +5888,7 @@ static void plan_interval(unsigned held)
 	}
 	unsigned points = std::min(wanted, busy_cap);
 	// The held display needs an integral number of real + intermediate pairs at 120 Hz.
-	if (double_refresh && !itp_nohold() && !hold_60() && points && !(points & 1)) --points;
+	if (double_refresh && !itp_nohold() && points && !(points & 1)) --points;
 	static const bool diagnose = getenv("N64_INTERP_CONTROL") != nullptr;
 	if (diagnose)
 	{
@@ -6178,7 +6182,7 @@ static int decide()
 		{
 			std::unique_lock<std::mutex> lk(mtx, std::try_to_lock);
 			if (lk.owns_lock() && selected_seq == pending_seq && pending_due < pending_total &&
-			    itp_real_seq_for(selected_addr) == selected_seq && itp_spare_vi(run_now, run_prev, double_refresh && !hold_60()))
+			    itp_real_seq_for(selected_addr) == selected_seq && itp_spare_vi(run_now, run_prev, double_refresh))
 			{
 				next_point = true;
 				hold_wait_us = wait_budget();
@@ -6193,7 +6197,7 @@ static int decide()
 		st_repeat++;
 		return 0;
 	}
-	if (run_prev < (double_refresh && !hold_60() ? 1u : 2u))
+	if (run_prev < (double_refresh ? 1u : 2u))
 	{
 		st_short++;
 		return 0;
@@ -7182,6 +7186,7 @@ void deinit()
 		Itp::pending_seq = Itp::selected_seq = 0;
 		Itp::gpu_base = Itp::gpu_samples = 0;
 		Itp::busy_cap = 5;
+		Itp::gpu_full = false;
 		itp_set_points(1);
 		Gap::choice.reset();
 		itp_choose_hold(0);
@@ -7497,6 +7502,12 @@ void complete_frame()
 		Itp::pending_seq = 0;
 		Itp::force_next = Itp::next_point = false;
 	}
+	if (Gap::choose() && Gap::new_up)
+	{
+		static uint32_t up2;    // of the last 32 pictures, those up two refreshes or more
+		up2 = up2 << 1 | (Gap::new_up >= 2);
+		Itp::waiting = Itp::double_refresh && Gap::choice.hold && __builtin_popcount(up2) >= 16 ? Itp::waiting + 1 : 0;
+	}
 	const bool nohold = itp_on && itp_nohold();
 	bool ahead_fresh = true;
 	if (nohold)
@@ -7691,7 +7702,7 @@ void complete_frame()
 			return;
 		}
 	}
-	else if (generated && Itp::double_refresh && !Itp::hold_60())
+	else if (generated && Itp::double_refresh)
 	{
 		if (more)
 		{

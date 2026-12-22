@@ -38,7 +38,12 @@ struct FramegenHold {
 // refreshes to fill, so a menu does not decide for the whole game.
 // Off too when the game itself falls behind (paced): on a weak GPU the generated pictures took so long that Cruis'n USA ran at a third of its
 // speed, every refresh filled. A new try there costs seconds of slow motion, so there is one, after eight minutes and only at full speed.
+// At 120 it goes down to 60 first, for the rest of the play, and sooner than it goes off: that costs little if it was wrong.
 struct FramegenFill {
+    enum Why : unsigned { None, Waits, Behind, Unfilled };
+    bool two = false;           // set by the host: two pictures a refresh now
+    unsigned down = None;       // why 120 became 60 in this play
+    void to60(Why why) { down = why; two = false; tries = 0; clear(); }
     unsigned firstWait = 3600;
     bool off = false;
     unsigned up = 0, lastReal = 0, lastMade = 0, seen = 0, slots = 0, spare = 0, made = 0, bad = 0, wait = 0, tries = 0;
@@ -47,13 +52,13 @@ struct FramegenFill {
     unsigned frames = 0, late = 0, behinds = 0;
     int64_t from = 0, last = 0;
 
-    // Every frame of normal play, at its time: 120 frames that took over 30% longer than the game's rate, three times in a row, are too slow; over 8% longer,
-    // six times; over 2.5%, which is still sound that breaks up, twelve. 120 at full speed take one of the twelve steps back.
-    // A gap over 250 ms (loading, a compile) starts the stretch over. True when it turned off.
+    // Every frame of normal play, at its time: 120 frames (or 3 s of them, 2.2 at 120) that took over 30% longer than the game's rate, three times in a row, are too
+    // slow; over 8% longer, six times; over 2.5%, which is still sound that breaks up, twelve. 120 at full speed take one of the twelve steps back.
+    // With two pictures a refresh eight steps are enough. A gap over 250 ms (loading, a compile) starts the stretch over. True when it turned off or went to 60.
     bool paced(int64_t now, double hz) {
         if (!last || now - last > 250000000 || hz < 1) { from = last = now; frames = 0; return false; }
         last = now;
-        if (++frames < 120) return false;
+        if (++frames < 120 && (frames < 30 || now - from < (two ? 2200000000ll : 3000000000ll))) return false;
         const double took = double(now - from) * hz / (1e9 * frames);
         const bool tooSlow = took > 1.025;
         from = now; frames = 0;
@@ -61,7 +66,8 @@ struct FramegenFill {
         if (off) late = 0;
         else if (tooSlow) late += took > 1.3 ? 4 : took > 1.08 ? 2 : 1;
         else if (late) --late;
-        if (late < 12) return false;
+        if (late < (two ? 8u : 12u)) return false;
+        if (two) { to60(Behind); return true; }
         off = behind = true;
         atSpeed = false;
         wait = firstWait * 8;
@@ -97,6 +103,7 @@ struct FramegenFill {
         }
         slots = spare = made = 0;
         if (bad < 2) return false;
+        if (two) { to60(Unfilled); return true; }
         off = true;
         wait = firstWait << (tries < 3 ? tries : 3);
         ++tries;
