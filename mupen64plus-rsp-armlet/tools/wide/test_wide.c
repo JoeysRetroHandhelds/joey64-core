@@ -587,10 +587,12 @@ static void shapes(void)
     begin(B); camera(0, 0, 320, 240); cmd(0x02180000u, 0); CHECK(task() == 1 && ws_shown(&ws, B) == 1, "corners placed one by one were taken for a page");
     page = 0; begin(C); camera(0, 0, 320, 240); CHECK(task() == 1 && ws_shown(&ws, C) == 1, "3D after a page is not wide");
     /* a title: a full 2D page with a small model by a full camera; then play, then a painted sky with the same little 3D before it */
-    memset(&ws, 0, sizeof(ws)); far_ = 400; paint(P, 4);
+    memset(&ws, 0, sizeof(ws)); far_ = 400; paint(P, 4); paint(A, 2); paint(B, 3); paint(C, 5);
     begin(A); image(P, 0, 0, 320, 240, 320); camera(0, 0, 320, 240); CHECK(task() == 0 && ws_shown(&ws, A) == 0, "a title with a small model is wide (2D %d%%, 3D %d%%)", ws.s.bgc, ws.s.geo);
     begin(B); camera(0, 0, 320, 240); CHECK(task() == 1 && ws_shown(&ws, B) == 1, "a small model without a page is not wide");
     begin(C); image(P, 0, 0, 320, 240, 320); camera(0, 0, 320, 240); CHECK(task() == 1 && ws_shown(&ws, C) == 1, "a painted sky in play changed the shape");
+    memset(ram + B / 4, 0xff, 320 * 240 * 2); begin(A); image(P, 0, 0, 320, 240, 320); camera(0, 0, 320, 240); CHECK(task() == 0 && ws_shown(&ws, A) == 0, "a title after a fade to white is wide");
+    paint(B, 3); far_ = -50; begin(B); camera(0, 0, 320, 240); task(); ws_shown(&ws, B); far_ = 400;
     begin(A); fill(); CHECK(task() == 1 && ws_shown(&ws, A) == 1, "the blank picture after play");
     begin(B); image(P, 0, 0, 320, 240, 320); camera(0, 0, 320, 240); CHECK(task() == 0 && ws_shown(&ws, B) == 0, "a title after a blank picture is wide");
     far_ = -50; begin(C); image(P, 0, 0, 320, 240, 320); camera(0, 0, 320, 240); CHECK(task() == 1 && ws_shown(&ws, C) == 1, "play before a painted sky is not wide (2D %d%%, 3D %d%%)", ws.s.bgc, ws.s.geo); far_ = 0;

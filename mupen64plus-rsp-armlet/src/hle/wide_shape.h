@@ -467,6 +467,23 @@ static inline int ws_frozen(struct ws_state *w, ws_rd_fn rd, void *t)
     }
     return 0;
 }
+/* one of the pictures just drawn is all black or all white: a fade ended, what comes next is another scene */
+static inline int ws_faded(const struct ws_state *w, ws_rd_fn rd, void *t)
+{
+    int16_t pic[WS_CELLS];
+    for (int i = 0; i < WS_BUFS; i++) {
+        const struct ws_buf *b = &w->buf[i];
+        int lo = 999, hi = -1;
+        if (!b->cw || b->age + 4 < w->age) continue;
+        ws_picture(b->a, b->cw, b->box, rd, t, pic);
+        for (int k = 0; k < WS_CELLS; k++) {
+            if (pic[k] < lo) lo = pic[k];
+            if (pic[k] > hi) hi = pic[k];
+        }
+        if (hi <= 16 || lo >= 232) return 1;            /* (of 248) */
+    }
+    return 0;
+}
 /* A graphics task is about to run: 1 its picture is drawn wide, 0 as the game has it (shown at 4:3). cam: -1 the list is read ahead; 0 or 1
  * for a microcode that is not read, whether its last picture had a camera. */
 static inline int ws_task(struct ws_state *w, ws_rd_fn rd, void *t, uint32_t dl, int kind, int cam)
@@ -492,6 +509,8 @@ static inline int ws_task(struct ws_state *w, ws_rd_fn rd, void *t, uint32_t dl,
     if (w->idle >= WS_IDLE || (s->ok && !s->ncam && !s->draws))
         w->play = 0;
     w->idle = 0;
+    if (w->play && s->ok && s->ncam && s->bgc >= 70 && s->geo < WS_GEO_IN && ws_faded(w, rd, t))
+        w->play = 0;
     page = s->plane || (s->ok && s->ncam && s->bgc >= 70 && !w->play && s->geo < (w->page ? WS_GEO_OUT : WS_GEO_IN));
     if (s->ncam) w->page = page;
     memcpy(w->f.box, s->box, sizeof(s->box));
