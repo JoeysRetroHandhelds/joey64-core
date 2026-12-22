@@ -1277,6 +1277,10 @@ static int plan(struct slot *s)
             break;
         }
     cut = scene_cut(w_prev_view, view, !pj_camera && w_prev_nproj ? w_prev_proj0 : NULL, proj0, w_prev_fmt, fmt);
+    /* A camera kept in the projection and one kept in the modelviews are poses in different terms: a game that changes between
+     * them (Perfect Dark, at some doorways) has no blend for that picture. */
+    if (!cut && w_prev_has_view != (pj_camera ? 2 : 1))
+        cut = 3;
     if (!cut && pj_camera) {
         st_lens++;
         cut = prev_npj ? lens_cut(prev_pj[0], cur_pj[0]) : 4;
