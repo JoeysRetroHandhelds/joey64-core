@@ -1573,6 +1573,45 @@ static inline int wide2d_share(uint16_t v[24][16], int n, int h, int m, const in
 /* a texture rectangle (w0 w1: G_TEXRECT / FLIP, h1: s t, h2: dsdx dtdy) while wide2d_on(): squeezed about the frame centre, or as it
  * is (flipped, marked by a code's hook, fill mode, 90% of the frame wide, copy mode without a known combiner). dm_omh / dm_oml: the
  * microcode's othermode copy, used until a mode has been seen going to the RDP. src: the display list after it, or NULL. */
+/* S2DEX backgrounds side by side (V-Rally 99's sky: two pictures of 256, slid along): one that makes a band across the picture with those that
+ * follow it in the list, or that went before, is background. a: its uObjBg; o1, o2: the two background commands. */
+static int g_w2_keep;                                   /* the rectangles sent now are background */
+static struct { int l, r, y, h; uint32_t ca; } g_w2_band;
+static inline void wide2d_bgbox(const struct wide2d_src *s, uint32_t a, int *b)
+{
+    uint32_t x = s->rd(s->t, a + 4), y = s->rd(s->t, a + 12);
+    b[0] = (int16_t)(x >> 16); b[1] = b[0] + (int)(x & 0xffff); b[2] = (int16_t)(y >> 16); b[3] = (int)(y & 0xffff);
+}
+static inline int wide2d_bgs(const struct wide2d_src *s, uint32_t a, unsigned o1, unsigned o2)
+{
+    const struct wide2d_win w = wide2d_window();
+    const int W = w.r - w.l, end = s->gbi == 2 ? 0xdf : 0xb8, dl = s->gbi == 2 ? 0xde : 0x06;
+    int b[4], q[4], n = 1;
+    uint32_t pc = s->pc;
+    wide2d_bgbox(s, a, b);
+    if (g_w2_band.ca == g_w2s.ca && g_w2_band.h && g_w2_band.y == b[2] && g_w2_band.h == b[3] && b[0] >= g_w2_band.l && b[1] <= g_w2_band.r)
+        return 1;
+    g_w2_band.h = 0;
+    for (int i = 0; i < 96; i++, pc += 8) {
+        const uint32_t w0 = s->rd(s->t, pc);
+        const unsigned op = w0 >> 24;
+        if ((int)op == end || (int)op == dl)
+            break;
+        if (op != o1 && op != o2)
+            continue;
+        wide2d_bgbox(s, s->seg(s->t, s->rd(s->t, pc + 4)), q);
+        if (q[2] != b[2] || q[3] != b[3])
+            break;
+        if (abs(q[0] - b[1]) <= 4) b[1] = q[1];
+        else if (abs(q[1] - b[0]) <= 4) b[0] = q[0];
+        else break;
+        n++;
+    }
+    if (n < 2 || b[3] <= 0 || b[0] > w.l + W / 24 || b[1] < w.r - W / 24)
+        return 0;
+    g_w2_band.l = b[0]; g_w2_band.r = b[1]; g_w2_band.y = b[2]; g_w2_band.h = b[3]; g_w2_band.ca = g_w2s.ca;
+    return 1;
+}
 static inline int wide2d_rect0(void *ctx, wide_emit_fn emit, uint32_t w0, uint32_t w1, uint32_t h1, uint32_t h2, uint32_t dm_omh, uint32_t dm_oml, const struct wide2d_src *src)
 {
     unsigned xh = (w0 >> 12) & 0xfff, yh = w0 & 0xfff, xl = (w1 >> 12) & 0xfff;
@@ -1583,7 +1622,7 @@ static inline int wide2d_rect0(void *ctx, wide_emit_fn emit, uint32_t w0, uint32
     int layer;
     wide2d_commit();
     if (wide2d_offscreen()) { g_w2.rect_off++; goto as_is; }
-    layer = wide2d_layer(src, w0, w1, copy ? 4 : 0);
+    layer = g_w2_keep || wide2d_layer(src, w0, w1, copy ? 4 : 0);
     w = wide2d_window();
     c = w.c; W = w.r - w.l;                              /* the centre, 10.2 */
     if (w1 & 0x80000000u) { g_w2.rect_marked++; goto as_is; }

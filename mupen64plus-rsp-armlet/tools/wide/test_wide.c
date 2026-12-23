@@ -161,6 +161,23 @@ static int flats(const struct tr *q, int n, int gbi, int push, int fan)
     }
     return kept;
 }
+/* backgrounds (l, w, y, h in pixels) one after the other in a list, a scissor before each: how many are background */
+static int bgs(const double (*q)[4], int n)
+{
+    int kept = 0;
+    ndl = 0;
+    for (int i = 0; i < n; i++) { put(0xed000000u, 1312u << 12 | 960u); put(0x0a000000u, 0x4000u + 64u * (uint32_t)i); }
+    put(0xdf000000u, 0);
+    for (int i = 0; i < n; i++) {
+        dl[0x1001 + 16 * i] = (uint32_t)(uint16_t)(int)(q[i][0] * 4) << 16 | (uint32_t)(q[i][1] * 4);
+        dl[0x1003 + 16 * i] = (uint32_t)(uint16_t)(int)(q[i][2] * 4) << 16 | (uint32_t)(q[i][3] * 4);
+    }
+    for (int i = 0; i < n; i++) {
+        const struct wide2d_src src = { 0, (uint32_t)(16 * i + 16), 2, 0, dl_rd, dl_seg, 0, 0, 0, 0, { 0 } };
+        kept += wide2d_bgs(&src, 0x4000u + 64u * (uint32_t)i, 0x09, 0x0a);
+    }
+    return kept;
+}
 static void layout(void)
 {
     static struct tr q[400];
@@ -171,6 +188,13 @@ static void layout(void)
     CHECK(wide2d_window().l == 80 && wide2d_window().r == 1200, "Hey You, Pikachu: %d .. %d (want 20 .. 300)", wide2d_window().l / 4, wide2d_window().r / 4);
     g_w2s.sc0 = 80u << 12 | 680u;
     CHECK(wide2d_window().l == 0 && wide2d_window().r == 1280, "a text box's scissor: %d .. %d (want the picture)", wide2d_window().l / 4, wide2d_window().r / 4);
+    game(320, 0, 0, 320, 240);
+    {
+        static const double sky[2][4] = { { -112, 256, -23, 84 }, { 144, 256, -23, 84 } }, one[1][4] = { { 40, 200, 180, 40 } }, two[2][4] = { { 16, 64, 180, 40 }, { 240, 64, 180, 40 } }, part[2][4] = { { 16, 64, 180, 40 }, { 80, 64, 180, 40 } };
+        CHECK(bgs(sky, 2) == 2, "V-Rally 99's sky: %d of 2 kept", bgs(sky, 2));
+        g_w2_band.h = 0;
+        CHECK(bgs(one, 1) == 0 && bgs(two, 2) == 0 && bgs(part, 2) == 0, "backgrounds that are no band were kept%s", "");
+    }
     game(384, 0, 8, 304, 232); CHECK(wide2d_window().c == 608, "Mario Tennis: centre %d (want 152 px)", wide2d_window().c);
     game(320, 0, 12, 308, 228); CHECK(wide2d_window().c == 616 || wide2d_window().c == 640, "Paper Mario: centre %d", wide2d_window().c);
     game(320, 12, 8, 308, 232); CHECK(wide2d_window().c == 640, "Tsumi: centre %d", wide2d_window().c);

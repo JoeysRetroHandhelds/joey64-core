@@ -214,10 +214,20 @@ static int s2_cb_flush(void *ctx, uint32_t *s7, uint32_t *s6)
     return rc != HLE_OK;
 }
 
+/* a background that makes a band with its neighbours is sent as it is */
+static void s2_band(struct f3 *f, uint32_t w1)
+{
+    if (g_wide_k > 0 && wide2d_on()) {
+        const struct wide2d_src src = w2_src2(f);
+        g_w2_keep = wide2d_bgs(&src, seg_addr(f->t, w1), 0x09, 0x0a);
+    }
+}
+
 static int s2_ext_cmd(struct f3 *f, unsigned kind)
 {
     struct hle_task *t = f->t;
     uint32_t w0 = f->w0, w1 = f->w1;
+    g_w2_keep = 0;
     switch (kind) {
     case K_S2_SCISSOR:                                  /* G_SETSCISSOR: the command is remembered (0xc0 / 0xc4) and its fields decoded for the sprite clipping (halfwords 0x204 .. 0x20a), then copied */
         hle_st32(t, 0xc0, w0);
@@ -302,6 +312,7 @@ static int s2_ext_cmd(struct f3 *f, unsigned kind)
         struct s2_ctx c = { f, s2_cb_seg, s2_cb_flush };
         uint32_t s7 = f->s7, s6 = f->s6;
         g_s2_from = s7;
+        s2_band(f, w1);
         if (f->ov == OV_UNKNOWN)
             return hle_decline(t, "unknown overlay");
         if (f->ov != S2_OV_B)
@@ -320,8 +331,12 @@ static int s2_ext_cmd(struct f3 *f, unsigned kind)
             return hle_decline(t, "S2DEX BG_1CYC routine");
         f->s7 = s7;
         f->s6 = s6;
-        if (g_wide_k > 0 && wide2d_on() && s7 != g_s2_from)
-            return s2_wide(f, g_s2_from);
+        if (g_wide_k > 0 && wide2d_on() && s7 != g_s2_from) {
+            const int rc_ = s2_wide(f, g_s2_from);
+            g_w2_keep = 0;
+            return rc_;
+        }
+        g_w2_keep = 0;
         return HLE_OK;
     }
     case K_S2_BGCOPY: {                                 /* G_BG_COPY: the uObjBg (40 bytes) to DMEM 0x3b0, then the background is drawn as strips of texture rectangles (the code is in the resident part: no overlay) */
@@ -329,6 +344,7 @@ static int s2_ext_cmd(struct f3 *f, unsigned kind)
         uint32_t s7 = f->s7, s6 = f->s6;
         g_s2_from = s7;
         int rc;
+        s2_band(f, w1);
         f3_dma_rd(f, 0x3b0, seg_addr(t, w1), 39);
         if (getenv("S2_DUMP_BGC")) {
             FILE *fp = fopen(getenv("S2_DUMP_BGC"), "ab");
@@ -344,8 +360,12 @@ static int s2_ext_cmd(struct f3 *f, unsigned kind)
             return hle_decline(t, "S2DEX BG_COPY routine");
         f->s7 = s7;
         f->s6 = s6;
-        if (g_wide_k > 0 && wide2d_on() && s7 != g_s2_from)
-            return s2_wide(f, g_s2_from);
+        if (g_wide_k > 0 && wide2d_on() && s7 != g_s2_from) {
+            const int rc_ = s2_wide(f, g_s2_from);
+            g_w2_keep = 0;
+            return rc_;
+        }
+        g_w2_keep = 0;
         return HLE_OK;
     }
     case K_S2_MOVEMEM: {                                /* G_OBJ_MOVEMEM: size from bits 16..23, the DMEM address from the table at 0x388 indexed by the low bits of w0 */
