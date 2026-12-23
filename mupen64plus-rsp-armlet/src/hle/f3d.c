@@ -233,6 +233,22 @@ int g_om_seen;
  * the code's alone (Paper Mario's code widens its world but leaves its 4:3 menu perspectives, which N64_WIDE then squeezed). The
  * frames before the code's first projection (SM64: the first ~60 after a state load) are N64_WIDE's alone. */
 int g_wide_down;
+/* A game with one widescreen camera of its own (Scooby-Doo's opening scene, Tarzan) goes back to 4:3 ones after it. Once WIDE_BACK graphics tasks in a
+ * row had a 4:3 camera over half the picture or more and none a widescreen one, N64_WIDE is on again; the next widescreen camera ends that at once.
+ * wide_seen: what the task being run has shown so far (1 a 4:3 camera, 2 a widescreen one). */
+#define WIDE_BACK 20
+static int g_wide_seen, g_wide_norm, g_wide_turns;
+static void wide_back_task(void)
+{
+    if (g_wide_down && g_wide_seen)
+        g_wide_norm = g_wide_seen & 2 ? 0 : g_wide_norm + 1;
+    g_wide_seen = 0;
+    if (g_wide_down && g_wide_norm >= WIDE_BACK) {
+        g_wide_down = g_wide_norm = 0;
+        if (g_wide_turns++ < 40)
+            armlet_log(M64MSG_INFO, "wide: the last %d tasks had 4:3 cameras only: N64_WIDE is on again", WIDE_BACK);
+    }
+}
 static int g_prod;                              /* wide_product: > 0 the 4:3 cameras lead, < 0 the widescreen ones */
 static int g_wide_recheck;                      /* a state was loaded since the last camera (armlet_wide_loaded) */
 static int g_wide_dma16;                        /* armlet_wide_dma saw a 16:9 camera */
@@ -300,17 +316,48 @@ static void ws_draw(int w)
                    g_ws.s.cimg, g_ws.s.cam, g_ws.s.bgc, g_ws.s.geo, g_ws.s.draws, g_ws.s.n);
     }
 }
+/* A microcode whose lists are not read goes by its cameras. The last picture had none: does it still show the wide one before it (the scene behind
+ * Indiana Jones' inventory, copied in tiles while its page is made)? cam: whether the last three tasks had a camera; sees 192 points of the picture. */
+static int ws_still(uint8_t *ram, int cam)
+{
+    static int16_t sig[WS_CELLS];
+    static int ok;
+    int16_t pic[WS_CELLS];
+    struct wide2d_win w;
+    int box[4];
+#ifdef WIDE_TRACE
+    static int n;
+    if (n++ < 900) armlet_log(M64MSG_INFO, "still: cam %d %d seen %d k %d cw %d ca %06x off %d ok %d", cam, g_ws_cam, g_ws_seen, g_wide_k, g_w2s.cw, g_w2s.ca, wide2d_offscreen(), ok);
+#endif
+    if (g_wide_k <= 0) {
+        if (!cam) ok = 0;
+        return cam;
+    }
+    if (!g_w2s.cw || !g_w2s.ca || wide2d_offscreen())   /* (its last task drew into an image of its own: that says nothing) */
+        return cam || ok;
+    if (cam && g_ws_cam < 3)
+        return cam;
+    w = wide2d_window();
+    box[0] = w.l / 4; box[1] = w.t / 4; box[2] = w.r / 4; box[3] = w.b / 4;
+    ws_picture(g_w2s.ca & 0x7fffff, g_w2s.cw, box, ws_rdram, ram, pic);
+    if (cam) {
+        memcpy(sig, pic, sizeof(sig));
+        return ok = 1;
+    }
+    return ok = ok && ws_like(pic, sig) >= 0.9;
+}
 /* before a fresh graphics task (under the front-end lock: the validator pauses N64_WIDE for its own) */
 void armlet_wide_task(const struct armlet_ctx *c, int own)
 {
     int w;
     if (g_wide_on <= 0 || g_ws_off)
         return;
+    wide_back_task();
     g_ws_load = 0;
     if (!own)
         g_ws_native = 4;
     g_ws_kind = own ? WS_NONE : ws_kind_at(ws_rdram, c->rsp.RDRAM, armlet_dmem32(c, ARMLET_TASK_UCODE_DATA));
-    w = ws_task(&g_ws, ws_rdram, c->rsp.RDRAM, armlet_dmem32(c, ARMLET_TASK_DATA_PTR), g_ws_kind, g_ws_kind == WS_NONE ? g_ws_cam > 0 || g_ws_seen > 0 : -1);     /* (g_ws_seen: a task the native build declined ran on the recompiler) */
+    w = ws_task(&g_ws, ws_rdram, c->rsp.RDRAM, armlet_dmem32(c, ARMLET_TASK_DATA_PTR), g_ws_kind, g_ws_kind == WS_NONE ? ws_still(c->rsp.RDRAM, g_ws_cam > 0 || g_ws_seen > 0) : -1);     /* (g_ws_seen: a task the native build declined ran on the recompiler) */
     if (g_ws_cam > 0)
         g_ws_cam--;
     if (g_ws_seen > 0)
@@ -325,6 +372,7 @@ void armlet_wide_task_jit(const struct armlet_ctx *c)
     int w;
     if (g_wide_on <= 0 || g_ws_off)
         return;
+    wide_back_task();
     g_ws_load = 0;
     w = g_ws_seen > 0;
     if (g_ws_seen > 0)
@@ -397,7 +445,7 @@ void armlet_wide_start(void)
     g_wide_wall = e && *e == '1';
     e = getenv("N64_WIDE_INK");
     g_wide_ink = e && *e == '1';
-    g_wide_down = g_wide_recheck = g_wide_dma16 = g_prod = 0;
+    g_wide_down = g_wide_recheck = g_wide_dma16 = g_prod = g_wide_seen = g_wide_norm = g_wide_turns = 0;
     g_wide2d_cur = g_ortho_pending = g_sq2d = g_om_restore = g_om_seen = g_cc_seen = g_wide_vt = 0;
     memset(&g_w2s, 0, sizeof(g_w2s));
     if (g_wide_k > 0)
@@ -553,8 +601,16 @@ void wide_mvp(const struct f3d_mtx *pj, struct f3d_mtx *mp, int sx, int sy, int 
             lo = 0; hi = 0;
         }
     }
-    if (g_wide_down && !(g_wide_recheck && wide_persp_aspect(pj, &a)))
+    if (g_wide_down && !(g_wide_recheck && wide_persp_aspect(pj, &a))) {
+        if (g_wide_seen < 2 && wide_persp_aspect(pj, &a) && !wide2d_offscreen()) {
+            enum wide_kind k = wide_classify(a, sx, sy);
+            if (k == WIDE_ALREADY)
+                g_wide_seen = 2;
+            else if (k == WIDE_NORMAL && abs(sx) >= 400 && abs(sy) >= 200)
+                g_wide_seen = 1;
+        }
         return;
+    }
     enum wide_kind kind = WIDE_OTHER;
     int persp = wide_persp_aspect(pj, &a);
     if (persp && wide2d_offscreen())                    /* (a view drawn into an image of its own: squeezed where that image is shown) */
@@ -582,7 +638,11 @@ void wide_mvp(const struct f3d_mtx *pj, struct f3d_mtx *mp, int sx, int sy, int 
         g_wide2d_cur = 1;
     } else if (kind == WIDE_ALREADY) {
         g_wide_down = 1;
-        armlet_log(M64MSG_INFO, "wide: a widescreen projection (aspect %.4f in a viewport of %.4f): the picture is already wide (a code or the game's own option), N64_WIDE stands down for this run", a, sy ? fabs((double)sx / sy) : 0.0);
+        g_wide_seen = 2;
+        g_wide_norm = 0;
+        g_wide2d_cur = 0;
+        if (g_wide_turns < 40)
+            armlet_log(M64MSG_INFO, "wide: a widescreen projection (aspect %.4f in a viewport of %.4f): the picture is already wide (a code or the game's own option), N64_WIDE stands down while they come", a, sy ? fabs((double)sx / sy) : 0.0);
         return;
     } else if (kind == WIDE_NORMAL && in >= 0) {
         wide_squeeze_x(mp, g_wide_k);
