@@ -1,0 +1,60 @@
+#version 450
+// Joey64: parallel-RDP's VI extract and dither filter as one dispatch, for native 1x RGBA5551 with VI AA off
+// (N64_VI_SKIP_COPY=2). Every pixel then has full coverage, so vi_fetch.frag is only its dither filter: the pixel plus,
+// per channel, the sum over its eight neighbours of clamp(neighbour - pixel, -1, 1) on the 5-bit values. The three
+// channels are kept in 10-bit lanes of one word and compared together; a lane holds 0..256, so none carries over.
+// Joey64 is GPL-3.0-or-later; extract_vram.comp and vi_fetch.frag are Themaister's (MIT).
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(set = 0, binding = 0, rgba8ui) uniform writeonly uimage2D uOutput;
+layout(set = 0, binding = 1, std430) readonly buffer RDRAM32
+{
+    uint elems[];
+} vram32;
+
+layout(push_constant, std430) uniform Registers
+{
+    int fb_offset;
+    int fb_width;
+    ivec2 offset;
+    ivec2 resolution;
+} registers;
+
+layout(constant_id = 0) const int RDRAM_SIZE = 0;
+const int RDRAM_MASK_16 = (RDRAM_SIZE - 1) >> 1;
+
+const int W = 18, H = 10;
+shared uint px[W * H];
+
+const uint LANE = 0x01f07c1fu;    // 5 bits at 0, 10 and 20
+const uint TOP = 0x02008020u;     // bit 5 of each lane
+
+uint fetch(ivec2 p)
+{
+    int i = (p.y * registers.fb_width + p.x + registers.fb_offset) & RDRAM_MASK_16;
+    uint w = vram32.elems[i >> 1] >> ((i & 1) != 0 ? 0u : 16u);
+    return ((w >> 1u) & 0x1fu) | ((w << 4u) & 0x7c00u) | ((w << 9u) & 0x1f00000u);
+}
+
+void main()
+{
+    ivec2 base = ivec2(gl_WorkGroupID.xy) * ivec2(16, 8) - 1 + registers.offset;
+    for (int i = int(gl_LocalInvocationIndex); i < W * H; i += 128)
+        px[i] = fetch(base + ivec2(i % W, i / W));
+    barrier();
+
+    if (any(greaterThanEqual(ivec2(gl_GlobalInvocationID.xy), registers.resolution)))
+        return;
+
+    int c = (int(gl_LocalInvocationID.y) + 1) * W + int(gl_LocalInvocationID.x) + 1;
+    uint mid = px[c];
+    uint mid_top = mid | TOP;
+    uint up = 0u, down = 0u; // neighbours >= pixel, neighbours <= pixel, counted at bit 5 of each lane
+#define TAP(o) { uint n = px[c + (o)]; up += ((n | TOP) - mid) & TOP; down += (mid_top - n) & TOP; }
+    TAP(-W - 1) TAP(-W) TAP(-W + 1)
+    TAP(-1) TAP(1)
+    TAP(W - 1) TAP(W) TAP(W + 1)
+
+    uint r = (mid << 3u) + (up >> 5u) - (down >> 5u);
+    imageStore(uOutput, ivec2(gl_GlobalInvocationID.xy), uvec4((r >> 20u) & 0xffu, (r >> 10u) & 0xffu, r & 0xffu, 7u));
+}

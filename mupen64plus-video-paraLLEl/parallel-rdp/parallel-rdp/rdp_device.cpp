@@ -296,6 +296,7 @@ void CommandProcessor::init_renderer()
 	}));
 	renderer.set_shader_bank(shader_bank.get());
 	vi.set_shader_bank(shader_bank.get());
+	vi.joey_make_skip_programs(factor);
 	// Names for the pipeline lists, which outlive the SPIR-V (Device::tag_program).
 	device.tag_program(shader_bank->tmem_update, "tmem_update");
 	device.tag_program(shader_bank->span_setup, "span_setup");

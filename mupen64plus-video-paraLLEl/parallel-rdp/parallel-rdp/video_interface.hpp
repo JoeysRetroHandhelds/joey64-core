@@ -104,6 +104,7 @@ public:
 	int resolve_shader_define(const char *name, const char *define) const;
 
 	Vulkan::ImageHandle scanout(VkImageLayout target_layout, const ScanoutOptions &options = {}, unsigned scale_factor = 1);
+	void joey_make_skip_programs(unsigned scaling_factor) const; // N64_VI_SKIP_COPY
 	void scanout_memory_range(unsigned &offset, unsigned &length) const;
 	// Joey64 (shader-prep 1221, idea 2): every pipeline the scan-out can bind at this scale, for the import warm-up.
 	void known_pipelines(std::vector<Vulkan::DeferredPipelineCompile> &list, unsigned scaling_factor) const;
@@ -149,6 +150,8 @@ private:
 	Vulkan::BufferHandle gamma_lut;
 	Vulkan::BufferViewHandle gamma_lut_view;
 	const ShaderBank *shader_bank = nullptr;
+	bool joey_make_extract_dither() const;
+	mutable Vulkan::Program *joey_extract_dither = nullptr; // N64_VI_SKIP_COPY=2
 
 	void init_gamma_table();
 	bool previous_frame_blank = false;
@@ -224,7 +227,7 @@ private:
 	void clear_per_scanline_state();
 
 	Vulkan::ImageHandle vram_fetch_stage(const Registers &registers,
-	                                     unsigned scaling_factor) const;
+	                                     unsigned scaling_factor, bool direct, bool dither) const;
 	Vulkan::ImageHandle aa_fetch_stage(Vulkan::CommandBuffer &cmd,
 	                                   Vulkan::Image &vram_image,
 	                                   const Registers &registers,
@@ -240,7 +243,7 @@ private:
 	                                unsigned scaling_factor,
 	                                bool degenerate,
 	                                const ScanoutOptions &options,
-	                                bool final_pass) const;
+	                                bool final_pass, bool direct) const;
 	Vulkan::ImageHandle downscale_stage(Vulkan::CommandBuffer &cmd,
 	                                    Vulkan::Image &scale_image,
 	                                    unsigned scaling_factor,
