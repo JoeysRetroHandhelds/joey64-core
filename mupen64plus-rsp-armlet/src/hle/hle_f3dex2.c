@@ -945,7 +945,8 @@ static int run_loop(struct f3 *f, int *handover)
                 armlet_probe_note_load(src, hle_dm32(t, 0xd8), 0x180 + (w0 & 0xfff) + 1);
                 if (f->trace)
                     fprintf(stderr, "  G_LOAD_UCODE text %08x key %016llx data %08x -> %s\n", src, (unsigned long long)armlet_ucode_hash(t->rdram, src, 0xf48), hle_dm32(t, 0xd8), nu ? nu->name : "(not registered)");
-                if (!nu || (t->ctx && !armlet_gfx_allowed(&t->ctx->cfg, nu->id))) {
+                f->guest = !nu && g_wide_k > 0 && !t->dx && !f->trace;
+                if (!f->guest && (!nu || (t->ctx && !armlet_gfx_allowed(&t->ctx->cfg, nu->id)))) {
                     if (!t->dx)
                         load_note(t);
                     return hle_decline(t, "G_LOAD_UCODE of another ucode");
@@ -955,7 +956,7 @@ static int run_loop(struct f3 *f, int *handover)
                 if (!t->dx)
                     load_took(t);
                 f->nu = nu;
-                f->nb = (const struct f3dex2_build *)nu->fam_data;
+                f->nb = nu ? (const struct f3dex2_build *)nu->fam_data : NULL;
                 f->nsrc = src;
             }
             f->ho_pc = 0xfac;
@@ -1289,6 +1290,57 @@ static void f3_bind(struct f3 *f, const struct f3dex2_build *b)
         }
 }
 
+/* N64_WIDE: a G_LOAD_UCODE of a text without a build (the line microcode L3DEX, which games load for a few lines and then load their own text back).
+ * Without this the task would go to the recompiler, and with it the 2D rules and the camera for the whole picture. The interpreter runs the loaded
+ * text as it is, from the stub at 0xfac on, up to the start (IMEM 0x80) of the next text with a build. The matrices stay in DMEM meanwhile: the
+ * projection is squeezed there for as long as the text runs, as armlet_wide_dma does with one it loads itself, so what it draws lies on the same
+ * wide picture. HLE_STOP: f->nu and f->nb are the build that was loaded, c is at its start; else the task ended or declined. */
+static int f3_guest(struct f3 *f, struct hle_cpu *c)
+{
+    struct hle_task *t = f->t;
+    struct fx2_mtx p, sq, now;
+    int in = 0, rc, i;
+    const unsigned long hits = armlet_wide_dma_hits();
+    _Static_assert(sizeof(p) == sizeof(struct f3d_mtx), "matrix layout");
+    f2_ld_mtx(t, F2_P, &p);
+    sq = p;
+    if (wide_camera((const struct f3d_mtx *)(const void *)&p, (int16_t)hle_dm16(t, F2_VIEWPORT_SCALE), (int16_t)hle_dm16(t, F2_VIEWPORT_SCALE + 2))) {
+        wide_squeeze_x((struct f3d_mtx *)(void *)&sq, g_wide_k);
+        f2_st_mtx(t, F2_P, &sq);
+        in = 1;
+    }
+    c->stop_pc = 0x80;
+    rc = hle_rsp_run(t, c);                             /* (the stub: the text is in IMEM, its own start comes next) */
+    for (i = 0; rc == HLE_STOP && i < 64; i++) {
+        uint32_t src;
+        rc = hle_rsp_run(t, c);
+        if (rc != HLE_STOP)
+            break;
+        src = hle_dm32(t, 0xfd0) & 0x7ffff8;            /* (OSTask.ucode: the stub puts the text's address there) */
+        if (src + 0x1000 > 0x800000)
+            break;
+        f->nu = loaded_build(t, src);
+        if (f->nu && (!t->ctx || armlet_gfx_allowed(&t->ctx->cfg, f->nu->id))) {
+            f->nb = (const struct f3dex2_build *)f->nu->fam_data;
+            f->nsrc = src;
+            break;
+        }
+        f->nb = NULL;
+    }
+    f2_ld_mtx(t, F2_P, &now);
+    if (in && !memcmp(&now, &sq, sizeof(now)))
+        f2_st_mtx(t, F2_P, &p);
+    else if (armlet_wide_dma_hits() != hits) {          /* (a camera the text loaded, squeezed on its way: the loop squeezes the product, not the projection) */
+        wide_unsqueeze_x((struct f3d_mtx *)(void *)&now, g_wide_k);
+        f2_st_mtx(t, F2_P, &now);
+    }
+    if (rc == HLE_STOP && !f->nb)
+        rc = hle_decline(t, "G_LOAD_UCODE: no text with a build came back");
+    if (rc != HLE_STOP && rc != HLE_OK)
+        load_note(t);
+    return rc;
+}
+
 static int f3dex2_run(struct hle_task *t, const struct hle_ucode *u)
 {
     const struct f3dex2_build *b = (const struct f3dex2_build *)u->fam_data;
@@ -1378,6 +1430,12 @@ static int f3dex2_run(struct hle_task *t, const struct hle_ucode *u)
          * (including the overlay descriptors: text address added) up to its first command fetch. What the microcode carries across is what that code does not write: DMEM below 0x180 (the matrices and
          * viewport of F3DEX2, the RDP state words at 0xc0 .. 0xd8, the FIFO pointer, the segment table, the display list stack and its depth, OSTask) and above the data it loads, IMEM outside the text, the
          * SP / DPC registers and RDRAM; the registers k0 / k1 / s6 / s7 are the new microcode's own, from its initialisation. The loop then takes the new build over (f3_bind). */
+        if (f.guest) {
+            f.guest = 0;
+            rc = f3_guest(&f, &c);
+            if (rc != HLE_STOP)
+                return rc;
+        }
         c.stop_pc = MUT(255, f.nb->head, f.b->head) + 4;   /* the reloaded microcode starts again: run its initialisation up to the first fetch */
         rc = hle_rsp_run(t, &c);
         if (rc != HLE_STOP)
@@ -1392,7 +1450,7 @@ static int f3dex2_run(struct hle_task *t, const struct hle_ucode *u)
         f.s6 = c.r[HLE_REG_S6];
         f.s7 = c.r[HLE_REG_S7];
         f.polls += MUT(249, 1, -(int)f.polls + 1);      /* (the count of SP_STATUS polls is the task's, not the build's: the JIT halts at 32767 of them whichever microcode makes them; the reloaded one polls once more before the first command) */
-        if (f.nb != f.b) {
+        if (f.nb != f.b || f.nsrc) {
             t->switched = 1;
             hle_bind(t, f.nu);                          /* (the loaded build's gate, or its counting in a replay that validates it) */
             if (MUT(254, 1, 0))

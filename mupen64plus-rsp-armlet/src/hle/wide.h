@@ -153,6 +153,18 @@ static inline void wide_squeeze_x(struct f3d_mtx *mp, int32_t k_q16)
     }
 }
 
+/* and back, to within one unit of the last place */
+static inline void wide_unsqueeze_x(struct f3d_mtx *mp, int32_t k_q16)
+{
+    for (int r = 0; r < 4; r++) {
+        int64_t v = (int64_t)wide_mtx_get(mp, r, 0) * 65536;
+        v = (v + (v < 0 ? -k_q16 / 2 : k_q16 / 2)) / k_q16;
+        if (v > INT32_MAX) v = INT32_MAX;
+        if (v < INT32_MIN) v = INT32_MIN;
+        wide_mtx_set(mp, r, 0, (int32_t)v);
+    }
+}
+
 /* A 64-byte block a microcode copies from RDRAM (words as the RSP's memory holds them), for the microcodes without a native build: a camera
  * matrix of about 4:3 is squeezed in place. The viewport isn't known here, so only an aspect of 1.25-1.50 counts. 1: squeezed, 2: a 16:9 camera
  * (a widescreen code's), 0: anything else (model matrices have no perspective column, vertices don't fit the shape). */
@@ -205,6 +217,8 @@ static inline int32_t wide_parse_env(const char *e)
 /* N64_WIDE across the microcodes (f3d.c holds the state and the counters): given the projection pj and the viewport's scale and translation, squeeze
  * the product mp when pj is the game's own camera (wide_classify). The F3DEX / F3DEX2 matrices have f3d_mtx's layout (wide_mvp_any). A
  * viewport loaded after the matrix makes the caller recompute the product. */
+int wide_camera(const struct f3d_mtx *pj, int sx, int sy);      /* 1: wide_mvp squeezes a product of pj in this viewport */
+unsigned long armlet_wide_dma_hits(void);                       /* cameras squeezed as they were loaded, since the start */
 void wide_mvp(const struct f3d_mtx *pj, struct f3d_mtx *mp, int sx, int sy, int tx, int ty);
 #define wide_mvp_any(pj, mp, sx, sy, tx, ty) do { \
         _Static_assert(sizeof(*(pj)) == sizeof(struct f3d_mtx) && sizeof(*(mp)) == sizeof(struct f3d_mtx), "matrix layout"); \

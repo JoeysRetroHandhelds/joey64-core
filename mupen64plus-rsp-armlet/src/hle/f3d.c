@@ -372,9 +372,15 @@ static void wide_note(void)
 
 /* the recompiler's 64-byte copies from RDRAM to DMEM, with N64_WIDE on (rsp_wide_dma, parallel-RSP's cp0.cpp): microcodes without a native
  * build. Their 2D isn't corrected. Once a 16:9 camera was seen here the picture is a widescreen code's, and nothing more is squeezed. */
+static unsigned long g_wide_dma_n;
+unsigned long armlet_wide_dma_hits(void) { return g_wide_dma_n; }
+int wide_camera(const struct f3d_mtx *pj, int sx, int sy)
+{
+    double a;
+    return g_wide_k > 0 && !g_wide_down && wide_persp_aspect(pj, &a) && wide_classify(a, sx, sy) == WIDE_NORMAL;
+}
 void armlet_wide_dma(uint32_t *w)
 {
-    static unsigned long n;
     if (g_wide_k <= 0 || g_wide_down || g_wide_dma16)
         return;
     int r = wide_words_squeeze(w, g_wide_k);
@@ -383,8 +389,8 @@ void armlet_wide_dma(uint32_t *w)
         armlet_log(M64MSG_INFO, "wide: a microcode without a native build loads a widescreen camera: its matrices are left alone for this run");
     } else if (r == 1) {
         g_wide2d_cur = 1;
-        if (n++ % 4096 == 0)
-            armlet_log(M64MSG_INFO, "wide: a microcode without a native build: camera matrix %lu squeezed as it was loaded", n);
+        if (g_wide_dma_n++ % 4096 == 0)
+            armlet_log(M64MSG_INFO, "wide: a microcode without a native build: camera matrix %lu squeezed as it was loaded", g_wide_dma_n);
     }
 }
 
