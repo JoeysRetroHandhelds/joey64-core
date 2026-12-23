@@ -19,7 +19,7 @@
 #define WS_GX 16
 #define WS_GY 12
 #define WS_CELLS (WS_GX * WS_GY)
-enum { WS_F3D, WS_F3DEX, WS_F3DEX2, WS_F3DEXBG, WS_S2DEX1, WS_S2DEX2, WS_NONE };     /* (F3DEXBG: F3DEX2 with four triangles in one command) */
+enum { WS_F3D, WS_F3DEX, WS_F3DEX2, WS_F3DEXBG, WS_S2DEX1, WS_S2DEX2, WS_SETA, WS_NONE };     /* (F3DEXBG: F3DEX2 with four triangles in one command) */
 typedef uint32_t (*ws_rd_fn)(void *t, uint32_t a);              /* the big-endian word at a RDRAM address */
 
 struct ws_tex { int l, t, r, b; int32_t s, tt, ds, dt; uint32_t a; int w; };    /* a 16-bit image's piece: whole pixels, S/T in 10.5 at its corner, steps 5.10, the image's address and width */
@@ -39,6 +39,7 @@ struct ws_scan {
     uint32_t cimg;                      /* the picture's colour image (0: none set) */
     int cw, box[4];                     /* its width, and what the scissors in it cover */
     int cam, inner;                     /* the cells the cameras cover (percent); 1: the whole picture drawn smaller about its centre */
+    int scene;                          /* pictures with a camera are no pages in this microcode's games */
     int full;                           /* something is drawn over the whole picture (a fill, one rectangle), 2: a fill */
     int draws;                          /* textured draws into the picture (a fill or an untextured fade is none) */
     int bgc, geo;                       /* percent of the picture: 2D images drawn before any camera's triangle; the cameras' triangles */
@@ -78,13 +79,13 @@ static inline int ws_kind_of(const char *s)
     return strstr(s, "SW Version") ? WS_F3D : WS_NONE;
 }
 /* a microcode whose data has no version string, by its first 256 bytes (FNV-1a over the words). SETA's games (Pachinko 365 Nichi, Morita Shougi 64,
- * Eikou no Saint Andrews): plain F3D lists */
+ * Eikou no Saint Andrews): plain F3D lists. Their pages have no camera; a painted course behind the golfer is no page */
 static inline int ws_unnamed(ws_rd_fn rd, void *t, uint32_t data)
 {
     uint32_t h = 2166136261u;
     for (int i = 0; i < 0x100; i += 4)
         h = (h ^ rd(t, (data + i) & 0x7ffffc)) * 16777619u;
-    return h == 0xb245be1eu ? WS_F3D : WS_NONE;
+    return h == 0xb245be1eu ? WS_SETA : WS_NONE;
 }
 static inline int ws_kind_at(ws_rd_fn rd, void *t, uint32_t data)
 {
@@ -227,6 +228,7 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
     memset(s, 0, offsetof(struct ws_scan, tex));
     if (kind >= WS_NONE)
         return;
+    if (kind == WS_SETA) { kind = WS_F3D; s->scene = 1; }
     if (!sc[2]) sc[2] = sc[3] = 1024;
     if (!z->cw) { z->cw = 320; z->cur = 1; }            /* (a list from a save state: its colour image was set before) */
     s->cimg = z->cimg;
@@ -476,12 +478,13 @@ struct ws_state {
     unsigned age;
     uint32_t fa;                        /* the picture being drawn: its image, whether a camera was seen, how it is drawn, tasks with draws, its cameras */
     int have, fcam, fwide, ftasks, late;
+    int fnone, flats;                   /* its lists so far drew nothing, after two pictures without a camera: fwide is only the last shape; how many had none */
     int p_late, p_cov;                  /* the picture before it: a 2D task came before the camera's; what its cameras covered */
     int wait;                           /* a page whose camera has drawn nothing yet was given one picture to show its 3D */
     int play, page, idle;               /* play: the pictures since the last blank one were 3D, so a painted sky with little 3D before it is no page; page: the last was one; refreshes since the last task */
     int last;                           /* the last picture's shape (1 wide) */
-    uint32_t jimg, jclr;
-    int jcam, jcam0;                    /* ws_jit: this picture, the one before it had a camera */                      /* ws_jit: the image of the picture being drawn */
+    uint32_t jimg, jclr;                /* ws_jit: the image of the picture being drawn; one cleared by a task of its own */
+    int jcam, jcam0;                    /* this picture, the one before it had a camera */
     int jgeo, jlow, jflat, jlate;       /* its % 3D; less than a page's 2D; it began as a page without a camera; and a camera came after that, here or in the one before */
     int sig_ok, hint;                   /* sig: the last wide picture looked at; hint: a loaded state was in a wide picture */
     int16_t sig[WS_CELLS];
@@ -500,7 +503,7 @@ static inline struct ws_buf *ws_find(struct ws_state *w, uint32_t a)
     return o;
 }
 /* a camera's few triangles on a full 2D page: a title with a 3D model (Mario Kart 64's flag), a room that is one painted picture */
-static inline int ws_page(const struct ws_scan *s) { return s->sheet || s->over || (s->ok && s->ncam && s->bgc >= 70 && s->geo < WS_GEO_IN); }
+static inline int ws_page(const struct ws_scan *s) { return s->sheet || s->over || (s->ok && s->ncam && !s->scene && s->bgc >= 70 && s->geo < WS_GEO_IN); }
 static inline int ws_is_3d(const struct ws_scan *s) { return !s->plane && !ws_page(s) && (s->cam >= 50 || (s->ncam && s->inner)); }
 
 /* Backgrounds that are a picture drawn before (a frozen scene behind a pause menu): brightness on a grid, compared by correlation, so a
@@ -612,9 +615,10 @@ static inline int ws_task(struct ws_state *w, ws_rd_fn rd, void *t, uint32_t dl,
     if (!w->have || w->fa != s->cimg || b->shown) {     /* another picture */
         w->p_late = w->late;
         w->p_cov = w->have ? ws_cover(&w->f, &in) : 0;
+        w->flats = w->have && !w->p_cov && !w->fcam ? w->flats + 1 : 0;
         w->fa = s->cimg;
         w->have = 1;
-        w->fcam = w->fwide = w->ftasks = w->late = 0;
+        w->fcam = w->fwide = w->ftasks = w->late = w->fnone = 0;
         memset(&w->f, 0, offsetof(struct ws_scan, tex));
         w->age++;
         b->shown = 0;
@@ -624,7 +628,7 @@ static inline int ws_task(struct ws_state *w, ws_rd_fn rd, void *t, uint32_t dl,
     w->idle = 0;
     if (w->play && ws_page(s) && ws_faded(w, rd, t))
         w->play = 0;
-    page = s->plane || s->over || (s->sheet && !w->play) || (s->ok && s->ncam && s->bgc >= 70 && !w->play && s->geo < (w->page ? WS_GEO_OUT : WS_GEO_IN));
+    page = s->plane || s->over || (s->sheet && !w->play) || (s->ok && s->ncam && !s->scene && s->bgc >= 70 && !w->play && s->geo < (w->page ? WS_GEO_OUT : WS_GEO_IN));
     wait = page && !s->plane && !s->sheet && !s->over && !w->page && !w->wait && !s->geo && w->last;     /* (the first picture of Super Mario 64's file select has its wood only) */
     w->wait = wait;
     if (s->ncam) w->page = page && !wait;
@@ -636,7 +640,8 @@ static inline int ws_task(struct ws_state *w, ws_rd_fn rd, void *t, uint32_t dl,
         if (!w->fcam && w->ftasks) w->late = 1;
         w->fcam = w->fwide = w->play = 1;
         w->hint = w->sig_ok = 0;
-    } else if (!w->fwide) {
+    } else if (!w->fwide || w->fnone) {
+        w->fnone = s->ok && !s->draws && !s->ncam && w->flats >= 2;     /* (Ken Griffey Jr.'s Slugfest: each picture of its title begins with an empty list) */
         if (w->p_late)
             w->fwide = 1;                               /* (the camera's task comes after this one, as in the picture before) */
         else if (!s->draws || !s->ok || wait)
@@ -681,7 +686,7 @@ static inline int ws_jit(struct ws_state *w, ws_rd_fn rd, void *t)
             w->sig_ok = 1;
         }
         if (seen) {
-            page = !ws_is_3d(s) || (w->page && s->bgc >= 70 && s->geo < WS_GEO_OUT && s->geo <= w->jgeo + 4);
+            page = !ws_is_3d(s) || (w->page && !s->scene && s->bgc >= 70 && s->geo < WS_GEO_OUT && s->geo <= w->jgeo + 4);
             w->jflat = w->jlate = 0;
         } else {
             page = w->page;

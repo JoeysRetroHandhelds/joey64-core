@@ -807,6 +807,14 @@ static void shapes(void)
     begin(B); camera(0, 0, 320, 240); half(0x100434, -2400); cmd(0x01004008u, 0x100400); cmd(0x05000204u, 0); CHECK(task() == 0 && ws_shown(&ws, B) == 0, "a page is wide for a corner that is loaded and not used");
     begin(A); camera(0, 0, 320, 240); cmd(0x01004008u, 0x100400); cmd(0x05000206u, 0); CHECK(task() == 1 && ws_shown(&ws, A) == 1, "the same corner in use is not 3D");
     page = 0; begin(C); camera(0, 0, 320, 240); CHECK(task() == 1 && ws_shown(&ws, C) == 1, "3D after a page is not wide");
+    /* each picture of a title begins with an empty list; the picture itself is no list's (Ken Griffey Jr.'s Slugfest) */
+    paint(A, 4); paint(B, 4); paint(C, 5);
+    for (int k = 0; k < 4; k++) {
+        begin(k & 1 ? B : A); task();
+        begin(k & 1 ? B : A); image(P, 60, 130, 130, 150, 320); fill(); { int v = task(); CHECK(k < 3 || v == 0, "a title after an empty list stays wide"); }
+    }
+    begin(C); camera(0, 0, 320, 240); CHECK(task() == 1, "the scene after that title is not wide");
+    begin(A); CHECK(task() == 1, "an empty list after the scene is 4:3"); begin(A); image(P, 60, 130, 130, 150, 320); fill(); CHECK(task() == 1, "a HUD after an empty list is 4:3");
     /* a title: a full 2D page with a small model by a full camera; then play, then a painted sky with the same little 3D before it */
     memset(&ws, 0, sizeof(ws)); far_ = 400; paint(P, 4); paint(A, 2); paint(B, 3); paint(C, 5);
     begin(A); image(P, 0, 0, 320, 240, 320); camera(0, 0, 320, 240); CHECK(task() == 0 && ws_shown(&ws, A) == 0, "a title with a small model is wide (2D %d%%, 3D %d%%)", ws.s.bgc, ws.s.geo);
@@ -833,8 +841,8 @@ static void shapes(void)
               0x0u, 0x0u, 0x0u, 0x80000040u, 0x40004000u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u };
         for (int i = 0; i < 64; i++) ram[0x380000 / 4 + i] = seta[i];
         for (int i = 64; i < 512; i++) ram[0x380000 / 4 + i] = 0;
-        CHECK(ws_kind_at(ram_rd, 0, 0x380000) == WS_F3D, "SETA's microcode is not read as F3D");
-        ram[0x380000 / 4 + 9] ^= 1; CHECK(ws_kind_at(ram_rd, 0, 0x380000) == WS_NONE, "an unknown microcode is read as F3D");
+        CHECK(ws_kind_at(ram_rd, 0, 0x380000) == WS_SETA, "SETA's microcode is not known");
+        ram[0x380000 / 4 + 9] ^= 1; CHECK(ws_kind_at(ram_rd, 0, 0x380000) == WS_NONE, "an unknown microcode is known");
     }
     /* a camera's few triangles, and after them a page in strips from side to side (The New Tetris); a scene with one strip over it stays wide */
     memset(&ws, 0, sizeof(ws)); far_ = 0; page = 0;
