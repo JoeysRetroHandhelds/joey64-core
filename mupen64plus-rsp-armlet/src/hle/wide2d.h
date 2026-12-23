@@ -1657,7 +1657,7 @@ static inline int wide2d_bgs(const struct wide2d_src *s, uint32_t a, unsigned o1
     for (int i = 0; i < 96; i++, pc += 8) {
         const uint32_t w0 = s->rd(s->t, pc);
         const unsigned op = w0 >> 24;
-        if ((int)op == end || (int)op == dl)
+        if ((int)op == end || ((int)op == dl && w0 >> 16 & 0xff))       /* (a list called in between, V-Rally 99's: gone past; a jump ends it) */
             break;
         if (op != o1 && op != o2)
             continue;

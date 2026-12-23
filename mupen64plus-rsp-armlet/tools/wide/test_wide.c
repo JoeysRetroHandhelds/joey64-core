@@ -161,12 +161,12 @@ static int flats(const struct tr *q, int n, int gbi, int push, int fan)
     }
     return kept;
 }
-/* backgrounds (l, w, y, h in pixels) one after the other in a list, a scissor before each: how many are background */
+/* backgrounds (l, w, y, h in pixels) one after the other in a list, a call of another list between them: how many are background */
 static int bgs(const double (*q)[4], int n)
 {
     int kept = 0;
     ndl = 0;
-    for (int i = 0; i < n; i++) { put(0xed000000u, 1312u << 12 | 960u); put(0x0a000000u, 0x4000u + 64u * (uint32_t)i); }
+    for (int i = 0; i < n; i++) { put(i ? 0xde000000u : 0xed000000u, i ? 0xa1130u : 1312u << 12 | 960u); put(0x0a000000u, 0x4000u + 64u * (uint32_t)i); }
     put(0xdf000000u, 0);
     for (int i = 0; i < n; i++) {
         dl[0x1001 + 16 * i] = (uint32_t)(uint16_t)(int)(q[i][0] * 4) << 16 | (uint32_t)(q[i][1] * 4);
