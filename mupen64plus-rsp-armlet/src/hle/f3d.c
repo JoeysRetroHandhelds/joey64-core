@@ -351,8 +351,8 @@ static int ws_still(uint8_t *ram, int cam)
         memcpy(prev, pic, sizeof(prev));
         return ok = 1;
     }
-    /* (Mickey's Speedway USA blurs the race behind its pause menu a little more with each picture: 0.8 like the one before, or 0.65 as its two images take turns, 0.5 to 0.88 like the first) */
-    ok = ok && (ws_like(pic, sig) >= 0.8 || (ws_like(pic, prev) >= 0.75 && ws_like(pic, sig) >= 0.4));
+    /* (Mickey's Speedway USA blurs the race behind its pause menu a little more with each picture: 0.8 like the one before and 0.5 to 0.88 like the first, or as its two images take turns 0.65 and 0.78) */
+    ok = ok && (ws_like(pic, sig) >= 0.7 || (ws_like(pic, prev) >= 0.75 && ws_like(pic, sig) >= 0.4));
     memcpy(prev, pic, sizeof(prev));
     return ok;
 }

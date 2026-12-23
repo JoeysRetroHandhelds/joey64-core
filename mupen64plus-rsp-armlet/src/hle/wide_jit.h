@@ -172,15 +172,15 @@ static int wj_band(unsigned i, unsigned *end)
             continue;
         if (!stop) {
             x1 = (int)(q[0] >> 12 & 0xfff); y1 = (int)(q[0] & 0xfff); x0 = (int)(q[1] >> 12 & 0xfff); y0 = (int)(q[1] & 0xfff);
-            if (open && x0 == cl && x1 == cr && abs(y0 - cb) <= 4) { cb = y1; last = i; continue; }
+            if (open && x0 == cl && x1 == cr && abs(y0 - cb) < 8) { cb = y1; last = i; continue; }
         }
         if (open) {                                     /* a column ends */
             if (!first) first = last;
             if (cr - cl < W / 4 && cl > w.l + 4 && cr < w.r - 4) ok = 0;
             if (!n) { l = cl; r = cr; t = ct; b = cb; }
-            else if (abs(ct - t) > 4 || abs(cb - b) > 4) break;
-            else if (abs(cl - r) <= 4) r = cr;
-            else if (abs(cr - l) <= 4) l = cl;
+            else if (abs(ct - t) >= 8 || abs(cb - b) >= 8) break;
+            else if (abs(cl - r) < 8) r = cr;
+            else if (abs(cr - l) < 8) l = cl;
             else break;
             if (!ok) break;
             n++;

@@ -539,13 +539,13 @@ static inline int ws_frozen(struct ws_state *w, ws_rd_fn rd, void *t)
         memcpy(w->sig, lum, sizeof(lum));
         return w->sig_ok = 1;
     }
-    if (w->sig_ok && ws_like(lum, w->sig) >= 0.9)
+    if (w->sig_ok && ws_like(lum, w->sig) >= 0.85)     /* (0.89: Mini Racers dims the race behind its pause menu and draws its pages on it) */
         return 1;
     for (int i = 0; i < WS_BUFS; i++) {
         const struct ws_buf *b = &w->buf[i];
         if (!b->cw || !b->wide || b->age + 8 < w->age) continue;
         ws_picture(b->a, b->cw, b->box, rd, t, pic);
-        if (ws_like(lum, pic) >= 0.9) {
+        if (ws_like(lum, pic) >= 0.85) {
             memcpy(w->sig, pic, sizeof(pic));
             return w->sig_ok = 1;
         }
@@ -631,19 +631,20 @@ static inline int ws_task(struct ws_state *w, ws_rd_fn rd, void *t, uint32_t dl,
     b->age = w->age;
     return w->last = w->fwide;
 }
-/* The same for a task that runs on the recompiler and has a camera, after ws_scan: 0 it is a flat page, by itself or with the page's tasks
- * before it on the same image. */
+/* The same for a task that runs on the recompiler, after ws_scan: 0 it is a flat page, by itself or with the page's tasks before it on the
+ * same image. One without a camera goes by the last that had one. */
 static inline int ws_jit(struct ws_state *w)
 {
     const struct ws_scan *s = &w->s;
     const int seen = s->ok && s->ncam, page = seen && (ws_page(s) || (w->page && s->bgc >= 70 && s->geo < WS_GEO_OUT));
     if (seen) w->page = page;
     w->z.pg = 0;
-    if (page && s->bgc >= 70) {
+    if (w->page && s->bgc >= 70) {
         w->z.pg = s->cimg; w->z.pbgc = s->bgc; w->z.pgeo = s->geo;
         memcpy(w->z.pgg, s->gg, sizeof(s->gg));
     }
-    return !seen || (!page && ws_is_3d(s));
+    if (!seen) return s->ncam || !w->page;
+    return !page && ws_is_3d(s);
 }
 /* the shape of the picture the VI shows from this address */
 static inline int ws_shown(struct ws_state *w, uint32_t origin)
