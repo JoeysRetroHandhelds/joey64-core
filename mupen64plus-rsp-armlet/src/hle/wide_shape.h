@@ -560,7 +560,7 @@ static inline int ws_frozen(struct ws_state *w, ws_rd_fn rd, void *t)
     const struct ws_scan *s = &w->s;
     int bg = ws_background(s, rd, t, lum);
     if (!bg) {
-        if (s->full || !s->cimg) return 0;
+        if (s->full || !s->cimg || (s->bgc >= 70 && w->flats)) return 0;       /* (what its own pieces cover isn't left in it: California Speed's title) */
         ws_picture(s->cimg, s->cw, s->box, rd, t, lum);
     }
     if (w->hint) {                                      /* (the state was taken in a wide picture, and this one has a background) */

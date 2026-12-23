@@ -307,6 +307,7 @@ static struct ws_state g_ws;
 static int g_ws_off, g_ws_kind = WS_NONE, g_ws_cam, g_ws_shown, g_ws_load;
 static int g_ws_old;                                    /* scanouts since a state without a shape was loaded (1 on), 0 once the game draws */
 static int g_ws_seen;                           /* tasks for which a camera armlet_wide_dma saw still counts */
+static int g_ws_read;                           /* the same for lists read of tasks on the recompiler */
 static int g_ws_native;                         /* tasks since a list was read for a native build: the game mixes microcodes */
 static unsigned g_ws_said;
 static uint32_t ws_rdram(void *t, uint32_t a) { return *(const uint32_t *)((const uint8_t *)t + (a & 0x7ffffc)); }
@@ -403,6 +404,10 @@ void armlet_wide_task_jit(const struct armlet_ctx *c)
         if (g_ws_kind != WS_NONE) {
             ws_scan(&g_ws.s, ws_rdram, c->rsp.RDRAM, armlet_dmem32(c, ARMLET_TASK_DATA_PTR), g_ws_kind, &g_ws.z);
             w = ws_jit(&g_ws, ws_rdram, c->rsp.RDRAM);
+            g_ws_read = 4;
+        } else if (g_ws_read > 0) {                     /* (Last Legion UX: its models are T3DUX's, the rest of the picture F3DLX's) */
+            g_ws_read--;
+            w = g_ws.last;
         }
     }
     memset(g_ws.buf, 0, sizeof(g_ws.buf));              /* (the scanout goes by the last shape) */
@@ -449,7 +454,7 @@ void armlet_wide_start(void)
     const char *e = getenv("N64_WIDE_CODE");
     g_wide_on = g_wide_k = wide_parse_env(getenv("N64_WIDE"));
     memset(&g_ws, 0, sizeof(g_ws));
-    g_ws_cam = g_ws_seen = g_ws_native = g_ws_shown = g_ws_load = g_ws_old = 0;
+    g_ws_cam = g_ws_seen = g_ws_read = g_ws_native = g_ws_shown = g_ws_load = g_ws_old = 0;
     armlet_wide_jit_reset();
     g_ws_said = 0;
     g_ws_kind = WS_NONE;
