@@ -825,6 +825,14 @@ static void shapes(void)
         begin(I); camera(8, 8, 304, 224); CHECK(task() == 0 && ws_shown(&ws, I) == 0, "a page is wide for the small models its second task draws (2D %d%%, 3D %d%%)", ws.s.bgc, ws.s.geo);
     }
     begin(C); camera(8, 8, 304, 224); CHECK(task() == 1 && ws_shown(&ws, C) == 1, "the next picture is taken for the page before it");
+    /* a camera's few triangles, and after them a page in strips from side to side (The New Tetris); a scene with one strip over it stays wide */
+    memset(&ws, 0, sizeof(ws)); far_ = 0; page = 0;
+    begin(A); fill(); camera(0, 0, 320, 240); for (int y = 0; y < 240; y += 8) image(P, 0, y, 320, y + 8, 320); CHECK(task() == 0 && ws_shown(&ws, A) == 0, "a page of strips after a camera is wide");
+    begin(B); fill(); camera(0, 0, 320, 240); for (int y = 0; y < 240; y += 8) image(P, 0, y, 320, y + 8, 320); CHECK(jit() == 0, "recompiler: a page of strips after a camera is wide");
+    memset(&ws, 0, sizeof(ws));
+    begin(C); fill(); camera(0, 0, 320, 240); image(P, 0, 200, 320, 240, 320); CHECK(task() == 1, "a status bar after a camera made it a page");
+    begin(A); fill(); camera(0, 0, 320, 240); image(P, 0, 0, 320, 240, 320); CHECK(task() == 1, "one image over a scene made it a page");
+    far_ = 300;
     /* the same through the recompiler's check */
     memset(&ws, 0, sizeof(ws));
     for (int k = 0; k < 3; k++) {
