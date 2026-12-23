@@ -4279,6 +4279,25 @@ void Renderer::submit_render_pass(Vulkan::CommandBuffer &cmd)
 	}
 }
 
+// The upscaled pass waits for its span setup before it bins. The two share no buffer, so none should be needed, and why it helps isn't
+// known; but without it the Adreno 722 now and then leaves the same few tiles unshaded for a frame at 4x (Mario Kart 64 44 tiles, Smash's
+// character select 8), on two drivers and with grouped shading on or off. Measured there with a tile check: no wait 7 losses in 4,204 s,
+// this one 0 in 1,969 s; execution only isn't enough (5 in 786 s), nor is a full barrier at the start of the pass (1 in 538 s).
+// Speed: within 0.5% on seven GPUs. The 1x pass is left as it was.
+// N64_BIN_SYNC=0 (dev): no wait.
+static void wait_for_spans(Vulkan::CommandBuffer &cmd)
+{
+	static const bool on = [] {
+		const char *e = getenv("N64_BIN_SYNC");
+		const bool v = !(e && *e == '0');
+		LOGI("Wait before binning: %u (N64_BIN_SYNC).\n", v ? 2u : 0u);
+		return v;
+	}();
+	if (on)
+		cmd.barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+		            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+}
+
 void Renderer::submit_render_pass_upscaled(Vulkan::CommandBuffer &cmd, Vulkan::Buffer *tmem_override)
 {
 	cmd.begin_region("render-pass-upscaled");
@@ -4289,6 +4308,7 @@ void Renderer::submit_render_pass_upscaled(Vulkan::CommandBuffer &cmd, Vulkan::B
 	bool need_tmem_upload = !stream.tmem_upload_infos.empty();
 
 	submit_span_setup_jobs(cmd, true);
+	wait_for_spans(cmd);
 	submit_tile_binning_combined(cmd, true);
 	if (caps.super_sample_readback)
 	{
