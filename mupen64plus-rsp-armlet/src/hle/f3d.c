@@ -305,6 +305,7 @@ void armlet_wide_pause(int on)
 int32_t g_wide_on;                       /* the game's N64_WIDE, whatever the picture being drawn has */
 static struct ws_state g_ws;
 static int g_ws_off, g_ws_kind = WS_NONE, g_ws_cam, g_ws_shown, g_ws_load;
+static int g_ws_old;                                    /* scanouts since a state without a shape was loaded (1 on), 0 once the game draws */
 static int g_ws_seen;                           /* tasks for which a camera armlet_wide_dma saw still counts */
 static int g_ws_native;                         /* tasks since a list was read for a native build: the game mixes microcodes */
 static unsigned g_ws_said;
@@ -369,7 +370,7 @@ void armlet_wide_task(const struct armlet_ctx *c, int own)
     if (g_wide_on <= 0 || g_ws_off)
         return;
     wide_back_task();
-    g_ws_load = 0;
+    g_ws_load = g_ws_old = 0;
     if (!own)
         g_ws_native = 4;
     g_ws_kind = own ? WS_NONE : ws_kind_at(ws_rdram, c->rsp.RDRAM, armlet_dmem32(c, ARMLET_TASK_UCODE_DATA));
@@ -388,7 +389,7 @@ void armlet_wide_task_jit(const struct armlet_ctx *c)
     if (g_wide_on <= 0 || g_ws_off)
         return;
     wide_back_task();
-    g_ws_load = 0;
+    g_ws_load = g_ws_old = 0;
     w = g_ws_seen > 0;
     if (g_ws_seen > 0)
         g_ws_seen--;
@@ -426,6 +427,9 @@ void armlet_wide_scanout(uint32_t origin, const uint8_t *rdram, const uint8_t *d
             }
         }
     }
+    /* No picture drawn 10 scanouts after such a state: a pause page the game doesn't draw again (Supercross 2000). It was drawn without N64_WIDE. */
+    if (g_ws_old && ++g_ws_old > 10)
+        g_ws.last = 0;
     g_ws_shown = ws_shown(&g_ws, origin);
 }
 /* for the app: 0 N64_WIDE is off, 1 the picture shown is a 4:3 one, 2 a wide one. It goes with a save state (joey64_wide_shape_set after the load). */
@@ -434,7 +438,7 @@ __attribute__((visibility("default"))) void joey64_wide_shape_set(int shape)
 {
     if (g_wide_on <= 0 || g_ws_off || (shape != 1 && shape != 2))
         return;
-    g_ws_load = 0;
+    g_ws_load = g_ws_old = 0;
     g_ws_shown = g_ws.last = shape == 2;
     g_ws.hint = shape == 2;
 }
@@ -445,7 +449,7 @@ void armlet_wide_start(void)
     const char *e = getenv("N64_WIDE_CODE");
     g_wide_on = g_wide_k = wide_parse_env(getenv("N64_WIDE"));
     memset(&g_ws, 0, sizeof(g_ws));
-    g_ws_cam = g_ws_seen = g_ws_native = g_ws_shown = g_ws_load = 0;
+    g_ws_cam = g_ws_seen = g_ws_native = g_ws_shown = g_ws_load = g_ws_old = 0;
     armlet_wide_jit_reset();
     g_ws_said = 0;
     g_ws_kind = WS_NONE;
@@ -477,7 +481,7 @@ void armlet_wide_loaded(void)
     g_wide_dma16 = 0;
     memset(g_ws.buf, 0, sizeof(g_ws.buf));
     g_ws.have = g_ws.late = g_ws.sig_ok = g_ws.hint = 0;
-    g_ws_load = 1;
+    g_ws_load = g_ws_old = 1;
 }
 int armlet_wide_env(void) { return wide_parse_env(getenv("N64_WIDE")) > 0; }
 static void wide_note(void)
