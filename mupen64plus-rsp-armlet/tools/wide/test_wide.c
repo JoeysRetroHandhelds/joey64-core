@@ -872,6 +872,12 @@ static void shapes(void)
     begin(C); for (int y = 0; y < 240; y += 8) image(P, 0, y, 320, y + 8, 320); CHECK(jit() == 0, "recompiler: a page cleared by the list before it is wide");
     begin(A); camera(8, 8, 304, 224); CHECK(jit() == 1, "recompiler: the scene after that page is 4:3");
     begin(B); fill(); jit(); begin(B); image(P, 0, 0, 320, 120, 320); image(P, 0, 120, 320, 240, 320); CHECK(jit() == 1, "recompiler: a sky after a clear is a page");
+    /* a title in pieces without a clear: after a picture with 3D it can be a sky, the second one is a page */
+    begin(A); camera(8, 8, 304, 224); jit();
+    begin(B); for (int y = 0; y < 240; y += 8) image(P, 0, y, 320, y + 8, 320); CHECK(jit() == 1, "recompiler: a sky in pieces is a page");
+    begin(B); camera(8, 8, 304, 224); CHECK(jit() == 1, "recompiler: the 3D over it is 4:3");
+    begin(A); for (int y = 0; y < 240; y += 8) image(P, 0, y, 320, y + 8, 320); CHECK(jit() == 1, "recompiler: the next sky in pieces is a page");
+    begin(B); for (int y = 0; y < 240; y += 8) image(P, 0, y, 320, y + 8, 320); CHECK(jit() == 0, "recompiler: a title in pieces is wide");
     paint(P, 1);
     /* a scene's first picture has its background only, its 3D comes with the next: no single 4:3 picture between. Without 3D the next one is a page */
     for (int i = 0; i < 2; i++) {
