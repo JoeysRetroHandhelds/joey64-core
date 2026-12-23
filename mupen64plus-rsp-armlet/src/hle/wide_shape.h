@@ -471,13 +471,13 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
 }
 /* the pictures of the last few colour images, and the one being drawn */
 #define WS_BUFS 8
-struct ws_buf { uint32_t a; int cw, box[4], wide, shown; unsigned age; };
+struct ws_buf { uint32_t a; int cw, box[4], wide, own, shown; unsigned age; };     /* own: it had a camera or showed a wide picture; wide without it is only the last shape */
 struct ws_state {
     struct ws_rdp z;
     struct ws_buf buf[WS_BUFS];
     unsigned age;
     uint32_t fa;                        /* the picture being drawn: its image, whether a camera was seen, how it is drawn, tasks with draws, its cameras */
-    int have, fcam, fwide, ftasks, late;
+    int have, fcam, fwide, ftasks, late, fown;
     int fnone, flats;                   /* its lists so far drew nothing, after two pictures without a camera: fwide is only the last shape; how many had none */
     int p_late, p_cov;                  /* the picture before it: a 2D task came before the camera's; what its cameras covered */
     int wait;                           /* a page whose camera has drawn nothing yet was given one picture to show its 3D */
@@ -572,7 +572,7 @@ static inline int ws_frozen(struct ws_state *w, ws_rd_fn rd, void *t)
         return 1;
     for (int i = 0; i < WS_BUFS; i++) {
         const struct ws_buf *b = &w->buf[i];
-        if (!b->cw || !b->wide || b->age + 8 < w->age) continue;
+        if (!b->cw || !b->wide || !b->own || b->age + 8 < w->age) continue;
         ws_picture(b->a, b->cw, b->box, rd, t, pic);
         if (ws_like(lum, pic) >= 0.85) {
             memcpy(w->sig, pic, sizeof(pic));
@@ -609,8 +609,10 @@ static inline int ws_task(struct ws_state *w, ws_rd_fn rd, void *t, uint32_t dl,
         if (w->z.pg && ws_find(w, w->z.pg)->shown) w->z.pg = 0;
         ws_scan(s, rd, t, dl, kind, &w->z);
     }
-    else
+    else {
+        if (cam && w->fa) ws_find(w, w->fa)->own = 1;
         return w->last = cam;                           /* (no colour image known: the scanout takes the last shape) */
+    }
     b = ws_find(w, s->cimg);
     if (!w->have || w->fa != s->cimg || b->shown) {     /* another picture */
         w->p_late = w->late;
@@ -618,7 +620,7 @@ static inline int ws_task(struct ws_state *w, ws_rd_fn rd, void *t, uint32_t dl,
         w->flats = w->have && !w->p_cov && !w->fcam ? w->flats + 1 : 0;
         w->fa = s->cimg;
         w->have = 1;
-        w->fcam = w->fwide = w->ftasks = w->late = w->fnone = 0;
+        w->fcam = w->fwide = w->ftasks = w->late = w->fnone = w->fown = 0;
         memset(&w->f, 0, offsetof(struct ws_scan, tex));
         w->age++;
         b->shown = 0;
@@ -647,7 +649,7 @@ static inline int ws_task(struct ws_state *w, ws_rd_fn rd, void *t, uint32_t dl,
         else if (!s->draws || !s->ok || wait)
             w->fwide = w->last;                         /* (a cleared or faded picture says nothing) */
         else
-            w->fwide = ws_frozen(w, rd, t);
+            w->fown = w->fwide = ws_frozen(w, rd, t);
         if (!w->fwide) w->play = 0;
     }
     if (w->fwide || w->z.pg != w->fa) w->z.pg = 0;
@@ -659,6 +661,7 @@ static inline int ws_task(struct ws_state *w, ws_rd_fn rd, void *t, uint32_t dl,
     b->cw = s->cw;
     memcpy(b->box, s->box, sizeof(b->box));
     b->wide = w->fwide;
+    b->own = w->fcam || w->fown;
     b->age = w->age;
     return w->last = w->fwide;
 }
