@@ -295,6 +295,7 @@ void CommandProcessor::init_renderer()
 			return renderer.resolve_shader_define(name, define);
 	}));
 	renderer.set_shader_bank(shader_bank.get());
+	renderer.init_tile_hide();
 	vi.set_shader_bank(shader_bank.get());
 	vi.joey_make_skip_programs(factor);
 	// Names for the pipeline lists, which outlive the SPIR-V (Device::tag_program).

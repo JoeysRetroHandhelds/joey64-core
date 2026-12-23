@@ -44,6 +44,10 @@ layout(constant_id = 3) const int MAX_PRIMITIVES = 256;
 layout(constant_id = 4) const int MAX_WIDTH = 1024;
 layout(constant_id = 5) const int TILE_INSTANCE_STRIDE = 0x8000;
 layout(constant_id = 6) const int SCALE_FACTOR = 1;
+#if TILE_HIDE
+// The depth memory: RDRAM's size, with bit 0 the flat upscaled layout and bit 1 the sample-major one.
+layout(constant_id = 7) const uint HIDE_MEMORY = 0;
+#endif
 
 const int TILE_BINNING_STRIDE = MAX_PRIMITIVES / 32;
 const int MAX_TILES_X = MAX_WIDTH / TILE_WIDTH;
@@ -131,7 +135,80 @@ layout(push_constant, std430) uniform Registers
 {
     uvec2 resolution;
     int primitive_count;
+#if TILE_HIDE
+    uint depth_index;
+#endif
 } fb_info;
+
+#if TILE_HIDE
+// Joey64 (joey/tile_hide.h): primitives the CPU found hidden behind a nearer one in this pass. Per tile 0 none, 1 drop,
+// 2 drop if every dz stored in the tile is 7 or less (bit 1 of the depth word clear); then per tile and group the mask.
+layout(std430, set = 0, binding = 9) readonly buffer TileHide
+{
+    uint elems[];
+} tile_hide;
+layout(std430, set = 0, binding = 10) readonly buffer DepthMemory
+{
+    uint data[];
+} depth_memory;
+
+const bool JOEY_UP_FLAT = (HIDE_MEMORY & 1u) != 0u;
+const uint RDRAM_SIZE = HIDE_MEMORY & ~3u;
+#define JOEY_UP_WORD(i) depth_memory.data[i]
+#define JOEY_LAYOUT_SAMPLES uint(SCALE_FACTOR * SCALE_FACTOR)
+#include "joey_upscale_pages.h"
+
+// The upscaled buffer's word holding sample `slice` of half-word e's word.
+uint upscaled_word(uint e, uint slice)
+{
+    if ((HIDE_MEMORY & 2u) == 0u)
+        return joey_paged(e & ~1u, 1u, slice) >> 1u;
+    uint b = (e << 1u) & (RDRAM_SIZE - 1u);
+    uint header = 0u;
+    if (!JOEY_UP_FLAT)
+    {
+        b = joey_slot_of(b >> JOEY_PAGE_SHIFT) * JOEY_PAGE_BYTES + (b & (JOEY_PAGE_BYTES - 1u));
+        header = JOEY_HEADER_BYTES;
+    }
+    return (header + slice * joey_cap() * JOEY_PAGE_BYTES + b) >> 2u;
+}
+
+// The mask is made in native tiles; an upscaled tile takes the one it lies in.
+uint hidden_mask(ivec2 upscaled_tile, int group_index)
+{
+    ivec2 size = ivec2(fb_info.resolution) / SCALE_FACTOR;
+    ivec2 tile = upscaled_tile / SCALE_FACTOR;
+    ivec2 tiles = (size + 7) >> 3;
+    if (any(greaterThanEqual(tile, tiles)))
+        return 0u;
+    int index = tile.y * tiles.x + tile.x;
+    uint kind = tile_hide.elems[index];
+    if (kind == 0u)
+        return 0u;
+    uint mask = tile_hide.elems[tiles.x * tiles.y + index * ((fb_info.primitive_count + 31) >> 5) + group_index];
+    if (mask != 0u && kind == 2u)
+    {
+        uint seen = 0u;
+        if (SCALE_FACTOR > 1)
+        {
+            for (int i = 0; i < 64; i++)
+            {
+                ivec2 p = upscaled_tile * 8 + ivec2(i & 7, i >> 3), n = p / SCALE_FACTOR, s = p % SCALE_FACTOR;
+                seen |= depth_memory.data[upscaled_word(fb_info.depth_index + uint(n.y * size.x + n.x), uint(s.y * SCALE_FACTOR + s.x))];
+            }
+        }
+        else for (int y = 0; y < 8; y++)
+        {
+            uint start = fb_info.depth_index + (uint(tile.y) * 8u + uint(y)) * fb_info.resolution.x + uint(tile.x) * 8u;
+            for (uint word = start >> 1u; word <= (start + 7u) >> 1u; word++)
+                seen |= depth_memory.data[word];
+        }
+        if ((seen & 0x00020002u) != 0u)
+            mask = 0u;
+    }
+    return mask;
+}
+#endif
 
 #if !SUBGROUP
 shared uint merged_mask_shared;
@@ -214,6 +291,11 @@ void main()
         if (bin_primitive(setup, base_coord, end_coord, SCALE_FACTOR, scissor))
             binned_mask |= 1u << bit;
     }
+
+#if TILE_HIDE
+    if (binned_mask != 0u)
+        binned_mask &= ~hidden_mask(tile, group_index);
+#endif
 
     binned_bitmask[linear_tile * TILE_BINNING_STRIDE + group_index] = binned_mask;
     if (binned_mask != 0u)

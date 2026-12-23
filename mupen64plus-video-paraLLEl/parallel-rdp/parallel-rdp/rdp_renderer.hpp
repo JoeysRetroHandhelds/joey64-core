@@ -25,6 +25,7 @@
 #include <atomic>
 #include <functional>
 #include "rdp_data_structures.hpp"
+#include "../../joey/tile_hide.h"
 #include "device.hpp"
 #include "rdp_common.hpp"
 #include "worker_thread.hpp"
@@ -228,6 +229,7 @@ public:
 	// Joey64: the upscaled RDRAM copies in the flat layout (every page mapped in order; shaders' JOEY_UP_FLAT).
 	bool sample_major() const { return use_planes; }
 	bool joey_upscale_flat() const { return joey_up_flat; }
+	void init_tile_hide();
 	const Vulkan::Buffer *get_upscaled_hidden_rdram_buffer() const;
 
 	void lock_command_processing();
@@ -323,6 +325,26 @@ private:
 
 	void ensure_command_buffer();
 
+	// Joey64 DEV N64_RDP_TILE_HIDE=1 (joey/tile_hide.h): shading jobs hidden behind a nearer triangle of the same pass.
+	Vulkan::Program *hide_program = nullptr;
+	TileHide hide;
+	std::vector<uint32_t> hide_words;
+	bool hide_used = false; // the pass's drops reached a binning dispatch
+	Vulkan::BufferHandle hide_buffers[Limits::NumSyncStates];
+	uint64_t hide_count[5] = {}; // passes, passes that used it, jobs offered in those, CPU ns, primitives
+	bool hide_time = false; // N64_RDP_TILE_HIDE=2: time the CPU side too
+	// A game that offers under 1 job per 20 primitives over 32 passes goes without for 256.
+	uint32_t hide_seen_passes = 0, hide_seen_prims = 0, hide_seen_drops = 0, hide_rest = 0, hide_pass_prims = 0;
+	uint32_t hide_look = 32, hide_next_rest = 256; // passes looked at before deciding, and how long the next rest is
+	// Each pass's list, made once: the native pass, the upscaled one and a held-back upscaled one all read it.
+	bool hide_listed[Limits::NumSyncStates] = {};
+	bool hide_pass_listed = false;
+	uint64_t hide_upscaled = 0;
+	bool list_tile_hide();
+	bool tile_hide_listed();
+	bool submit_tile_hide(Vulkan::CommandBuffer &cmd, bool upscale);
+	void next_tile_hide();
+	uint32_t tile_hide_memory(bool upscale) const;
 	TileInfo tiles[Limits::MaxNumTiles];
 	Vulkan::BufferHandle tmem_instances;
 	Vulkan::BufferHandle span_setups;

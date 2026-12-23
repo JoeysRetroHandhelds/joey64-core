@@ -2422,6 +2422,18 @@ void Renderer::draw_shaded_primitive(TriangleSetup &setup, const AttributeSetup 
 
 	const auto derived = build_derived_attributes(attr);
 	stream.derived_setup.add(derived);
+	if (hide_program && !hide_rest)
+	{
+		const auto t0 = hide_time ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
+		const bool pd = constants.use_prim_depth;
+		hide.add(setup, pd ? constants.prim_depth : attr.z, pd ? 0 : attr.dzdx, pd ? 0 : attr.dzde, pd ? 0 : attr.dzdy, derived,
+		         stream.static_raster_state.flags, stream.depth_blend_state, stream.scissor_state, fb.width,
+		         unsigned(stream.triangle_setup.size() - 1));
+		if (hide_time)
+			hide_count[3] += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+		hide_count[4]++;
+		hide_pass_prims++;
+	}
 	stream.scissor_setup.add(stream.scissor_state);
 
 	deduce_static_texture_state(setup.tile & 7, setup.tile >> 3);
@@ -3727,6 +3739,166 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 	cmd.end_region();
 }
 
+void Renderer::init_tile_hide()
+{
+	hide_program = nullptr;
+	const char *e = getenv("N64_RDP_TILE_HIDE");
+	if (!e || atoi(e) < 1)
+		return;
+	hide_time = atoi(e) == 2;
+	if (caps.ubershader || !shader_bank || ImplementationConstants::TileWidth != 8 || ImplementationConstants::TileHeight != 8)
+	{
+		LOGI("tile hide: not used\n");
+		return;
+	}
+#include "../../joey/tile_hide.inc"
+	auto layout = shader_bank->tile_binning_combined->get_shader(Vulkan::ShaderStage::Compute)->get_layout();
+	layout.sets[0].storage_buffer_mask |= (1u << 9) | (1u << 10);
+	layout.sets[0].array_size[9] = 1;
+	layout.sets[0].array_size[10] = 1;
+	layout.push_constant_size = 16;
+	const bool sg = caps.subgroup_tile_binning, ns = caps.no_storage_8bit || caps.no_storage_16bit;
+	hide_program = sg ? (ns ? device->request_program(th_binning_sg1_ns1, sizeof(th_binning_sg1_ns1), &layout)
+	                        : device->request_program(th_binning_sg1_ns0, sizeof(th_binning_sg1_ns0), &layout))
+	                  : (ns ? device->request_program(th_binning_sg0_ns1, sizeof(th_binning_sg0_ns1), &layout)
+	                        : device->request_program(th_binning_sg0_ns0, sizeof(th_binning_sg0_ns0), &layout));
+	if (hide_program)
+		device->tag_program(hide_program, "joey.tile_hide_binning");
+	hide.between = caps.upscaling > 1;
+	LOGI("tile hide: %s (subgroup %d, 32-bit storage %d), scale %u%s%s%s\n", hide_program ? "on" : "failed", int(sg), int(ns), caps.upscaling,
+	     caps.upscaling == 1 ? "" : joey_up_flat ? ", flat" : ", paged", sample_major() ? ", sample-major" : "",
+	     caps.super_sample_readback ? ", super-sampled read-back" : "");
+}
+
+void Renderer::next_tile_hide()
+{
+	if (hide_rest)
+		hide_rest--;
+	else if (hide_pass_prims)
+	{
+		hide_seen_prims += hide_pass_prims;
+		// Only what a pass used: a game whose passes are all refused pays for the bookkeeping and gets nothing.
+		if (hide_used)
+			hide_seen_drops += uint32_t(hide.drops.size());
+		if (++hide_seen_passes >= hide_look)
+		{
+			// Nothing to gain: rest, twice as long each time, with a shorter look in between.
+			if (hide_seen_drops * 20 < hide_seen_prims)
+			{
+				hide_rest = hide_next_rest;
+				hide_next_rest = std::min(hide_next_rest * 2, 2048u);
+				hide_look = 8;
+			}
+			else
+			{
+				hide_next_rest = 256;
+				hide_look = 32;
+			}
+			hide_seen_passes = hide_seen_prims = hide_seen_drops = 0;
+		}
+	}
+	hide_pass_prims = 0;
+	hide_used = false;
+	hide_pass_listed = false;
+	hide.reset();
+}
+
+// The pass's hidden jobs for the binning shader: a word per tile (0, 1 or 2 = check the stored dz), then the masks.
+bool Renderer::list_tile_hide()
+{
+	if (hide.drops.size() < 16 || debug_channel || fb.addr == fb.depth_addr)
+		return false;
+	const uint32_t pixels = fb.width * fb.deduced_height;
+	const uint32_t bytes = fb.fmt == FBFormat::RGBA8888 ? 4 : fb.fmt == FBFormat::RGBA5551 || fb.fmt == FBFormat::IA88 ? 2 : 1;
+	const uint32_t depth_end = fb.depth_addr + pixels * 2 + 4, colour_end = fb.addr + pixels * bytes;
+	// Colour written over the depth buffer within the pass would change what the CPU reasoned about.
+	if (depth_end > rdram_size || (fb.addr < depth_end && fb.depth_addr < colour_end))
+		return false;
+	const uint32_t w = (fb.width + 7) >> 3, h = (fb.deduced_height + 7) >> 3;
+	const uint32_t groups = (uint32_t(stream.triangle_setup.size()) + 31) >> 5, tiles = w * h;
+	hide_words.assign(tiles * (1 + groups), 0);
+	for (auto &d : hide.drops)
+	{
+		const uint32_t tx = d.tile & 127, ty = d.tile >> 7;
+		if (tx >= w || ty >= h)
+			continue;
+		const uint32_t i = ty * w + tx;
+		hide_words[i] = std::max(hide_words[i], d.check ? 2u : 1u);
+		hide_words[tiles + i * groups + (d.prim >> 5)] |= 1u << (d.prim & 31);
+	}
+	auto &buf = hide_buffers[buffer_instance];
+	const VkDeviceSize size = hide_words.size() * sizeof(uint32_t);
+	if (!buf || buf->get_create_info().size < size)
+	{
+		Vulkan::BufferCreateInfo info = {};
+		info.domain = Vulkan::BufferDomain::Host;
+		info.size = std::max<VkDeviceSize>(64 * 1024, size * 2);
+		info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+		buf = device->create_buffer(info);
+		if (!buf)
+			return false;
+	}
+	void *p = device->map_host_buffer(*buf, Vulkan::MEMORY_ACCESS_WRITE_BIT);
+	if (!p)
+		return false;
+	memcpy(p, hide_words.data(), size);
+	device->unmap_host_buffer(*buf, Vulkan::MEMORY_ACCESS_WRITE_BIT);
+	return true;
+}
+
+// Makes the pass's list the first time it is asked for.
+bool Renderer::tile_hide_listed()
+{
+	if (!recording_deferred && !hide_pass_listed)
+	{
+		const auto t0 = hide_time ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
+		hide_pass_listed = true;
+		hide_listed[buffer_instance] = list_tile_hide();
+		if (hide_time)
+			hide_count[3] += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+	}
+	return hide_listed[buffer_instance];
+}
+
+// The binning shader's HIDE_MEMORY: RDRAM's size, bit 0 the flat upscaled layout, bit 1 the sample-major one.
+uint32_t Renderer::tile_hide_memory(bool upscale) const
+{
+	return uint32_t(rdram_size) | (upscale && joey_up_flat ? 1u : 0u) | (upscale && sample_major() ? 2u : 0u);
+}
+
+bool Renderer::submit_tile_hide(Vulkan::CommandBuffer &cmd, bool upscale)
+{
+	if (!tile_hide_listed() || (upscale && !upscaling_multisampled_rdram))
+		return false;
+	cmd.set_specialization_constant_mask(0xff);
+	cmd.set_specialization_constant(7, tile_hide_memory(upscale));
+	if (!program_ready(cmd, hide_program))
+	{
+		cmd.set_specialization_constant_mask(0x7f);
+		return false;
+	}
+	hide_used |= !recording_deferred;
+	cmd.set_storage_buffer(0, 9, *hide_buffers[buffer_instance]);
+	if (upscale)
+		cmd.set_storage_buffer(0, 10, *upscaling_multisampled_rdram);
+	else
+		cmd.set_storage_buffer(0, 10, *rdram, rdram_offset, rdram_size);
+	const uint32_t depth_index = fb.depth_addr >> 1;
+	cmd.push_constants(&depth_index, 12, sizeof(depth_index));
+	if (upscale)
+	{
+		if (!hide_upscaled++)
+			LOGI("tile hide: first drops in an upscaled pass%s\n", recording_deferred ? " (held back)" : "");
+		if (!caps.super_sample_readback)
+			return true; // the native pass counted it
+	}
+	if (!hide_count[1])
+		LOGI("tile hide: first drops, %u jobs in pass %llu\n", unsigned(hide.drops.size()), (unsigned long long)hide_count[0]);
+	hide_count[1]++;
+	hide_count[2] += hide.drops.size();
+	return true;
+}
+
 void Renderer::submit_tile_binning_combined(Vulkan::CommandBuffer &cmd, bool upscale)
 {
 	cmd.begin_region("tile-binning-combined");
@@ -3835,6 +4007,17 @@ void Renderer::submit_tile_binning_combined(Vulkan::CommandBuffer &cmd, bool ups
         else if (++rg353_hits == 1)
             LOGI("RG353 cull pass %u regions %u\n", rg353_hits, rg353_tiles);
     }
+	else if (hide_program)
+	{
+		if (!submit_tile_hide(cmd, upscale))
+			cmd.set_program(shader_bank->tile_binning_combined);
+		if (upscale && !caps.super_sample_readback)
+			;
+		else if (++hide_count[0] % 1000 == 0 || hide_count[0] == 250)
+			LOGI("tile hide: %llu passes, %llu used it, %llu jobs offered in them; %.1f us of CPU a pass (%llu primitives)\n",
+			     (unsigned long long)hide_count[0], (unsigned long long)hide_count[1], (unsigned long long)hide_count[2],
+			     double(hide_count[3]) / 1000.0 / double(hide_count[0]), (unsigned long long)hide_count[4]);
+	}
 
 	unsigned meta_tiles_x = 8;
 	unsigned meta_tiles_y = subgroup_size / meta_tiles_x;
@@ -4328,10 +4511,19 @@ void Renderer::submit_render_pass_upscaled(Vulkan::CommandBuffer &cmd, Vulkan::B
 
 	submit_span_setup_jobs(cmd, true);
 	wait_for_spans(cmd);
+	// The hidden-tile check reads the upscaled depth, so the CPU's writes go up before it, not beside it.
+	const bool hide_after_update = hide_program && caps.super_sample_readback && tile_hide_listed();
+	if (hide_after_update)
+	{
+		submit_update_upscaled_domain(cmd, ResolveStage::Pre);
+		cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+		            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+	}
 	submit_tile_binning_combined(cmd, true);
 	if (caps.super_sample_readback)
 	{
-		submit_update_upscaled_domain(cmd, ResolveStage::Pre);
+		if (!hide_after_update)
+			submit_update_upscaled_domain(cmd, ResolveStage::Pre);
 		submit_clear_super_sample_write_mask(cmd, fb.width, fb.deduced_height);
 		if (need_tmem_upload)
 			update_tmem_instances(cmd);
@@ -4603,6 +4795,8 @@ void Renderer::reset_context()
 	stream.max_shaded_tiles = 0;
 	memset(stream.state_tiles, 0, sizeof(stream.state_tiles));
     memset(stream.snap_states,0,sizeof(stream.snap_states));
+	if (hide_program)
+		next_tile_hide();
 
 	fb.deduced_height = 0;
 	fb.depth_write_height = 0;
@@ -6851,6 +7045,14 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 			subgroup_size = 32;
 		cmd.set_specialization_constant(0, subgroup_size);
 		add();
+		// Tile hiding (submit_tile_hide): the same constants and one more. The plain one stays, for passes that drop nothing.
+		if (hide_program && !native_only)
+		{
+			cmd.set_program(hide_program);
+			cmd.set_specialization_constant_mask(0xff);
+			cmd.set_specialization_constant(7, tile_hide_memory(upscaled != 0));
+			add();
+		}
 		cmd.enable_subgroup_size_control(false);
 
 		if (!caps.ubershader)
