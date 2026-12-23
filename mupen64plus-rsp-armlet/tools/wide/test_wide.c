@@ -178,6 +178,23 @@ static int bgs(const double (*q)[4], int n)
     }
     return kept;
 }
+/* a sky of one quad among 28 points loaded at once, under a camera: whether its triangles' four points are found (b: a fifth point used) */
+static int used4(int b)
+{
+    struct f3d_mtx mp;
+    double v[28][3], q[4][3];
+    const struct wide2d_src src = { 0, 0, 2, 0, dl_rd, dl_seg, 0, 0, 0, 0, { 0 } };
+    memset(&mp, 0, sizeof(mp));
+    for (int k = 0; k < 4; k++) mp.i[k][k] = 1;
+    memset(v, 0, sizeof(v));
+    for (int i = 0; i < 28; i++) { v[i][0] = i & 1 ? 0.76 : -0.76; v[i][1] = i & 2 ? 1.02 : -1.02; }
+    ndl = 0;
+    put(0x0101c038u, 0x5000);
+    put(0x06101612u, b ? 0x00101418u : 0x00101416u);
+    put(0xdf000000u, 0);
+    g_ortho_pending = 2; g_om_seen = 1; g_oml = 0;
+    return wide2d_used4(&mp, (const double (*)[3])v, 28, &src, q);
+}
 static void layout(void)
 {
     static struct tr q[400];
@@ -195,6 +212,7 @@ static void layout(void)
         g_w2_band.h = 0;
         CHECK(bgs(one, 1) == 0 && bgs(two, 2) == 0 && bgs(part, 2) == 0, "backgrounds that are no band were kept%s", "");
     }
+    CHECK(used4(0) == 1 && used4(1) == 0, "F-Zero X's sky: %d %d", used4(0), used4(1)); g_ortho_pending = g_om_seen = 0;
     game(384, 0, 8, 304, 232); CHECK(wide2d_window().c == 608, "Mario Tennis: centre %d (want 152 px)", wide2d_window().c);
     game(320, 0, 12, 308, 228); CHECK(wide2d_window().c == 616 || wide2d_window().c == 640, "Paper Mario: centre %d", wide2d_window().c);
     game(320, 12, 8, 308, 232); CHECK(wide2d_window().c == 640, "Tsumi: centre %d", wide2d_window().c);

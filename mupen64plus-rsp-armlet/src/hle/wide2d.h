@@ -990,6 +990,66 @@ static inline int wide2d_band3d(const struct f3d_mtx *mp, const double (*v)[3], 
     return lo >= side && hi >= side && lo <= 1.3 && hi <= 1.3 && fabs(lo - hi) < 0.03;
 }
 
+/* Many vertices loaded at once, and the triangles up to the next load use only 4 of them (F-Zero X's sky, 4 of 28): those 4 into q. Only
+ * without depth, and with 4 of them at or past the picture's corners (most batches end there). */
+static inline int wide2d_used4(const struct f3d_mtx *mp, const double (*v)[3], unsigned n, const struct wide2d_src *s, double (*q)[3])
+{
+    const double k = g_ortho_pending == 4 ? 1 : g_wide_k / 65536.0;
+    const int ex2 = s && s->gbi == 2;
+    uint32_t pc, st[4], a;
+    uint64_t use = 0;
+    int out = 0, sp = 0, v0, m = 0;
+    if (!s || s->no_dl || n <= 4 || n > 32 || !g_om_seen || (g_oml & 0x30))
+        return 0;
+    for (unsigned i = 0; i < n; i++) {
+        double o[4];
+        for (int c = 0; c < 4; c++) {
+            o[c] = wide_mtx_get(mp, 3, c) / 65536.0;
+            for (int r = 0; r < 3; r++) o[c] += v[i][r] * wide_mtx_get(mp, r, c) / 65536.0;
+        }
+        out += o[3] > 0 && fabs(o[0]) >= 0.98 * k * o[3] && fabs(o[0]) <= 1.3 * k * o[3] && fabs(o[1]) >= 0.97 * o[3];
+    }
+    if (out < 4)
+        return 0;
+    pc = s->pc;
+    a = s->rd(s->t, pc);
+    if (a >> 24 != (ex2 ? 0x01u : 0x04u))
+        return 0;
+    v0 = ex2 ? (int)(a & 0xff) / 2 - (int)n : s->gbi ? (int)(a >> 16 & 0xff) / 2 : (int)(a >> 16 & 15);
+    for (int i = 0; i < 96; i++) {
+        uint32_t w[2], b;
+        int nw = 0;
+        pc += 8;
+        a = s->rd(s->t, pc); b = s->rd(s->t, pc + 4);
+        const unsigned op = a >> 24;
+        if (ex2 ? op == 0x05 : op == 0xbf) w[nw++] = ex2 ? a : b;
+        else if (ex2 ? op == 0x06 || op == 0x07 : s->gbi && op == 0xb1) { w[nw++] = a; w[nw++] = b; }
+        else if (op == (ex2 ? 0xdeu : 0x06u)) {
+            if (!(a >> 16 & 0xff)) {
+                if (sp == 4) return 0;
+                st[sp++] = pc;
+            }
+            pc = s->seg(s->t, b) - 8;
+        } else if (op == (ex2 ? 0xdfu : 0xb8u)) {
+            if (!sp) break;
+            pc = st[--sp];
+        } else if (ex2 ? op == 0x01 || op == 0xda || op == 0xd8 : op == 0x04 || op == 0x01 || op == 0xbd) break;
+        else if (ex2 ? op >= 0x02 && op <= 0x04 : op == 0xb5 || op == 0xb2) return 0;
+        for (int j = 0; j < nw; j++)
+            for (int c = 0; c < 3; c++) {
+                const int x = (int)(w[j] >> (16 - 8 * c) & 0xff) / (s->gbi ? 2 : 10) - v0;
+                if (x < 0 || x >= (int)n) return 0;
+                use |= (uint64_t)1 << x;
+            }
+    }
+    for (unsigned i = 0; i < n; i++)
+        if (use >> i & 1) {
+            if (m == 4) return 0;
+            memcpy(q[m++], v[i], sizeof(q[0]));
+        }
+    return m == 4;
+}
+
 /* the first batch after an orthographic recompute: 1 when the product mp is to be squeezed (then g_sq2d is set); v = model x y z */
 static inline int wide2d_batch0(const struct f3d_mtx *mp, const double (*v)[3], unsigned n, const struct wide2d_src *src)
 {
@@ -1000,6 +1060,8 @@ static inline int wide2d_batch0(const struct f3d_mtx *mp, const double (*v)[3], 
         return 0;
     g_w2s.bk = g_wide_k;
     if (g_ortho_pending >= 2) {
+        double q[4][3];
+        if (!g_wide_vt && wide2d_used4(mp, v, n, src, q)) { v = (const double (*)[3])q; n = 4; }
         const int band = g_wide_vt ? -1 : wide2d_band3d(mp, v, n), full = band >= 0 && (band || wide2d_cover3d(mp, v, n)), was = g_ortho_pending;
         g_ortho_pending = full ? 4 : band < 0 ? 0 : 3;
         if (full == (was == 4))
