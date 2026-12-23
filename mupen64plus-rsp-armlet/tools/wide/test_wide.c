@@ -427,6 +427,13 @@ static void layout(void)
         }
     }
     g_wide_edge = 0; }
+    /* an effect put together in a corner of the depth image stays as it is there, and moves when it is drawn into the picture */
+    game(384, 0, 0, 384, 224); wide2d_pass(0, capture, 0xfe000000u, 0x400);
+    wide2d_pass(0, capture, 0xff100000u | 383u, 0x400); ncap = 0; scissor(0, 0, 58, 49);
+    CHECK(ncap == 1 && SL(0) == 0 && SR(0) == 58, "the scratch corner's scissor: %g..%g", SL(0), SR(0));
+    ncap = 0; trect(0, 0, 58, 49, 0, 1024, 0, 1); CHECK(CL(0) == 0 && CR(0) == 58, "a rectangle in it: %g..%g", CL(0), CR(0));
+    cimg(384); scissor(0, 0, 384, 224); ncap = 0; trect(32, 74, 88, 91, 0, 1024, 0, 1); CHECK(CL(0) == 72 && CR(0) == 114, "drawn from there: %g..%g", CL(0), CR(0));
+    wide2d_pass(0, capture, 0xff100000u | 383u, 0x400); mode(3); ncap = 0; fillrect(0, 0, 57, 48); CHECK(CL(0) == 0 && CR(0) == 57, "the corner's clear: %g..%g", CL(0), CR(0));
     /* a map's box at one side: its top line, as wide as its scissor, moves with it */
     game(320, 0, 0, 320, 240); scissor(39, 159, 105, 221); mode(3); ncap = 0; fillrect(40, 159, 103, 159);
     CHECK(ncap == 1 && (cap[0][1] >> 14 & 0x3ff) == 70 && (cap[0][0] >> 14 & 0x3ff) == 117, "a box's top line under its own scissor: %u..%u", cap[0][1] >> 14 & 0x3ff, cap[0][0] >> 14 & 0x3ff);

@@ -119,6 +119,7 @@ struct wide2d_run {
 struct wide2d_state {
     int cw;                             /* the colour image's width, 0 before the first G_SETCIMG */
     uint32_t ca, world;                 /* its address; the image the last camera's view was drawn into, in an earlier task (0: none) */
+    uint32_t za; int zs[2];             /* the depth image (bit 31: set), and the corner of it last drawn into as scratch memory: right, bottom */
     int fw[2];                          /* the widest colour image a picture can have: this task, the last one */
     int win[2][4];                      /* the scissors drawn under in it, their union: left, top, right, bottom (right 0: none) */
     int bar[2][2];                      /* the game's own bars at the sides (fills as high as the picture): the left one's right edge, the right one's left edge (0: none), this task and the last */
@@ -246,6 +247,15 @@ static inline void wide2d_scratch(void)
     const int *v = g_w2s.vw;
     struct wide2d_win w;
     g_w2s.scr = 0;
+    /* (a small corner of the depth image, no clear: an effect is put together there, the fire of Mario Tennis's ball) */
+    if (g_w2s.have_sc && g_w2s.cw && g_w2s.za == (g_w2s.ca | 0x80000000u) && !(g_w2s.sc0 & 0xffffff) && (g_omh >> 20 & 3) != 3) {
+        const int r = (int)(g_w2s.sc1 >> 12 & 0xfff), b = (int)(g_w2s.sc1 & 0xfff);
+        w = wide2d_window();
+        if (r > 0 && b > 0 && r * 20 < w.r * 9 && b * 20 < w.b * 9) {
+            g_w2s.scr = 1; g_w2s.zs[0] = r; g_w2s.zs[1] = b;
+            return;
+        }
+    }
     if (v[2] <= 0 || abs(v[0]) > 2 || abs(v[1]) > 2 || !g_w2s.have_sc
         || (int)(g_w2s.sc1 >> 12 & 0xfff) > v[2] + 4 || (int)(g_w2s.sc1 & 0xfff) > v[3] + 4)
         return;
@@ -942,7 +952,7 @@ static inline void wide2d_task_begin(void)
     memset(g_w2s.bar[0], 0, sizeof(g_w2s.bar[0]));
     g_w2s.fw[0] = g_w2s.cw >= W2_FW_MIN && g_w2s.cw <= W2_FW_MAX ? g_w2s.cw : 0;
     g_w2s.rr.i = g_w2s.rr.n = g_w2s.fr.i = g_w2s.fr.n = g_w2s.mv_n = 0;
-    g_w2s.edx = 0;
+    g_w2s.edx = g_w2s.zs[0] = g_w2s.zs[1] = 0;
     g_w2s.sm[2] = g_w2s.bx[2] = g_w2s.lr[2] = g_w2s.bd[1] = 0;
     if (g_w2s.pn.pair) g_w2s.pn.pair--;
     g_w2s.pn.age++;
@@ -1352,6 +1362,8 @@ static inline void wide2d_fill0(uint32_t *w0, uint32_t *w1)
     W = w.r - w.l;
     if (fill)
         xh += 4;                                        /* (its right edge is inclusive) */
+    if (fill && g_w2s.za == (g_w2s.ca | 0x80000000u) && !xl && !yl && xh <= g_w2s.zs[0] + 4 && yh <= g_w2s.zs[1])     /* (the corner used as scratch memory, cleared) */
+        return;
     if (fill && yl <= w.t + 16 + (w.b - w.t) / 12 && yh + 4 >= w.b - (w.b - w.t) / 12) {        /* (between bars over the top and bottom: Beetle Adventure Racing) */
         if (xl <= w.l && xh > w.l && (xh - w.l) * 100 <= W * 12) g_w2s.bar[0][0] = xh;
         if (xh >= w.r && xl < w.r && (w.r - xl) * 100 <= W * 12) g_w2s.bar[0][1] = xl;
@@ -1477,6 +1489,8 @@ static inline int wide2d_pass(void *ctx, wide_emit_fn emit, uint32_t w0, uint32_
         }
         return 0;
     }
+    if (op == 0xfe)
+        g_w2s.za = (w1 & 0xffffff) | 0x80000000u;
     if (op == 0xf6) {
         if (g_w2s.world && (g_omh >> 20 & 3) == 3) {    /* the picture cleared from side to side: a new one, in the image of the last (Fighters Destiny's title) */
             const struct wide2d_win w = wide2d_window();
