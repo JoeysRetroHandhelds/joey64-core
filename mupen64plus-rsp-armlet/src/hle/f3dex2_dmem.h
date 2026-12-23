@@ -205,6 +205,7 @@ static inline void f2_ld_vin_rdram(const struct hle_task *t, uint32_t a, struct 
 {
 #ifdef __aarch64__
     if ((a & 0x7ffffc) <= 0x7ffff0) {
+        HLE_SEEN(t, a & 0x7ffffc, 16);
         f2_vin_from_words(t->rdram + (a & 0x7ffffc), v);
         return;
     }

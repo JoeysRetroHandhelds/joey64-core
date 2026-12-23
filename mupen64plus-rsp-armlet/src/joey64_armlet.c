@@ -19,6 +19,11 @@
  * Copyright (C) 2026 Joey64 contributors; arMLEt (C) 2026 arMLEt contributors
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
+#ifdef JOEY64_INTERP_TRACE
+#include "interp_gen.h"
+#include "interp_trace.h"
+const char *armlet_hle_last_why(void);
+#endif
 #include <stdlib.h>
 #include <string.h>
 
@@ -178,6 +183,10 @@ void joey64_armlet_post_init(void)
     armlet_host_dma_guard_end = host_dma_guard_end;
     armlet_host_rdram_alias = rdp_smart_alias_base;
     armlet_hle_init(c);
+#ifdef JOEY64_INTERP_TRACE
+    itr_init();
+    itp_init();
+#endif
     l_open = 1;
 }
 
@@ -209,8 +218,40 @@ static unsigned int joey64_armlet_do_rsp_cycles_(unsigned int cycles)
     struct armlet_ctx *c = &l_ctx;
     unsigned int r;
 
+#ifdef JOEY64_INTERP_TRACE
+    /* (developer only, the interpolation study P0) the task's outcome; a native task's commands are committed only when try_native says it ran */
+    if (itr_on || itp_on) {
+        const uint32_t *dm = (const uint32_t *)c->rsp.DMEM;
+        int gfx = dm[0xfcc >> 2] <= 0x1000 && dm[0xfc0 >> 2] == 1;
+        int cont = gfx && ((*c->rsp.SP_PC_REG & 0xfff) != 0 || (dm[0xfc4 >> 2] & 1));
+        if (itr_on) {
+            itr_task_begin(dm);
+            itr_ident_begin(gfx && !cont, *c->rsp.SP_PC_REG);
+        }
+        /* (developer only, interpolation P2) the real task recorded for the generated frame (interp_gen.c) */
+        itp_task_begin(gfx && !cont, *c->rsp.SP_PC_REG);
+        if (armlet_gfx_try_native(c)) {
+            itp_task_end(!cont);
+            if (itr_on) {
+                itr_task_end(cont ? ITR_OUT_CONTINUED : ITR_OUT_NATIVE, NULL);
+                itr_ident_end(!cont);
+            }
+            return cycles;
+        }
+        itp_task_end(0);
+        if (itr_on) {
+            itr_ident_end(0);
+            itr_task_end(!gfx ? ITR_OUT_NOT_GFX : cont ? ITR_OUT_CONTINUED : itr_offered ? ITR_OUT_DECLINED : ITR_OUT_NO_NATIVE,
+                         itr_offered ? armlet_hle_last_why() : NULL);
+        }
+        goto jit;
+    }
+#endif
     if (armlet_gfx_try_native(c))
         return cycles;                  /* (the task ended in BREAK, as a JIT run that returns cycles) */
+#ifdef JOEY64_INTERP_TRACE
+jit:
+#endif
     if (armlet_hle_task_begin(c))
         return cycles;
     armlet_valid_jit_begin(c);          /* (a task the validator samples: captured; src/hle/validate.c) */

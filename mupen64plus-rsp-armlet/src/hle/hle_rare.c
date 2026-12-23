@@ -252,6 +252,7 @@ static int fetch_data(struct rare *f, uint32_t addr)
     } else {
         f->buf.img = t->rdram;
         f->buf.base = addr & 0x7ffff8;
+        HLE_SEEN(t, f->buf.base, len + 8);
         f->buf.mask = 0x7fffff;
     }
     f->buf.len = len;

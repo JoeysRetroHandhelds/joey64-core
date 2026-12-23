@@ -78,6 +78,7 @@ static int s2_ov_match(struct f3dex_task *f, int k)
     unsigned len = hle_dm16(t, d + 4) + 1;
     if (len != S2_OV_LEN || dram + len > 0x800000)
         return 0;
+    HLE_SEEN(t, dram, len);
     return memcmp((const uint8_t *)t->imem + S2_OV_ADDR, t->rdram + dram, len) == 0;
 }
 

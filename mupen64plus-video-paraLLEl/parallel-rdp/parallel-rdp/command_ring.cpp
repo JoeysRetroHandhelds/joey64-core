@@ -29,6 +29,10 @@
 
 namespace RDP
 {
+// Joey64 interpolation P2 (dev builds): a second CommandProcessor records from its own Granite thread index; two ring
+// workers on index 0 would share one command pool from two threads.
+unsigned joey_ring_thread_index = 0;
+
 void CommandRing::init(
 #ifdef PARALLEL_RDP_SHADER_DIR
 		Granite::Global::GlobalManagersHandle global_handles_,
@@ -50,6 +54,7 @@ void CommandRing::init(
 #ifdef PARALLEL_RDP_SHADER_DIR
 	global_handles = std::move(global_handles_);
 #endif
+	thread_index = joey_ring_thread_index;
 	thr = std::thread(&CommandRing::thread_loop, this);
 }
 
@@ -136,7 +141,7 @@ void CommandRing::note_wait()
 void CommandRing::thread_loop()
 {
 	joey_name_thread("j64-rdp-ring");
-	Util::register_thread_index(0);
+	Util::register_thread_index(thread_index);
 
 #ifdef PARALLEL_RDP_SHADER_DIR
 	// Here to let the RDP play nice with full Granite.
