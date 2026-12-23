@@ -1388,7 +1388,9 @@ static inline void wide2d_fill0(uint32_t *w0, uint32_t *w1)
     if (!line && xh - xl <= 8 && (xl <= w.l + 4 || xh >= w.r - 4) && g_w2s.bd[1] && yl >= g_w2s.bd[0] - 8 && yb <= g_w2s.bd[1] + 8) { g_w2.fill_kept++; return; }
     if (!line && (xh - xl) * 10 >= W * 9 && yb - yl > 32 && (yb - yl) * 10 < (w.b - w.t) * 9) { g_w2s.bd[0] = yl; g_w2s.bd[1] = yb; g_w2s.bdo = g_oml; }
     if (!line && ((xh - xl) * 10 >= W * (fill ? 4 : 9) || wide2d_is_side(&w, xl, yl, xh, yh + (fill ? 4 : 0)))) { g_w2.fill_kept++; return; }
-    if (fill && g_w2s.have_sc && abs(xl - (int)(g_w2s.sc0 >> 12 & 0xfff)) <= 4 && abs(xh - (int)(g_w2s.sc1 >> 12 & 0xfff)) <= 4) { g_w2.fill_kept++; return; }
+    /* (as wide as its scissor, where it covers that wherever it went: not a box at one side, whose scissor moves off it, Top Gear Rally 2's map) */
+    if (fill && g_w2s.have_sc && abs(xl - (int)(g_w2s.sc0 >> 12 & 0xfff)) <= 4 && abs(xh - (int)(g_w2s.sc1 >> 12 & 0xfff)) <= 4
+        && xl <= (int)(g_w2s.se0 >> 12 & 0xfff) + 4 && xh + 4 >= (int)(g_w2s.se1 >> 12 & 0xfff)) { g_w2.fill_kept++; return; }
     if (!ml && !mr && xh - xl > 32 && yb - yl > 32) { g_w2s.bx[0] = xl; g_w2s.bx[1] = yl; g_w2s.bx[2] = xh; g_w2s.bx[3] = yb; }
     if (!ml) xl = wide2d_x(xl, w.c);
     if (!mr) xh = wide2d_x(xh, w.c);

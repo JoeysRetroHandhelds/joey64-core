@@ -427,6 +427,9 @@ static void layout(void)
         }
     }
     g_wide_edge = 0; }
+    /* a map's box at one side: its top line, as wide as its scissor, moves with it */
+    game(320, 0, 0, 320, 240); scissor(39, 159, 105, 221); mode(3); ncap = 0; fillrect(40, 159, 103, 159);
+    CHECK(ncap == 1 && (cap[0][1] >> 14 & 0x3ff) == 70 && (cap[0][0] >> 14 & 0x3ff) == 117, "a box's top line under its own scissor: %u..%u", cap[0][1] >> 14 & 0x3ff, cap[0][0] >> 14 & 0x3ff);
     /* point sampled and drawn larger both ways it stays point sampled at 1x; at one texel a pixel, or bilinear already, it is as ever */
     for (int e = 0; e < 3; e++) {
         const uint32_t step = e == 1 ? 1024 : 512, omh = e == 2 ? 2u << 12 : 0;

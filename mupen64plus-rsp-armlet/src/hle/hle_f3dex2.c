@@ -1449,6 +1449,14 @@ static int f3dex2_run(struct hle_task *t, const struct hle_ucode *u)
          * (including the overlay descriptors: text address added) up to its first command fetch. What the microcode carries across is what that code does not write: DMEM below 0x180 (the matrices and
          * viewport of F3DEX2, the RDP state words at 0xc0 .. 0xd8, the FIFO pointer, the segment table, the display list stack and its depth, OSTask) and above the data it loads, IMEM outside the text, the
          * SP / DPC registers and RDRAM; the registers k0 / k1 / s6 / s7 are the new microcode's own, from its initialisation. The loop then takes the new build over (f3_bind). */
+        /* N64_WIDE: a text that starts sends the scissor kept at 0xc0 / 0xc4 again: the moved one, as the RDP has it (Top Gear Rally 2's map lines) */
+        const int moved = g_wide_k > 0 && g_w2s.have_sc && hle_dm32(t, 0xc0) == g_w2s.sc0 && hle_dm32(t, 0xc4) == g_w2s.sc1
+            && (g_w2s.se0 != g_w2s.sc0 || g_w2s.se1 != g_w2s.sc1);
+        const uint32_t se0 = g_w2s.se0, se1 = g_w2s.se1;
+        if (moved) {
+            hle_st32(t, 0xc0, se0);
+            hle_st32(t, 0xc4, se1);
+        }
         if (f.guest) {
             f.guest = 0;
             rc = f3_guest(&f, &c);
@@ -1457,6 +1465,10 @@ static int f3dex2_run(struct hle_task *t, const struct hle_ucode *u)
         }
         c.stop_pc = MUT(255, f.nb->head, f.b->head) + 4;   /* the reloaded microcode starts again: run its initialisation up to the first fetch */
         rc = hle_rsp_run(t, &c);
+        if (moved && hle_dm32(t, 0xc0) == se0 && hle_dm32(t, 0xc4) == se1) {   /* (else the text set one of its own) */
+            hle_st32(t, 0xc0, g_w2s.sc0);
+            hle_st32(t, 0xc4, g_w2s.sc1);
+        }
         if (rc != HLE_STOP)
             return rc;
         if (*t->cr[4] & SIG0) {
