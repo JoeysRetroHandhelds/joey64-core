@@ -20,6 +20,7 @@
 #include "armlet.h"
 #include "gfx_ucode.h"
 #include "hle_f3dex2_int.h"
+#include "rej_dmem.h"
 #include "latch.h"
 #include "probe.h"
 #include "prsp_native.h"
@@ -819,6 +820,16 @@ static void itp_f2_command(struct f3 *f, unsigned kd)
 {
     struct hle_task *t = f->t;
     const uint32_t w0 = f->w0, w1 = f->w1, pc = f->k0 + f->k1 - 8;
+    /* The Rej texts have their own vertex and triangle commands over the same
+     * matrices (F-Zero X's machines and signs): the same places, up to 64 vertices. */
+    const unsigned most = kd == K_REJ_BASE ? 64 : 32;
+    static int rej_on = -1;
+    if (rej_on < 0)
+        rej_on = !getenv("N64_P2_REJ") || atoi(getenv("N64_P2_REJ"));
+    if (kd >= K_REJ_BASE && !rej_on) return;
+    if (kd == K_REJ_BASE) kd = K_VTX;
+    else if (kd == K_REJ_BASE + 1) kd = K_TRI1;
+    else if (kd == K_REJ_BASE + 2) kd = K_TRI2;
     if (t->dx && (itp_shadow_dx != (void *)t->dx || kd != K_VTX))
         return;
     if (!t->dx)
@@ -830,7 +841,7 @@ static void itp_f2_command(struct f3 *f, unsigned kd)
         f2_ld_mtx(t, F2_P, &p);
         if (!t->dx) {
             unsigned n = (w0 >> 12) & 255;
-            if (!n || n > 32) return;
+            if (!n || n > most) return;
             uint32_t addr = seg_addr(t, w1);
             itp_mark(addr, n * 16);
             for (int i = 0; i < 16; ++i) {

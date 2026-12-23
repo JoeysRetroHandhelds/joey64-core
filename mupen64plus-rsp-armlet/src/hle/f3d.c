@@ -673,6 +673,8 @@ static void itp_f3d_rec(struct f3d_task *f, unsigned op, uint32_t w0, uint32_t w
             itp_rec_cmd(ITP_K_TIMG, seg(f, w1), 0, 0);
         else if (op == 0xff)
             itp_rec_cmd(ITP_K_CIMG, seg(f, w1), w0 & 0xffffff, 0);
+        else if (op == 0xed)
+            itp_rec_cmd(ITP_K_CLIP, w0, w1, 0);
         return;
     }
     if (op >= 0x40 && op < 0x80)
@@ -824,6 +826,8 @@ static int f3d_run(struct hle_task *t, const struct hle_ucode *u)
             itp_f3d_rec(&f, op, w0, w1);
         else if (itp_shadow_dx && (void *)t->dx == itp_shadow_dx && op < 0xc0 && !(op >= 0x40 && op < 0x80) && f.kind[op] == K3_VTX)
             itp_f3d_shadow(&f);
+        else if (op == 0xed && itp_shadow_dx && (void *)t->dx == itp_shadow_dx)
+            itp_shadow_clip(&w0, &w1);
 #endif
         if (g_pr.ops) opn[op]++;
         if (op >= 0xc0) {                               /* the RDP commands: copied, the segment address of the image commands resolved */

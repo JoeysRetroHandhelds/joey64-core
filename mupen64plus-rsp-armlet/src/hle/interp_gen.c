@@ -88,6 +88,7 @@ struct unit {
     double sub[16];
 };
 
+#define MAXCLIP 128
 struct rec {
     struct unit *u;
     unsigned n, overflow;
@@ -95,6 +96,8 @@ struct rec {
     unsigned ncimg;
     double proj0[16];
     int nproj;
+    uint32_t clip[MAXCLIP][2];  /* the scissor commands in order */
+    unsigned nclip;
 };
 
 #define ITP_PATH_LIMIT 1024
@@ -118,6 +121,9 @@ struct slot {
 };
 
 static struct slot g_slot[NSLOT];
+static uint32_t w_prev_clip[MAXCLIP][2];
+static unsigned w_prev_nclip, w_clip;
+static const struct rec *w_cur_rec;
 static int path_enabled;
 static int path_lock;
 static unsigned path_locked;
@@ -537,7 +543,7 @@ void itp_task_begin(int fresh_gfx, uint32_t sp_pc)
     for (i = 0; i < (int)s->ntex; i++)
         s->tmark[s->tex[i] >> 3] = 0;
     s->nblocks = s->ntex = 0;
-    s->r.n = s->r.overflow = s->r.ncimg = 0;
+    s->r.n = s->r.overflow = s->r.ncimg = s->r.nclip = 0;
     s->r.nproj = 0;
     s->real_n = 0;
     s->uc = NULL;
@@ -565,7 +571,7 @@ void itp_rec_restart(void)
 {
     if (!g_fill)
         return;
-    g_fill->r.n = g_fill->r.ncimg = 0;
+    g_fill->r.n = g_fill->r.ncimg = g_fill->r.nclip = 0;
     r_comb = r_oml = r_omh = r_geom = r_tex = r_timg = 0;
     r_mvw = 0;
     r_cimg = 0;
@@ -653,6 +659,13 @@ void itp_rec_cmd(unsigned kind, uint32_t a, uint32_t b, uint64_t hash)
         }
         break;
     case ITP_K_PROJ:
+        break;
+    case ITP_K_CLIP:
+        if (s->r.nclip < MAXCLIP) {
+            s->r.clip[s->r.nclip][0] = a;
+            s->r.clip[s->r.nclip][1] = b;
+        }
+        s->r.nclip++;
         break;
     }
 }
@@ -834,7 +847,7 @@ void itp_task_end(int native)
 /* Many games keep the camera in the projection (P1 = camera x lens) and only model matrices in the modelview. Such a matrix splits exactly:
  * column 3 is the camera's z axis (times -1 and guPerspective's scale), columns 0 and 1 its x and y axes times the lens' two scales, column 2 the
  * z axis times the depth scale plus the depth offset. The camera then blends as a camera (turn and position) and the lens as five numbers. */
-struct lens { double x, y, z, off, w; };
+struct lens { double x, y, z, off, w, sx, sy; };     /* sx, sy: the lens is off centre, columns 0 and 1 carry that much of the z axis */
 #define MAXPJ 8
 static int pj_camera;                           /* this frame's camera is in the projection (N64_P2_LENS=0 turns the rule off) */
 static double cur_pj[MAXPJ][16], prev_pj[MAXPJ][16], sub_pj[MAXPJ][16];
@@ -847,6 +860,16 @@ static int lens_on(void)
     static int v = -1;
     if (v < 0) {
         const char *e = getenv("N64_P2_LENS");
+        v = !(e && e[0] == '0');
+    }
+    return v;
+}
+
+static int shift_on(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("N64_P2_LENS_SHIFT");
         v = !(e && e[0] == '0');
     }
     return v;
@@ -878,8 +901,23 @@ static int split_pj(const double *m, double *v, struct lens *l)
         d02 += v[4 * i] * v[4 * i + 2];
         d12 += v[4 * i + 1] * v[4 * i + 2];
     }
+    l->sx = l->sy = 0;
+    if (shift_on() && (fabs(d02) > 0.02 || fabs(d12) > 0.02) && fabs(d02) < 0.7 && fabs(d12) < 0.7) {
+        /* the picture's centre is not the camera's (F-Zero X looks from a shifted window): the part along the z axis is the lens' */
+        l->sx = d02 * n[0];
+        l->sy = d12 * n[1];
+        l->x = sqrt(n[0] * n[0] - l->sx * l->sx);
+        l->y = sqrt(n[1] * n[1] - l->sy * l->sy);
+        d01 = d02 = d12 = 0;
+        for (i = 0; i < 4; i++) {
+            v[4 * i] = (m[4 * i] - l->sx * v[4 * i + 2]) / l->x;
+            v[4 * i + 1] = (m[4 * i + 1] - l->sy * v[4 * i + 2]) / l->y;
+        }
+        for (i = 0; i < 3; i++)
+            d01 += v[4 * i] * v[4 * i + 1];
+    }
     if (fabs(d01) > 0.02 || fabs(d02) > 0.02 || fabs(d12) > 0.02)
-        return 0;                               /* sheared or off centre: not a camera and a lens */
+        return 0;                               /* sheared: not a camera and a lens */
     if (det3(v) < 0) {
         l->x = -l->x;
         for (i = 0; i < 4; i++)
@@ -956,9 +994,11 @@ static void blend_projections(double t)
         l.z = la.z + (lb.z - la.z) * t;
         l.w = la.w + (lb.w - la.w) * t;
         l.off = la.off + (lb.off - la.off) * t;
+        l.sx = la.sx + (lb.sx - la.sx) * t;
+        l.sy = la.sy + (lb.sy - la.sy) * t;
         for (i = 0; i < 4; i++) {
-            sub_pj[k][4 * i] = v[4 * i] * l.x;
-            sub_pj[k][4 * i + 1] = v[4 * i + 1] * l.y;
+            sub_pj[k][4 * i] = v[4 * i] * l.x + v[4 * i + 2] * l.sx;
+            sub_pj[k][4 * i + 1] = v[4 * i + 1] * l.y + v[4 * i + 2] * l.sy;
             sub_pj[k][4 * i + 2] = v[4 * i + 2] * l.z + (i == 3 ? l.off : 0);
             sub_pj[k][4 * i + 3] = v[4 * i + 2] * l.w;
         }
@@ -1135,6 +1175,236 @@ static uint32_t cimg_ord(const struct rec *r, uint32_t cimg)
     return 0xffffffffu;
 }
 
+/* ---- flat backgrounds ----
+ * The orthographic draws before a picture's first perspective one are its backdrop: a sky of tiles scrolled by the projection's
+ * or the modelview's translation, or one whose corners stay and whose texture coordinates scroll. Held at the real pose they
+ * stand still under a turning camera, so they are blended too. A draw is taken as the previous picture's when its state,
+ * triangles, vertex positions and matrices but for the translation are the same: anything else stays as it was drawn. Flat
+ * draws after the first perspective one (the HUD) are never touched. */
+#define FLATMAX 128
+#define FLATVTX 32
+#define FLAT_TEXEL 512          /* s10.5: a texture coordinate moving 16 texels or more has wrapped round, or is another part of the sheet */
+struct flat { uint32_t addr, nv, v[FLATVTX * 4]; double pos[2], step[2]; int stepped, wrote; };
+static struct flat fl_cur[FLATMAX], fl_prev[FLATMAX];
+static unsigned fl_n, fl_prev_n;
+static double fl_pj[FLATMAX][16];
+static int fl_match[FLATMAX];
+static uint64_t st_flat, st_flat_moved, st_flat_tex, st_flat_edge;
+
+static int flat_on(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("N64_P2_FLAT");
+        v = !(e && e[0] == '0');
+    }
+    return v && !g_ident;
+}
+
+static int pj_flat(const double *pj)
+{
+    return fabs(pj[15]) > 0.5 && fabs(pj[11]) < 1e-6 && fabs(pj[3]) + fabs(pj[7]) < 1e-6;
+}
+
+/* the backdrop's draws and the vertices as the game wrote them, before a replay blends any */
+static void flat_take(struct slot *s)
+{
+    unsigned i;
+    fl_n = 0;
+    if (!flat_on())
+        return;
+    for (i = 0; i < s->r.n && i < FLATMAX && pj_flat(s->r.u[i].pj); i++) {
+        const struct unit *u = &s->r.u[i];
+        struct flat *f = &fl_cur[i];
+        f->addr = u->vsrc & 0x7fffff;
+        f->nv = u->nv <= FLATVTX && !(f->addr & 3) && f->addr + u->nv * 16 <= RD_SIZE ? u->nv : 0;
+        f->stepped = f->wrote = 0;
+        memcpy(f->v, s->rdram + f->addr, f->nv * 16);
+    }
+    fl_n = i;
+}
+
+static void flat_keep(void)
+{
+    memcpy(fl_prev, fl_cur, fl_n * sizeof(fl_cur[0]));
+    fl_prev_n = fl_n;
+}
+
+static int same_but_place(const double *a, const double *b)
+{
+    int i;
+    for (i = 0; i < 16; i++)
+        if (i != 12 && i != 13 && fabs(a[i] - b[i]) > 1e-4 * (fabs(a[i]) > 1e-3 ? fabs(a[i]) : 1e-3) + 1e-9)
+            return 0;
+    return 1;
+}
+
+static void flat_restore(struct slot *s, struct flat *f)
+{
+    if (f->wrote)
+        memcpy(s->rdram + f->addr, f->v, f->nv * 16);
+    f->wrote = 0;
+}
+
+/* the scrolled texture coordinates of draw i, between previous draw j's and its own */
+static void flat_texture(struct slot *s, unsigned i, const struct flat *p, double t)
+{
+    struct flat *f = &fl_cur[i];
+    uint32_t v[FLATVTX * 4];
+    unsigned k, moved = 0;
+    int ds0 = 0, dt0 = 0;
+    for (k = 0; k < f->nv; k++) {
+        const uint32_t a = p->v[4 * k + 2], b = f->v[4 * k + 2];
+        const int ds = (int16_t)(b >> 16) - (int16_t)(a >> 16), dt = (int16_t)b - (int16_t)a;
+        if (!k) {
+            ds0 = ds;
+            dt0 = dt;
+        }
+        if (abs(ds) >= FLAT_TEXEL || abs(dt) >= FLAT_TEXEL || abs(ds - ds0) > 2 || abs(dt - dt0) > 2)
+            return;                             /* not one sheet sliding */
+        moved |= ds || dt;
+    }
+    if (!moved)
+        return;
+    /* the same vertices drawn again as something else later on must stay */
+    for (k = fl_n; k < s->r.n; k++) {
+        const uint32_t a = s->r.u[k].vsrc & 0x7fffff;
+        if (a < f->addr + f->nv * 16 && f->addr < a + s->r.u[k].nv * 16)
+            return;
+    }
+    memcpy(v, f->v, f->nv * 16);
+    for (k = 0; k < f->nv; k++) {
+        const uint32_t a = p->v[4 * k + 2], b = f->v[4 * k + 2];
+        const int s0 = (int16_t)(a >> 16), s1 = (int16_t)(b >> 16), t0 = (int16_t)a, t1 = (int16_t)b;
+        v[4 * k + 2] = (uint32_t)(uint16_t)(int16_t)lround(s0 + (s1 - s0) * t) << 16 | (uint16_t)(int16_t)lround(t0 + (t1 - t0) * t);
+    }
+    memcpy(s->rdram + f->addr, v, f->nv * 16);
+    f->wrote = 1;
+    st_flat_tex++;
+}
+
+static int flat_step_ok(const struct flat *f, const struct flat *p)
+{
+    int i;
+    for (i = 0; i < 2; i++) {
+        const double d = fabs(f->step[i]);
+        /* over 10 pixels of 320 it must carry on the last picture's move: a scroll that wraps round jumps once */
+        if (d > 0.5 || (d > 0.0625 && !(p->stepped && fabs(f->step[i] - p->step[i]) <= 0.0625 + 0.5 * fabs(p->step[i]))))
+            return 0;
+    }
+    return 1;
+}
+
+static void flat_blend(struct slot *s, double t)
+{
+    struct unit *c = s->r.u;
+    unsigned i, j, k, moved = 0;
+    static uint8_t done[FLATMAX];
+    if (!fl_n)
+        return;
+    st_flat++;
+    for (i = 0; i < fl_n; i++) {
+        struct flat *f = &fl_cur[i];
+        const uint32_t ord = cimg_ord(&s->r, c[i].cimg);
+        double m[16], best = 1e30;
+        flat_restore(s, f);
+        fl_match[i] = -1;
+        f->stepped = 0;
+        done[i] = 0;
+        memcpy(fl_pj[i], c[i].pj, sizeof(fl_pj[i]));
+        mmul(c[i].mv, c[i].pj, m);
+        f->pos[0] = m[12] / m[15];
+        f->pos[1] = m[13] / m[15];
+        if (!f->nv || !c[i].tris)
+            continue;
+        for (j = 0; j < fl_prev_n && j < w_prev_n; j++) {
+            const struct unit *p = &w_prev[j];
+            const struct flat *q = &fl_prev[j];
+            double d;
+            if (q->nv != f->nv || p->tris != c[i].tris || p->state != c[i].state || p->cimg != ord || !same_but_place(p->mv, c[i].mv) ||
+                !same_but_place(p->pj, c[i].pj))
+                continue;
+            for (k = 0; k < f->nv; k++)
+                if (q->v[4 * k] != f->v[4 * k] || (q->v[4 * k + 1] ^ f->v[4 * k + 1]) >> 16)
+                    break;
+            if (k < f->nv)
+                continue;
+            d = fabs(f->pos[0] - q->pos[0]) + fabs(f->pos[1] - q->pos[1]) + 1e-6 * abs((int)i - (int)j);
+            if (d < best) {
+                best = d;
+                fl_match[i] = (int)j;
+            }
+        }
+        if (fl_match[i] < 0)
+            continue;
+        f->step[0] = f->pos[0] - fl_prev[fl_match[i]].pos[0];
+        f->step[1] = f->pos[1] - fl_prev[fl_match[i]].pos[1];
+        f->stepped = 1;
+        if (!flat_step_ok(f, &fl_prev[fl_match[i]])) {
+            fl_match[i] = -1;
+            continue;
+        }
+        for (k = 12; k < 14; k++)
+            c[i].sub[k] = w_prev[fl_match[i]].mv[k] + (c[i].mv[k] - w_prev[fl_match[i]].mv[k]) * t;
+        moved |= memcmp(c[i].sub, c[i].mv, sizeof(c[i].mv)) != 0;
+        flat_texture(s, i, &fl_prev[fl_match[i]], t);
+    }
+    /* each projection once: the tiles just scrolled in have no previous draw, but move with the others */
+    for (i = 0; i < fl_n; i++) {
+        double shift[2] = { 0, 0 }, lo[2] = { 1e30, 1e30 }, hi[2] = { -1e30, -1e30 };
+        const double *from = NULL;
+        unsigned uses = 0, known = 0;
+        int agree = 1, edge = 0;
+        if (done[i])
+            continue;
+        for (j = i; j < fl_n; j++) {
+            double m[16];
+            if (memcmp(c[j].pj, c[i].pj, sizeof(c[i].pj)))
+                continue;
+            done[j] = 1;
+            uses++;
+            if (fl_match[j] >= 0) {
+                const double *q = w_prev[fl_match[j]].pj;
+                agree &= !from || !memcmp(from, q, sizeof(c[i].pj));
+                from = q;
+                known++;
+            }
+            mmul(c[j].mv, c[j].pj, m);
+            for (k = 0; k < fl_cur[j].nv; k++) {
+                const double x = (int16_t)(fl_cur[j].v[4 * k] >> 16), y = (int16_t)fl_cur[j].v[4 * k], z = (int16_t)(fl_cur[j].v[4 * k + 1] >> 16);
+                int a;
+                for (a = 0; a < 2; a++) {
+                    const double e = (x * m[a] + y * m[4 + a] + z * m[8 + a] + m[12 + a]) / m[15];
+                    lo[a] = e < lo[a] ? e : lo[a];
+                    hi[a] = e > hi[a] ? e : hi[a];
+                }
+            }
+        }
+        if (!from || !agree || known * 4 < uses || !memcmp(from, c[i].pj, sizeof(c[i].pj)))
+            continue;
+        for (k = 0; k < 2; k++) {
+            shift[k] = (from[12 + k] - c[i].pj[12 + k]) * (1 - t);
+            if (known == uses)
+                continue;
+            /* a row or column of tiles was dropped at one side: go back only as far as the ones drawn still reach the edge */
+            if (shift[k] > 0 && lo[k] <= -0.99 && lo[k] + shift[k] / c[i].pj[15] > -1) {
+                shift[k] = lo[k] < -1 ? (-1 - lo[k]) * c[i].pj[15] : 0;
+                edge = 1;
+            } else if (shift[k] < 0 && hi[k] >= 0.99 && hi[k] + shift[k] / c[i].pj[15] < 1) {
+                shift[k] = hi[k] > 1 ? (1 - hi[k]) * c[i].pj[15] : 0;
+                edge = 1;
+            }
+        }
+        st_flat_edge += (unsigned)edge;
+        for (j = i; j < fl_n; j++)
+            if (!memcmp(c[j].pj, c[i].pj, sizeof(c[i].pj)))
+                for (k = 0; k < 2; k++)
+                    fl_pj[j][12 + k] = c[j].pj[12 + k] + shift[k];
+        moved = 1;
+    }
+    st_flat_moved += moved;
+}
+
 /* The single worker owns this plan only during one run_job. A new job
  * always plans point zero. All later fractions use the same two poses. */
 static double batch_view[16];
@@ -1162,6 +1432,7 @@ static int reblend(struct slot *s)
             mmul(m, camera, u->sub);
         }
     }
+    flat_blend(s, g_t);
     return 1;
 }
 
@@ -1450,6 +1721,7 @@ static int plan(struct slot *s)
         mmul(m, view_t, u->sub);
         atomic_fetch_add(&s_loose, 1);
     }
+    flat_blend(s, g_t);
     atomic_fetch_add(&s_units, n);
     if (getenv("N64_P2_MTX_TRACE"))
         trace_matrices(c, n, view, view_t);
@@ -1463,6 +1735,8 @@ static void keep_prev(struct slot *s)
     uint64_t cam;
     memcpy(w_prev, s->r.u, s->r.n * sizeof(struct unit));
     w_prev_n = s->r.n;
+    memcpy(w_prev_clip, s->r.clip, sizeof(w_prev_clip));
+    w_prev_nclip = s->r.nclip;
     for (i = 0; i < w_prev_n; i++) {
         w_prev[i].used = 0;
         w_prev[i].cimg = cimg_ord(&s->r, w_prev[i].cimg);
@@ -1605,6 +1879,32 @@ unsigned itp_path_event(void *dx, uint32_t pc, unsigned depth, unsigned taken)
     return taken;
 }
 
+/* A game that clips each room to its doorway (Perfect Dark, GoldenEye) moves the clip with the camera: a picture in between, under the next
+ * one's clip, misses a strip beside the doorway. The replay takes the rectangle that covers both pictures' clips, for a list of the same
+ * length and a clip that moved less than 48 pixels an edge. */
+void itp_shadow_clip(uint32_t *w0, uint32_t *w1)
+{
+    static int on = -1;
+    unsigned k = w_clip++, i;
+    uint32_t a[4], b[4];
+    if (on < 0)
+        on = !getenv("N64_P2_CLIP") || atoi(getenv("N64_P2_CLIP"));
+    if (!on || g_ident || k >= MAXCLIP || !w_cur_rec || w_prev_nclip != w_cur_rec->nclip || w_prev_nclip > MAXCLIP)
+        return;
+    if (w_cur_rec->clip[k][0] != *w0 || w_cur_rec->clip[k][1] != *w1 || (w_prev_clip[k][1] ^ *w1) >> 24)
+        return;
+    for (i = 0; i < 4; i++) {
+        a[i] = ((i & 2 ? w_prev_clip[k][1] : w_prev_clip[k][0]) >> (i & 1 ? 0 : 12)) & 0xfff;
+        b[i] = ((i & 2 ? *w1 : *w0) >> (i & 1 ? 0 : 12)) & 0xfff;
+        if ((a[i] > b[i] ? a[i] - b[i] : b[i] - a[i]) > 48 * 4)
+            return;
+        if (i & 2 ? a[i] > b[i] : a[i] < b[i])
+            b[i] = a[i];
+    }
+    *w0 = (*w0 & 0xff000000) | b[0] << 12 | b[1];
+    *w1 = (*w1 & 0xff000000) | b[2] << 12 | b[3];
+}
+
 int itp_shadow_vtx(uint32_t cmd_addr, double mv[16], double pj[16])
 {
     struct unit *u;
@@ -1647,6 +1947,8 @@ int itp_shadow_vtx(uint32_t cmd_addr, double mv[16], double pj[16])
     memcpy(pj, mid ? probe_pj : u->pj, sizeof(u->pj));
     if (!mid && cur_npj && !u->ortho && pj_of[w_k - 1] >= 0)
         memcpy(pj, sub_pj[pj_of[w_k - 1]], sizeof(u->pj));
+    if (w_k <= fl_n)
+        memcpy(pj, fl_pj[w_k - 1], sizeof(u->pj));
     return 1;
 }
 
@@ -1655,6 +1957,9 @@ static void log_stats(void)
     if (st_lens)
         armlet_log(ITP_INFO, "interp: camera in the projection: %llu points planned, %llu cuts, %llu projections blended",
                    (unsigned long long)st_lens, (unsigned long long)st_lens_cut, (unsigned long long)st_lens_blend);
+    if (st_flat)
+        armlet_log(ITP_INFO, "interp: flat backgrounds: %llu points planned, %llu moved, %llu draws with a sliding texture, %llu stopped at an edge",
+                   (unsigned long long)st_flat, (unsigned long long)st_flat_moved, (unsigned long long)st_flat_tex, (unsigned long long)st_flat_edge);
     char line[600];
     uint64_t jobs = atomic_load(&s_jobs);
     snprintf(line, sizeof(line),
@@ -1754,6 +2059,8 @@ static int replay_point(struct slot *s, unsigned index, unsigned count)
     if (ok) {
         w_cur_units = s->r.u;
         w_cur_n = s->r.n;
+        w_cur_rec = &s->r;
+        w_clip = 0;
         probe_current = NULL;
         if (fraction_source) {
             probe_current = fraction_source;
@@ -1914,9 +2221,11 @@ static void run_job(struct slot *s)
     uint64_t t0 = now_ns(), dt;
     atomic_fetch_add(&s_jobs, 1);
     unsigned count = g_ident ? 1 : atomic_load(&point_count);
+    flat_take(s);
     for (unsigned point = 0; point < count; ++point)
         if (!replay_point(s, point, count)) break;
     keep_prev(s);
+    flat_keep();
     dt = now_ns() - t0;
 #ifdef __ANDROID__
     hint_job(dt, count);

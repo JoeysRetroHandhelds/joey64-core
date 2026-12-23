@@ -31,12 +31,13 @@ void itp_rdp_words(const uint32_t *w, unsigned n);
 
 /* f3d.c (real run): a block of RDRAM the front-end reads; a vertex load with the matrices it is transformed with; state */
 void itp_mark(uint32_t addr, uint32_t len);
-enum { ITP_K_MTX_LOAD = 1, ITP_K_MTX_MUL, ITP_K_POP, ITP_K_TRI, ITP_K_STATE, ITP_K_PROJ, ITP_K_CIMG, ITP_K_TIMG };
+enum { ITP_K_MTX_LOAD = 1, ITP_K_MTX_MUL, ITP_K_POP, ITP_K_TRI, ITP_K_STATE, ITP_K_PROJ, ITP_K_CIMG, ITP_K_TIMG, ITP_K_CLIP };
 void itp_rec_cmd(unsigned kind, uint32_t a, uint32_t b, uint64_t hash);
 void itp_rec_restart(void);              /* f3d_run starts (again) in the real task: the units start again, the marks stay */
 void itp_rec_vtx(uint32_t cmd_addr, uint32_t vsrc, unsigned nv, const double mv[16], const double pj[16]);
 /* f3d.c (shadow replay): the matrices to transform this vertex load with; 0: leave DMEM as it is */
 int itp_shadow_vtx(uint32_t cmd_addr, double mv[16], double pj[16]);
+void itp_shadow_clip(uint32_t *w0, uint32_t *w1);
 unsigned itp_path_event(void *dx, uint32_t pc, unsigned depth, unsigned taken);
 
 /* rdp.cpp, implemented there: the second parallel-RDP (its own RDRAM) the generated frames are drawn by */
