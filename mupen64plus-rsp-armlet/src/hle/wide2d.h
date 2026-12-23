@@ -28,6 +28,8 @@ extern struct wide2d_counts g_w2;
 
 unsigned joey64_rdp_upscaling(void);
 #pragma weak joey64_rdp_upscaling
+int joey64_rdp_pack(void);                              /* a texture pack is loaded */
+#pragma weak joey64_rdp_pack
 static inline int wide_soften(void) { return !joey64_rdp_upscaling || joey64_rdp_upscaling() < 2; }
 static inline uint32_t om_h_eff(void)
 {
@@ -1670,8 +1672,8 @@ static inline int wide2d_thin(uint16_t v[24][16], int n, int h)
  * shift not handled, every texel drawn). s1: its S T, n x h: its size at one texel a pixel. */
 static inline int wide2d_glyph_(const struct wide2d_src *src, uint32_t w1, uint32_t s1, const int st[4], int n, int h, uint16_t v[24][16])
 {
-    uint8_t lit[24][16] = { { 0 } };
-    int bright = 0;
+    uint8_t lit[24][16] = { { 0 } }, lum[24][16] = { { 0 } };
+    int bright = 0, dark = 0, light = 0;
     const uint32_t *d = g_w2s.td[w1 >> 24 & 7], *l = g_w2s.ld, z = g_w2s.tz[w1 >> 24 & 7];
     const int fmt = (int)(d[0] >> 21 & 7), siz = (int)(d[0] >> 19 & 3), line = (int)(d[0] >> 9 & 0x1ff) * 8, block = l[0] >> 24 == 0xf3;
     const int lsz = (int)(l[2] >> 19 & 3), ls = (int)(l[0] >> 12 & 0xfff), lt = (int)(l[0] & 0xfff), off = ((int)(d[0] & 0x1ff) - (int)(l[4] & 0x1ff)) * 8;
@@ -1707,6 +1709,11 @@ static inline int wide2d_glyph_(const struct wide2d_src *src, uint32_t w1, uint3
             }
             b = fmt == 3 ? (siz == 0 ? (c & 1) * 255 : siz == 1 ? (int)(c & 15) * 17 : (int)(c & 255)) : fmt == 4 ? (siz == 0 ? (int)c * 17 : (int)c) : (int)(c & 1) * 255;
             if (fmt == 4 && b < 112) b = 0;             /* (a soft edge) */
+            if (siz == 2 || fmt == 2) {
+                const int y_ = (int)((c >> 11 & 31) * 2 + (c >> 6 & 31) * 4 + (c >> 1 & 31));     /* 0 .. 217 */
+                lum[x][y] = y_ >= 140 ? 2 : y_ <= 80 ? 1 : 0;
+                light += lum[x][y] == 2; dark += lum[x][y] == 1;
+            }
             v[x][y] = b < 64 ? 0 : fmt == 2 ? (uint16_t)(c | 1) : (uint16_t)(0x100 | b >> 6);
             blank += b < 64;
             if (fmt == 3 && b >= 64) bright += lit[x][y] = (siz == 0 ? (c >> 1) * 36 : siz == 1 ? (c >> 4) * 17 : c >> 8) >= 128;
@@ -1714,6 +1721,11 @@ static inline int wide2d_glyph_(const struct wide2d_src *src, uint32_t w1, uint3
     for (int x = 0; bright && x < n; x++)               /* (a dark outline counts as space) */
         for (int y = 0; y < h; y++)
             if (!lit[x][y]) { blank += v[x][y] != 0; v[x][y] = 0; }
+    if (!blank && (fmt == 0 || fmt == 2) && light && dark && (light + dark) * 10 >= n * h * 9) {     /* a solid plate with letters, dark on light or light on dark (F-Zero X's 1ST 2ND) */
+        for (int x = 0; x < n; x++)
+            for (int y = 0; y < h; y++) v[x][y] = lum[x][y] == (light >= dark ? 1 : 2) ? 0x1ff : 0;
+        return 1;
+    }
     return blank > 0;
 }
 static inline int wide2d_glyph(const struct wide2d_src *src, uint32_t w1, uint32_t s1, int dtdy, int n, int h, uint16_t v[24][16])
@@ -1944,7 +1956,10 @@ static inline int wide2d_rect0(void *ctx, wide_emit_fn emit, uint32_t w0, uint32
         /* (a point-sampled sprite drawn larger both ways: squeezed it still shows every texel, and bilinear its last row would mix in the row past it: ISS '98's letters) */
         int big = !copy && ((omh >> 12) & 3) == 0 && (int16_t)h2 > 0 && (int16_t)h2 < 1024 && nd > 0 && nd <= 1024;
         int keyed = wide2d_keyed(omh, src), soft = wide_soften() && !keyed && !big;
-        int point = keyed || ((omh >> 12) & 3) == 0, repoint = !copy && keyed && ((omh >> 12) & 3) != 0;
+        /* (one texel a pixel, from a whole one: filtering changes nothing at 4:3, and squeezed it would be sampled once per N64 pixel at any scale, a stroke in four lost: Star Fox 64's
+         * messages. A texture pack's picture is drawn upscaled and filtered already) */
+        const int whole = !copy && !wide_soften() && dsdx == 1024 && (int16_t)h2 == 1024 && !(h1 & 0x001f001fu) && !(joey64_rdp_pack && joey64_rdp_pack());
+        int point = keyed || whole || ((omh >> 12) & 3) == 0, repoint = !copy && (keyed || whole) && ((omh >> 12) & 3) != 0;
         int relin = !copy && ((omh >> 12) & 3) != 2 && soft;
         int fine = nd > 0 && (copy || point) && !wide_soften();
         const uint32_t s1 = h1;
@@ -1997,7 +2012,7 @@ static inline int wide2d_rect0(void *ctx, wide_emit_fn emit, uint32_t w0, uint32
         if (ink) {
             const int gn = (((int)xh + 3) >> 2) - ((int)xl >> 2), gh = (((int)yh + 3) >> 2) - ((int)(w1 & 0xfff) >> 2), fmt = (int)(g_w2s.td[w1 >> 24 & 7][0] >> 21 & 7);
             read = dsdx == 1024 && gn <= 24 && gh <= 16 && wide2d_glyph(src, w1, s1, (int16_t)h2, gn, gh, v);
-            if (g_wide_ink == 2) ink = read && fmt >= 2 && wide2d_thin(v, gn, gh);
+            if (g_wide_ink == 2) ink = read && (fmt == 0 || fmt >= 2) && wide2d_thin(v, gn, gh);
         }
         if (ink) {
             const int x0 = (int)xl >> 2, y0 = (int)(w1 & 0xfff) >> 2, h = (((int)yh + 3) >> 2) - y0;
