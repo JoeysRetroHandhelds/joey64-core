@@ -660,6 +660,15 @@ static void layout(void)
     ncap = 0; fillrect(160, 0, 320, 120); CHECK(CL(0) == 160 && CR(0) == 320, "a quarter's shade: %.2f..%.2f", CL(0), CR(0));
     ncap = 0; fillrect(0, 120, 159, 240); CHECK(CL(0) == 0 && CR(0) == 159, "a quarter's shade, left: %.2f..%.2f", CL(0), CR(0));
     ncap = 0; fillrect(160, 0, 300, 120); CHECK(CL(0) == 160 && CR(0) == 265, "a box from the middle: %.2f..%.2f", CL(0), CR(0));
+    /* a round wipe: a picture in the middle and fills from it to the sides, which stay at the sides (Pokemon Stadium Kin Gin) */
+    game(320, 0, 0, 320, 240); mode(0);
+    ncap = 0; fillrect(0, 0, 117, 88); CHECK(CL(0) > 30, "a corner's fill without the picture: %.2f..%.2f", CL(0), CR(0));
+    g_w2s.lr[0] = 117 * 4; g_w2s.lr[1] = 88 * 4; g_w2s.lr[2] = 202 * 4; g_w2s.lr[3] = 152 * 4;
+    ncap = 0; fillrect(0, 0, 117, 88); CHECK(CL(0) == 0 && CR(0) < 130, "a wipe's corner: %.2f..%.2f", CL(0), CR(0));
+    ncap = 0; fillrect(0, 88, 117, 152); CHECK(CL(0) == 0 && CR(0) < 130, "a wipe's side: %.2f..%.2f", CL(0), CR(0));
+    ncap = 0; fillrect(202, 152, 320, 240); CHECK(CR(0) == 320 && CL(0) > 185, "a wipe's right corner: %.2f..%.2f", CL(0), CR(0));
+    ncap = 0; fillrect(0, 20, 117, 60); CHECK(CL(0) > 30, "a box beside the picture: %.2f..%.2f", CL(0), CR(0));
+    g_w2s.lr[2] = 0;
     /* two halves of a portrait meet at a whole pixel, no part-covered pixel between them (Mario Kart 64's player select) */
     g_wide_edge = 0; game(320, 0, 0, 320, 240); { static const double x[3] = { 231, 263, 295 }; for (int i = 0; i < 2; i++) { q[i].l = x[i]; q[i].r = x[i + 1]; q[i].t = 63; q[i].b = 95; } }
     run(q, 2, 1, 1024, 0x05000000u); CHECK(sent[0][1] == sent[1][0] && sent[1][0] == 238, "a portrait's halves: %.2f and %.2f", sent[0][1], sent[1][0]);

@@ -127,6 +127,7 @@ struct wide2d_state {
     struct { uint32_t at; float x0, x1, y0, y1, w; int age, pair; } pn;     /* the last panel of a sky (wide2d_panel); pair: tasks left in which two of it count as side by side */
     int sm[4], bx[4];                   /* this task's last squeezed scissor clear of both sides, and its last squeezed box of a fill (right 0: none) */
     uint32_t bdo;                       /* the othermode bd was drawn with */
+    int lr[4];                          /* this task's last squeezed rectangle over the picture's middle column (right 0: none) */
     int bd[2];                          /* the last band filled from side to side: its top and bottom */
     int vw[4], scr;                     /* the viewport as loaded: its sides (right 0: not seen in this task); it is scratch memory (wide2d_scratch) */
     int vp_sx, vp_tx;                   /* the viewport's scale and translation, x (the last product's) */
@@ -788,6 +789,13 @@ static inline int wide2d_flat(const struct wide2d_src *s)
     }
     q->i = 1;
     wide2d_judge(q, &w);
+    for (int k = 0; k < q->np; k++) {                   /* a line down the picture's side, a matrix of its own: it stays at the side (Pokemon Stadium Kin Gin) */
+        const struct wide2d_piece *p = &q->p[k];
+        if ((k && p[-1].id == p->id) || (k + 1 < q->np && p[1].id == p->id) || (p->r - p->l) * 50 > W || (p->b - p->t) * 10 < (w.b - w.t) * 9)
+            continue;
+        if ((p->l <= w.l && p->r > w.l) || (p->r >= w.r && p->l < w.r))
+            wide2d_keep(q, p->id);
+    }
     return q->keep[0] & 1;
 }
 /* G_MODIFYVTX of a vertex's screen position (w1: x y in quarter pixels), wide2d_on(): the game places the corner itself, past every matrix
@@ -934,7 +942,7 @@ static inline void wide2d_task_begin(void)
     g_w2s.fw[0] = g_w2s.cw >= W2_FW_MIN && g_w2s.cw <= W2_FW_MAX ? g_w2s.cw : 0;
     g_w2s.rr.i = g_w2s.rr.n = g_w2s.fr.i = g_w2s.fr.n = g_w2s.mv_n = 0;
     g_w2s.edx = 0;
-    g_w2s.sm[2] = g_w2s.bx[2] = g_w2s.bd[1] = 0;
+    g_w2s.sm[2] = g_w2s.bx[2] = g_w2s.lr[2] = g_w2s.bd[1] = 0;
     if (g_w2s.pn.pair) g_w2s.pn.pair--;
     g_w2s.pn.age++;
     if (g_sq2d) {
@@ -1359,6 +1367,11 @@ static inline void wide2d_fill0(uint32_t *w0, uint32_t *w1)
     if (!fill && g_w2s.bd[1] && g_w2s.bdo == g_oml && (abs(yl - g_w2s.bd[1]) <= 4 || abs(yb - g_w2s.bd[0]) <= 4) && yb - yl > 32 && xh - xl > 32 && (xh - xl) * 2 < W && !wide2d_is_side(&w, xl, yl, xh, yh)) {
         ml = ml || xl <= w.l + 4;
         mr = mr || xh >= w.r - 4;
+    }
+    /* (from the picture's side to a picture in the middle, above, beside or below it: the rest of a round wipe, Pokemon Stadium Kin Gin) */
+    if (g_w2s.lr[2] && (yl <= w.t + 4 || yb >= w.b - 4 || (abs(yl - g_w2s.lr[1]) <= 4 && abs(yb - g_w2s.lr[3]) <= 4))) {
+        ml = ml || (xl <= w.l + 4 && abs(xh - g_w2s.lr[0]) <= 4);
+        mr = mr || (xh >= w.r - 4 && abs(xl - g_w2s.lr[2]) <= 4);
     }
     if (ml || mr)
         line = 1;
@@ -1876,6 +1889,7 @@ static inline int wide2d_rect0(void *ctx, wide_emit_fn emit, uint32_t w0, uint32
             return 1;
         if (relin) g_w2.rect_relin++;
         g_w2.rect_sq++;
+        if ((int)xl < c && (int)xh > c) { g_w2s.lr[0] = (int)xl; g_w2s.lr[1] = (int)(w1 & 0xfff); g_w2s.lr[2] = (int)xh + (copy ? 4 : 0); g_w2s.lr[3] = (int)yh + (copy ? 4 : 0); }
         if (copy) g_w2.rect_copy++;
         return 0;
     }
