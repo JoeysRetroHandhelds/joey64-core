@@ -705,6 +705,9 @@ static void layout(void)
     fillrect(0, 0, 319, 239); CHECK(CL(0) == 0 && CR(0) == 319, "a clear moved");
     ncap = 0; fillrect(0, 0, 159, 119); CHECK(CL(0) == 0 && CR(0) == 159, "a player's clear moved");
     ncap = 0; fillrect(200, 30, 200, 40); CHECK(CL(0) == CR(0) && CL(0) == 190, "a one pixel column at %.2f .. %.2f", CL(0), CR(0));
+    game(320, 0, 0, 320, 240); mode(3); ncap = 0;       /* Choro Q 64's sky: line under line, a little in from the sides */
+    for (int i = 0; i < 4; i++) fillrect(16, 12 + i, 302, 12 + i);
+    for (int i = 1; i < 4; i++) CHECK(CL(i) == 16 && CR(i) == 302, "a sky's lines: %.2f..%.2f", CL(i), CR(i));
     game(320, 10, 10, 310, 230); mode(3); ncap = 0;     /* Smash's pause frame: four thin lines, moved together */
     fillrect(17, 17, 302, 18); fillrect(17, 17, 18, 200); fillrect(17, 199, 192, 200); fillrect(286, 199, 302, 200); fillrect(301, 17, 302, 200);
     CHECK(CL(0) == CL(1) && CL(1) == CL(2) && CR(0) == CR(3) && CR(3) == CR(4) && CL(0) > 50 && CR(0) < 270, "a thin frame's lines: %.2f %.2f %.2f, %.2f %.2f %.2f", CL(0), CL(1), CL(2), CR(0), CR(3), CR(4));

@@ -128,6 +128,7 @@ struct wide2d_state {
     int sm[4], bx[4];                   /* this task's last squeezed scissor clear of both sides, and its last squeezed box of a fill (right 0: none) */
     uint32_t bdo;                       /* the othermode bd was drawn with */
     int lr[4];                          /* this task's last squeezed rectangle over the picture's middle column (right 0: none) */
+    int sky[3];                         /* the last thin line behind the 3D: its sides and bottom */
     int bd[2];                          /* the last band filled from side to side: its top and bottom */
     int vw[4], scr;                     /* the viewport as loaded: its sides (right 0: not seen in this task); it is scratch memory (wide2d_scratch) */
     int vp_sx, vp_tx;                   /* the viewport's scale and translation, x (the last product's) */
@@ -1357,6 +1358,12 @@ static inline void wide2d_fill0(uint32_t *w0, uint32_t *w1)
     }
     /* (a thin line clear of both sides is part of an outline: Smash's pause frame, whose four lines stay together) */
     line = fill && xl >= w.l + 8 && xh <= w.r - 8 && (yh + 4 - yl <= 16 || xh - xl <= 16 || (yh + 4 - yl) * 60 <= w.b - w.t || (xh - xl) * 80 <= W);      /* (4 pixels of 320x240) */
+    /* (behind the 3D, set in by up to a twelfth like its view, line under line: Choro Q 64's sky) */
+    if (line && yh + 4 - yl <= 16 && g_w2s.world != g_w2s.ca && (xl - w.l) * 12 <= W && (w.r - xh) * 12 <= W) {
+        const int next = g_w2s.sky[0] == xl && g_w2s.sky[1] == xh && g_w2s.sky[2] == yl;
+        g_w2s.sky[0] = xl; g_w2s.sky[1] = xh; g_w2s.sky[2] = yh + 4;
+        if (next) { g_w2.fill_kept++; return; }
+    }
     yb = yh + (fill ? 4 : 0);
     if (x[2] && xl >= x[0] - 4 && xh <= x[2] + 4 && yl >= x[1] - 4 && yb <= x[3] + 4)
         line = 1;                                       /* (on a box that moved: Clay Fighter 63 1/3's frame around its text, whose right side is near the picture's) */

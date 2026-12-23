@@ -504,6 +504,7 @@ struct ws_state {
     unsigned age;
     uint32_t fa;                        /* the picture being drawn: its image, whether a camera was seen, how it is drawn, tasks with draws, its cameras */
     int have, fcam, fwide, ftasks, late, fown;
+    int blank;                          /* pictures in a row in which nothing was drawn (a black screen between two scenes) */
     int fnone, flats;                   /* its lists so far drew nothing, after two pictures without a camera: fwide is only the last shape; how many had none */
     int p_late, p_cov;                  /* the picture before it: a 2D task came before the camera's; what its cameras covered */
     int wait;                           /* a page whose camera has drawn nothing yet was given one picture to show its 3D */
@@ -643,6 +644,7 @@ static inline int ws_task(struct ws_state *w, ws_rd_fn rd, void *t, uint32_t dl,
     if (!w->have || w->fa != s->cimg || b->shown) {     /* another picture */
         w->p_late = w->late;
         w->p_cov = w->have ? ws_cover(&w->f, &in) : 0;
+        w->blank = w->have && !w->ftasks && !w->fcam ? w->blank + 1 : 0;
         w->flats = w->have && !w->p_cov && !w->fcam ? w->flats + 1 : 0;
         w->fa = s->cimg;
         w->have = 1;
@@ -669,7 +671,7 @@ static inline int ws_task(struct ws_state *w, ws_rd_fn rd, void *t, uint32_t dl,
         w->fcam = w->fwide = w->play = 1;
         w->hint = w->sig_ok = 0;
     } else if (!w->fwide || w->fnone) {
-        w->fnone = s->ok && !s->draws && !s->ncam && w->flats >= 2;     /* (Ken Griffey Jr.'s Slugfest: each picture of its title begins with an empty list) */
+        w->fnone = s->ok && !s->draws && !s->ncam && (w->flats >= 2 || w->blank >= 2);     /* (Ken Griffey Jr.'s Slugfest, Custom Robo: each picture of the title begins with an empty list) */
         if (w->p_late)
             w->fwide = 1;                               /* (the camera's task comes after this one, as in the picture before) */
         else if (!s->draws || !s->ok || wait)
