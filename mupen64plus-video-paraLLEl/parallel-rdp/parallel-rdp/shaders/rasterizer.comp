@@ -35,22 +35,41 @@ layout(local_size_x_id = 0, local_size_y_id = 1) in;
 #include "debug.h"
 #include "data_structures.h"
 
+#if TB
+layout(set = 0, binding = 0) uniform usamplerBuffer tb_triangle;
+#undef triangle_setup_flags
+#undef triangle_setup_tile
+#define tb_flags_word(i) texelFetch(tb_triangle, int(i) * 2 + 1).w
+#define triangle_setup_flags(i) ((tb_flags_word(i) >> 16u) & 0xffu)
+#define triangle_setup_tile(i) (tb_flags_word(i) >> 24u)
+#else
 layout(set = 0, binding = 0, std430) readonly buffer TriangleSetupBuffer
 {
     TriangleSetupMem elems[];
 } triangle_setup;
+#endif
+#if !TB
 #include "load_triangle_setup.h"
+#endif
 
+#if TB
+layout(set = 0, binding = 1) uniform isamplerBuffer tb_attr;
+#else
 layout(set = 0, binding = 1, std430) readonly buffer AttributeSetupBuffer
 {
     AttributeSetupMem elems[];
 } attribute_setup;
+#endif
 #include "load_attribute_setup.h"
 
+#if TB
+layout(set = 0, binding = 2) uniform usamplerBuffer tb_derived;
+#else
 layout(set = 0, binding = 2, std430) readonly buffer DerivedSetupBuffer
 {
     DerivedSetupMem elems[];
 } derived_setup;
+#endif
 #include "load_derived_setup.h"
 
 layout(set = 0, binding = 3, std430) readonly buffer StaticRasterStateBuffer
@@ -64,24 +83,37 @@ layout(set = 0, binding = 4, std430) readonly buffer StateIndicesBuffer
     InstanceIndicesMem elems[];
 } state_indices;
 
+#if TB
+layout(set = 0, binding = 5) uniform isamplerBuffer tb_offsets;
+#else
 layout(set = 0, binding = 5, std430) readonly buffer SpanInfoOffsetBuffer
 {
     SpanInfoOffsetsMem elems[];
 } span_offsets;
+#endif
 #include "load_span_offsets.h"
 
+#if TB
+layout(set = 0, binding = 6) uniform isamplerBuffer tb_span;
+#else
 layout(set = 0, binding = 6, std430) readonly buffer SpanSetups
 {
     SpanSetupMem elems[];
 } span_setups;
+#endif
 #include "load_span_setup.h"
 
 #if NO_STORAGE_16BIT
+#if TB_TMEM
+layout(set = 0, binding = 7) uniform usamplerBuffer tb_tmem;
+#define tmem16_load(inst, i) texelFetch(tb_tmem, int((inst) * 2048u + uint(i))).x
+#else
 layout(set = 0, binding = 7, std430) readonly buffer TMEM32
 {
     TMEMInstance32Mem instances[];
 } tmem32;
 #define tmem16_load(inst, i) load_u16_from_u32(tmem32.instances[inst].elems, i)
+#endif
 #else
 layout(set = 0, binding = 7, std430) readonly buffer TMEM16
 {
@@ -97,10 +129,14 @@ layout(set = 0, binding = 7, std430) readonly buffer TMEM8
 } tmem8;
 #endif
 
+#if TB
+layout(set = 0, binding = 8) uniform usamplerBuffer tb_tile;
+#else
 layout(set = 0, binding = 8, std430) readonly buffer TileInfoBuffer
 {
     TileInfoMem elems[];
 } tile_infos;
+#endif
 #ifdef TEXPACK
 #if defined(TEXPACK_IMAGE) && TEXPACK_IMAGE
 // Joey64 texture packs: the replacement image (RGBA8, linear filter), 1-texel wrap gutter around each replacement.
@@ -155,6 +191,86 @@ const int TEX_FMT = (DITHER_TEX_SIZE_TEX_FMT >> 16) & 0xff;
 
 #include "noise.h"
 #include "shading.h"
+#if NATIVE_BLEND
+
+bool strip_or_pixel(int x, int y, uint primitive_index, out ShadedData shaded)
+{
+    // For the 32-bit storage fallback. Only specialize the exact guarded state.
+    // The generic pipeline is also correct while the specialization compiles.
+    if ((DITHER & 128) != 0)
+    {
+        uint b = state_indices.elems[primitive_index].other_packed;
+        int left = int(b & 511u);
+        int row = y - int((b >> 18u) & 255u);
+        if (x < left || x >= int((b >> 9u) & 511u) || uint(row) >= (b >> 26u))
+            return false;
+        TileInfo tile = load_tile_info(uint(instance_tile_info(primitive_index, 0u)));
+        int s = (load_attribute_setup(primitive_index).stzw.x >> 16) + 32 * (x - left);
+        s = clamp_and_shift_coord((tile.flags & TILE_INFO_CLAMP_S_BIT) != 0, s,
+                                  int(tile.slo), int(tile.shi), int(tile.shift_s));
+        int t = clamp_and_shift_coord((tile.flags & TILE_INFO_CLAMP_T_BIT) != 0, row * 32,
+                                      int(tile.tlo), int(tile.thi), 0);
+        // T is integral even after clamping. The upper triangle never applies.
+        uint iy = uint(texel_mask_t(tile, t >> 5)) & 255u;
+        uint tm = uint(instance_static_depth_tmem(primitive_index).z);
+        ivec4 c0 = sample_texel_ci8_tlut(tile, tm, uvec2(texel_mask_s(tile, s >> 5), iy), 0u, 1u, false);
+        ivec4 c1 = sample_texel_ci8_tlut(tile, tm, uvec2(texel_mask_s(tile, (s >> 5) + 1), iy), 1u, 1u, false);
+        ivec4 texel = c0 + (((c1 - c0) * (s & 31) + 16) >> 5);
+        if ((DITHER & 32) != 0)
+        {
+            // With subtract 0, multiplier 255 and add 1, the rounded result
+            // increments precisely channels 0..128. Full input coverage.
+            if (texel.a < 31)
+                return false;
+            ivec4 result = texel + ivec4(lessThanEqual(texel, ivec4(128)));
+            shaded.combined = u8x4(result);
+            shaded.coverage_count = u8((result.a + int(result.a == 255)) >> 5);
+            shaded.shade_alpha = u8(0);
+            int unused_alpha;
+            dither_coefficients(x, y, 0, 3, shaded.z_dith, unused_alpha);
+            return true;
+        }
+        DerivedSetup ds = load_derived_setup(primitive_index);
+        CombinerInputs inputs = CombinerInputs(ds.constant_muladd1, ds.constant_mulsub1,
+            ds.constant_mul1, ds.constant_add1, u8x4(0), u8x4(0), texel, i16x4(0), 0, 0);
+        int coverage = 8;
+        shaded.combined = u8x4(combiner_cycle1(inputs, u8x4(1,15,3,5), u8x4(1,7,3,5),
+                                               0, coverage, true, true, false, ds.key_width));
+        if (coverage == 0 || shaded.combined.a < ds.blend_color.a)
+            return false;
+        int alpha;
+        dither_coefficients(x, y, 0, 3, shaded.z_dith, alpha);
+        shaded.coverage_count = u8(coverage);
+        shaded.shade_alpha = u8(0);
+        return true;
+    }
+    if ((DITHER & 64) == 0)
+        return shade_pixel(x,y,primitive_index,shaded);
+    uint bits = state_indices.elems[primitive_index].other_packed;
+    uint row = uint(y) - ((bits >> 10u) & 1023u);
+    if (uint(x) >= (bits & 1023u) || row >= ((bits >> 20u) & 63u))
+        return false;
+    uvec4 indices = uvec4(instance_static_depth_tmem(primitive_index));
+    uint offset = row * ((bits >> 26u) << 3u) + uint(x);
+    uint palette = uint(tmem_u8(indices.z, (offset & 2047u) ^ ((row & 1u) << 2u) ^ 3u));
+    uint word = tmem16_load(indices.z, 1025u | (palette << 2u));
+    reseed_noise(x,y,primitive_index + global_constants.fb_info.base_primitive_index);
+    uint alpha = (word & 1u) != 0u ? 255u : uint(noise_get_dither_alpha());
+#if TB
+    if (alpha < (texelFetch(tb_derived, int(primitive_index) * 4 + 2).y >> 24u)) return false;
+#else
+    if (alpha < (derived_setup.elems[primitive_index].blend_color_packed >> 24u)) return false;
+#endif
+    shaded.combined = u8x4(convert_rgba16(word));
+    shaded.combined.a = u8(alpha);
+    shaded.z_dith = noise_get_dither_color();
+    // Zap coverage, no AA, no Z, forced blend with pixel alpha.
+    shaded.coverage_count = U8_C(8);
+    shaded.shade_alpha = U8_C(0);
+    return true;
+}
+
+#endif
 
 #if !NO_STORAGE_8BIT
 layout(set = 0, binding = 9, std430) writeonly buffer ColorBuffer
@@ -218,7 +334,11 @@ void shade_and_store(int x, int y, uint index, uint primitive_index)
 #if QUAD_SHADE
     if (shade_pixel(x, y, primitive_index, shaded, qs))
 #else
+#if NATIVE_BLEND
+    if (strip_or_pixel(x, y, primitive_index, shaded))
+#else
     if (shade_pixel(x, y, primitive_index, shaded))
+#endif
 #endif
     {
         coverage_value = i8(shaded.coverage_count);

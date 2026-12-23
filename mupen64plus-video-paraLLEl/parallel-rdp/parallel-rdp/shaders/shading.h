@@ -62,6 +62,20 @@ struct QuadShared
 
 bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded, inout QuadShared qs)
 #else
+#define JOEY_NEXT_SPAN (SCALING_FACTOR * span_offsets.offset + (y - SCALING_FACTOR * span_offsets.ylo + 1))
+#if TB
+#define JOEY_NEXT_VALID (uint(texelFetch(tb_span, JOEY_NEXT_SPAN * 4 + 3).w) >> 16u) != 0u
+#define JOEY_NEXT_STW texelFetch(tb_span, JOEY_NEXT_SPAN * 4 + 1).xyw >> 16
+#define JOEY_Z_SPAN texelFetch(tb_span, int(z_span_index) * 4 + 1)
+#define JOEY_Z_DX texelFetch(tb_attr, int(primitive_index) * 8 + 5)
+#define JOEY_Z_DY texelFetch(tb_attr, int(primitive_index) * 8 + 7)
+#else
+#define JOEY_NEXT_VALID uint(span_setup_valid_line(span_setups.elems[JOEY_NEXT_SPAN])) != 0u
+#define JOEY_NEXT_STW span_setups.elems[JOEY_NEXT_SPAN].stzw.xyw >> 16
+#define JOEY_Z_SPAN span_setups.elems[z_span_index].stzw
+#define JOEY_Z_DX attribute_setup.elems[primitive_index].dstzw_dx
+#define JOEY_Z_DY attribute_setup.elems[primitive_index].dstzw_dy
+#endif
 bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded)
 #endif
 {
@@ -315,13 +329,13 @@ bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded)
 	// A very awkward mechanism where we peek into the next pixel, or in some cases, the next scanline's first pixel.
 	if (uses_pipelined_texel1)
 	{
-		bool valid_line = uint(span_setup_valid_line(span_setups.elems[SCALING_FACTOR * span_offsets.offset + (y - SCALING_FACTOR * span_offsets.ylo + 1)])) != 0u;
+		bool valid_line = JOEY_NEXT_VALID;
 		bool long_span = span_setup.lodlength >= 8;
 		bool end_span = x == (flip ? span_setup.end_x : span_setup.start_x);
 
 		if (end_span && long_span && valid_line)
 		{
-			ivec3 stw = span_setups.elems[SCALING_FACTOR * span_offsets.offset + (y - SCALING_FACTOR * span_offsets.ylo + 1)].stzw.xyw >> 16;
+			ivec3 stw = JOEY_NEXT_STW;
 			if (perspective)
 			{
 				bool st_overflow;
@@ -464,8 +478,8 @@ bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded)
 		// The same interpolation from the same setup words, read again here, so that neither z nor its inputs are live
 		// across the texel fetches (Mali register pressure). The early z is then dead code in specialised pipelines.
 		uint z_span_index = SCALING_FACTOR * span_offsets.offset + (y - SCALING_FACTOR * span_offsets.ylo);
-		z = interpolate_z_only(span_setups.elems[z_span_index].stzw, attribute_setup.elems[primitive_index].dstzw_dx,
-		                       attribute_setup.elems[primitive_index].dstzw_dy, dx, coverage);
+		z = interpolate_z_only(JOEY_Z_SPAN, JOEY_Z_DX,
+		                       JOEY_Z_DY, dx, coverage);
 	}
 	shaded.z_dith = (z << 9) | rgb_dith;
 	shaded.coverage_count = u8(coverage_count);

@@ -25,7 +25,7 @@
 
 TriangleSetup load_triangle_setup(uint index)
 {
-#if SMALL_TYPES
+#if SMALL_TYPES && !NO_STORAGE_8BIT
 	return triangle_setup.elems[index];
 #else
 #if NO_STORAGE_16BIT
@@ -41,8 +41,8 @@ TriangleSetup load_triangle_setup(uint index)
 			triangle_setup.elems[index].dxmdy,
 			triangle_setup.elems[index].dxldy,
 			i16(unpack_mem_i16(yl_flags_tile, 0)),
-			unpack_mem_u8(yl_flags_tile, 2),
-			unpack_mem_u8(yl_flags_tile, 3));
+			SA_U8(unpack_mem_u8(yl_flags_tile, 2)),
+			SA_U8(unpack_mem_u8(yl_flags_tile, 3)));
 #else
 	return TriangleSetup(
 			triangle_setup.elems[index].xh,
@@ -55,8 +55,8 @@ TriangleSetup load_triangle_setup(uint index)
 			triangle_setup.elems[index].dxldy,
 			i16(triangle_setup.elems[index].yl),
 #if NO_STORAGE_8BIT
-			unpack_mem_u8(triangle_setup.elems[index].flags_tile, 0),
-			unpack_mem_u8(triangle_setup.elems[index].flags_tile, 1));
+			SA_U8(unpack_mem_u8(triangle_setup.elems[index].flags_tile, 0)),
+			SA_U8(unpack_mem_u8(triangle_setup.elems[index].flags_tile, 1)));
 #else
 			u8(triangle_setup.elems[index].flags),
 			u8(triangle_setup.elems[index].tile));

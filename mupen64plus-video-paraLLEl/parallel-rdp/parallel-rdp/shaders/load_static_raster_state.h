@@ -25,15 +25,15 @@
 
 StaticRasterizationState load_static_rasterization_state(uint index)
 {
-#if SMALL_TYPES
+#if SMALL_TYPES && !NO_STORAGE_8BIT
 	return static_raster_state.elems[index];
 #else
 	return StaticRasterizationState(
 #if NO_STORAGE_8BIT
-			unpack_mem_u8x4(static_raster_state.elems[index].combiner_inputs_rgb0_packed),
-			unpack_mem_u8x4(static_raster_state.elems[index].combiner_inputs_alpha0_packed),
-			unpack_mem_u8x4(static_raster_state.elems[index].combiner_inputs_rgb1_packed),
-			unpack_mem_u8x4(static_raster_state.elems[index].combiner_inputs_alpha1_packed),
+			SA_U8X4(unpack_mem_u8x4(static_raster_state.elems[index].combiner_inputs_rgb0_packed)),
+			SA_U8X4(unpack_mem_u8x4(static_raster_state.elems[index].combiner_inputs_alpha0_packed)),
+			SA_U8X4(unpack_mem_u8x4(static_raster_state.elems[index].combiner_inputs_rgb1_packed)),
+			SA_U8X4(unpack_mem_u8x4(static_raster_state.elems[index].combiner_inputs_alpha1_packed)),
 #else
 			u8x4(static_raster_state.elems[index].combiner_inputs_rgb0),
 			u8x4(static_raster_state.elems[index].combiner_inputs_alpha0),

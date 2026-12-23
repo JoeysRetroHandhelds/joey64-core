@@ -271,7 +271,8 @@ bool Renderer::init_renderer(const RendererOptions &options)
 		Vulkan::BufferCreateInfo info = {};
 		info.size = Limits::MaxTMEMInstances * 0x1000;
 		// Transfer source: native-first copies what a held-back upscaled pass samples.
-		info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+		info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+		             (texel_data_wanted() ? VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT : 0);
 		info.domain = Vulkan::BufferDomain::Device;
 		info.misc = Vulkan::BUFFER_MISC_ZERO_INITIALIZE_BIT;
 		tmem_instances = device->create_buffer(info);
@@ -282,7 +283,8 @@ bool Renderer::init_renderer(const RendererOptions &options)
 	{
 		Vulkan::BufferCreateInfo info = {};
 		info.size = options.upscaling_factor * Limits::MaxSpanSetups * sizeof(SpanSetup);
-		info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+		info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+		             (texel_data_wanted() ? VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT : 0);
 		info.domain = Vulkan::BufferDomain::Device;
 		info.misc = Vulkan::BUFFER_MISC_ZERO_INITIALIZE_BIT;
 		span_setups = device->create_buffer(info);
@@ -885,6 +887,52 @@ Renderer::MappedBuffer Renderer::RenderBuffers::create_buffer(
 	buffer.buffer = device.create_buffer(info);
 	buffer.is_host = device.map_host_buffer(*buffer.buffer, 0) != nullptr;
 	return buffer;
+}
+
+bool Renderer::texel_data_wanted()
+{
+	static const bool on = [] { const char *e = getenv("N64_RDP_TEXEL_DATA"); return e && e[0] == '1'; }();
+	return on;
+}
+
+bool Renderer::init_texel_data()
+{
+	texel_data = false;
+	// Above native only with N64_RDP_TEXEL_DATA_UP=1 (dev, 2026-12-22): the native pass and the upscaled passes that keep
+	// the bank's rasterizer; the grouped upscaled ones (init_snap) keep storage buffers.
+	const char *up = getenv("N64_RDP_TEXEL_DATA_UP");
+	if (caps.upscaling != 1 && !(up && up[0] == '1'))
+		return false;
+	bool ok = true;
+	const VkDeviceSize most = device->get_gpu_properties().limits.maxTexelBufferElements;
+	auto view = [&](const Vulkan::BufferHandle &buffer, VkFormat format) {
+		if (buffer->get_create_info().size / (format == VK_FORMAT_R16_UINT ? 2 : 16) > most)
+			ok = false;
+		Vulkan::BufferViewCreateInfo info = {};
+		info.buffer = buffer.get();
+		info.format = format;
+		info.range = buffer->get_create_info().size;
+		auto v = device->create_buffer_view(info);
+		ok = ok && v;
+		return v;
+	};
+	for (auto &b : buffer_instances)
+	{
+		b.gpu.texel_triangle = view(b.gpu.triangle_setup.buffer, VK_FORMAT_R32G32B32A32_UINT);
+		b.gpu.texel_attribute = view(b.gpu.attribute_setup.buffer, VK_FORMAT_R32G32B32A32_SINT);
+		b.gpu.texel_derived = view(b.gpu.derived_setup.buffer, VK_FORMAT_R32G32B32A32_UINT);
+		b.gpu.texel_offsets = view(b.gpu.span_info_offsets.buffer, VK_FORMAT_R32G32B32A32_SINT);
+		b.gpu.texel_tile = view(b.gpu.tile_info_state.buffer, VK_FORMAT_R32G32B32A32_UINT);
+	}
+	texel_spans = view(span_setups, VK_FORMAT_R32G32B32A32_SINT);
+	texel_tmem_instances = view(tmem_instances, VK_FORMAT_R16_UINT);
+	Vulkan::BufferViewCreateInfo info = {};
+	info.buffer = tmem;
+	info.format = VK_FORMAT_R16_UINT;
+	info.range = tmem->get_create_info().size;
+	texel_tmem = device->create_buffer_view(info);
+	texel_data = ok && texel_tmem;
+	return texel_data;
 }
 
 void Renderer::RenderBuffersUpdater::init(Vulkan::Device &device)
@@ -2471,7 +2519,12 @@ void Renderer::draw_shaded_primitive(TriangleSetup &setup, const AttributeSetup 
 		}
 	}
 
-    if (texel_program && rect_enabled && !texpack_bank && !debug_channel)
+    if (((texel_program && rect_enabled) ||
+         (native_strip && fb.fmt == FBFormat::RGBA5551 && fb.addr != fb.depth_addr &&
+          // Non-AA bit 0 samples (x,y). A .75 trailing edge includes that last pixel.
+          ((setup.xl & 32767) == 24576) && ((setup.yl & 3) == 3) &&
+          !(stream.scissor_state.xhi & 3) && !(stream.scissor_state.yhi & 3))) &&
+        !texpack_bank && !debug_channel)
     {
         const auto &rs = stream.static_raster_state;
         const auto &db = stream.depth_blend_state;
@@ -2510,7 +2563,10 @@ void Renderer::draw_shaded_primitive(TriangleSetup &setup, const AttributeSetup 
                 (!m.mask_t || (m.mask_t <= 15 && (1u << m.mask_t) >= unsigned(rows))))
             {
                 uint32_t bits = width | (y0 << 10) | (unsigned(rows) << 20) | ((m.stride >> 3) << 26);
-                indices.padding[0] = uint8_t(constants.blend_color);
+                if (native_strip)
+                    raster_state.dither |= 64u; // CI8 marker in the pipeline key, not the framebuffer dither.
+                else
+                    indices.padding[0] = uint8_t(constants.blend_color);
                 memcpy(indices.padding+1,&bits,4);
                 if (++rect_count == 1)
                     LOGI("RG353 rect count %u width %u rows %d stride %u\n",rect_count,width,rows,m.stride);
@@ -2520,6 +2576,58 @@ void Renderer::draw_shaded_primitive(TriangleSetup &setup, const AttributeSetup 
 
     if (texel_program && (indices.padding[1] || indices.padding[2] || indices.padding[3] || indices.padding[4]))
         raster_state.texture_fmt |= 0x80000000u;
+    // Integral AA rectangle, one-cycle indexed texture and exact horizontal filtering.
+    // Preserve the original fallback for any other scissor, gradient, state or blend.
+    if (native_strip && !texpack_bank && !debug_channel && fb.fmt == FBFormat::RGBA5551 &&
+        fb.addr != fb.depth_addr && stream.static_raster_state.flags == 0x2184c0d4u)
+    {
+        const auto &rs = stream.static_raster_state;
+        const auto &db = stream.depth_blend_state;
+        const auto &m = db.blend_cycles[0];
+        const auto &sc = stream.scissor_state;
+        const auto &t = tiles[0];
+        uint32_t comb[2];
+        memcpy(comb, &rs.combiner[1], sizeof(comb));
+        const int rows = (setup.yl - setup.yh) >> 2;
+        if (rs.dither == 3 && comb[0] == 0x05030f01u && comb[1] == 0x05030701u &&
+            db.flags == (DEPTH_BLEND_DITHER_ENABLE_BIT | DEPTH_BLEND_AA_BIT) &&
+            db.coverage_mode == CoverageMode::Clamp && m.blend_1a == BlendMode1A::PixelColor &&
+            m.blend_1b == BlendMode1B::PixelAlpha && m.blend_2a == BlendMode2A::BlendColor &&
+            m.blend_2b == BlendMode2B::InvPixelAlpha && setup.tile == 0 &&
+            (setup.flags & ~(TRIANGLE_SETUP_DISABLE_UPSCALING_BIT | TRIANGLE_SETUP_NATIVE_LOD_BIT)) == TRIANGLE_SETUP_FLIP_BIT &&
+            !setup.dxhdy && !setup.dxmdy && !setup.dxldy && setup.xm == setup.xl &&
+            setup.xh >= 0 && setup.xh < setup.xl && setup.xl < (512 << 15) && !((setup.xh | setup.xl) & 32767) &&
+            setup.yh >= 0 && setup.yh < 1024 && rows > 0 && rows < 64 && !((setup.yh | setup.yl) & 3) &&
+            sc.xlo <= (setup.xh >> 13) && sc.xhi >= (setup.xl >> 13) &&
+            sc.ylo <= setup.yh && sc.yhi >= setup.yl &&
+            !(attr.s & 65535) && attr.s >= 0 && attr.s < (512 << 21) && !attr.t &&
+            attr.dsdx == (1<<21) && !attr.dtdx && !attr.dsde && attr.dtde == (1<<21) &&
+            !attr.dsdy && attr.dtdy == (1<<21) && t.meta.size == TextureSize::Bpp8 &&
+            t.meta.fmt == TextureFormat::CI && !t.meta.shift_t && !(t.size.tlo & 3))
+        {
+            uint32_t bounds = unsigned(setup.xh >> 15) | (unsigned(setup.xl >> 15) << 9) |
+                              (unsigned(setup.yh >> 2) << 18) | (unsigned(rows) << 26);
+            memcpy(indices.padding + 1, &bounds, 4);
+            raster_state.dither |= 128u;
+            if (native_math && derived.blend_color[3] == 3)
+            {
+                const auto &k = derived.constants[1];
+                bool exact = true;
+                for (unsigned i = 0; i < 4; ++i)
+                    exact &= k.mulsub[i] == 0 && k.mul[i] == 255 && k.add[i] == 1;
+                if (exact)
+                {
+                    raster_state.dither |= 32u;
+                    if (!math_seen)
+                        LOGI("native CI8 arithmetic eligible\n");
+                    math_seen = true;
+                }
+            }
+            if (!horizontal_seen)
+                LOGI("native horizontal CI8 eligible\n");
+            horizontal_seen = true;
+        }
+    }
     indices.static_index = stream.static_raster_state_cache.add(raster_state);
     if (!use_planes && !caps.ubershader && indices.static_index < Limits::MaxStaticRasterizationStates)
         stream.snap_states[indices.static_index] |= ((setup.flags & TRIANGLE_SETUP_DISABLE_UPSCALING_BIT) ? 1 : 2)
@@ -2528,6 +2636,31 @@ void Renderer::draw_shaded_primitive(TriangleSetup &setup, const AttributeSetup 
 		stream.state_tiles[indices.static_index] += joey_tm_last_tiles;
 	if (joey_tilemem_log_on() && indices.static_index < Limits::MaxStaticRasterizationStates)
 		joey_tm_state_bound[indices.static_index] += joey_tm_last_tiles;
+	// Packed fallback only. Byte 3 is otherwise unused here (texel_program
+	// requires native storage). The ordinary pixel loop retains draw order.
+	if (native_blend && !texel_program && !texpack_bank && !debug_channel &&
+	    fb.fmt == FBFormat::RGBA5551 && fb.addr != fb.depth_addr &&
+	    !(raster_state.flags & (RASTERIZATION_COPY_BIT | RASTERIZATION_FILL_BIT | RASTERIZATION_MULTI_CYCLE_BIT)))
+	{
+		const auto &db = stream.depth_blend_state;
+		const auto &m = db.blend_cycles[0];
+		if (m.blend_1a == BlendMode1A::PixelColor && m.blend_1b == BlendMode1B::PixelAlpha &&
+		    m.blend_2b == BlendMode2B::InvPixelAlpha)
+		{
+			if (db.flags == (DEPTH_BLEND_DITHER_ENABLE_BIT | DEPTH_BLEND_AA_BIT) &&
+			    db.coverage_mode == CoverageMode::Clamp && m.blend_2a == BlendMode2A::BlendColor)
+				indices.padding[0] = 1;
+			if (db.flags == (DEPTH_BLEND_DITHER_ENABLE_BIT | DEPTH_BLEND_FORCE_BLEND_BIT | DEPTH_BLEND_IMAGE_READ_ENABLE_BIT) &&
+			    db.coverage_mode == CoverageMode::Zap && m.blend_2a == BlendMode2A::MemoryColor)
+				indices.padding[0] = 2;
+			native_prims += indices.padding[0] != 0;
+			if (indices.padding[0] && !(blend_seen & indices.padding[0]))
+			{
+				blend_seen |= indices.padding[0];
+				LOGI("native blend eligible %u\n", unsigned(indices.padding[0]));
+			}
+		}
+	}
 	indices.depth_blend_index = stream.depth_blend_state_cache.add(stream.depth_blend_state);
 	indices.tile_instance_index = uint8_t(stream.tmem_upload_infos.size());
     if (!memo_on)
@@ -2747,7 +2880,8 @@ void Renderer::RenderBuffersUpdater::upload(Vulkan::Device &device, const Render
 	if (did_upload)
 	{
 		cmd.barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-		            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+		            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+		            (texel_data_wanted() ? VK_ACCESS_2_SHADER_SAMPLED_READ_BIT : 0));
 	}
 }
 
@@ -3227,6 +3361,12 @@ void Renderer::init_snap()
 #include "snap.inc"
     unsigned i = caps.no_storage_16bit ? 3 : caps.no_storage_8bit ? 2 : caps.supports_small_integer_arithmetic ? 0 : 1;
     auto rl = shader_bank->rasterizer->get_shader(Vulkan::ShaderStage::Compute)->get_layout();
+    if (texel_data)
+    {
+        // The bank's rasterizer reads texel buffers; these programs read storage buffers.
+        rl.sets[0].storage_buffer_mask |= TexelDataMask;
+        rl.sets[0].sampled_texel_buffer_mask &= ~TexelDataMask;
+    }
     auto dl = shader_bank->depth_blend->get_shader(Vulkan::ShaderStage::Compute)->get_layout();
     auto plain_layout = dl;
     snap_audit = *mode == '2';
@@ -3491,15 +3631,39 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 		            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
 	}
 
-	cmd.set_storage_buffer(0, 0, *instance.gpu.triangle_setup.buffer);
-	cmd.set_storage_buffer(0, 1, *instance.gpu.attribute_setup.buffer);
-	cmd.set_storage_buffer(0, 2, *instance.gpu.derived_setup.buffer);
+	// The bank's rasterizer takes typed texel buffers with texel_data; every other program here keeps storage buffers.
+	const bool texel = texel_data && !quad && !texpack_bank && !snapped;
+	if (texel)
+	{
+		cmd.set_buffer_view(0, 0, *instance.gpu.texel_triangle);
+		cmd.set_buffer_view(0, 1, *instance.gpu.texel_attribute);
+		cmd.set_buffer_view(0, 2, *instance.gpu.texel_derived);
+		cmd.set_buffer_view(0, 5, *instance.gpu.texel_offsets);
+		cmd.set_buffer_view(0, 6, *texel_spans);
+		if (upscaling)
+		{
+			static bool logged = false;
+			if (!logged)
+				LOGI("texel data: first upscaled pass, scale %u, held %d\n", unsigned(caps.upscaling), int(recording_deferred != nullptr));
+			logged = true;
+		}
+		cmd.set_buffer_view(0, 7, &tmem == tmem_instances.get() ? *texel_tmem_instances :
+		                          recording_deferred && &tmem == recording_deferred->tmem_copy.get() ?
+		                          *recording_deferred->tmem_view : *texel_tmem);
+		cmd.set_buffer_view(0, 8, *instance.gpu.texel_tile);
+	}
+	else
+	{
+		cmd.set_storage_buffer(0, 0, *instance.gpu.triangle_setup.buffer);
+		cmd.set_storage_buffer(0, 1, *instance.gpu.attribute_setup.buffer);
+		cmd.set_storage_buffer(0, 2, *instance.gpu.derived_setup.buffer);
+		cmd.set_storage_buffer(0, 5, *instance.gpu.span_info_offsets.buffer);
+		cmd.set_storage_buffer(0, 6, *span_setups);
+		cmd.set_storage_buffer(0, 7, tmem);
+		cmd.set_storage_buffer(0, 8, *instance.gpu.tile_info_state.buffer);
+	}
 	cmd.set_storage_buffer(0, 3, *instance.gpu.static_raster_state.buffer);
 	cmd.set_storage_buffer(0, 4, *instance.gpu.state_indices.buffer);
-	cmd.set_storage_buffer(0, 5, *instance.gpu.span_info_offsets.buffer);
-	cmd.set_storage_buffer(0, 6, *span_setups);
-	cmd.set_storage_buffer(0, 7, tmem);
-	cmd.set_storage_buffer(0, 8, *instance.gpu.tile_info_state.buffer);
 
 	cmd.set_storage_buffer(0, 9, *per_tile_shaded_color);
 	cmd.set_storage_buffer(0, 10, *per_tile_shaded_depth);
@@ -3604,6 +3768,23 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 		                                   (state.texture_size << 8u) |
 		                                   (state.texture_fmt << 16u));
 		cmd.set_specialization_constant_mask(0xff);
+		bool use_native = false;
+		if (native_raster && !upscaling && !texpack_bank)
+		{
+			native_count[3]++;
+			if (state.dither & 192u)
+			{
+				native_count[2]++;
+				use_native = program_ready(cmd, native_raster);
+				if (!use_native)
+				{
+					// The bank's program draws it: without the shortcut marks, so no extra pipeline is made for them.
+					cmd.set_program(shader_bank->rasterizer);
+					cmd.set_specialization_constant(7, (state.dither & ~((state.dither & 128u) ? 224u : 192u)) |
+					                                   (state.texture_size << 8u) | (state.texture_fmt << 16u));
+				}
+			}
+		}
         bool use_texel = texel_program && !upscaling && !texpack_bank && !debug_channel &&
             (state.flags & RASTERIZATION_TLUT_BIT) && (state.flags & RASTERIZATION_BILERP_0_BIT) &&
             !(state.flags & (RASTERIZATION_FILL_BIT | RASTERIZATION_COPY_BIT | RASTERIZATION_MULTI_CYCLE_BIT));
@@ -3630,7 +3811,7 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
                 LOGI("RG353 texel pass %u state %u\n", texel_passes, unsigned(i));
         }
 
-        bool use_lod = lod_program && !upscaling && !texpack_bank && !debug_channel &&
+        bool use_lod = lod_program && !texel_data && !upscaling && !texpack_bank && !debug_channel &&
             (state.flags & (RASTERIZATION_MULTI_CYCLE_BIT | RASTERIZATION_TEX_LOD_ENABLE_BIT |
                             RASTERIZATION_USES_TEXEL0_BIT | RASTERIZATION_USES_TEXEL1_BIT |
                             RASTERIZATION_BILERP_0_BIT | RASTERIZATION_BILERP_1_BIT)) ==
@@ -3728,7 +3909,7 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 
 		cmd.dispatch_indirect(grouped ? *snap_args : quad ? *quad_indirect : *indirect_dispatch_buffer,
 		                      4 * sizeof(uint32_t) * i * (grouped && snap_slot ? 2 * snap_slot : 1));
-        if (use_texel || use_lod) cmd.set_program(shader_bank->rasterizer);
+        if (use_texel || use_lod || use_native) cmd.set_program(shader_bank->rasterizer);
 	}
 
 	if (caps.timestamp >= 2)
@@ -4345,6 +4526,18 @@ void Renderer::submit_depth_blend(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &tm
             cmd.set_program(pass_snap ? snap_single : plain_single);
         else
             cmd.set_program(upscaled && pass_snap && snap_d ? snap_d : shader_bank->depth_blend);
+		if (native_depth && !upscaled && !texpack_bank)
+		{
+			native_count[0] += native_prims != 0;
+			native_count[4] += native_prims;
+			native_count[5] += num_triangles();
+			if (native_prims && !program_ready(cmd, native_depth))
+				cmd.set_program(shader_bank->depth_blend);
+			if (++native_count[1] % 2000 == 0 || native_count[1] == 250)
+				LOGI("native blend per pass: %llu of %llu passes, %llu of %llu states, %llu of %llu primitives\n",
+				     (unsigned long long)native_count[0], (unsigned long long)native_count[1], (unsigned long long)native_count[2],
+				     (unsigned long long)native_count[3], (unsigned long long)native_count[4], (unsigned long long)native_count[5]);
+		}
 #endif
 	}
 
@@ -4448,6 +4641,7 @@ void Renderer::submit_render_pass(Vulkan::CommandBuffer &cmd)
 	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
 	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | (!caps.ubershader ? VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT : 0),
 	            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+	            (texel_data ? VK_ACCESS_2_SHADER_SAMPLED_READ_BIT : 0) |
 	            (!caps.ubershader ? VK_ACCESS_INDIRECT_COMMAND_READ_BIT : 0));
 
 	if (need_render_pass && !caps.ubershader)
@@ -4533,6 +4727,7 @@ void Renderer::submit_render_pass_upscaled(Vulkan::CommandBuffer &cmd, Vulkan::B
 	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
 	            (!caps.ubershader ? VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT : 0),
 	            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+	            (texel_data ? VK_ACCESS_2_SHADER_SAMPLED_READ_BIT : 0) |
 	            (!caps.ubershader ? VK_ACCESS_INDIRECT_COMMAND_READ_BIT : 0));
 
 	if (!caps.ubershader)
@@ -4793,6 +4988,7 @@ void Renderer::reset_context()
 		}
 	}
 	stream.max_shaded_tiles = 0;
+	native_prims = 0;
 	memset(stream.state_tiles, 0, sizeof(stream.state_tiles));
     memset(stream.snap_states,0,sizeof(stream.snap_states));
 	if (hide_program)
@@ -5925,15 +6121,26 @@ void Renderer::defer_upscaled_pass(bool need_tmem_upload)
 	{
 		d.tmem_copy = std::move(deferred_tmem_pool.back());
 		deferred_tmem_pool.pop_back();
+		d.tmem_view = std::move(deferred_view_pool.back());
+		deferred_view_pool.pop_back();
 	}
 	else
 	{
 		Vulkan::BufferCreateInfo info = {};
 		info.size = Limits::MaxTMEMInstances * 0x1000;
-		info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+		info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+		             (texel_data ? VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT : 0);
 		info.domain = Vulkan::BufferDomain::Device;
 		d.tmem_copy = device->create_buffer(info);
 		device->set_name(*d.tmem_copy, "deferred-tmem");
+		if (texel_data)
+		{
+			Vulkan::BufferViewCreateInfo v = {};
+			v.buffer = d.tmem_copy.get();
+			v.format = VK_FORMAT_R16_UINT;
+			v.range = info.size;
+			d.tmem_view = device->create_buffer_view(v);
+		}
 	}
 
 	// The TMEM it samples: the instances this pass made, or the TMEM as it stands.
@@ -5947,7 +6154,8 @@ void Renderer::defer_upscaled_pass(bool need_tmem_upload)
 	cmd.copy_buffer(*d.tmem_copy, 0, need_tmem_upload ? *tmem_instances : *tmem, 0, size);
 	cmd.barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT,
 	            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-	            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+	            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+	            (texel_data ? VK_ACCESS_2_SHADER_SAMPLED_READ_BIT : 0));
 	deferred_upscaled.push_back(std::move(d));
 	deferred_count++;
 }
@@ -5983,6 +6191,7 @@ void Renderer::flush_deferred_upscaled()
 		pending_render_passes_upscaled++;
 		pending_primitives_upscaled += d.num_triangles;
 		deferred_tmem_pool.push_back(std::move(d.tmem_copy));
+		deferred_view_pool.push_back(std::move(d.tmem_view));
 	}
 	fb = saved_fb;
 	buffer_instance = saved_instance;
@@ -7079,6 +7288,14 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 				                          upscaled != 0 && caps.super_sample_readback);
 				add();
 			}
+		// N64_RDP_NATIVE_BLEND=4: its depth blend draws native passes into RGBA5551 with depth elsewhere. Its rasterizer
+		// only draws specialised states, which the learned list has (joey.native_rasterizer).
+		if (native_depth && !upscaled && !native_only && !texpack_bank)
+		{
+			cmd.set_program(native_depth);
+			set_depth_blend_constants(cmd, uint32_t(FBFormat::RGBA5551), false, false, false);
+			add();
+		}
 	}
 
 	if (!is_host_coherent && !native_only)

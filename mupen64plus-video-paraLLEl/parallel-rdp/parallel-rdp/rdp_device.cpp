@@ -160,6 +160,8 @@ CommandProcessor::CommandProcessor(Vulkan::Device &device_, void *rdram_ptr,
 	info.size = 0x1000;
 	info.domain = (flags & COMMAND_PROCESSOR_FLAG_HOST_VISIBLE_TMEM_BIT) != 0 ?
 	              BufferDomain::CachedCoherentHostPreferCoherent : BufferDomain::Device;
+	if (Renderer::texel_data_wanted())
+		info.usage |= VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT;
 	tmem = device.create_buffer(info);
 
 	clear_hidden_rdram();
@@ -294,6 +296,104 @@ void CommandProcessor::init_renderer()
 		else
 			return renderer.resolve_shader_define(name, define);
 	}));
+	// Joey64 DEV N64_RDP_SMALL_ARITH=1 (2026-12-19): on a GPU without 8/16-bit
+	// storage buffers (the NO_STORAGE_16BIT fallback) that has shaderInt8 and shaderInt16, the rasterizer and
+	// depth_blend use 8/16-bit arithmetic over the same 32-bit buffers (joey/small_arith.inc), so the compiler can keep
+	// the small values in half registers. Same bindings, so the bank's layouts are reused. Off unless set.
+	{
+		const char *e = getenv("N64_RDP_SMALL_ARITH");
+		if (e && e[0] == '1')
+		{
+			auto &f = device.get_device_features();
+			const bool ints = f.enabled_features.shaderInt16 && f.vk12_features.shaderInt8;
+			if (!no_storage_16bit || !ints)
+				LOGI("small arithmetic: not used (%s)\n", !no_storage_16bit ? "the GPU has 16-bit storage" : "no shaderInt8/16");
+			else
+			{
+#include "../../joey/small_arith.inc"
+				auto rl = shader_bank->rasterizer->get_shader(Vulkan::ShaderStage::Compute)->get_layout();
+				auto dl = shader_bank->depth_blend->get_shader(Vulkan::ShaderStage::Compute)->get_layout();
+				const bool sg = renderer.resolve_shader_define("depth_blend", "SUBGROUP") != 0;
+				auto *r = device.request_program(sa_rasterizer_spirv, sizeof(sa_rasterizer_spirv), &rl);
+				auto *d = sg ? device.request_program(sa_depth_blend_spirv_sg1, sizeof(sa_depth_blend_spirv_sg1), &dl)
+				             : device.request_program(sa_depth_blend_spirv_sg0, sizeof(sa_depth_blend_spirv_sg0), &dl);
+				if (r && d)
+				{
+					shader_bank->rasterizer = r;
+					shader_bank->depth_blend = d;
+				}
+				LOGI("small arithmetic: rasterizer and depth_blend %s (subgroup %d)\n", r && d ? "on" : "failed, stock kept", int(sg));
+			}
+		}
+	}
+	// Joey64 DEV N64_RDP_NATIVE_BLEND=1-4: exact shortcuts for native RGBA5551 blending and CI8 rectangle strips on the
+	// 32-bit storage fallback (joey/native_blend.inc). 1-3 swap the bank's programs for the whole game; 4 is 3 used only
+	// by the passes and raster states that take a shortcut, every other one runs the bank's own programs.
+	const char *nb = getenv("N64_RDP_NATIVE_BLEND");
+	const int nb_mode = nb ? atoi(nb) : 0;
+	Vulkan::Program *native_d = nullptr;
+	if (nb_mode >= 1 && nb_mode <= 4 && factor == 1 && no_storage_16bit && no_storage_8bit)
+	{
+#include "../../joey/native_blend.inc"
+		auto dl = shader_bank->depth_blend->get_shader(Vulkan::ShaderStage::Compute)->get_layout();
+		auto rl = shader_bank->rasterizer->get_shader(Vulkan::ShaderStage::Compute)->get_layout();
+		const bool sg = renderer.resolve_shader_define("depth_blend", "SUBGROUP") != 0;
+		auto *d = sg ? device.request_program(nb_depth_blend_spirv_sg1, sizeof(nb_depth_blend_spirv_sg1), &dl)
+		             : device.request_program(nb_depth_blend_spirv_sg0, sizeof(nb_depth_blend_spirv_sg0), &dl);
+		auto *r = nb_mode >= 2 ? device.request_program(nb_rasterizer_spirv, sizeof(nb_rasterizer_spirv), &rl) : nullptr;
+		if (d && (r || nb_mode == 1))
+		{
+			renderer.enable_native_blend();
+			if (r)
+				renderer.enable_native_strip(nb_mode >= 3);
+			if (nb_mode == 4)
+			{
+				renderer.set_native_programs(r, d);
+				native_d = d;
+				device.tag_program(d, "joey.native_depth_blend");
+				device.tag_program(r, "joey.native_rasterizer");
+			}
+			else
+			{
+				shader_bank->depth_blend = d;
+				if (r)
+					shader_bank->rasterizer = r;
+			}
+		}
+		LOGI("native blend %s sg=%d mode %d\n", d ? "ready" : "failed", int(sg), nb_mode);
+	}
+	// Joey64 DEV N64_RDP_TEXEL_DATA=1 (Adreno 610/613): the rasterizer reads its setup data through typed texel buffers,
+	// four words a fetch (joey/texel_data.inc). Only where the 32-bit storage fallback runs. Off unless set.
+	if (Renderer::texel_data_wanted())
+	{
+		bool on = false;
+		if (no_storage_16bit)
+		{
+#include "../../joey/texel_data.inc"
+			auto &f = device.get_device_features();
+			const char *e = getenv("N64_RDP_SMALL_ARITH");
+			const bool small = e && e[0] == '1' && f.enabled_features.shaderInt16 && f.vk12_features.shaderInt8;
+			auto tl = shader_bank->rasterizer->get_shader(Vulkan::ShaderStage::Compute)->get_layout();
+			tl.sets[0].storage_buffer_mask &= ~Renderer::TexelDataMask;
+			tl.sets[0].sampled_texel_buffer_mask |= Renderer::TexelDataMask;
+			auto *r = small ? device.request_program(td_rasterizer_spirv_st1, sizeof(td_rasterizer_spirv_st1), &tl)
+			                : device.request_program(td_rasterizer_spirv_st0, sizeof(td_rasterizer_spirv_st0), &tl);
+			if (r && renderer.init_texel_data())
+			{
+				shader_bank->rasterizer = r;
+				on = true;
+				if (native_d)
+				{
+					auto *n = device.request_program(td_native_rasterizer_spirv, sizeof(td_native_rasterizer_spirv), &tl);
+					renderer.set_native_programs(n, native_d);
+					device.tag_program(n, "joey.native_rasterizer");
+				}
+			}
+			LOGI("texel data: rasterizer %s (small arithmetic %d)\n", on ? "on" : "failed, storage buffers kept", int(small));
+		}
+		else
+			LOGI("texel data: not used (the GPU has 16-bit storage)\n");
+	}
 	renderer.set_shader_bank(shader_bank.get());
 	renderer.init_tile_hide();
 	vi.set_shader_bank(shader_bank.get());

@@ -53,8 +53,15 @@
 #extension GL_EXT_shader_8bit_storage : require
 #endif
 
-#if SMALL_TYPES && NO_STORAGE_8BIT
-#error "NO_STORAGE_8BIT requires SMALL_TYPES = 0"
+// Joey64 (low-end renderer, 2026-12-19): SMALL_TYPES with NO_STORAGE_8BIT is small arithmetic over 32-bit
+// storage: buffers keep the fallback layout and the loaders convert (SMALL_ARITH_ONLY below).
+#define SMALL_ARITH_ONLY (SMALL_TYPES && NO_STORAGE_8BIT)
+#if SMALL_ARITH_ONLY
+#define SA_U8(x) uint8_t(x)
+#define SA_U8X4(x) u8vec4(x)
+#else
+#define SA_U8(x) x
+#define SA_U8X4(x) x
 #endif
 
 #if NO_STORAGE_8BIT
@@ -107,6 +114,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 
+#if !SMALL_ARITH_ONLY
 #define mem_u8 uint8_t
 #define mem_u16 uint16_t
 #define mem_u8x2 u8vec2
@@ -124,6 +132,7 @@
 #define mem_i16x3 i16vec3
 #define mem_i8x4 i8vec4
 #define mem_i16x4 i16vec4
+#endif
 
 #define u8 uint8_t
 #define u16 uint16_t

@@ -137,6 +137,11 @@ public:
 	void set_rdram(Vulkan::Buffer *buffer, uint8_t *host_rdram, size_t offset, size_t size, bool coherent);
 	void set_hidden_rdram(Vulkan::Buffer *buffer);
 	void set_tmem(Vulkan::Buffer *buffer);
+	void enable_native_strip(bool math) { native_strip = true; native_math = math; }
+	void enable_native_blend() { native_blend = true; }
+	// N64_RDP_NATIVE_BLEND=4: the bank keeps its programs; these run only for a pass with a primitive the blend shortcuts
+	// take, and for raster states marked for the strip shortcuts.
+	void set_native_programs(Vulkan::Program *raster, Vulkan::Program *depth) { native_raster = raster; native_depth = depth; }
 	void set_shader_bank(const ShaderBank *bank);
 
 	// Joey64 texture packs. set_texpack: the TEXPACK shaders and the replacement texel buffer (RGBA8, host-visible,
@@ -228,6 +233,12 @@ public:
 	const Vulkan::Buffer *get_upscaled_rdram_buffer() const;
 	// Joey64: the upscaled RDRAM copies in the flat layout (every page mapped in order; shaders' JOEY_UP_FLAT).
 	bool sample_major() const { return use_planes; }
+
+	// Joey64 DEV N64_RDP_TEXEL_DATA: set 0's triangle, attribute, derived, span offset, span, TMEM and tile bindings
+	// as typed texel buffers in the rasterizer.
+	static constexpr uint32_t TexelDataMask = (1u << 0) | (1u << 1) | (1u << 2) | (1u << 5) | (1u << 6) | (1u << 7) | (1u << 8);
+	static bool texel_data_wanted();
+	bool init_texel_data();
 	bool joey_upscale_flat() const { return joey_up_flat; }
 	void init_tile_hide();
 	const Vulkan::Buffer *get_upscaled_hidden_rdram_buffer() const;
@@ -271,6 +282,16 @@ private:
 	bool is_host_coherent = false;
 	Vulkan::Buffer *hidden_rdram = nullptr;
 	Vulkan::Buffer *tmem = nullptr;
+	bool native_blend = false;
+	bool native_strip = false;
+	bool native_math = false;
+	Vulkan::Program *native_raster = nullptr;
+	Vulkan::Program *native_depth = nullptr;
+	uint32_t native_prims = 0; // in the pass being recorded
+	uint64_t native_count[6] = {}; // passes: with a match, all; states: marked, all; primitives: matching, all
+	bool math_seen = false;
+	bool horizontal_seen = false;
+	unsigned blend_seen = 0;
 	const ShaderBank *shader_bank = nullptr;
 	const TexpackShaderBank *texpack_bank = nullptr;
 	Vulkan::BufferHandle texpack_texels;
@@ -348,6 +369,8 @@ private:
 	TileInfo tiles[Limits::MaxNumTiles];
 	Vulkan::BufferHandle tmem_instances;
 	Vulkan::BufferHandle span_setups;
+	bool texel_data = false;
+	Vulkan::BufferViewHandle texel_spans, texel_tmem, texel_tmem_instances;
 	Vulkan::BufferHandle blender_divider_lut_buffer;
 	Vulkan::BufferViewHandle blender_divider_buffer;
 
@@ -417,6 +440,7 @@ private:
 
 		MappedBuffer span_info_jobs;
 		Vulkan::BufferViewHandle span_info_jobs_view;
+		Vulkan::BufferViewHandle texel_triangle, texel_attribute, texel_derived, texel_offsets, texel_tile;
 	};
 
 	struct RenderBuffersUpdater
@@ -485,6 +509,7 @@ private:
 		uint32_t num_spans = 0, num_triangles = 0;
 		std::vector<StaticRasterizationState> raster_states;
 		Vulkan::BufferHandle tmem_copy;
+		Vulkan::BufferViewHandle tmem_view; // only with texel_data
 		uint32_t color_begin = 0, color_end = 0, depth_begin = 0, depth_end = 0;
 		// Joey64 N64_DBOX_STATS: the pass's primitive box (1x pixels), replayed with the pass.
 		int box_x0 = 0, box_y0 = 0, box_x1 = 0, box_y1 = 0;
@@ -496,6 +521,7 @@ private:
 	};
 	std::vector<DeferredUpscaled> deferred_upscaled;
 	std::vector<Vulkan::BufferHandle> deferred_tmem_pool;
+	std::vector<Vulkan::BufferViewHandle> deferred_view_pool; // beside deferred_tmem_pool, null without texel_data
 	bool defer_upscaled = false;
 	// A 1x-only pass drew where a held-back pass draws: the next upscaled pass's domain update would copy that
 	// up before the held pass draws, so the held passes go first then.

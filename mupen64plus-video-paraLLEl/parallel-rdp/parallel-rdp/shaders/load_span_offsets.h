@@ -25,7 +25,12 @@
 
 SpanInfoOffsets load_span_offsets(uint index)
 {
+#if TB
+	ivec4 o = texelFetch(tb_offsets, int(index));
+	return SpanInfoOffsets(o.x, o.y, o.z, 0);
+#else
 	return span_offsets.elems[index];
+#endif
 }
 
 #endif

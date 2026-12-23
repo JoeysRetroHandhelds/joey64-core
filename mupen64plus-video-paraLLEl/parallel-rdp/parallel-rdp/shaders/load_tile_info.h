@@ -53,7 +53,13 @@ uvec4 load_tile_replace(uint index)
 #endif
 TileInfo load_tile_info(uint index)
 {
-#if SMALL_TYPES
+#if TB
+	uvec4 a0 = texelFetch(tb_tile, int(index) * 2);
+	uvec4 a1 = texelFetch(tb_tile, int(index) * 2 + 1);
+	return TileInfo(a0.x, a0.y, a0.z, a0.w, a1.x, a1.y,
+			SA_U8(unpack_mem_u8(a1.z, 0)), SA_U8(unpack_mem_u8(a1.z, 1)), SA_U8(unpack_mem_u8(a1.z, 2)), SA_U8(unpack_mem_u8(a1.z, 3)),
+			SA_U8(unpack_mem_u8(a1.w, 0)), SA_U8(unpack_mem_u8(a1.w, 1)), SA_U8(unpack_mem_u8(a1.w, 2)), SA_U8(unpack_mem_u8(a1.w, 3)));
+#elif SMALL_TYPES && !NO_STORAGE_8BIT
 	return tile_infos.elems[index];
 #else
 	return TileInfo(
@@ -64,14 +70,14 @@ TileInfo load_tile_info(uint index)
 			tile_infos.elems[index].offset,
 			tile_infos.elems[index].stride,
 #if NO_STORAGE_8BIT
-			unpack_mem_u8(tile_infos.elems[index].fmt_size_palette_mask_s, 0),
-			unpack_mem_u8(tile_infos.elems[index].fmt_size_palette_mask_s, 1),
-			unpack_mem_u8(tile_infos.elems[index].fmt_size_palette_mask_s, 2),
-			unpack_mem_u8(tile_infos.elems[index].fmt_size_palette_mask_s, 3),
-			unpack_mem_u8(tile_infos.elems[index].shift_s_mask_t_shift_t_flags, 0),
-			unpack_mem_u8(tile_infos.elems[index].shift_s_mask_t_shift_t_flags, 1),
-			unpack_mem_u8(tile_infos.elems[index].shift_s_mask_t_shift_t_flags, 2),
-			unpack_mem_u8(tile_infos.elems[index].shift_s_mask_t_shift_t_flags, 3));
+			SA_U8(unpack_mem_u8(tile_infos.elems[index].fmt_size_palette_mask_s, 0)),
+			SA_U8(unpack_mem_u8(tile_infos.elems[index].fmt_size_palette_mask_s, 1)),
+			SA_U8(unpack_mem_u8(tile_infos.elems[index].fmt_size_palette_mask_s, 2)),
+			SA_U8(unpack_mem_u8(tile_infos.elems[index].fmt_size_palette_mask_s, 3)),
+			SA_U8(unpack_mem_u8(tile_infos.elems[index].shift_s_mask_t_shift_t_flags, 0)),
+			SA_U8(unpack_mem_u8(tile_infos.elems[index].shift_s_mask_t_shift_t_flags, 1)),
+			SA_U8(unpack_mem_u8(tile_infos.elems[index].shift_s_mask_t_shift_t_flags, 2)),
+			SA_U8(unpack_mem_u8(tile_infos.elems[index].shift_s_mask_t_shift_t_flags, 3)));
 #else
 			u8(tile_infos.elems[index].fmt),
 			u8(tile_infos.elems[index].size),
