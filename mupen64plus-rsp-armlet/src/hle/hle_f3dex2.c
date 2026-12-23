@@ -1330,7 +1330,7 @@ static int f3_guest(struct f3 *f, struct hle_cpu *c)
     f2_ld_mtx(t, F2_P, &now);
     if (in && !memcmp(&now, &sq, sizeof(now)))
         f2_st_mtx(t, F2_P, &p);
-    else if (armlet_wide_dma_hits() != hits) {          /* (a camera the text loaded, squeezed on its way: the loop squeezes the product, not the projection) */
+    else if ((in || armlet_wide_dma_hits() != hits) && wide_is_perspective((const struct f3d_mtx *)(const void *)&now)) {     /* (a camera the text loaded, squeezed on its way, or multiplied: the loop squeezes the product, not the projection) */
         wide_unsqueeze_x((struct f3d_mtx *)(void *)&now, g_wide_k);
         f2_st_mtx(t, F2_P, &now);
     }
