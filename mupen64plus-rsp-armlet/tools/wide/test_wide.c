@@ -195,6 +195,18 @@ static int used4(int b)
     g_ortho_pending = 2; g_om_seen = 1; g_oml = 0;
     return wide2d_used4(&mp, (const double (*)[3])v, 28, &src, q);
 }
+/* the first column (n corners at x, h high) of a grid through an orthographic projection whose list can't be read: whether it stays as it is */
+static int column(double x, double h, int n)
+{
+    struct f3d_mtx mp;
+    double v[8][3];
+    memset(&mp, 0, sizeof(mp));
+    for (int k = 0; k < 4; k++) mp.i[k][k] = 1;
+    for (int i = 0; i < n; i++) { v[i][0] = x; v[i][1] = 1 - h * i / (n - 1); v[i][2] = 0; }
+    memset(&g_w2s, 0, sizeof(g_w2s)); g_om_seen = 1; g_oml = 0; g_ortho_pending = 1; g_sq2d = 0;
+    g_w2s.vp_sx = 640; g_w2s.vp_tx = 640; g_w2s.vp_sy = 480; g_w2s.vp_ty = 480;
+    return !wide2d_batch(&mp, (const double (*)[3])v, (unsigned)n, NULL);
+}
 /* a flat panel w wide at x (half pictures) under a camera, 20 points at the address at: whether it stays as it is */
 static int panel(double x, double w, uint32_t at)
 {
@@ -227,6 +239,8 @@ static void layout(void)
         CHECK(bgs(one, 1) == 0 && bgs(two, 2) == 0 && bgs(part, 2) == 0, "backgrounds that are no band were kept%s", "");
     }
     game(320, 0, 0, 320, 240);
+    CHECK(column(-1, 1.0, 7) == 1, "a grid's first column on the picture's side moved");
+    CHECK(column(-0.9, 1.0, 7) == 0 && column(-1, 0.2, 7) == 0, "a column inside the picture, or a short one, is background");
     {
         const int a0 = panel(-1.9, 1.5, 0x5000), a1 = panel(-0.4, 1.5, 0x5000);
         wide2d_task_begin();

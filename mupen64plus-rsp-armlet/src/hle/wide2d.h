@@ -1157,20 +1157,25 @@ static inline int wide2d_batch0(const struct f3d_mtx *mp, const double (*v)[3], 
         g_sq2d = 1;
         return 1;
     }
+    double y0 = 1e30, y1 = -1e30;
     for (i = 0; i < n; i++) {                           /* the first batch alone */
-        double cx = 0, cw = 0;
+        double cx = 0, cw = 0, cy = 0;
         for (int r = 0; r < 4; r++) {
             double c = r < 3 ? v[i][r] : 1.0;
             cx += c * wide_mtx_get(mp, r, 0) / 65536.0;
             cw += c * wide_mtx_get(mp, r, 3) / 65536.0;
+            cy += c * wide_mtx_get(mp, r, 1) / 65536.0;
         }
         if (cw <= 0) { past = 1; continue; }
-        cx /= cw;
+        cx /= cw; cy /= cw;
+        if (cy < y0) y0 = cy;
+        if (cy > y1) y1 = cy;
         if (cx < mn) mn = cx;
         if (cx > mx) mx = cx;
         if (cx < -1.001 || cx > 1.001) past = 1;
     }
-    if (past || (mn < -0.9 && mx > 0.9)) {
+    /* (a whole column of corners right on the picture's side: a grid loaded column by column, Mickey's Speedway USA's shade behind its pause question) */
+    if (past || (mn < -0.9 && mx > 0.9) || (n >= 4 && mx - mn < 0.002 && fabs(fabs(mn) - 1) < 0.002 && y1 - y0 > 0.5)) {
         g_w2.ortho_full++;
         return 0;
     }
