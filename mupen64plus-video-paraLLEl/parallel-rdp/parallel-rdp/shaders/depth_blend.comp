@@ -168,7 +168,7 @@ void main()
                 {
                     ShadedData shaded;
 #if NO_STORAGE_8BIT
-                    shaded.combined = JOEY_STRIP == 3 ? unpack_mem_u8x4(index * 0x01010101u) : unpack_mem_u8x4(raw_color.elems[index]);
+                    shaded.combined = SA_U8X4(JOEY_STRIP == 3 ? unpack_mem_u8x4(index * 0x01010101u) : unpack_mem_u8x4(raw_color.elems[index]));
                     shaded.z_dith = JOEY_STRIP == 3 ? int(index << 3) : depth.elems[index];
                     shaded.shade_alpha = u8(coverage_word >> 8u);
 #else
@@ -182,6 +182,32 @@ void main()
                         if (shaded.z_dith == 0x7fffffff && int(shaded.combined.x) == 77 && int(shaded.shade_alpha) == 3)
                             current_color_dirty = true;
                     }
+#if NATIVE_BLEND
+                    else if (JOEY_STRIP == 10 && FB_FMT == FB_FMT_RGBA5551 && !FB_COLOR_DEPTH_ALIAS &&
+                             instance_static_depth_tmem(primitive_index).w == 1u)
+                    {
+                        // No image read means memory coverage 7. Any positive coverage
+                        // overflows, disabling AA blend. Zero is rejected by the AA test.
+                        if (coverage > 0)
+                            write_color(u8x4(rgb_dither(shaded.combined.rgb, shaded.z_dith & 511),
+                                               ((coverage - 1) & 7) << 5));
+                    }
+                    else if (JOEY_STRIP == 10 && FB_FMT == FB_FMT_RGBA5551 && !FB_COLOR_DEPTH_ALIAS &&
+                             instance_static_depth_tmem(primitive_index).w == 2u)
+                    {
+                        // Pixel alpha / inverse pixel alpha, forced blend, zap coverage.
+                        // Keep the exact full-alpha bypass and the 5-bit weight rounding.
+                        ivec3 rgb = ivec3(shaded.combined.rgb);
+                        int alpha = int(shaded.combined.a);
+                        if (alpha != 255)
+                        {
+                            int w = alpha >> 3;
+                            ivec3 memory = ivec3(current_color.rgb) & 248;
+                            rgb = (rgb * w + memory * (32 - w)) >> 5;
+                        }
+                        write_color(u8x4(rgb_dither(u8x3(rgb), shaded.z_dith & 511), 224));
+                    }
+#endif
                     else
                         depth_blend(x, y, primitive_index, shaded);
                 }

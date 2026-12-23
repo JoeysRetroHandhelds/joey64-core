@@ -25,7 +25,20 @@
 
 DerivedSetup load_derived_setup(uint index)
 {
-#if SMALL_TYPES
+#if TB
+	int b = int(index) * 4;
+	uvec4 a0 = texelFetch(tb_derived, b);
+	uvec4 a1 = texelFetch(tb_derived, b + 1);
+	uvec4 a2 = texelFetch(tb_derived, b + 2);
+	uvec4 a3 = texelFetch(tb_derived, b + 3);
+	return DerivedSetup(
+			SA_U8X4(unpack_mem_u8x4(a0.x)), SA_U8X4(unpack_mem_u8x4(a0.y)), SA_U8X4(unpack_mem_u8x4(a0.z)), SA_U8X4(unpack_mem_u8x4(a0.w)),
+			SA_U8X4(unpack_mem_u8x4(a1.x)), SA_U8X4(unpack_mem_u8x4(a1.y)), SA_U8X4(unpack_mem_u8x4(a1.z)), SA_U8X4(unpack_mem_u8x4(a1.w)),
+			SA_U8X4(unpack_mem_u8x4(a2.x)), SA_U8X4(unpack_mem_u8x4(a2.y)), a2.z,
+			u16(unpack_mem_u16(a2.w, 0)), SA_U8(unpack_mem_u8(a2.w >> 16u, 0)), SA_U8(unpack_mem_u8(a2.w >> 16u, 1)),
+			i16x4(unpack_mem_i16(a3.x, 0), unpack_mem_i16(a3.x, 1), unpack_mem_i16(a3.y, 0), unpack_mem_i16(a3.y, 1)),
+			u16x4(unpack_mem_u16(a3.z, 0), unpack_mem_u16(a3.z, 1), unpack_mem_u16(a3.w, 0), unpack_mem_u16(a3.w, 1)));
+#elif SMALL_TYPES && !NO_STORAGE_8BIT
 	return derived_setup.elems[index];
 #else
 #if NO_STORAGE_8BIT
@@ -38,27 +51,27 @@ DerivedSetup load_derived_setup(uint index)
 	uint dz_compressed_min_lod = uint(derived_setup.elems[index].dz_compressed_min_lod);
 #endif
 	return DerivedSetup(
-			unpack_mem_u8x4(derived_setup.elems[index].constant_muladd0_packed),
-			unpack_mem_u8x4(derived_setup.elems[index].constant_mulsub0_packed),
-			unpack_mem_u8x4(derived_setup.elems[index].constant_mul0_packed),
-			unpack_mem_u8x4(derived_setup.elems[index].constant_add0_packed),
-			unpack_mem_u8x4(derived_setup.elems[index].constant_muladd1_packed),
-			unpack_mem_u8x4(derived_setup.elems[index].constant_mulsub1_packed),
-			unpack_mem_u8x4(derived_setup.elems[index].constant_mul1_packed),
-			unpack_mem_u8x4(derived_setup.elems[index].constant_add1_packed),
-			unpack_mem_u8x4(derived_setup.elems[index].fog_color_packed),
-			unpack_mem_u8x4(derived_setup.elems[index].blend_color_packed),
+			SA_U8X4(unpack_mem_u8x4(derived_setup.elems[index].constant_muladd0_packed)),
+			SA_U8X4(unpack_mem_u8x4(derived_setup.elems[index].constant_mulsub0_packed)),
+			SA_U8X4(unpack_mem_u8x4(derived_setup.elems[index].constant_mul0_packed)),
+			SA_U8X4(unpack_mem_u8x4(derived_setup.elems[index].constant_add0_packed)),
+			SA_U8X4(unpack_mem_u8x4(derived_setup.elems[index].constant_muladd1_packed)),
+			SA_U8X4(unpack_mem_u8x4(derived_setup.elems[index].constant_mulsub1_packed)),
+			SA_U8X4(unpack_mem_u8x4(derived_setup.elems[index].constant_mul1_packed)),
+			SA_U8X4(unpack_mem_u8x4(derived_setup.elems[index].constant_add1_packed)),
+			SA_U8X4(unpack_mem_u8x4(derived_setup.elems[index].fog_color_packed)),
+			SA_U8X4(unpack_mem_u8x4(derived_setup.elems[index].blend_color_packed)),
 			uint(derived_setup.elems[index].fill_color),
 #if NO_STORAGE_16BIT
 			u16(unpack_mem_u16(dz_word, 0)),
-			unpack_mem_u8(dz_compressed_min_lod, 0),
-			unpack_mem_u8(dz_compressed_min_lod, 1),
+			SA_U8(unpack_mem_u8(dz_compressed_min_lod, 0)),
+			SA_U8(unpack_mem_u8(dz_compressed_min_lod, 1)),
 			i16x4(unpack_mem_i16(f.x, 0), unpack_mem_i16(f.x, 1), unpack_mem_i16(f.y, 0), unpack_mem_i16(f.y, 1)),
 			u16x4(unpack_mem_u16(kw.x, 0), unpack_mem_u16(kw.x, 1), unpack_mem_u16(kw.y, 0), unpack_mem_u16(kw.y, 1)));
 #else
 			u16(derived_setup.elems[index].dz),
-			unpack_mem_u8(dz_compressed_min_lod, 0),
-			unpack_mem_u8(dz_compressed_min_lod, 1),
+			SA_U8(unpack_mem_u8(dz_compressed_min_lod, 0)),
+			SA_U8(unpack_mem_u8(dz_compressed_min_lod, 1)),
 			i16x4(derived_setup.elems[index].factors),
 			u16x4(derived_setup.elems[index].key_width));
 #endif

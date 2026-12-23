@@ -60,7 +60,11 @@ layout(set = 0, binding = 2, std430) buffer TMEMInstances
     TileInstance instances[];
 } tile_instances;
 #define vram16_load(i) load_u16_from_u32(vram32.data, i)
-#define tmem_load(i) load_u16_from_u32(tmem16.data, i)
+// Joey64 (2026-12-23): TMEM is read with an atomic. A plain 32-bit load of it (volatile, or through a second read-only
+// view too, and with full barriers round the dispatch) gave wrong values on the Adreno 710 and 722 above native
+// resolution: other texels in New Tetris and Mario Party 2 in every run, on Turnip and Qualcomm's driver alike. One a
+// TMEM entry, once a dispatch.
+#define tmem_load(i) ((atomicOr(tmem16.data[uint(i) >> 1u], 0u) >> ((uint(i) & 1u) * 16u)) & 0xffffu)
 #define tmem_store(i, v) store_u16_to_u32(tmem16.data, i, v)
 // Joey64 (low-end plan 2, 2026-12-07, Adreno 610-640): entries x and x^1 share a 32-bit word and belong to
 // neighbouring invocations of one workgroup (2048 invocations, an even workgroup size). The odd one hands its value

@@ -25,7 +25,7 @@
 
 void store_span_setup(uint index, SpanSetup setup)
 {
-#if SMALL_TYPES
+#if SMALL_TYPES && !NO_STORAGE_8BIT
 	span_setups.elems[index] = setup;
 #else
 	span_setups.elems[index].rgba = setup.rgba;

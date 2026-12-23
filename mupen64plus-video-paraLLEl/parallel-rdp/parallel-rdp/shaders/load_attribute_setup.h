@@ -25,7 +25,13 @@
 
 AttributeSetup load_attribute_setup(uint index)
 {
+#if TB
+	int b = int(index) * 8;
+	return AttributeSetup(texelFetch(tb_attr, b), texelFetch(tb_attr, b + 1), texelFetch(tb_attr, b + 2), texelFetch(tb_attr, b + 3),
+	                      texelFetch(tb_attr, b + 4), texelFetch(tb_attr, b + 5), texelFetch(tb_attr, b + 6), texelFetch(tb_attr, b + 7));
+#else
 	return attribute_setup.elems[index];
+#endif
 }
 
 #endif

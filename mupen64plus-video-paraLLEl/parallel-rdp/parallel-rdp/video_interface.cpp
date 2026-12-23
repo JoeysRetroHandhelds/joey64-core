@@ -398,10 +398,60 @@ void VideoInterface::scanout_memory_range(unsigned &offset, unsigned &length) co
 	length = (aa_height * reg.vi_width + aa_width) * pixel_size;
 }
 
+// Joey64 N64_VI_SKIP_COPY, for scanouts with VI AA off, where every pixel leaves the extract with full coverage:
+// 1 leaves out the passes that write what they read (divot; fetch too without the dither filter) and the fetch-bug
+// layer when the scale pass doesn't filter; 2 (the default) also runs the dither filter inside the extract
+// (joey/vi_extract_dither.comp) at native 1x. The pixels are the same. 0 turns it off.
+static int joey_vi_skip_env()
+{
+	static const int mode = [] { const char *e = getenv("N64_VI_SKIP_COPY"); return e ? atoi(e) : -1; }();
+	return mode;
+}
+
+static int joey_vi_skip()
+{
+	return joey_vi_skip_env() >= 0 ? joey_vi_skip_env() : 2;
+}
+
+// Made when the renderer starts (joey_make_skip_programs), before pipeline lists are read, or at first use after that.
+bool VideoInterface::joey_make_extract_dither() const
+{
+	if (joey_extract_dither)
+		return true;
+	static const uint32_t code[] = {
+#include "../../joey/vi_extract_dither.inc"
+	};
+	Vulkan::ResourceLayout layout = {};
+	layout.sets[0].storage_image_mask = 1u << 0;
+	layout.sets[0].storage_buffer_mask = 1u << 1;
+	layout.sets[0].array_size[0] = 1;
+	layout.sets[0].array_size[1] = 1;
+	layout.push_constant_size = 24;
+	layout.spec_constant_mask = 1u << 0;
+	joey_extract_dither = device->request_program(code, sizeof(code), &layout);
+	LOGI("VI extract: the dither filter runs inside it (%s)\n", joey_extract_dither ? "on" : "failed");
+	if (joey_extract_dither)
+		device->tag_program(joey_extract_dither, "joey.vi_extract_dither");
+	return joey_extract_dither != nullptr;
+}
+
+void VideoInterface::joey_make_skip_programs(unsigned scaling_factor) const
+{
+#ifndef PARALLEL_RDP_SHADER_DIR
+	if (scaling_factor == 1 && joey_vi_skip() >= 2)
+		joey_make_extract_dither();
+#else
+	(void)scaling_factor;
+#endif
+}
+
 bool VideoInterface::need_fetch_bug_emulation(const Registers &regs, unsigned scaling_factor)
 {
 	// If we risk sampling same Y coordinate for two scanlines we can trigger this case,
 	// so add workaround paths for it.
+	// Only vi_scale's bilinear filter ever reads the second layer.
+	if (joey_vi_skip() && (regs.status & VI_CONTROL_META_SCALE_BIT) == 0)
+		return false;
 	return regs.init_y_add < 1024 && scaling_factor == 1;
 }
 
@@ -480,6 +530,15 @@ void VideoInterface::known_pipelines(std::vector<Vulkan::DeferredPipelineCompile
 					cmd->set_specialization_constant(3, uint32_t(scales[s] > 1 && renderer->joey_upscale_flat()));
 					add(*cmd);
 				}
+		// The extract with the dither filter inside (N64_VI_SKIP_COPY=2, native only): the RDRAM size is its one constant.
+		// The scale pass is then the first of its command buffer, as after a degenerate frame below.
+		if (scaling_factor == 1 && joey_extract_dither)
+		{
+			cmd->set_program(joey_extract_dither);
+			cmd->set_specialization_constant_mask(1);
+			cmd->set_specialization_constant(0, uint32_t(rdram_size));
+			add(*cmd);
+		}
 		cmd->set_specialization_constant_mask(0);
 		device->submit(cmd);
 	}
@@ -612,7 +671,7 @@ void VideoInterface::known_pipelines(std::vector<Vulkan::DeferredPipelineCompile
 #endif
 }
 
-Vulkan::ImageHandle VideoInterface::vram_fetch_stage(const Registers &regs, unsigned scaling_factor) const
+Vulkan::ImageHandle VideoInterface::vram_fetch_stage(const Registers &regs, unsigned scaling_factor, bool direct, bool dither) const
 {
 	auto async_cmd = device->request_command_buffer(Vulkan::CommandBuffer::Type::AsyncCompute);
 	Vulkan::ImageHandle vram_image;
@@ -638,6 +697,14 @@ Vulkan::ImageHandle VideoInterface::vram_fetch_stage(const Registers &regs, unsi
 	// 1 pixel border on top and bottom.
 	int extract_height = regs.max_y + 1 + 4;
 
+	// N64_VI_SKIP_COPY: no filter reads the border, so this is the scale pass's input as it is, at the size and
+	// origin the fetch pass would have given it.
+	if (direct)
+	{
+		extract_width = regs.max_x + 3;
+		extract_height = regs.max_y + 2;
+	}
+
 	Vulkan::ImageCreateInfo rt_info = Vulkan::ImageCreateInfo::render_target(
 			extract_width,
 			extract_height,
@@ -647,7 +714,11 @@ Vulkan::ImageHandle VideoInterface::vram_fetch_stage(const Registers &regs, unsi
 	rt_info.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
 	rt_info.misc = Vulkan::IMAGE_MISC_CONCURRENT_QUEUE_GRAPHICS_BIT |
 	               Vulkan::IMAGE_MISC_CONCURRENT_QUEUE_ASYNC_COMPUTE_BIT;
-	vram_image = acquire_image(rt_info, false).image;
+	// The scale pass samples an array view, the extract shader writes a plain 2D one.
+	if (direct)
+		rt_info.misc |= Vulkan::IMAGE_MISC_FORCE_ARRAY_BIT;
+	const VIImagePool::Entry &vram = acquire_image(rt_info, direct);
+	vram_image = vram.image;
 	vram_image->set_layout(Vulkan::Layout::General);
 
 	async_cmd->image_barrier(*vram_image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
@@ -658,7 +729,9 @@ Vulkan::ImageHandle VideoInterface::vram_fetch_stage(const Registers &regs, unsi
 #else
 	async_cmd->set_program(shader_bank->extract_vram);
 #endif
-	async_cmd->set_storage_texture(0, 0, vram_image->get_view());
+	if (dither)
+		async_cmd->set_program(joey_extract_dither);
+	async_cmd->set_storage_texture(0, 0, direct ? *vram.layer_views[0] : vram_image->get_view());
 
 	if (scaling_factor > 1)
 	{
@@ -687,12 +760,12 @@ Vulkan::ImageHandle VideoInterface::vram_fetch_stage(const Registers &regs, unsi
 		push.fb_offset = regs.vi_offset >> 1;
 
 	push.fb_width = regs.vi_width;
-	push.x_offset = divot ? -3 : -2;
-	push.y_offset = -2;
+	push.x_offset = direct ? 0 : divot ? -3 : -2;
+	push.y_offset = direct ? 0 : -2;
 	push.x_res = extract_width;
 	push.y_res = extract_height;
 
-	async_cmd->set_specialization_constant_mask(0xf);
+	async_cmd->set_specialization_constant_mask(dither ? 1 : 0xf);
 	async_cmd->set_specialization_constant(0, uint32_t(rdram_size));
 	async_cmd->set_specialization_constant(1, regs.status & (VI_CONTROL_TYPE_MASK | VI_CONTROL_META_AA_BIT));
 	async_cmd->set_specialization_constant(2, Util::trailing_zeroes(scaling_factor));
@@ -932,11 +1005,12 @@ static Vulkan::ImageHandle joey_vi_create(Vulkan::Device &device, const Vulkan::
 Vulkan::ImageHandle VideoInterface::scale_stage(Vulkan::CommandBuffer &cmd, const Vulkan::Image *divot_image,
                                                 Registers regs, const HorizontalInfoLines &lines,
                                                 unsigned scaling_factor, bool degenerate,
-                                                const ScanoutOptions &options, bool final_pass) const
+                                                const ScanoutOptions &options, bool final_pass, bool direct) const
 {
 	Vulkan::ImageHandle scale_image;
 	Vulkan::QueryPoolHandle start_ts, end_ts;
-	bool fetch_bug = need_fetch_bug_emulation(regs, scaling_factor);
+	// The fetch-bug layer only differs from the first one when a filter ran.
+	bool fetch_bug = !direct && need_fetch_bug_emulation(regs, scaling_factor);
 	bool serrate = (regs.status & VI_CONTROL_SERRATE_BIT) != 0 && !options.upscale_deinterlacing;
 	// Joey64 VI half (on by default, N64_VI_HALF=0 off): at 2x and up the last VI pass draws every other column of its
 	// 640 x scale output (2560 at 4x, twice what any handheld screen shows of a 4:3 picture), each sampled midway between
@@ -1483,6 +1557,10 @@ Vulkan::ImageHandle VideoInterface::scanout(VkImageLayout target_layout, const S
 	if (!options.vi.dither_filter)
 		regs.status &= ~VI_CONTROL_DITHER_FILTER_ENABLE_BIT;
 
+	const uint32_t asked = regs.status;
+	if (joey_vi_skip() && !status_is_aa)
+		regs.status &= ~VI_CONTROL_DIVOT_ENABLE_BIT;
+
 	bool is_blank = (regs.status & VI_CONTROL_TYPE_RGBA5551_BIT) == 0;
 	if (is_blank && previous_frame_blank)
 	{
@@ -1563,8 +1641,26 @@ Vulkan::ImageHandle VideoInterface::scanout(VkImageLayout target_layout, const S
 	// We do this on the async queue so we don't have to stall async queue on graphics work to deal with WAR hazards.
 	// After the copy, we can immediately begin rendering new frames while we do post in parallel.
 	Vulkan::ImageHandle vram_image;
+	const bool full_cover = joey_vi_skip() && !degenerate && !debug_channel && (regs.status & VI_CONTROL_META_AA_BIT) == 0;
+	const bool dither = full_cover && joey_vi_skip() >= 2 && scaling_factor == 1 &&
+	                    (regs.status & VI_CONTROL_DITHER_FILTER_ENABLE_BIT) != 0 &&
+	                    (regs.status & VI_CONTROL_TYPE_MASK) == VI_CONTROL_TYPE_RGBA5551_BIT &&
+	                    !need_fetch_bug_emulation(regs, scaling_factor) && joey_make_extract_dither();
+	const bool direct = dither || (full_cover && (regs.status & VI_CONTROL_DITHER_FILTER_ENABLE_BIT) == 0);
+	if (joey_vi_skip())
+	{
+		static uint32_t scans, directs, divots, dithers;
+		scans++;
+		directs += direct;
+		dithers += dither;
+		divots += (asked ^ regs.status) & VI_CONTROL_DIVOT_ENABLE_BIT ? 1 : 0;
+		// Unset: only the first and the 600th, not a line every ten seconds in every log.
+		if (scans == 1 || scans == 600 || (joey_vi_skip_env() >= 0 && scans % 600 == 0))
+			LOGI("VI skip copy: %u scanouts, fetch skipped %u (dither in the extract %u), divot skipped %u (status 0x%x)\n", scans, directs, dithers,
+			     divots, asked);
+	}
 	if (!degenerate)
-		vram_image = vram_fetch_stage(regs, scaling_factor);
+		vram_image = vram_fetch_stage(regs, scaling_factor, direct, dither);
 
 	auto cmd = device->request_command_buffer();
 
@@ -1582,7 +1678,9 @@ Vulkan::ImageHandle VideoInterface::scanout(VkImageLayout target_layout, const S
 	// We also get to take advantage of framebuffer compression FWIW.
 
 	Vulkan::ImageHandle aa_image;
-	if (!degenerate)
+	if (direct)
+		aa_image = vram_image;
+	else if (!degenerate)
 		aa_image = aa_fetch_stage(*cmd, *vram_image, regs, scaling_factor);
 
 	// Divot pass
@@ -1600,7 +1698,7 @@ Vulkan::ImageHandle VideoInterface::scanout(VkImageLayout target_layout, const S
 	auto scale_image = scale_stage(*cmd, divot_image.get(),
 	                               regs, lines,
 	                               scaling_factor, degenerate, options,
-	                               is_final_pass);
+	                               is_final_pass, direct);
 
 	auto src_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 

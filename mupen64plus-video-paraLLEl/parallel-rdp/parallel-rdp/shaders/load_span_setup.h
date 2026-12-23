@@ -25,7 +25,15 @@
 
 SpanSetup load_span_setup(uint index)
 {
-#if SMALL_TYPES
+#if TB
+	int b = int(index) * 4;
+	ivec4 e = texelFetch(tb_span, b + 2);
+	ivec4 t = texelFetch(tb_span, b + 3);
+	return SpanSetup(texelFetch(tb_span, b), texelFetch(tb_span, b + 1),
+			u16x4(unpack_mem_u16(e.x, 0), unpack_mem_u16(e.x, 1), unpack_mem_u16(e.y, 0), unpack_mem_u16(e.y, 1)),
+			u16x4(unpack_mem_u16(e.z, 0), unpack_mem_u16(e.z, 1), unpack_mem_u16(e.w, 0), unpack_mem_u16(e.w, 1)),
+			t.x, t.y, t.z, i16(unpack_mem_i16(t.w, 0)), u16(unpack_mem_u16(t.w, 1)));
+#elif SMALL_TYPES && !NO_STORAGE_8BIT
 	return span_setups.elems[index];
 #else
 #if NO_STORAGE_16BIT

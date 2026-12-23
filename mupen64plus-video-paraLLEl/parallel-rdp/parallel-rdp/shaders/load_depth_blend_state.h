@@ -25,16 +25,16 @@
 
 DepthBlendState load_depth_blend_state(uint index)
 {
-#if SMALL_TYPES
+#if SMALL_TYPES && !NO_STORAGE_8BIT
 	return depth_blend_state.elems[index];
 #else
 	return DepthBlendState(
 #if NO_STORAGE_8BIT
-			unpack_mem_u8x4(depth_blend_state.elems[index].blend_modes0_packed),
-			unpack_mem_u8x4(depth_blend_state.elems[index].blend_modes1_packed),
+			SA_U8X4(unpack_mem_u8x4(depth_blend_state.elems[index].blend_modes0_packed)),
+			SA_U8X4(unpack_mem_u8x4(depth_blend_state.elems[index].blend_modes1_packed)),
 			depth_blend_state.elems[index].flags,
-			unpack_mem_u8(depth_blend_state.elems[index].coverage_mode_z_mode, 0),
-			unpack_mem_u8(depth_blend_state.elems[index].coverage_mode_z_mode, 1),
+			SA_U8(unpack_mem_u8(depth_blend_state.elems[index].coverage_mode_z_mode, 0)),
+			SA_U8(unpack_mem_u8(depth_blend_state.elems[index].coverage_mode_z_mode, 1)),
 #else
 			u8x4(depth_blend_state.elems[index].blend_modes0),
 			u8x4(depth_blend_state.elems[index].blend_modes1),

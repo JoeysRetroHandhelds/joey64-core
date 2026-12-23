@@ -118,7 +118,7 @@ struct TriangleSetupMem
 #define triangle_setup_tile(index) triangle_setup.elems[index].tile
 #endif
 
-#if SMALL_TYPES
+#if SMALL_TYPES && !NO_STORAGE_8BIT
 #define TriangleSetup TriangleSetupMem
 #else
 struct TriangleSetup
@@ -176,7 +176,7 @@ struct SpanSetupMem
 };
 #define span_setup_valid_line(e) uint((e).valid_line)
 #endif
-#if SMALL_TYPES
+#if SMALL_TYPES && !NO_STORAGE_8BIT
 #define SpanSetup SpanSetupMem
 #else
 struct SpanSetup
@@ -261,7 +261,7 @@ struct DerivedSetupMem
 };
 #endif
 
-#if SMALL_TYPES
+#if SMALL_TYPES && !NO_STORAGE_8BIT
 #define DerivedSetup DerivedSetupMem
 #else
 struct DerivedSetup
@@ -334,7 +334,7 @@ struct TileInfoMem
 };
 #endif
 
-#if SMALL_TYPES
+#if SMALL_TYPES && !NO_STORAGE_8BIT
 #define TileInfo TileInfoMem
 #else
 struct TileInfo
@@ -382,7 +382,7 @@ struct StaticRasterizationStateMem
 };
 #endif
 
-#if SMALL_TYPES
+#if SMALL_TYPES && !NO_STORAGE_8BIT
 #define StaticRasterizationState StaticRasterizationStateMem
 #else
 struct StaticRasterizationState
@@ -419,7 +419,7 @@ struct DepthBlendStateMem
 };
 #endif
 
-#if SMALL_TYPES
+#if SMALL_TYPES && !NO_STORAGE_8BIT
 #define DepthBlendState DepthBlendStateMem
 #else
 struct DepthBlendState

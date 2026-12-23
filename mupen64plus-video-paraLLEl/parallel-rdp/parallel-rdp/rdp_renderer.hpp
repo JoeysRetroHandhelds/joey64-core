@@ -25,6 +25,7 @@
 #include <atomic>
 #include <functional>
 #include "rdp_data_structures.hpp"
+#include "../../joey/tile_hide.h"
 #include "device.hpp"
 #include "rdp_common.hpp"
 #include "worker_thread.hpp"
@@ -149,6 +150,11 @@ public:
 	void set_rdram(Vulkan::Buffer *buffer, uint8_t *host_rdram, size_t offset, size_t size, bool coherent);
 	void set_hidden_rdram(Vulkan::Buffer *buffer);
 	void set_tmem(Vulkan::Buffer *buffer);
+	void enable_native_strip(bool math) { native_strip = true; native_math = math; }
+	void enable_native_blend() { native_blend = true; }
+	// N64_RDP_NATIVE_BLEND=4: the bank keeps its programs; these run only for a pass with a primitive the blend shortcuts
+	// take, and for raster states marked for the strip shortcuts.
+	void set_native_programs(Vulkan::Program *raster, Vulkan::Program *depth) { native_raster = raster; native_depth = depth; }
 	void set_shader_bank(const ShaderBank *bank);
 
 	// Joey64 texture packs. set_texpack: the TEXPACK shaders and the replacement texel buffer (RGBA8, host-visible,
@@ -240,7 +246,14 @@ public:
 	const Vulkan::Buffer *get_upscaled_rdram_buffer() const;
 	// Joey64: the upscaled RDRAM copies in the flat layout (every page mapped in order; shaders' JOEY_UP_FLAT).
 	bool sample_major() const { return use_planes; }
+
+	// Joey64 DEV N64_RDP_TEXEL_DATA: set 0's triangle, attribute, derived, span offset, span, TMEM and tile bindings
+	// as typed texel buffers in the rasterizer.
+	static constexpr uint32_t TexelDataMask = (1u << 0) | (1u << 1) | (1u << 2) | (1u << 5) | (1u << 6) | (1u << 7) | (1u << 8);
+	static bool texel_data_wanted();
+	bool init_texel_data();
 	bool joey_upscale_flat() const { return joey_up_flat; }
+	void init_tile_hide();
 	const Vulkan::Buffer *get_upscaled_hidden_rdram_buffer() const;
 
 	void lock_command_processing();
@@ -282,6 +295,16 @@ private:
 	bool is_host_coherent = false;
 	Vulkan::Buffer *hidden_rdram = nullptr;
 	Vulkan::Buffer *tmem = nullptr;
+	bool native_blend = false;
+	bool native_strip = false;
+	bool native_math = false;
+	Vulkan::Program *native_raster = nullptr;
+	Vulkan::Program *native_depth = nullptr;
+	uint32_t native_prims = 0; // in the pass being recorded
+	uint64_t native_count[6] = {}; // passes: with a match, all; states: marked, all; primitives: matching, all
+	bool math_seen = false;
+	bool horizontal_seen = false;
+	unsigned blend_seen = 0;
 	const ShaderBank *shader_bank = nullptr;
 	const TexpackShaderBank *texpack_bank = nullptr;
 	Vulkan::BufferHandle texpack_texels;
@@ -336,9 +359,31 @@ private:
 
 	void ensure_command_buffer();
 
+	// Joey64 DEV N64_RDP_TILE_HIDE=1 (joey/tile_hide.h): shading jobs hidden behind a nearer triangle of the same pass.
+	Vulkan::Program *hide_program = nullptr;
+	TileHide hide;
+	std::vector<uint32_t> hide_words;
+	bool hide_used = false; // the pass's drops reached a binning dispatch
+	Vulkan::BufferHandle hide_buffers[Limits::NumSyncStates];
+	uint64_t hide_count[5] = {}; // passes, passes that used it, jobs offered in those, CPU ns, primitives
+	bool hide_time = false; // N64_RDP_TILE_HIDE=2: time the CPU side too
+	// A game that offers under 1 job per 20 primitives over 32 passes goes without for 256.
+	uint32_t hide_seen_passes = 0, hide_seen_prims = 0, hide_seen_drops = 0, hide_rest = 0, hide_pass_prims = 0;
+	uint32_t hide_look = 32, hide_next_rest = 256; // passes looked at before deciding, and how long the next rest is
+	// Each pass's list, made once: the native pass, the upscaled one and a held-back upscaled one all read it.
+	bool hide_listed[Limits::NumSyncStates] = {};
+	bool hide_pass_listed = false;
+	uint64_t hide_upscaled = 0;
+	bool list_tile_hide();
+	bool tile_hide_listed();
+	bool submit_tile_hide(Vulkan::CommandBuffer &cmd, bool upscale);
+	void next_tile_hide();
+	uint32_t tile_hide_memory(bool upscale) const;
 	TileInfo tiles[Limits::MaxNumTiles];
 	Vulkan::BufferHandle tmem_instances;
 	Vulkan::BufferHandle span_setups;
+	bool texel_data = false;
+	Vulkan::BufferViewHandle texel_spans, texel_tmem, texel_tmem_instances;
 	Vulkan::BufferHandle blender_divider_lut_buffer;
 	Vulkan::BufferViewHandle blender_divider_buffer;
 
@@ -408,6 +453,7 @@ private:
 
 		MappedBuffer span_info_jobs;
 		Vulkan::BufferViewHandle span_info_jobs_view;
+		Vulkan::BufferViewHandle texel_triangle, texel_attribute, texel_derived, texel_offsets, texel_tile;
 	};
 
 	struct RenderBuffersUpdater
@@ -476,6 +522,7 @@ private:
 		uint32_t num_spans = 0, num_triangles = 0;
 		std::vector<StaticRasterizationState> raster_states;
 		Vulkan::BufferHandle tmem_copy;
+		Vulkan::BufferViewHandle tmem_view; // only with texel_data
 		uint32_t color_begin = 0, color_end = 0, depth_begin = 0, depth_end = 0;
 		// Joey64 N64_DBOX_STATS: the pass's primitive box (1x pixels), replayed with the pass.
 		int box_x0 = 0, box_y0 = 0, box_x1 = 0, box_y1 = 0;
@@ -487,6 +534,7 @@ private:
 	};
 	std::vector<DeferredUpscaled> deferred_upscaled;
 	std::vector<Vulkan::BufferHandle> deferred_tmem_pool;
+	std::vector<Vulkan::BufferViewHandle> deferred_view_pool; // beside deferred_tmem_pool, null without texel_data
 	bool defer_upscaled = false;
 	// A 1x-only pass drew where a held-back pass draws: the next upscaled pass's domain update would copy that
 	// up before the held pass draws, so the held passes go first then.
@@ -547,6 +595,7 @@ private:
 	// Joey64 dev N64_RDP_QUAD (queue 825): the upscaled shading pass through joey/rasterizer_quad.inc (textures and
 	// shade once per 2x2 block of upscaled pixels), when quad_ready().
 	bool quad_ready();
+	bool program_ready(Vulkan::CommandBuffer &cmd, Vulkan::Program *program); // its pipeline is built, or else asked for
     Vulkan::Program *rg353_program = nullptr;
     Vulkan::Program *rg353_bin = nullptr;
     uint8_t rg353_cut[64 * 64] = {};
