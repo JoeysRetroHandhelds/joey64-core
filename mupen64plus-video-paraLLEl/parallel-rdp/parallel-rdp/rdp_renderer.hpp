@@ -534,6 +534,7 @@ private:
 	// Joey64 dev N64_RDP_QUAD (queue 825): the upscaled shading pass through joey/rasterizer_quad.inc (textures and
 	// shade once per 2x2 block of upscaled pixels), when quad_ready().
 	bool quad_ready();
+	bool program_ready(Vulkan::CommandBuffer &cmd, Vulkan::Program *program); // its pipeline is built, or else asked for
     Vulkan::Program *rg353_program = nullptr;
     Vulkan::Program *rg353_bin = nullptr;
     uint8_t rg353_cut[64 * 64] = {};

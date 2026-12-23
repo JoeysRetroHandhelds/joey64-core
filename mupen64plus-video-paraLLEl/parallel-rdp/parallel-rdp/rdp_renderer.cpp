@@ -2420,7 +2420,8 @@ void Renderer::draw_shaded_primitive(TriangleSetup &setup, const AttributeSetup 
 		stream.attribute_setup.add(attr);
 	}
 
-	stream.derived_setup.add(build_derived_attributes(attr));
+	const auto derived = build_derived_attributes(attr);
+	stream.derived_setup.add(derived);
 	stream.scissor_setup.add(stream.scissor_state);
 
 	deduce_static_texture_state(setup.tile & 7, setup.tile >> 3);
@@ -3333,6 +3334,24 @@ bool Renderer::quad_ready()
 		LOGI("quad shading: textures and shade once per 2x2 block at %ux (N64_RDP_QUAD)\n", caps.upscaling);
 	}
 	return true;
+}
+
+// Sets program when its pipeline for the state set on cmd is built; else asks the worker for it and returns false.
+bool Renderer::program_ready(Vulkan::CommandBuffer &cmd, Vulkan::Program *program)
+{
+	cmd.set_program(program);
+	if (caps.force_sync)
+		return true;
+	Vulkan::DeferredPipelineCompile compile;
+	cmd.extract_pipeline_state(compile);
+	if (program->get_pipeline(compile.hash).pipeline != VK_NULL_HANDLE)
+		return true;
+	if (pipeline_worker && pending_async_pipelines.insert(compile.hash).second)
+	{
+		pipelines_pushed.fetch_add(1, std::memory_order_relaxed);
+		pipeline_worker->push(std::move(compile));
+	}
+	return false;
 }
 
 void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &tmem, bool upscaling)
