@@ -779,6 +779,7 @@ static void fill(void) { cmd(0xf6000000u | 319u << 14 | 239u << 2, 0); }
 static void paint(uint32_t at, int k) { for (int y = 0; y < 240; y++) for (int x = 0; x < 320; x++) { int v = (x * 7 / (10 + 3 * k) + y * (3 + k) / 11) & 31; half(at + 2 * (y * 320 + x), v << 11 | v << 6 | v << 1 | 1); } }
 static struct ws_state ws;
 static int task(void) { cmd(0xdf000000u, 0); return ws_task(&ws, ram_rd, 0, 0x1000, WS_F3DEX2, -1); }
+static int jit(void) { cmd(0xdf000000u, 0); ws_scan(&ws.s, ram_rd, 0, 0x1000, WS_F3DEX2, &ws.z); return ws_jit(&ws); }
 static void shapes(void)
 {
     const uint32_t A = 0x200000, B = 0x240000, C = 0x280000, P = 0x300000;
@@ -815,6 +816,14 @@ static void shapes(void)
         begin(I); camera(8, 8, 304, 224); CHECK(task() == 0 && ws_shown(&ws, I) == 0, "a page is wide for the small models its second task draws (2D %d%%, 3D %d%%)", ws.s.bgc, ws.s.geo);
     }
     begin(C); camera(8, 8, 304, 224); CHECK(task() == 1 && ws_shown(&ws, C) == 1, "the next picture is taken for the page before it");
+    /* the same through the recompiler's check */
+    memset(&ws, 0, sizeof(ws));
+    for (int k = 0; k < 3; k++) {
+        const uint32_t I = k & 1 ? B : A;
+        page = 0; begin(I); fill(); image(P, 0, 0, 320, 240, 320); camera(0, 0, 320, 240); CHECK(jit() == 0, "recompiler: a page's first task is wide");
+        begin(I); camera(8, 8, 304, 224); CHECK(jit() == 0, "recompiler: a page is wide for its second task (2D %d%%, 3D %d%%)", ws.s.bgc, ws.s.geo);
+    }
+    begin(C); camera(8, 8, 304, 224); CHECK(jit() == 1, "recompiler: the next picture is taken for the page before it");
     /* a scene's first picture has its background only, its 3D comes with the next: no single 4:3 picture between. Without 3D the next one is a page */
     for (int i = 0; i < 2; i++) {
         memset(&ws, 0, sizeof(ws)); begin(B); camera(0, 0, 320, 240); task(); ws_shown(&ws, B); begin(A); fill(); task(); ws_shown(&ws, A);

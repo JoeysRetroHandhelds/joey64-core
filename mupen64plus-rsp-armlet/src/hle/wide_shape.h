@@ -631,6 +631,20 @@ static inline int ws_task(struct ws_state *w, ws_rd_fn rd, void *t, uint32_t dl,
     b->age = w->age;
     return w->last = w->fwide;
 }
+/* The same for a task that runs on the recompiler and has a camera, after ws_scan: 0 it is a flat page, by itself or with the page's tasks
+ * before it on the same image. */
+static inline int ws_jit(struct ws_state *w)
+{
+    const struct ws_scan *s = &w->s;
+    const int seen = s->ok && s->ncam, page = seen && (ws_page(s) || (w->page && s->bgc >= 70 && s->geo < WS_GEO_OUT));
+    if (seen) w->page = page;
+    w->z.pg = 0;
+    if (page && s->bgc >= 70) {
+        w->z.pg = s->cimg; w->z.pbgc = s->bgc; w->z.pgeo = s->geo;
+        memcpy(w->z.pgg, s->gg, sizeof(s->gg));
+    }
+    return !seen || (!page && ws_is_3d(s));
+}
 /* the shape of the picture the VI shows from this address */
 static inline int ws_shown(struct ws_state *w, uint32_t origin)
 {

@@ -351,8 +351,8 @@ static int ws_still(uint8_t *ram, int cam)
         memcpy(prev, pic, sizeof(prev));
         return ok = 1;
     }
-    /* (Mickey's Speedway USA blurs the race behind its pause menu a little more with each picture: 0.8 like the one before, 0.5 like the first) */
-    ok = ok && (ws_like(pic, sig) >= 0.9 || (ws_like(pic, prev) >= 0.75 && ws_like(pic, sig) >= 0.4));
+    /* (Mickey's Speedway USA blurs the race behind its pause menu a little more with each picture: 0.8 like the one before, or 0.65 as its two images take turns, 0.5 to 0.88 like the first) */
+    ok = ok && (ws_like(pic, sig) >= 0.8 || (ws_like(pic, prev) >= 0.75 && ws_like(pic, sig) >= 0.4));
     memcpy(prev, pic, sizeof(prev));
     return ok;
 }
@@ -378,7 +378,6 @@ void armlet_wide_task(const struct armlet_ctx *c, int own)
  * can be widened, so its pictures are wide while it loads some (one of the last three tasks did), unless the list says it is a flat page. */
 void armlet_wide_task_jit(const struct armlet_ctx *c)
 {
-    struct ws_scan *s = &g_ws.s;
     int w;
     if (g_wide_on <= 0 || g_ws_off)
         return;
@@ -395,9 +394,8 @@ void armlet_wide_task_jit(const struct armlet_ctx *c)
     if (w) {
         g_ws_kind = ws_kind_at(ws_rdram, c->rsp.RDRAM, armlet_dmem32(c, ARMLET_TASK_UCODE_DATA));
         if (g_ws_kind != WS_NONE) {
-            ws_scan(s, ws_rdram, c->rsp.RDRAM, armlet_dmem32(c, ARMLET_TASK_DATA_PTR), g_ws_kind, &g_ws.z);
-            if (s->ok && s->ncam && !ws_is_3d(s))
-                w = 0;
+            ws_scan(&g_ws.s, ws_rdram, c->rsp.RDRAM, armlet_dmem32(c, ARMLET_TASK_DATA_PTR), g_ws_kind, &g_ws.z);
+            w = ws_jit(&g_ws);
         }
     }
     memset(g_ws.buf, 0, sizeof(g_ws.buf));              /* (the scanout goes by the last shape) */
