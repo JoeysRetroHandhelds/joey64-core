@@ -314,8 +314,8 @@ extern "C"
 		} while (++i <= count);
 
 #ifdef PARALLEL_INTEGRATION
-		if (rsp_wide_dma && length == 64 && count == 0 && !((dest - 64) & 0x1000) && ((dest - 64) & 0xfff) <= 0xfc0)
-			rsp_wide_dma(rsp->dmem + (((dest - 64) & 0xfff) >> 2));
+		if (rsp_wide_dma && (length == 64 || length == 72) && count == 0 && !((dest - length) & 0x1000) && ((dest - length) & 0xfff) <= 0xfc0)
+			rsp_wide_dma(rsp->dmem + (((dest - length) & 0xfff) >> 2)); // (72: F3DEX 0.96 and 1.00 give the length as 64, not 63)
 #endif
 
 		*rsp->cp0.cr[CP0_REGISTER_DMA_DRAM] = source;
