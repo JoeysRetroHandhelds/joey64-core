@@ -1249,6 +1249,9 @@ int main(void)
         g_omh = 0xef000000u | (2u << 20); g_cc_seen = 1; g_cc0 = 0xfc121824u; g_cc1 = 0xff33ffffu; ncap = 0;
         wide2d_rect(0, capture, 0xe4000000u | (240u << 12) | 80u, (80u << 12) | 40u, 0, (4096u << 16) | 1024u, 0, 0, 0);
         CHECK(ncap == 8 && cap[7][0] == g_cc0 && cap[7][1] == g_cc1 && (cap[4][1] >> 16) == 1365, "copy rect: %d commands, step %u", ncap, cap[4][1] >> 16);
+        for (int k = 0, n = 0; k < ncap; k++)           /* (its colour key and YUV conversion are off in 1-cycle) */
+            if (cap[k][0] >> 24 == 0xef && !n++)
+                CHECK(!(cap[k][0] & 0x100) && (cap[k][0] >> 9 & 7) == 6, "copy rect: the othermode %08x", cap[k][0]);
         /* left as they are: flipped, marked, nearly full width */
         g_omh = 0xef000000u | (2u << 12); ncap = 0;
         wide2d_rect(0, capture, 0xe5000000u | (240u << 12) | 80u, (80u << 12) | 40u, 1, 2, 0, 0, 0);

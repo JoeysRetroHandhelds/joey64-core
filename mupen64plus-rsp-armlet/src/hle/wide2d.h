@@ -1844,7 +1844,8 @@ static inline int wide2d_rect0(void *ctx, wide_emit_fn emit, uint32_t w0, uint32
         nw1 = (w1 & 0xff000fffu) | ((uint32_t)nxl << 12) | (fine ? WIDE2D_FINE : 0);
         nh2 = ((uint32_t)(uint16_t)nd << 16) | (h2 & 0xffff);
         if (copy) {
-            uint32_t h = (omh & ~((3u << 20) | (3u << 12) | (1u << 19))) | (soft ? (2u << 12) : 0);
+            /* (what copy mode ignores is put off: perspective, detail and mipmaps, YUV conversion, and the colour key, which made Dark Rift's HUD see-through) */
+            uint32_t h = (omh & ~((3u << 20) | (3u << 12) | (7u << 16) | (1u << 19) | (7u << 9) | (1u << 8))) | (6u << 9) | (soft ? (2u << 12) : 0);
             if (emit(ctx, 0xe7000000u, 0) || emit(ctx, h, 0x00504240u) || emit(ctx, 0xfcffffffu, 0xfffcf279u))
                 return 1;
         } else if (repoint) {
