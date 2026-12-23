@@ -326,7 +326,7 @@ static void ws_draw(int w)
  * Indiana Jones' inventory, copied in tiles while its page is made)? cam: whether the last three tasks had a camera; sees 192 points of the picture. */
 static int ws_still(uint8_t *ram, int cam)
 {
-    static int16_t sig[WS_CELLS];
+    static int16_t sig[WS_CELLS], prev[WS_CELLS];       /* the last picture with a camera, and the one before this */
     static int ok;
     int16_t pic[WS_CELLS];
     struct wide2d_win w;
@@ -348,9 +348,13 @@ static int ws_still(uint8_t *ram, int cam)
     ws_picture(g_w2s.ca & 0x7fffff, g_w2s.cw, box, ws_rdram, ram, pic);
     if (cam) {
         memcpy(sig, pic, sizeof(sig));
+        memcpy(prev, pic, sizeof(prev));
         return ok = 1;
     }
-    return ok = ok && ws_like(pic, sig) >= 0.9;
+    /* (Mickey's Speedway USA blurs the race behind its pause menu a little more with each picture: 0.8 like the one before, 0.5 like the first) */
+    ok = ok && (ws_like(pic, sig) >= 0.9 || (ws_like(pic, prev) >= 0.75 && ws_like(pic, sig) >= 0.4));
+    memcpy(prev, pic, sizeof(prev));
+    return ok;
 }
 /* before a fresh graphics task (under the front-end lock: the validator pauses N64_WIDE for its own) */
 void armlet_wide_task(const struct armlet_ctx *c, int own)
