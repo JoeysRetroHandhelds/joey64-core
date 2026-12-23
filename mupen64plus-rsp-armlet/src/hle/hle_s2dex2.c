@@ -171,34 +171,15 @@ static int s2_sprite(struct f3 *f, uint32_t w1, int fresh)
     struct hle_task *t = f->t;
     static uint32_t cp[1024];
     unsigned s7 = AT, n, i, k;
-    int rc, c = 0;
+    int rc;
     if (f->ov == OV_UNKNOWN)
         return hle_decline(t, "unknown overlay");
     if (f->ov != S2_OV_A)
         f3_overlay_load(f, S2_OV_A);
     if (fresh)
         f3_dma_rd(f, 0x3c0, seg_addr(t, w1), 23);
-    {
-        const double a = (int32_t)s2_lw(t, MX) / 65536., b = (int32_t)s2_lw(t, MX + 4) / 65536., x0 = s2_lh(t, 0x3c0), y0 = s2_lh(t, 0x3c8);
-        const double sx = s2_lhu(t, 0x3c2), sy = s2_lhu(t, 0x3ca), wd = sx > 0 ? s2_lhu(t, 0x3c4) * 128. / sx : 0, ht = sy > 0 ? s2_lhu(t, 0x3cc) * 128. / sy : 0;
-        const int X = s2_lh(t, MX + 16);
-        double l = 1e9, r = -1e9;
-        for (k = 0; k < 4; k++) {
-            const double v = X + a * (x0 + (k & 1 ? wd : 0)) + b * (y0 + (k & 2 ? ht : 0));
-            l = v < l ? v : l; r = v > r ? v : r;
-        }
-        memcpy(cp, t->dmem, sizeof cp);
-        if (wide2d_sprite((int)l, (int)r, &c)) {
-            const int nx = wide2d_x(X, c);
-            for (i = 0; i < 8; i += 4) {
-                const uint32_t v = (uint32_t)(((int64_t)(int32_t)s2_lw(t, MX + i) * g_wide_k) >> 16);
-                for (k = 0; k < 4; k++)
-                    ((uint8_t *)cp)[(MX + i + k) ^ 3] = (uint8_t)(v >> (24 - 8 * k));
-            }
-            ((uint8_t *)cp)[(MX + 16) ^ 3] = (uint8_t)(nx >> 8);
-            ((uint8_t *)cp)[(MX + 17) ^ 3] = (uint8_t)nx;
-        }
-    }
+    memcpy(cp, t->dmem, sizeof cp);
+    wide2d_sprite_mtx(cp, 0x3c0, MX);
     rc = s2dex2_obj_sprite(cp, &s7);
     if (rc != S2_DONE)
         return rc == S2_CLIPPED ? HLE_OK : hle_decline(t, "S2DEX sprite");

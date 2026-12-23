@@ -26,7 +26,7 @@ enum {
     S2_IN = 0x3c0, S2_IN_END = 0x500, S2_OUT = 0x588, S2_THR = 0x8a8, S2_OUT_END = 0x960,
     S2_SCISSOR = 0xc0, S2_OMH = 0xc8, S2_OML = 0xcc, S2_DEPTH = 0xd0, S2_TSTATE = 0xd2, S2_WP = 0xd4, S2_H0 = 0xd8, S2_H1 = 0xe0, S2_SEGS = 0xe8, S2_STACK = 0x128,
     S2_CONSTS = 0x170, S2_RMBYTE = 0x250, S2_FLAGS = 0x2a0, S2_OVL = 0x2f0, S2_JT_LO = 0x2aa, S2_JT_HI = 0x4aa, S2_MWTAB = 0x3b6, S2_MMTAB = 0x3b8,
-    S2_TXTR = 0x518, S2_SPRITE = 0x530, S2_BGOBJ = 0x520, S2_V29 = 0x190, S2_OV_ADDR = 0x238, S2_OV_LEN = 0x730
+    S2_TXTR = 0x518, S2_SPRITE = 0x530, S2_BGOBJ = 0x520, S2_V29 = 0x190, S2_MTX = 0x1d0, S2_OV_ADDR = 0x238, S2_OV_LEN = 0x730
 };
 
 static inline uint32_t s2_ld32(const struct hle_task *t, unsigned a)     /* a word at any address (the RSP's LW wraps inside DMEM a byte at a time) */
@@ -125,12 +125,46 @@ static void s2_dma_rd(struct f3dex_task *f, unsigned mem, uint32_t dram, uint32_
     hle_dma_read(f->t, mem, dram, len);
 }
 
+/* N64_WIDE: the commands in the output buffer go out one by one, the rectangles by wide2d.h's rule (a sprite's triangles were made with a squeezed matrix) */
+static int s2_flush_wide(struct f3dex_task *f)
+{
+    struct hle_task *t = f->t;
+    uint32_t c[512];
+    unsigned n = (f->s7 - S2_OUT) / 4, i, k;
+    if (n > 512)
+        return hle_decline(t, "S2DEX output range");
+    for (i = 0; i < n; i++)
+        c[i] = hle_dm32(t, S2_OUT + 4 * i);
+    f->s7 = S2_OUT;
+    for (i = 0; i + 1 < n; ) {
+        unsigned op = c[i] >> 24 & 0x3f;
+        if (op >= 0x08 && op <= 0x0f) {
+            k = i + 8 + (op & 4 ? 16 : 0) + (op & 2 ? 16 : 0) + (op & 1 ? 4 : 0);
+            for (; i < k && i + 1 < n; i += 2)
+                if (emit8(f, c[i], c[i + 1]) != HLE_OK)
+                    return HLE_DECLINE;
+        } else if ((op == 0x24 || op == 0x25) && i + 3 < n) {
+            if (wide2d_on() ? wide2d_rect(f, w2e, c[i] | 0xc0000000u, c[i + 1], c[i + 2], c[i + 3], hle_dm32(t, S2_OMH), hle_dm32(t, S2_OML), NULL)
+                            : w2e(f, c[i], c[i + 1]) || w2e(f, c[i + 2], c[i + 3]))
+                return HLE_DECLINE;
+            i += 4;
+        } else {
+            if (wide2d_pass(f, w2e, op >= 0x24 ? c[i] | 0xc0000000u : c[i], c[i + 1]))
+                return HLE_DECLINE;
+            i += 2;
+        }
+    }
+    return HLE_OK;
+}
+
 /* the commands written at the output pointer go to the FIFO when it is above the threshold (the flush check after every command: db0 / dbc), as one chunk */
 static int s2_flush(struct f3dex_task *f)
 {
     struct hle_task *t = f->t;
     unsigned n = f->s7 - S2_OUT;
     int w;
+    if (g_wide_k > 0)
+        return s2_flush_wide(f);
     if (f->exact) {
         if (flush(f, n) != HLE_OK)
             return HLE_DECLINE;
@@ -204,12 +238,23 @@ static int s2_rect(struct f3dex_task *f, uint32_t w1, int fresh, int rot)
 static int s2_sprite(struct f3dex_task *f, uint32_t w1, int fresh)
 {
     struct hle_task *t = f->t;
-    unsigned s7 = f->s7;
+    unsigned s7, i;
+    uint32_t mx[5];
     int rc;
+    if (g_wide_k > 0 && s2_flush(f) != HLE_OK)              /* (the image and the scissor it goes into, for the squeeze) */
+        return HLE_DECLINE;
+    s7 = f->s7;
     s2_ovl(f, 1);
     if (fresh)
         s2_dma_rd(f, S2_SPRITE, seg(f, w1), 23);
+    for (i = 0; i < 5; i++)
+        mx[i] = hle_dm32(t, S2_MTX + 4 * i);
+    if (g_wide_k > 0)
+        wide2d_sprite_mtx(t->dmem, S2_SPRITE, S2_MTX);
     rc = s2dex1_obj_sprite(t->dmem, &s7);
+    if (g_wide_k > 0)
+        for (i = 0; i < 5; i++)
+            hle_st32(t, S2_MTX + 4 * i, mx[i]);
     if (rc == S2_UNSUPPORTED)
         return hle_decline(t, "S2DEX sprite");
     if (rc == S2_CLIPPED)
@@ -288,7 +333,10 @@ static int s2_loadtxtr(struct f3dex_task *f, uint32_t w0, uint32_t w1, int *earl
 /* G_LOAD_UCODE: the microcode's handler on the interpreter (load_ucode: the registers as the loop leaves them) */
 static int s2_loaduc(struct f3dex_task *f, struct hle_cpu *c, uint32_t w0, uint32_t w1)
 {
-    int r = load_ucode(f, c, w0, w1);
+    int r;
+    if (g_wide_k > 0 && s2_flush(f) != HLE_OK)
+        return HLE_DECLINE;
+    r = load_ucode(f, c, w0, w1);
     return r == HLE_STOP ? HLE_OK : r == HLE_OK ? S2R_FINISH : HLE_DECLINE;
 }
 
@@ -308,6 +356,15 @@ static int s2_cmd(struct f3dex_task *f, struct hle_cpu *c, unsigned op, uint32_t
         hle_st32(t, S2_H1, w1);
         return HLE_OK;
     case S2K_HALF2:                                         /* completes a texture rectangle: 16 bytes */
+        if (g_wide_k > 0 && wide2d_on()) {
+            struct wide2d_src src = { f, f->k0, 1, 0, w2_rd, w2_seg, NULL, NULL, 0, hle_dm8(t, S2_DEPTH) / 4, { 0 } };
+            int i;
+            for (i = 0; i < src.depth && i < 18; i++)
+                src.ret[i] = hle_dm32(t, S2_STACK + 4 * (unsigned)i);
+            if (s2_flush(f) != HLE_OK)
+                return HLE_DECLINE;
+            return wide2d_rect(f, w2e, hle_dm32(t, S2_H0) | 0xc0000000u, hle_dm32(t, S2_H0 + 4), hle_dm32(t, S2_H1), w1, hle_dm32(t, S2_OMH), hle_dm32(t, S2_OML), &src) ? HLE_DECLINE : HLE_OK;
+        }
         hle_st32(t, f->s7, hle_dm32(t, S2_H0));
         hle_st32(t, f->s7 + 4, hle_dm32(t, S2_H0 + 4));
         hle_st32(t, f->s7 + 8, hle_dm32(t, MUT(527, S2_H1, S2_H1 + 4)));
@@ -454,6 +511,11 @@ static int s2_cmd(struct f3dex_task *f, struct hle_cpu *c, unsigned op, uint32_t
 static int s2_end(struct f3dex_task *f, struct hle_cpu *c)
 {
     struct hle_task *t = f->t;
+    if (g_wide_k > 0) {                                     /* (what is left goes through the 2D rule too; the microcode finds its buffer empty, as after a flush) */
+        if (s2_flush(f) != HLE_OK)
+            return HLE_DECLINE;
+        wide2d_task_end(f, w2e);
+    }
     sync_out(f);
     c->r[HLE_REG_S7] = f->s7;
     c->pc = f->s2->pc[S2P_enddl];

@@ -1080,6 +1080,38 @@ static inline int wide2d_sprite(int l, int r, int *c)
     return w.r > w.l && !(l <= w.l + 4 && r >= w.r - 4);
 }
 
+/* an S2DEX sprite (the uObjSprite at obj, the object matrix at mtx, in the DMEM image dm): its matrix squeezed about the picture's centre, when it is */
+static inline int wide2d_sprite_mtx(uint32_t *dm, unsigned obj, unsigned mtx)
+{
+#define W2_B(a) (((uint8_t *)dm)[(a) ^ 3])
+#define W2_H(a) ((unsigned)W2_B(a) << 8 | W2_B((a) + 1))
+#define W2_W(a) ((int32_t)((uint32_t)W2_H(a) << 16 | W2_H((a) + 2)))
+    const double a = W2_W(mtx) / 65536., b = W2_W(mtx + 4) / 65536., x0 = (int16_t)W2_H(obj), y0 = (int16_t)W2_H(obj + 8);
+    const double sx = W2_H(obj + 2), sy = W2_H(obj + 10), wd = sx > 0 ? W2_H(obj + 4) * 128. / sx : 0, ht = sy > 0 ? W2_H(obj + 12) * 128. / sy : 0;
+    const int X = (int16_t)W2_H(mtx + 16);
+    double l = 1e9, r = -1e9;
+    unsigned i, k;
+    int c = 0, nx;
+    for (k = 0; k < 4; k++) {
+        const double v = X + a * (x0 + (k & 1 ? wd : 0)) + b * (y0 + (k & 2 ? ht : 0));
+        l = v < l ? v : l; r = v > r ? v : r;
+    }
+    if (!wide2d_sprite((int)l, (int)r, &c))
+        return 0;
+    nx = wide2d_x(X, c);
+    for (i = 0; i < 8; i += 4) {
+        const uint32_t v = (uint32_t)(((int64_t)W2_W(mtx + i) * g_wide_k) >> 16);
+        for (k = 0; k < 4; k++)
+            W2_B(mtx + i + k) = (uint8_t)(v >> (24 - 8 * k));
+    }
+    W2_B(mtx + 16) = (uint8_t)(nx >> 8);
+    W2_B(mtx + 17) = (uint8_t)nx;
+    return 1;
+#undef W2_B
+#undef W2_H
+#undef W2_W
+}
+
 /* a fill rectangle: drawn in 1- or 2-cycle mode it is part of the layout (a gauge, a box's shade); in fill mode only a narrow one is,
  * the others clear a view */
 static inline void wide2d_fill(uint32_t *w0, uint32_t *w1)
