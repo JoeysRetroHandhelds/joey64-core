@@ -21,6 +21,8 @@
 #include "hle.h"
 #include "hle_fx.h"
 #include "hle_internal.h"
+#include "wide.h"
+#include "wide2d.h"
 
 #ifdef ARMLET_NATIVE
 
@@ -139,6 +141,17 @@ static unsigned classify(unsigned pc)
     return K_FALLBACK;
 }
 
+/* N64_WIDE 2D (wide2d.h): the emitter */
+static int w2i(void *c, uint32_t w0, uint32_t w1)
+{
+    struct indy *f = (struct indy *)c;
+    uint32_t s0 = REG(f, R_S0);
+    hle_st32(f->t, s0, w0);
+    hle_st32(f->t, s0 + 4, w1);
+    REG(f, R_S0) = s0 + 8;
+    return REG(f, R_S0) > OUT_FLUSH && flush(f) != HLE_OK;
+}
+
 static int cmd_other(struct indy *f, int conditional)
 {
     struct hle_task *t = f->t;
@@ -156,6 +169,8 @@ static int cmd_other(struct indy *f, int conditional)
     st32u(t, 0x120 + a0, word);
     REG(f, R_S3) = hle_dm32(t, PB + 16);
     REG(f, R_S4) = hle_dm32(t, PB + 20);
+    if (g_wide_k > 0)
+        REG(f, R_S3) = wide2d_om(REG(f, R_S3), REG(f, R_S4));
     /* the pair of mode words goes to the output buffer as one SET_OTHER_MODES command, in place of the last command if that was one */
     if (MUT(172, s0 != OUT_LO && hle_dm8(t, s0 - 8) == 0xef, 0)) {
         hle_st32(t, s0 - 8, REG(f, R_S3));
@@ -277,6 +292,8 @@ static int cmd_texrect(struct indy *f, unsigned off)
     REG(f, R_S1) += 8;
     if ((rc = call_deferred(f, RA_TEXRECT)) != HLE_OK)
         return rc;
+    if (g_wide_k > 0 && wide2d_on())
+        return wide2d_rect(f, w2i, chunk_word(f, off), chunk_word(f, off + 4), chunk_word(f, off + 8), chunk_word(f, off + 12), hle_dm32(t, PB + 16), hle_dm32(t, PB + 20), NULL) ? HLE_DECLINE : HLE_OK;
     s0 = REG(f, R_S0);
     for (i = 0; i < 4; i++)
         hle_st32(t, s0 + 4 * i, chunk_word(f, off + 4 * i));
@@ -356,6 +373,10 @@ static void indy_vctx(struct indy *f, struct f3d_vctx *c)
         c->fogw[k] = (int16_t)hle_dm16(t, 0x160 + 2 * k);
     c->flags_variant = F3D_FLAGS_SM64;
     c->clip_acc = 1;                                    /* (the accumulator lane that the weight starts from holds 1 here) */
+    if (g_wide_on > 0) {                                /* N64_WIDE (wide.h, off by default): one combined matrix, as in Rare's builds (hle_rare.c) */
+        wide_product(&c->mp, c->vscale[0], c->vscale[1], c->vtrans[0], c->vtrans[1]);
+        c->vtrans[0] = (int16_t)(c->vtrans[0] + g_wide_vt);
+    }
 }
 
 /* The vertex transform (pc 0x834 .. 0x9e4) of n vertices (at least one: the loop body runs once whatever n is) from the 8-byte positions at DMEM 0x170 to the records at 0x600 (40 bytes each). The
@@ -379,6 +400,16 @@ static int cmd_vertices(struct indy *f, unsigned n)
         in[i].x = (int16_t)(hle_dm16(t, POS + 8 * i) + hle_dm16(t, VOFF));
         in[i].y = (int16_t)(hle_dm16(t, POS + 8 * i + 2) + MUT(179, hle_dm16(t, VOFF + 2), 0));
         in[i].z = (int16_t)(hle_dm16(t, POS + 8 * i + 4) + hle_dm16(t, VOFF + 4));
+    }
+    if (g_wide_k > 0 && n && !g_w2s.psq && !wide_is_perspective(&c.mp)) {      /* (N64_WIDE 2D: a flat batch, by its own place) */
+        double v[32][3];
+        for (i = 0; i < n; i++) { v[i][0] = in[i].x; v[i][1] = in[i].y; v[i][2] = in[i].z; }
+        g_ortho_pending = 1;
+        if (wide2d_batch(&c.mp, v, n, NULL)) {
+            wide_squeeze_x(&c.mp, g_wide_k);
+            c.vtrans[0] = (int16_t)(c.vtrans[0] + g_wide_vt);
+        }
+        g_sq2d = 0;                                     /* (its sampling stays the game's) */
     }
     f3d_vtx_xform(&c, in, tot, out);
     for (i = 0; i < tot; i++) {
@@ -1027,6 +1058,9 @@ static int step(struct indy *f, int *done)
             rc = cmd_texrect(f, off);
             if (rc != HLE_OK)
                 return rc;
+        } else if (g_wide_k > 0) {
+            if (wide2d_pass(f, w2i, w0, w1))
+                return HLE_DECLINE;
         } else {
             hle_st32(t, s0, w0);
             hle_st32(t, s0 + 4, w1);
@@ -1259,6 +1293,8 @@ static int indy_run(struct hle_task *t, const struct hle_ucode *u)
     f.hybrid = getenv("HLE_INDY_HYBRID") != NULL;
     f.lockstep = getenv("HLE_INDY_LOCKSTEP") != NULL;
     f.ovl_dev = getenv("HLE_INDY_OVL") != NULL;
+    if (g_wide_k)
+        wide2d_task_begin();                            /* (N64_WIDE 2D) */
     rc = run_loop(&f, &done);
     if (f.hybrid)
         for (i = 0; i < 256; i++)

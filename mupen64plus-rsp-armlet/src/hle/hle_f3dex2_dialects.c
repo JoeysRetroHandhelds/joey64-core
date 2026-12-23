@@ -58,6 +58,14 @@ static int bg_lit_vtx(struct f3 *f)
         unsigned endslot = hle_dm16(t, F2_VTAB + (f->w0 & 0xfff));
         hle_dma_read(t, endslot - n * 16, va, n * 16 - 1);
     }
+    if (g_wide_k > 0 && n >= 1 && n <= 32 && !(va & 7)) {      /* (N64_WIDE: MVP is made, and a flat view's first batch looked at, there) */
+        struct fx2_vin in[32];
+        unsigned i;
+        for (i = 0; i < n; i++)
+            f2_ld_vin_rdram(t, va + 16 * i, &in[i]);
+        if (f3_wide_vtx(f, in, n) != HLE_OK)
+            return HLE_DECLINE;
+    }
     why = fbg_cmd_vtx(t, f->w0, va, f->lean, f->k0 - F2_IN_REFILL);
     return why ? hle_decline(t, why) : HLE_OK;
 }

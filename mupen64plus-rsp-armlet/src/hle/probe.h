@@ -72,6 +72,7 @@ struct armlet_ctx;
 void armlet_wide_task(const struct armlet_ctx *c, int own);     /* before a fresh graphics task: is its picture drawn wide? own: a microcode with commands of its own, its list is not read ahead */
 void armlet_wide_loaded(void);                          /* a save state was loaded (not run-ahead's own) */
 int armlet_wide_env(void);
+void armlet_wide_task_jit(const struct armlet_ctx *c);          /* the same for a microcode without a native build */
 void armlet_wide_dma(uint32_t *w);
 
 #ifdef __cplusplus

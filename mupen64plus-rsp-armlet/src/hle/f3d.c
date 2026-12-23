@@ -232,6 +232,7 @@ int g_om_seen;
  * the code's alone (Paper Mario's code widens its world but leaves its 4:3 menu perspectives, which N64_WIDE then squeezed). The
  * frames before the code's first projection (SM64: the first ~60 after a state load) are N64_WIDE's alone. */
 int g_wide_down;
+static int g_prod;                              /* wide_product: > 0 the 4:3 cameras lead, < 0 the widescreen ones */
 static int g_wide_recheck;                      /* a state was loaded since the last camera (armlet_wide_loaded) */
 static int g_wide_dma16;                        /* armlet_wide_dma saw a 16:9 camera */
 /* N64_WIDE_CODE=1 (dev, with N64_WIDE): played with a widescreen code, whose camera makes the game itself keep the scenery at the sides. A
@@ -251,35 +252,32 @@ int g_sq2d, g_om_restore;
 struct wide2d_counts g_w2;
 struct wide2d_state g_w2s;
 int g_wide_vt;
+static int g_wide_paused;
 /* the probe's canned tasks (probe.c) compare a derived build with the JIT, which never widens: N64_WIDE is off while one runs, and the
  * game's own state of it comes back afterwards */
 void armlet_wide_pause(int on)
 {
     static struct { int32_t k; int pend, sq, om, vt; } was;
     if (on) {
+        g_wide_paused = 1;
         was.k = g_wide_k; was.pend = g_ortho_pending; was.sq = g_sq2d; was.om = g_om_restore; was.vt = g_wide_vt;
         g_wide_k = g_ortho_pending = g_sq2d = g_om_restore = g_wide_vt = 0;
     } else {
+        g_wide_paused = 0;
         g_wide_k = was.k; g_ortho_pending = was.pend; g_sq2d = was.sq; g_om_restore = was.om; g_wide_vt = was.vt;
     }
 }
 /* Which pictures are drawn wide (wide_shape.h). One without a 3D camera is drawn with g_wide_k 0, exactly as with N64_WIDE off, and shown at
  * 4:3. N64_WIDE_FLAT=0: every picture wide, its 2D kept in proportion on stretched backgrounds. */
-static int32_t g_wide_on;                       /* the game's N64_WIDE, whatever the picture being drawn has */
+int32_t g_wide_on;                       /* the game's N64_WIDE, whatever the picture being drawn has */
 static struct ws_state g_ws;
 static int g_ws_off, g_ws_kind = WS_NONE, g_ws_cam, g_ws_shown, g_ws_load;
+static int g_ws_seen;                           /* tasks for which a camera armlet_wide_dma saw still counts */
+static int g_ws_native;                         /* tasks since a list was read for a native build: the game mixes microcodes */
 static unsigned g_ws_said;
 static uint32_t ws_rdram(void *t, uint32_t a) { return *(const uint32_t *)((const uint8_t *)t + (a & 0x7ffffc)); }
-/* before a fresh graphics task (under the front-end lock: the validator pauses N64_WIDE for its own) */
-void armlet_wide_task(const struct armlet_ctx *c, int own)
+static void ws_draw(int w)
 {
-    int w;
-    if (g_wide_on <= 0 || g_ws_off)
-        return;
-    g_ws_load = 0;
-    g_ws_kind = own ? WS_NONE : ws_kind_at(ws_rdram, c->rsp.RDRAM, armlet_dmem32(c, ARMLET_TASK_UCODE_DATA));
-    w = ws_task(&g_ws, ws_rdram, c->rsp.RDRAM, armlet_dmem32(c, ARMLET_TASK_DATA_PTR), g_ws_kind, g_ws_kind == WS_NONE ? g_ws_cam : -1);
-    g_ws_cam = 0;
     if (w == (g_wide_k > 0))
         return;
     g_wide_k = w ? g_wide_on : 0;                       /* as when a game starts: nothing of the last wide picture is current */
@@ -290,6 +288,52 @@ void armlet_wide_task(const struct armlet_ctx *c, int own)
         armlet_log(M64MSG_INFO, "wide: pictures are drawn %s from here (image %06x, cameras cover %d%%, 2D before them %d%%, 3D %d%%, %d draws, %d commands read)", w ? "wide" : "at 4:3",
                    g_ws.s.cimg, g_ws.s.cam, g_ws.s.bgc, g_ws.s.geo, g_ws.s.draws, g_ws.s.n);
     }
+}
+/* before a fresh graphics task (under the front-end lock: the validator pauses N64_WIDE for its own) */
+void armlet_wide_task(const struct armlet_ctx *c, int own)
+{
+    int w;
+    if (g_wide_on <= 0 || g_ws_off)
+        return;
+    g_ws_load = 0;
+    if (!own)
+        g_ws_native = 4;
+    g_ws_kind = own ? WS_NONE : ws_kind_at(ws_rdram, c->rsp.RDRAM, armlet_dmem32(c, ARMLET_TASK_UCODE_DATA));
+    w = ws_task(&g_ws, ws_rdram, c->rsp.RDRAM, armlet_dmem32(c, ARMLET_TASK_DATA_PTR), g_ws_kind, g_ws_kind == WS_NONE ? g_ws_cam > 0 || g_ws_seen > 0 : -1);     /* (g_ws_seen: a task the native build declined ran on the recompiler) */
+    if (g_ws_cam > 0)
+        g_ws_cam--;
+    if (g_ws_seen > 0)
+        g_ws_seen--;
+    ws_draw(w);
+}
+/* before a fresh graphics task of a microcode without a native build, which runs on the recompiler: only the cameras armlet_wide_dma sees it load
+ * can be widened, so its pictures are wide while it loads some (one of the last three tasks did), unless the list says it is a flat page. */
+void armlet_wide_task_jit(const struct armlet_ctx *c)
+{
+    struct ws_scan *s = &g_ws.s;
+    int w;
+    if (g_wide_on <= 0 || g_ws_off)
+        return;
+    g_ws_load = 0;
+    w = g_ws_seen > 0;
+    if (g_ws_seen > 0)
+        g_ws_seen--;
+    if (g_ws_native > 0) {                              /* a part (the HUD) of a picture whose other lists are read: it has their shape */
+        g_ws_native--;
+        ws_draw(g_ws.last);
+        return;
+    }
+    if (w) {
+        g_ws_kind = ws_kind_at(ws_rdram, c->rsp.RDRAM, armlet_dmem32(c, ARMLET_TASK_UCODE_DATA));
+        if (g_ws_kind != WS_NONE) {
+            ws_scan(s, ws_rdram, c->rsp.RDRAM, armlet_dmem32(c, ARMLET_TASK_DATA_PTR), g_ws_kind, &g_ws.z);
+            if (s->ok && s->ncam && !ws_is_3d(s))
+                w = 0;
+        }
+    }
+    memset(g_ws.buf, 0, sizeof(g_ws.buf));              /* (the scanout goes by the last shape) */
+    g_ws_kind = WS_NONE;
+    ws_draw(g_ws.last = w);
 }
 /* the VI is about to show the image at origin (video plugin) */
 void armlet_wide_scanout(uint32_t origin, const uint8_t *rdram, const uint8_t *dmem)
@@ -327,7 +371,7 @@ void armlet_wide_start(void)
     const char *e = getenv("N64_WIDE_CODE");
     g_wide_on = g_wide_k = wide_parse_env(getenv("N64_WIDE"));
     memset(&g_ws, 0, sizeof(g_ws));
-    g_ws_cam = g_ws_shown = g_ws_load = 0;
+    g_ws_cam = g_ws_seen = g_ws_native = g_ws_shown = g_ws_load = 0;
     g_ws_said = 0;
     g_ws_kind = WS_NONE;
     { const char *f = getenv("N64_WIDE_FLAT"); g_ws_off = f && *f == '0'; }
@@ -340,7 +384,7 @@ void armlet_wide_start(void)
     g_wide_wall = e && *e == '1';
     e = getenv("N64_WIDE_INK");
     g_wide_ink = e && *e == '1';
-    g_wide_down = g_wide_recheck = g_wide_dma16 = 0;
+    g_wide_down = g_wide_recheck = g_wide_dma16 = g_prod = 0;
     g_wide2d_cur = g_ortho_pending = g_sq2d = g_om_restore = g_om_seen = g_cc_seen = g_wide_vt = 0;
     memset(&g_w2s, 0, sizeof(g_w2s));
     if (g_wide_k > 0)
@@ -381,13 +425,21 @@ int wide_camera(const struct f3d_mtx *pj, int sx, int sy)
 }
 void armlet_wide_dma(uint32_t *w)
 {
-    if (g_wide_k <= 0 || g_wide_down || g_wide_dma16)
+    if (g_wide_on <= 0 || g_wide_paused || g_wide_down || g_wide_dma16)
         return;
+    if (g_wide_k <= 0) {                                /* a picture drawn at 4:3: the next one is wide if this has a camera */
+        uint32_t m[16];
+        memcpy(m, w, sizeof(m));
+        if (g_ws_seen < 3 && wide_words_squeeze(m, g_wide_on) == 1)
+            g_ws_seen = 3;
+        return;
+    }
     int r = wide_words_squeeze(w, g_wide_k);
     if (r == 2) {
         g_wide_dma16 = 1;
         armlet_log(M64MSG_INFO, "wide: a microcode without a native build loads a widescreen camera: its matrices are left alone for this run");
     } else if (r == 1) {
+        g_ws_seen = 3;
         g_wide2d_cur = 1;
         if (g_wide_dma_n++ % 4096 == 0)
             armlet_log(M64MSG_INFO, "wide: a microcode without a native build: camera matrix %lu squeezed as it was loaded", g_wide_dma_n);
@@ -404,8 +456,8 @@ void wide_mvp(const struct f3d_mtx *pj, struct f3d_mtx *mp, int sx, int sy, int 
     g_w2s.vp_tx = tx;
     g_w2s.vp_sy = sy;
     g_w2s.vp_ty = ty;
-    if (g_ws_kind == WS_NONE && g_wide_on > 0 && !g_ws_cam && abs(sx) >= 400 && abs(sy) >= 200 && wide_is_perspective(pj))
-        g_ws_cam = 1;                                   /* (a list wide_shape.h doesn't read: the next picture goes by this one; half the picture or more) */
+    if (g_ws_kind == WS_NONE && g_wide_on > 0 && !g_wide_paused && g_ws_cam < 3 && abs(sx) >= 400 && abs(sy) >= 200 && wide_is_perspective(pj))
+        g_ws_cam = 3;                                   /* (a list wide_shape.h doesn't read: the next pictures go by this one, for three tasks, as a picture can be made of several; half the picture or more) */
     if (g_wide_k <= 0)
         return;
     /* N64_WIDE_ASPECT=lo:hi (dev, the 23-game panel; later per verified title): the perspective aspects taken as the game's 4:3 picture.
@@ -470,6 +522,57 @@ void wide_mvp(const struct f3d_mtx *pj, struct f3d_mtx *mp, int sx, int sy, int 
     wide_note();
 }
 
+/* A combined matrix (model x view x projection) is all there is: Rare's and Factor 5's programs, or the game put the product there itself (gSPForceMatrix:
+ * the wrestling games, NBA Live). 1 when mp was squeezed. Its columns show the camera unless the model is stretched along one axis, and then its aspect says
+ * nothing (a stretched model looks like a widescreen camera, too): it goes by what most of them show, and a stand down needs a clear majority. */
+int wide_product(struct f3d_mtx *mp, int sx, int sy, int tx, int ty)
+{
+    const struct f3d_mtx pj = *mp;
+    int persp, in, d = 0;
+    double a;
+    if (g_wide_k <= 0) {
+        wide_mvp(&pj, mp, sx, sy, tx, ty);              /* (a camera in a picture drawn at 4:3 makes the next one wide) */
+        return 0;
+    }
+    persp = wide_persp_aspect(&pj, &a);
+    if (persp && !wide2d_offscreen()) {
+        enum wide_kind kind = wide_classify(a, sx, sy);
+        if (kind == WIDE_NORMAL && g_prod < 200)
+            g_prod++;
+        else if (kind == WIDE_ALREADY && g_prod > -200)
+            g_prod--;
+        if (kind == WIDE_NORMAL || (kind == WIDE_ALREADY && g_prod <= -200) || g_wide_down) {
+            wide_mvp(&pj, mp, sx, sy, tx, ty);
+            return g_w2s.psq;
+        }
+    }
+    g_wide_vt = 0;
+    g_w2s.psq = 0;
+    if (g_prod <= 0 || g_wide_down || wide2d_offscreen() || !(pj.i[0][3] || pj.f[0][3] || pj.i[1][3] || pj.f[1][3] || pj.i[2][3] || pj.f[2][3])) {
+        if (!persp)
+            wide_mvp(&pj, mp, sx, sy, tx, ty);
+        return 0;
+    }
+    g_w2s.vp_sx = sx;
+    g_w2s.vp_tx = tx;
+    g_w2s.vp_sy = sy;
+    g_w2s.vp_ty = ty;
+    wide2d_commit();
+    in = wide2d_inset(sx, tx, &d);
+    if (in < 0)
+        return 0;
+    if (in)
+        g_wide_vt = d;
+    wide_squeeze_x(mp, g_wide_k);
+    g_wide2d_cur = 1;
+    return g_w2s.psq = 1;
+}
+int wide_force(struct f3d_mtx *mp, int sx, int sy, int tx, int ty)
+{
+    const int flat = !(mp->i[0][3] || mp->f[0][3] || mp->i[1][3] || mp->f[1][3] || mp->i[2][3] || mp->f[2][3]), sq = wide_product(mp, sx, sy, tx, ty);
+    wide2d_recompute_(!flat);                           /* (2D through a forced matrix, No Mercy's health bars: decided at its first batch) */
+    return sq;
+}
 static int wide_forced;                                 /* N64_WIDE: the game put the combined matrix there itself (gSPForceMatrix) */
 static void mtx_recompute(struct hle_task *t, const struct f3d_layout *lay)
 {
@@ -489,6 +592,8 @@ static void mtx_recompute(struct hle_task *t, const struct f3d_layout *lay)
             g_ortho_pending = 1;
         else if (g_w2s.psq)
             g_ortho_pending = 2;                        /* decided at the next G_VTX (wide2d_on, the batch's place) */
+    } else if (g_wide_on > 0) {                         /* (Perfect Dark, whose list isn't read ahead: a camera in a picture drawn at 4:3 makes the next one wide) */
+        wide_mvp(&pj, &mp, (int16_t)hle_dm16(t, lay->viewport), (int16_t)hle_dm16(t, lay->viewport + 2), (int16_t)hle_dm16(t, lay->viewport + 8), (int16_t)hle_dm16(t, lay->viewport + 10));
     }
     f3d_store_mtx(&mp, t->dmem, lay->mp);
 }

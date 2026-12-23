@@ -716,6 +716,15 @@ static void shapes(void)
     memset(&ws, 0, sizeof(ws)); ws.last = 1; ws.hint = 1;
     CHECK(ws_shown(&ws, A) == 1, "a loaded wide picture is shown 4:3");
     begin(A); image(P, 0, 0, 320, 240, 320); CHECK(task() == 1, "the frozen scene of a loaded state is 4:3"); ws_shown(&ws, A);
+    /* four triangles in one command (F3DEXBG), and the game's own product in place of the microcode's (gSPForceMatrix) */
+    begin(B); camera(0, 0, 320, 240); dlp -= 8; cmd(0x10000000u, 1u << 20 | 2u << 15); cmd(0xdf000000u, 0); memset(&ws, 0, sizeof(ws));
+    CHECK(ws_task(&ws, ram_rd, 0, 0x1000, WS_F3DEXBG, -1) == 1 && ws.s.ncam == 1, "a camera's triangles, four to a command: %d cameras", ws.s.ncam);
+    memset(&ws, 0, sizeof(ws)); CHECK(ws_task(&ws, ram_rd, 0, 0x1000, WS_F3DEX2, -1) == 0, "the same command is nothing in F3DEX2");
+    begin(B); camera(0, 0, 320, 240); dlp = 0x1000 + 8 * 3; cmd(0xdc38000eu, 0x100000); cmd(0xdb0c0000u, 0x10000); cmd(0xd7000002u, 0); cmd(0x01004008u, 0x100300); cmd(0x05000204u, 0);
+    memset(&ws, 0, sizeof(ws)); CHECK(task() == 1 && ws.s.ncam == 1, "a forced matrix with a camera: %d cameras", ws.s.ncam);
+    for (int i = 0; i < 4; i++) { half(0x100006 + 8 * i, i == 3); half(0x100026 + 8 * i, 0); }
+    memset(&ws, 0, sizeof(ws)); CHECK(ws_task(&ws, ram_rd, 0, 0x1000, WS_F3DEX2, -1) == 0 && ws.s.ncam == 0, "a forced flat matrix is a camera");
+    CHECK(ws_kind_of("RSP Gfx ucode F3DEXBG     fifo 2.08  Yoshitaka") == WS_F3DEXBG, "Conker's microcode");
     CHECK(ws_kind_of("RSP Gfx ucode F3DEX       fifo 2.08  Yoshitaka") == WS_F3DEX2 && ws_kind_of("RSP Gfx ucode S2DEX  1.06 Yoshitaka") == WS_S2DEX1 && ws_kind_of("RSP Gfx ucode F3DEX.NoN 1.23") == WS_F3DEX && ws_kind_of("RSP SW Version: 2.0D, 04-01-96") == WS_F3D, "microcode names");
 }
 int main(void)

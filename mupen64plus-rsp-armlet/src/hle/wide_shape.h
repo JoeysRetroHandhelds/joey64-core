@@ -19,7 +19,7 @@
 #define WS_GX 16
 #define WS_GY 12
 #define WS_CELLS (WS_GX * WS_GY)
-enum { WS_F3D, WS_F3DEX, WS_F3DEX2, WS_S2DEX1, WS_S2DEX2, WS_NONE };
+enum { WS_F3D, WS_F3DEX, WS_F3DEX2, WS_F3DEXBG, WS_S2DEX1, WS_S2DEX2, WS_NONE };     /* (F3DEXBG: F3DEX2 with four triangles in one command) */
 typedef uint32_t (*ws_rd_fn)(void *t, uint32_t a);              /* the big-endian word at a RDRAM address */
 
 struct ws_tex { int l, t, r, b; int32_t s, tt, ds, dt; uint32_t a; int w; };    /* a 16-bit image's piece: whole pixels, S/T in 10.5 at its corner, steps 5.10, the image's address and width */
@@ -65,6 +65,8 @@ static inline int ws_kind_of(const char *s)
     v2 = g && *g == '2';
     if (strstr(s, "S2DEX"))
         return v2 ? WS_S2DEX2 : WS_S2DEX1;
+    if (v2 && strstr(s, "F3DEXBG"))
+        return WS_F3DEXBG;
     if (strstr(s, "F3D") || strstr(s, "L3D"))
         return v2 ? WS_F3DEX2 : WS_F3DEX;
     return strstr(s, "SW Version") ? WS_F3D : WS_NONE;
@@ -190,7 +192,8 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
     uint32_t seg[16] = { 0 }, ret[18], timg = 0, zimg = 0xffffffffu, la = 0, half1 = 0;
     int sp = 0, *sc = z->sc, vp[4] = { 0, 0, 0, 0 }, have_pj = 0, cam = 0, added = 0, texon = 0, copy = 0;
     int tw = 0, tsz = 0, tfm = 0, lw = 0, lblock = 0, lus = 0, lut = 0, l16 = 0, tus[8] = { 0 }, tut[8] = { 0 }, tl[8] = { 0 };
-    struct f3d_mtx pj, m, r, mv[WS_MTX];
+    struct f3d_mtx pj, m, r, mv[WS_MTX], fmt;
+    int forced = 0, fcam = 0;                            /* the game puts the product there itself (gSPForceMatrix): fmt; one of them was a camera's */
     int mi = 0, mvok = 0, nin = 0, cov = 0, ct = 0;       /* ct: a camera's triangle was seen, so what comes now is not behind the 3D */
     int lite = 0, cyc = 0;                              /* lite: the shape is clear unless something covers it, so only that is looked for */
     uint32_t oml = 0x4000;
@@ -208,7 +211,7 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
     while (s->n < 40000) {
         uint32_t a = rd(t, pc), b = rd(t, pc + 4);
         unsigned op = a >> 24;
-        int ex2 = kind == WS_F3DEX2 || kind == WS_S2DEX2, spr = kind == WS_S2DEX1 || kind == WS_S2DEX2;
+        int ex2 = kind == WS_F3DEX2 || kind == WS_F3DEXBG || kind == WS_S2DEX2, spr = kind == WS_S2DEX1 || kind == WS_S2DEX2;
         s->n++;
         pc = (pc + 8) & 0x7ffff8;
         if (lite) {
@@ -283,7 +286,7 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
         } else if (op == (ex2 ? 0xddu : 0xafu)) {               /* another microcode from here */
             int k = ws_kind_at(rd, t, ws_seg(seg, half1));
             if (k == WS_NONE) { if (lite) break; return; }
-            kind = k; have_pj = cam = 0;
+            kind = k; have_pj = cam = forced = 0;
         } else if (op == (ex2 ? 0xe3u : 0xbau)) {
             int len = ex2 ? (int)(a & 0xff) + 1 : (int)(a & 0xff), sh = ex2 ? 32 - len - (int)(a >> 8 & 0xff) : (int)(a >> 8 & 0xff);
             if (sh <= 20 && sh + len >= 22) { cyc = b >> 20 & 3; copy = cyc == 2; }
@@ -309,6 +312,7 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
                 s->draws++;
         } else if (op == (ex2 ? 0xdau : 0x01u)) {
             unsigned fl = ex2 ? (a & 0xff) ^ 1 : a >> 16 & 0xff;
+            if (forced) { forced = 0; cam = have_pj && wide_is_perspective(&pj); added = 0; }
             if (fl & (ex2 ? 4 : 1)) {
                 ws_mtx(rd, t, ws_seg(seg, b), &m);
                 if ((fl & 2) || !have_pj) pj = m;
@@ -333,10 +337,11 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
                 int v0 = ex2 ? (int)(a >> 1 & 0x7f) - nv : kind == WS_F3D ? (int)(a >> 16 & 15) : (int)(a >> 17 & 0x7f);
                 uint32_t p = ws_seg(seg, b);
                 double c[4][4];
-                if (!(have_pj && (xy || dw))) { for (int i = 0; i < nv && !s->deep; i++) if (v0 + i >= 0 && v0 + i < 128) vl[v0 + i] = 0; continue; }
+                if (!((have_pj || forced) && (xy || dw))) { for (int i = 0; i < nv && !s->deep; i++) if (v0 + i >= 0 && v0 + i < 128) vl[v0 + i] = 0; continue; }
                 if (cam) { if (!++load) load = 1; lw0[load] = 1e30f; lw1[load] = -1e30f; }
-                if (!mvok) { if (cam) s->deep = 1; continue; }
-                f3d_mtx_mul_scalar(&mv[mi], &pj, &r);
+                if (forced) r = fmt;
+                else if (!mvok) { if (cam) s->deep = 1; continue; }
+                else f3d_mtx_mul_scalar(&mv[mi], &pj, &r);
                 for (int i = 0; i < 4; i++) for (int k = 0; k < 4; k++) c[i][k] = r.i[i][k] + r.f[i][k] / 65536.0;
                 for (int i = 0; i < nv; i++, p += 16) {
                     double x = ws_h(rd, t, p), y = ws_h(rd, t, p + 2), h = ws_h(rd, t, p + 4), w = x * c[0][3] + y * c[1][3] + h * c[2][3] + c[3][3];
@@ -352,15 +357,29 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
                 uint32_t p = ws_seg(seg, b);
                 int sx = abs(ws_h(rd, t, p)), sy = abs(ws_h(rd, t, p + 2)), tx = ws_h(rd, t, p + 8), ty = ws_h(rd, t, p + 10);
                 vp[0] = (tx - sx) / 4; vp[1] = (ty - sy) / 4; vp[2] = (tx + sx) / 4; vp[3] = (ty + sy) / 4; added = 0;
+            } else if (((ex2 ? a : a >> 16) & 0xff) == (ex2 ? 0x0eu : 0x9eu)) {     /* (the first of four pieces, one after the other, in the older microcodes) */
+                int was = forced && cam;
+                ws_mtx(rd, t, ws_seg(seg, b), &fmt);
+                forced = 1;
+                cam = wide_is_perspective(&fmt);
+                if (cam) fcam = 1;
+                else if (fcam) cam = fmt.i[0][3] || fmt.f[0][3] || fmt.i[1][3] || fmt.f[1][3] || fmt.i[2][3] || fmt.f[2][3];     /* (a model stretched along one axis) */
+                if (!was) added = 0;
             }
         } else if (op == (ex2 ? 0xd7u : 0xbbu)) { texon = ex2 ? (a >> 1 & 0x7f) != 0 : (a & 0xff) != 0;
-        } else if (z->cur && (ex2 ? op >= 5 && op <= 7 : op == 0xbf || (kind == WS_F3DEX && (op == 0xb1 || op == 0xb5)))) {
+        } else if (z->cur && ((kind == WS_F3DEXBG && op >= 0x10 && op < 0x20) || (ex2 ? op >= 5 && op <= 7 : op == 0xbf || (kind == WS_F3DEX && (op == 0xb1 || op == 0xb5))))) {
             if (texon) s->draws++;
             if (cam) ct = 1;
             int mk = cam ? s->bgc >= 70 && s->geo < WS_GEO_OUT : texon && !ct && s->bgc < 70;
             if (mk || (cam && !s->deep)) {
-                uint32_t e[2] = { ex2 || op == 0xb1 ? a : b, b };
-                for (int i = 0; i < ((ex2 && op > 5) || op == 0xb1 ? 2 : 1); i++) {
+                uint32_t e[4] = { ex2 || op == 0xb1 ? a : b, b };
+                int ne = (ex2 && op > 5) || op == 0xb1 ? 2 : 1;
+                if (ex2 && op >= 0x10) {                /* (vertex numbers x 2 in 6-bit fields; the last one's third is split between the words) */
+                    e[0] = (b >> 24 & 62) << 16 | (b >> 19 & 62) << 8 | (b >> 14 & 62); e[1] = (b >> 9 & 62) << 16 | (b >> 4 & 62) << 8 | (b << 1 & 62);
+                    e[2] = (a >> 9 & 62) << 16 | (a >> 4 & 62) << 8 | (a << 1 & 62); e[3] = (a >> 22 & 62) << 16 | (a >> 17 & 62) << 8 | (a >> 12 & 56) | (b >> 29 & 6);
+                    ne = 4;
+                }
+                for (int i = 0; i < ne; i++) {
                     unsigned q = kind == WS_F3D ? 10 : 2, i0 = (e[i] >> 16 & 0xff) / q, i1 = (e[i] >> 8 & 0xff) / q, i2 = (e[i] & 0xff) / q;
                     /* only the corners in use: the end of a load can be anything (A Bug's Life: zeros, or the last scene's) */
                     const unsigned ix[3] = { i0, i1, i2 };

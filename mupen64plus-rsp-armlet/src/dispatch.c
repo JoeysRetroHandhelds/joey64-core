@@ -63,6 +63,10 @@ bool armlet_gfx_try_native(struct armlet_ctx *c)
         armlet_log(M64MSG_INFO, "gfx ucode %016" PRIx64 " %s: %s [%s]", u->id, l_family[u->family], u->name[0] ? u->name : "(no banner)",
                    !n ? "no native handler, LLE" : armlet_gfx_allowed(&c->cfg, u->id) ? "native" : "not in GfxHleUcodes, LLE");
     armlet_ustats_offer(c, u, n != 0);
+#ifdef ARMLET_NATIVE
+    if (!armlet_gfx_native_find(u->id) || !armlet_gfx_allowed(&c->cfg, u->id))
+        armlet_wide_task_jit(c);
+#endif
     if (!n || !armlet_gfx_allowed(&c->cfg, u->id))
         return false;
     if (armlet_ustats_on) {

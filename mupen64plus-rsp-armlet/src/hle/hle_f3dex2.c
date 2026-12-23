@@ -201,6 +201,7 @@ struct wide2d_src w2_src2(struct f3 *f)
     return s;
 }
 static int g_wide_mvp;                                  /* N64_WIDE: MVP is the product made here (not one the game put there) */
+static int g_wide_new;                                  /* the game wrote MVP (gSPForceMatrix), and its G_MOVEWORD that makes it current is still to come */
 static void do_mtx_mul_mvp(struct f3 *f, uint32_t w0)
 {
     struct fx2_mtx mv, p, r;
@@ -1009,6 +1010,14 @@ static int run_loop(struct f3 *f, int *handover)
             hle_st8(t, addr + 1, (uint8_t)(w1 >> 16));
             hle_st8(t, addr + 2, (uint8_t)(w1 >> 8));
             hle_st8(t, addr + 3, (uint8_t)w1);
+            if (g_wide_k > 0 && g_wide_new && (addr & 0xffc) == (F2_MVP_VALID & 0xffc) && hle_dm8(t, F2_MVP_VALID)) {      /* (N64_WIDE: squeezed once) */
+                struct f3d_mtx mp;
+                _Static_assert(sizeof(mp) == sizeof(struct fx2_mtx), "matrix layout");
+                f2_ld_mtx(t, F2_MVP, (struct fx2_mtx *)(void *)&mp);
+                if (wide_force(&mp, (int16_t)hle_dm16(t, F2_VIEWPORT_SCALE), (int16_t)hle_dm16(t, F2_VIEWPORT_SCALE + 2), (int16_t)hle_dm16(t, F2_VIEWPORT_TRANS), (int16_t)hle_dm16(t, F2_VIEWPORT_TRANS + 2)))
+                    f2_st_mtx(t, F2_MVP, (struct fx2_mtx *)(void *)&mp);
+                g_wide_new = 0;
+            }
             break;
         case K_MOVEMEM: {
             unsigned dst;
@@ -1025,7 +1034,7 @@ static int run_loop(struct f3 *f, int *handover)
             if (g_wide_k > 0 && g_wide_mvp && dst != F2_MVP && (hle_dm32(t, F2_VIEWPORT_SCALE) != vp || hle_dm32(t, F2_VIEWPORT_TRANS) != vt))
                 hle_st8(t, F2_MVP_VALID, 0);            /* (the camera is judged against its viewport: the next G_VTX makes MVP again) */
             if (dst >= F2_MVP && dst < F2_MVP + 64)
-                g_wide_mvp = 0, g_wide_vt = 0;
+                g_wide_mvp = 0, g_wide_vt = 0, g_wide_new = 1;
             break;
         }
         case K_OMH:

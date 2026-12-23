@@ -218,8 +218,11 @@ static inline int32_t wide_parse_env(const char *e)
  * the product mp when pj is the game's own camera (wide_classify). The F3DEX / F3DEX2 matrices have f3d_mtx's layout (wide_mvp_any). A
  * viewport loaded after the matrix makes the caller recompute the product. */
 int wide_camera(const struct f3d_mtx *pj, int sx, int sy);      /* 1: wide_mvp squeezes a product of pj in this viewport */
+extern int32_t g_wide_on;                                       /* the game has N64_WIDE on, whatever the picture being drawn has (f3d.c) */
 unsigned long armlet_wide_dma_hits(void);                       /* cameras squeezed as they were loaded, since the start */
 void wide_mvp(const struct f3d_mtx *pj, struct f3d_mtx *mp, int sx, int sy, int tx, int ty);
+int wide_product(struct f3d_mtx *mp, int sx, int sy, int tx, int ty);   /* the same where the product is all there is */
+int wide_force(struct f3d_mtx *mp, int sx, int sy, int tx, int ty);     /* and where the game put it over the microcode's (gSPForceMatrix) */
 #define wide_mvp_any(pj, mp, sx, sy, tx, ty) do { \
         _Static_assert(sizeof(*(pj)) == sizeof(struct f3d_mtx) && sizeof(*(mp)) == sizeof(struct f3d_mtx), "matrix layout"); \
         wide_mvp((const struct f3d_mtx *)(const void *)(pj), (struct f3d_mtx *)(void *)(mp), (sx), (sy), (tx), (ty)); \

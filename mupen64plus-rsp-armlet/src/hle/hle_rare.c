@@ -279,7 +279,7 @@ static void wide_rare(struct f3d_vctx *c)
             return;
         }
     }
-    wide_mvp(&c->mp, &c->mp, c->vscale[0], c->vscale[1], c->vtrans[0], c->vtrans[1]);
+    wide_product(&c->mp, c->vscale[0], c->vscale[1], c->vtrans[0], c->vtrans[1]);
     c->vtrans[0] = (int16_t)(c->vtrans[0] + g_wide_vt);
 }
 static int w2r(void *c, uint32_t w0, uint32_t w1) { return emit8((struct rare *)c, w0, w1) != HLE_OK; }
@@ -319,7 +319,7 @@ static void load_vctx(struct rare *f, struct f3d_vctx *c, int with_offset)
             c->off_f[k] = hle_dm16(t, f->b->vtx + 8 + 2 * k);
         }
     }
-    if (with_offset && g_wide_k)
+    if (with_offset && g_wide_on > 0)                   /* (also in a picture drawn at 4:3: a camera in it makes the next one wide) */
         wide_rare(c);
 }
 
@@ -453,7 +453,7 @@ static int cmd_vtx(struct rare *f)
         for (k = 0; k < 4; k++)
             in[i].c[k] = (uint8_t)bb8(&f->buf, o + 6 + k);
     }
-    if (g_wide_k > 0 && !c.has_off && !wide_is_perspective(&c.mp)) {      /* (N64_WIDE 2D: a flat batch, by its own place) */
+    if (g_wide_k > 0 && !c.has_off && !g_w2s.psq && !wide_is_perspective(&c.mp)) {      /* (N64_WIDE 2D: a flat batch, by its own place) */
         double v[32][3];
         for (i = 0; i < n; i++) { v[i][0] = in[i].x; v[i][1] = in[i].y; v[i][2] = in[i].z; }
         g_ortho_pending = 1;

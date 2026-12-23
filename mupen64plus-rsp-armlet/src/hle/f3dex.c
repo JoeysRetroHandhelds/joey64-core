@@ -471,7 +471,7 @@ static int cmd_movemem(struct f3dex_task *f, uint32_t w0, uint32_t w1)
         hle_st8(t, dest + i, s.ram ? ((const uint8_t *)s.img)[(a & 0x7fffff) ^ 3] : hle_dm8(t, a));
     }
     if (dest >= f->L->mvp && dest < f->L->mvp + 64u)
-        wide_forced = 1, g_wide_vt = 0;
+        wide_forced = 2, g_wide_vt = 0;                 /* (2: until its G_MOVEWORD) */
     if (g_wide_k > 0 && dest == f->L->viewport && wide2d_view(f, w2e, (int16_t)hle_dm16(t, dest), (int16_t)hle_dm16(t, dest + 2), (int16_t)hle_dm16(t, dest + 8), (int16_t)hle_dm16(t, dest + 10)))
         return HLE_DECLINE;
     if (g_wide_k > 0 && !wide_forced && dest == f->L->viewport && (hle_dm32(t, dest) != vp || hle_dm32(t, dest + 8) != vt))
@@ -1346,6 +1346,13 @@ static int f3dex_run(struct hle_task *t, const struct hle_ucode *u)
                 if (MUT(238, (off & 3) || off > (ii == 10 ? 0x1fc : 0x3c), 0))     /* a game's offsets are words within the group (segments 0 .. 0x3c, clip ratios, the light colours up to the last light) */
                     return hle_decline(t, "G_MOVEWORD offset outside what a game writes");
                 st32u(t, (unsigned)(int16_t)hle_dm16(t, L->mw_tab + ii) + ((w0 >> 8) & 0xffff), w1);
+                if (g_wide_k > 0 && ii == 12 && wide_forced == 2) {     /* gSPForceMatrix (N64_WIDE: squeezed once) */
+                    struct f3dex_mtx mp;
+                    f3dex_load_mtx(&mp, t->dmem, L->mvp, 0);
+                    if (wide_force((struct f3d_mtx *)(void *)&mp, (int16_t)hle_dm16(t, L->viewport), (int16_t)hle_dm16(t, L->viewport + 2), (int16_t)hle_dm16(t, L->viewport + 8), (int16_t)hle_dm16(t, L->viewport + 10)))
+                        f3dex_store_mtx(&mp, t->dmem, L->mvp);
+                    wide_forced = 1;
+                }
                 break;
             }
             case K1_POPMTX: cmd_popmtx(&f); break;
