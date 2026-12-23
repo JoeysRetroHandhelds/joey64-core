@@ -123,8 +123,8 @@ struct wide2d_state {
     int win[2][4];                      /* the scissors drawn under in it, their union: left, top, right, bottom (right 0: none) */
     int bar[2][2];                      /* the game's own bars at the sides (fills as high as the picture): the left one's right edge, the right one's left edge (0: none), this task and the last */
     uint32_t sc0, sc1, se0, se1;        /* the game's scissor, and the one the RDP has */
-    int in[3];                          /* the last scissor set in evenly at the picture's sides, by up to a twelfth: its sides, and how many tasks ago */
     int have_sc;
+    struct { uint32_t at; float x0, x1, y0, y1, w; int age, pair; } pn;     /* the last panel of a sky (wide2d_panel); pair: tasks left in which two of it count as side by side */
     int sm[4], bx[4];                   /* this task's last squeezed scissor clear of both sides, and its last squeezed box of a fill (right 0: none) */
     int bd[2];                          /* the last band filled from side to side: its top and bottom */
     int vw[4], scr;                     /* the viewport as loaded: its sides (right 0: not seen in this task); it is scratch memory (wide2d_scratch) */
@@ -573,10 +573,6 @@ static inline int wide2d_layer(const struct wide2d_src *s, uint32_t w0, uint32_t
         if (l > w.l) w.l = l;
         if (r && r < w.r) w.r = r;
     }
-    if (g_w2s.in[1]) {                                  /* (one as wide as the world, whose scissor is set in: GT 64's sky, under a full one in a task of its own) */
-        const struct wide2d_piece p = wide2d_box(w0, w1, excl, 0);
-        if (abs(p.l - g_w2s.in[0]) <= 4 && abs(p.r - g_w2s.in[1]) <= 4) { w.l = g_w2s.in[0]; w.r = g_w2s.in[1]; }
-    }
     ex2 = s->gbi == 2;
     for (sp = 0; sp < s->depth && sp < 18; sp++) st[sp] = s->ret[sp];
     memset(q->keep, 0, sizeof(q->keep));
@@ -926,8 +922,8 @@ static inline void wide2d_task_begin(void)
     g_w2s.rr.i = g_w2s.rr.n = g_w2s.fr.i = g_w2s.fr.n = g_w2s.mv_n = 0;
     g_w2s.edx = 0;
     g_w2s.sm[2] = g_w2s.bx[2] = g_w2s.bd[1] = 0;
-    if (g_w2s.in[1] && ++g_w2s.in[2] > 6)
-        g_w2s.in[1] = 0;
+    if (g_w2s.pn.pair) g_w2s.pn.pair--;
+    g_w2s.pn.age++;
     if (g_sq2d) {
         g_sq2d = 0;
         g_om_restore = 1;
@@ -1073,6 +1069,44 @@ static inline int wide2d_used4(const struct f3d_mtx *mp, const double (*v)[3], u
     return m == 4;
 }
 
+/* A sky of one flat panel drawn twice, edge to edge, and moved along as the view turns (Vigilante 8): the two just cover the 4:3 picture, so
+ * they stay as wide as it. The same vertices at the same distance, without depth, 1.2 to 2.5 half pictures wide; known from the second of
+ * them on, and in the next pictures from the first. */
+static inline int wide2d_panel(const struct f3d_mtx *mp, const double (*v)[3], unsigned n, const struct wide2d_src *s)
+{
+    const double k = g_ortho_pending == 4 ? 1 : g_wide_k / 65536.0;
+    double w0 = 0, x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9;
+    uint32_t a;
+    if (!s || s->no_dl || n < 12 || !g_om_seen || (g_oml & 0x30) || s->rd(s->t, s->pc) >> 24 != (s->gbi == 2 ? 0x01u : 0x04u))
+        return 0;
+    for (unsigned i = 0; i < n; i++) {
+        double o[4];
+        for (int c = 0; c < 4; c++) {
+            o[c] = wide_mtx_get(mp, 3, c) / 65536.0;
+            for (int r = 0; r < 3; r++) o[c] += v[i][r] * wide_mtx_get(mp, r, c) / 65536.0;
+        }
+        if (o[3] <= 0 || (i && fabs(o[3] - w0) > 0.005 * w0))
+            return 0;
+        w0 = o[3];
+        o[0] /= o[3] * k; o[1] /= o[3];
+        if (o[0] < x0) x0 = o[0];
+        if (o[0] > x1) x1 = o[0];
+        if (o[1] < y0) y0 = o[1];
+        if (o[1] > y1) y1 = o[1];
+    }
+    if (x1 - x0 < 1.2 || x1 - x0 > 2.5 || y1 - y0 < 0.5)
+        return 0;
+    a = s->rd(s->t, s->pc + 4);
+    if (g_w2s.pn.at == a && !g_w2s.pn.age && fabs(g_w2s.pn.w - w0) <= 0.005 * w0 && fabs(g_w2s.pn.y0 - y0) < 0.02 && fabs(g_w2s.pn.y1 - y1) < 0.02
+        && (fabs(g_w2s.pn.x1 - x0) < 0.02 || fabs(g_w2s.pn.x0 - x1) < 0.02))
+        g_w2s.pn.pair = 8;
+    else if (g_w2s.pn.at != a)
+        g_w2s.pn.pair = 0;
+    g_w2s.pn.at = a; g_w2s.pn.age = 0; g_w2s.pn.w = (float)w0;
+    g_w2s.pn.x0 = (float)x0; g_w2s.pn.x1 = (float)x1; g_w2s.pn.y0 = (float)y0; g_w2s.pn.y1 = (float)y1;
+    return g_w2s.pn.pair > 0;
+}
+
 /* the first batch after an orthographic recompute: 1 when the product mp is to be squeezed (then g_sq2d is set); v = model x y z */
 static inline int wide2d_batch0(const struct f3d_mtx *mp, const double (*v)[3], unsigned n, const struct wide2d_src *src)
 {
@@ -1085,7 +1119,7 @@ static inline int wide2d_batch0(const struct f3d_mtx *mp, const double (*v)[3], 
     if (g_ortho_pending >= 2) {
         double q[4][3];
         if (!g_wide_vt && wide2d_used4(mp, v, n, src, q)) { v = (const double (*)[3])q; n = 4; }
-        const int band = g_wide_vt ? -1 : wide2d_band3d(mp, v, n), full = band >= 0 && (band || wide2d_cover3d(mp, v, n)), was = g_ortho_pending;
+        const int band = g_wide_vt ? -1 : wide2d_band3d(mp, v, n), full = band >= 0 && (band || wide2d_cover3d(mp, v, n) || wide2d_panel(mp, v, n, src)), was = g_ortho_pending;
         g_ortho_pending = full ? 4 : band < 0 ? 0 : 3;
         if (full == (was == 4))
             return 0;
@@ -1371,12 +1405,6 @@ static inline int wide2d_pass(void *ctx, wide_emit_fn emit, uint32_t w0, uint32_
     if (op == 0xed) {
         g_w2s.sc0 = w0; g_w2s.sc1 = w1; g_w2s.have_sc = 1;
         wide2d_scratch();
-        if (g_w2s.cw && !wide2d_offscreen()) {
-            const int l = (int)(w0 >> 12 & 0xfff), r = (int)(w1 >> 12 & 0xfff), W = g_w2s.cw * 4;
-            if (l > 0 && r < W && abs(l - (W - r)) <= 16 && l * 12 <= W && ((int)(w1 & 0xfff) - (int)(w0 & 0xfff)) * 2 >= W) {
-                g_w2s.in[0] = l; g_w2s.in[1] = r; g_w2s.in[2] = 0;
-            }
-        }
         wide2d_scissor_eff(&g_w2s.se0, &g_w2s.se1);
         if (((g_w2s.se0 ^ w0) >> 12 & 0xfff) && ((g_w2s.se1 ^ w1) >> 12 & 0xfff) && !g_w2s.scr) {
             g_w2s.sm[0] = (int)(w0 >> 12 & 0xfff); g_w2s.sm[1] = (int)(w0 & 0xfff); g_w2s.sm[2] = (int)(w1 >> 12 & 0xfff); g_w2s.sm[3] = (int)(w1 & 0xfff);

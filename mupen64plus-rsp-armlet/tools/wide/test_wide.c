@@ -195,6 +195,20 @@ static int used4(int b)
     g_ortho_pending = 2; g_om_seen = 1; g_oml = 0;
     return wide2d_used4(&mp, (const double (*)[3])v, 28, &src, q);
 }
+/* a flat panel w wide at x (half pictures) under a camera, 20 points at the address at: whether it stays as it is */
+static int panel(double x, double w, uint32_t at)
+{
+    struct f3d_mtx mp;
+    double v[20][3];
+    const struct wide2d_src src = { 0, 0, 2, 0, dl_rd, dl_seg, 0, 0, 0, 0, { 0 } };
+    memset(&mp, 0, sizeof(mp));
+    for (int k = 0; k < 4; k++) mp.i[k][k] = 1;
+    for (int i = 0; i < 20; i++) { v[i][0] = 0.75 * (x + w * (i % 5) / 4); v[i][1] = 0.1 + 0.3 * (i / 5); v[i][2] = 0; }
+    ndl = 0;
+    put(0x01014028u, at); put(0xdf000000u, 0);
+    g_ortho_pending = 2; g_om_seen = 1; g_oml = 0;
+    return wide2d_batch(&mp, v, 20, &src) && g_ortho_pending == 4;
+}
 static void layout(void)
 {
     static struct tr q[400];
@@ -212,14 +226,14 @@ static void layout(void)
         g_w2_band.h = 0;
         CHECK(bgs(one, 1) == 0 && bgs(two, 2) == 0 && bgs(part, 2) == 0, "backgrounds that are no band were kept%s", "");
     }
-    {                                                   /* a sky in strips as wide as the world, whose scissor is set in, under a full scissor in a task of its own */
-        struct tr sky[34];
-        int full, in;
-        for (int i = 0; i < 34; i++) { sky[i].l = 20; sky[i].r = 300; sky[i].t = 16 + 6 * i; sky[i].b = 22 + 6 * i; }
-        game(320, 0, 0, 320, 240); wide2d_task_begin(); cimg(320); scissor(0, 0, 320, 240); full = run(sky, 34, 0, 1024, 0xe7000000u);
-        game(320, 0, 0, 320, 240); wide2d_task_begin(); cimg(320); scissor(20, 16, 300, 224);
-        wide2d_task_begin(); cimg(320); scissor(0, 0, 320, 240); in = run(sky, 34, 0, 1024, 0xe7000000u);
-        CHECK(full == 0 && in == 34, "GT 64's sky: %d of 34 kept, a panel that wide %d", in, full);
+    game(320, 0, 0, 320, 240);
+    {
+        const int a0 = panel(-1.9, 1.5, 0x5000), a1 = panel(-0.4, 1.5, 0x5000);
+        wide2d_task_begin();
+        const int b0 = panel(-1.8, 1.5, 0x5000), b1 = panel(-0.3, 1.5, 0x5000);
+        game(320, 0, 0, 320, 240);
+        const int c0 = panel(-1.9, 1.5, 0x5000), c1 = panel(-0.2, 1.5, 0x5000), c2 = panel(1.3, 1.5, 0x6000);
+        CHECK(!a0 && a1 && b0 && b1 && !c0 && !c1 && !c2, "Vigilante 8's sky: %d %d, then %d %d; panels apart %d %d %d", a0, a1, b0, b1, c0, c1, c2);
     }
     CHECK(used4(0) == 1 && used4(1) == 0, "F-Zero X's sky: %d %d", used4(0), used4(1)); g_ortho_pending = g_om_seen = 0;
     game(384, 0, 8, 304, 232); CHECK(wide2d_window().c == 608, "Mario Tennis: centre %d (want 152 px)", wide2d_window().c);
