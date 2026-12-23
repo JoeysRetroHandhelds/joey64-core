@@ -174,6 +174,10 @@ static inline struct wide2d_win wide2d_window(void)
         w.t = 0; w.b = cw * 3 / 4;
     }
     if (w.b - w.t < 400) { w.t = 0; w.b = (w.r - w.l) * 3 / 4; }
+    if (g_w2s.have_sc && !wide2d_offscreen()) {                         /* (the scissor in use, set in evenly by up to a twelfth: Hey You, Pikachu's 20 .. 300, its frame lines drawn outside it; not a text box's) */
+        int l = (g_w2s.sc0 >> 12) & 0xfff, r = (g_w2s.sc1 >> 12) & 0xfff, W = w.r - w.l, h = (int)(g_w2s.sc1 & 0xfff) - (int)(g_w2s.sc0 & 0xfff);
+        if (h * 5 >= (w.b - w.t) * 2 && l > w.l && r < w.r && abs((l - w.l) - (w.r - r)) <= 16 && (l - w.l) * 12 <= W && (w.r - r) * 12 <= W) { w.l = l; w.r = r; }
+    }
     w.c = (w.l + w.r) / 2;
     if (abs(w.c - cw / 2) * 50 <= cw)                                    /* (a border drawn on one side only) */
         w.c = cw / 2;

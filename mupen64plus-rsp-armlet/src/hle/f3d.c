@@ -249,6 +249,12 @@ static void wide_back_task(void)
             armlet_log(M64MSG_INFO, "wide: the last %d tasks had 4:3 cameras only: N64_WIDE is on again", WIDE_BACK);
     }
 }
+/* N64_WIDE_OWN=<aspect> (set for a game): its own 4:3 camera has an aspect a widescreen code's would have in that viewport (Tarzan, 2.1833 in 1.6) */
+static double g_wide_own;
+static enum wide_kind wide_kind_of(double a, int sx, int sy)
+{
+    return g_wide_own > 0 && fabs(a - g_wide_own) <= 0.01 * g_wide_own ? WIDE_NORMAL : wide_classify(a, sx, sy);
+}
 static int g_prod;                              /* wide_product: > 0 the 4:3 cameras lead, < 0 the widescreen ones */
 static int g_wide_recheck;                      /* a state was loaded since the last camera (armlet_wide_loaded) */
 static int g_wide_dma16;                        /* armlet_wide_dma saw a 16:9 camera */
@@ -335,7 +341,7 @@ static int ws_still(uint8_t *ram, int cam)
     }
     if (!g_w2s.cw || !g_w2s.ca || wide2d_offscreen())   /* (its last task drew into an image of its own: that says nothing) */
         return cam || ok;
-    if (cam && g_ws_cam < 3)
+    if (cam && g_ws_cam < 3 && g_ws_seen < 3)
         return cam;
     w = wide2d_window();
     box[0] = w.l / 4; box[1] = w.t / 4; box[2] = w.r / 4; box[3] = w.b / 4;
@@ -443,6 +449,10 @@ void armlet_wide_start(void)
     g_wide_bar = e && *e == '1';
     e = getenv("N64_WIDE_WALL");
     g_wide_wall = e && *e == '1';
+    e = getenv("N64_WIDE_OWN");
+    g_wide_own = e ? atof(e) : 0;
+    if (g_wide_own < 1 || g_wide_own > 4)
+        g_wide_own = 0;
     e = getenv("N64_WIDE_INK");
     g_wide_ink = e && *e == '1';
     g_wide_down = g_wide_recheck = g_wide_dma16 = g_prod = g_wide_seen = g_wide_norm = g_wide_turns = 0;
@@ -547,7 +557,7 @@ unsigned long armlet_wide_dma_hits(void) { return g_wide_dma_n; }
 int wide_camera(const struct f3d_mtx *pj, int sx, int sy)
 {
     double a;
-    return g_wide_k > 0 && !g_wide_down && wide_persp_aspect(pj, &a) && wide_classify(a, sx, sy) == WIDE_NORMAL;
+    return g_wide_k > 0 && !g_wide_down && wide_persp_aspect(pj, &a) && wide_kind_of(a, sx, sy) == WIDE_NORMAL;
 }
 void armlet_wide_dma(uint32_t *w)
 {
@@ -603,7 +613,7 @@ void wide_mvp(const struct f3d_mtx *pj, struct f3d_mtx *mp, int sx, int sy, int 
     }
     if (g_wide_down && !(g_wide_recheck && wide_persp_aspect(pj, &a))) {
         if (g_wide_seen < 2 && wide_persp_aspect(pj, &a) && !wide2d_offscreen()) {
-            enum wide_kind k = wide_classify(a, sx, sy);
+            enum wide_kind k = wide_kind_of(a, sx, sy);
             if (k == WIDE_ALREADY)
                 g_wide_seen = 2;
             else if (k == WIDE_NORMAL && abs(sx) >= 400 && abs(sy) >= 200)
@@ -618,7 +628,7 @@ void wide_mvp(const struct f3d_mtx *pj, struct f3d_mtx *mp, int sx, int sy, int 
     wide2d_commit();
     in = wide2d_inset(sx, tx, &d);
     if (persp) {
-        kind = wide_classify(a, sx, sy);
+        kind = wide_kind_of(a, sx, sy);
         if (hi > 0 && kind != WIDE_ALREADY)
             kind = a >= lo && a <= hi ? WIDE_NORMAL : WIDE_OTHER;
         if (kind != WIDE_OTHER) {
@@ -674,7 +684,7 @@ int wide_product(struct f3d_mtx *mp, int sx, int sy, int tx, int ty)
     }
     persp = wide_persp_aspect(&pj, &a);
     if (persp && !wide2d_offscreen()) {
-        enum wide_kind kind = wide_classify(a, sx, sy);
+        enum wide_kind kind = wide_kind_of(a, sx, sy);
         if (kind == WIDE_NORMAL && g_prod < 200)
             g_prod++;
         else if (kind == WIDE_ALREADY && g_prod > -200)

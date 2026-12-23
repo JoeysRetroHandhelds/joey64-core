@@ -28,6 +28,7 @@ struct ws_tex { int l, t, r, b; int32_t s, tt, ds, dt; uint32_t a; int w; };    
 #define WS_MTX 11
 #define WS_GEO_IN 15                    /* a 2D page has less 3D than this on it (percent), and stays one below WS_GEO_OUT */
 #define WS_GEO_OUT 22
+#define WS_RELIEF 0.2f                  /* corners loaded together that lie further apart than this are a scene */
 #define WS_IDLE 12                      /* so many refreshes without a task: another scene */
 struct ws_rdp { uint32_t cimg; int cw, cur, sc[4]; };    /* what the RDP keeps from task to task: a picture can be made of several */
 struct ws_scan {
@@ -40,6 +41,8 @@ struct ws_scan {
     int draws;                          /* textured draws into the picture (a fill or an untextured fade is none) */
     int bgc, geo;                       /* percent of the picture: 2D images drawn before any camera's triangle; the cameras' triangles */
     uint8_t gb[WS_CELLS], gg[WS_CELLS];
+    float relief, xl, xr;               /* while not deep: the deepest of those loads (a share of its W), and how far left and right the cameras' corners lie (clip X / W) */
+    int sheet;                          /* a page drawn as a shallow relief that ends just past the 4:3 sides (World Cup 98's and Rush 2's menus) */
     int plane;                          /* the cameras show only planes that face them: a 2D page drawn in 3D (Kirby 64's pause; Toy Story 2's logos and title, its corners placed by hand; WCW Backstage Assault's title, in layers) */
     int deep;                           /* corners loaded together under a camera lie at different depths (clip W): it shows more than pages that face it */
     int ncam, cams[WS_CAMS][4], ntex;
@@ -257,7 +260,7 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
             }
             if (op == 0xf6 && z->cur && s->ncam && ws_covered(s, sc, a, b, cyc, oml)) {    /* the picture starts again here */
                 s->ncam = s->draws = s->ntex = s->bgc = s->geo = 0;
-                s->deep = 0;
+                s->deep = 0; s->relief = s->xl = s->xr = 0;
                 memset(s->gb, 0, sizeof(s->gb)); memset(s->gg, 0, sizeof(s->gg));
                 s->ok = s->full = lite = ct = added = nin = mi = mvok = 0;
             }
@@ -332,7 +335,7 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
             if (mi < 0) mi = 0;
         } else if (op == (ex2 ? 0x01u : 0x04u)) {
             /* only while it can change the answer: the 2D behind the cameras, the 3D on a full page, and whether the cameras show more than pages */
-            int xy = cam ? s->bgc >= 70 && s->geo < WS_GEO_OUT : !ct && s->bgc < 70, dw = cam && !s->deep;
+            int xy = cam ? !s->deep || (s->bgc >= 70 && s->geo < WS_GEO_OUT) : !ct && s->bgc < 70, dw = cam && !s->deep;
             if (z->cur) {
                 int nv = ex2 ? (int)(a >> 12 & 0xff) : kind == WS_F3D ? (int)(a >> 20 & 15) + 1 : (int)(a >> 10 & 0x3f);
                 int v0 = ex2 ? (int)(a >> 1 & 0x7f) - nv : kind == WS_F3D ? (int)(a >> 16 & 15) : (int)(a >> 17 & 0x7f);
@@ -389,7 +392,12 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
                         if (v > 127 || !vl[v]) continue;
                         if (vw[v] < lw0[vl[v]]) lw0[vl[v]] = vw[v];
                         if (vw[v] > lw1[vl[v]]) lw1[vl[v]] = vw[v];
-                        if (lw1[vl[v]] - lw0[vl[v]] > 0.01f * lw1[vl[v]]) s->deep = 1;
+                        if (vw[v] <= 0) { s->deep = 1; continue; }
+                        if (vx[v][0] < s->xl * vw[v]) s->xl = vx[v][0] / vw[v];
+                        if (vx[v][0] > s->xr * vw[v]) s->xr = vx[v][0] / vw[v];
+                        const float d = (lw1[vl[v]] - lw0[vl[v]]) / lw1[vl[v]];
+                        if (d > s->relief) s->relief = d;
+                        if (d > WS_RELIEF || (s->relief > 0.01f && (s->xl < -1.25f || s->xr > 1.25f))) s->deep = 1;     /* (neither a plane nor a sheet) */
                     }
                     if (mk && i0 < 128 && i1 < 128 && i2 < 128) ws_marktri(s, cam ? s->gg : s->gb, cam ? &s->geo : &s->bgc, vx[i0], vx[i1], vx[i2], vp, sc);
                 }
@@ -419,7 +427,8 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
         s->box[0] = s->box[1] = 0; s->box[2] = s->cw; s->box[3] = s->cw * 3 / 4;
     }
     s->cam = ws_cover(s, &s->inner);
-    s->plane = s->ncam && s->ok && !s->deep;
+    s->plane = s->ncam && s->ok && !s->deep && s->relief <= 0.01f;
+    s->sheet = s->ncam && s->ok && !s->deep && !s->plane && s->xl <= -0.98f && s->xl >= -1.25f && s->xr >= 0.98f && s->xr <= 1.25f;
 }
 /* the pictures of the last few colour images, and the one being drawn */
 #define WS_BUFS 8
@@ -451,7 +460,7 @@ static inline struct ws_buf *ws_find(struct ws_state *w, uint32_t a)
     return o;
 }
 /* a camera's few triangles on a full 2D page: a title with a 3D model (Mario Kart 64's flag), a room that is one painted picture */
-static inline int ws_page(const struct ws_scan *s) { return s->ok && s->ncam && s->bgc >= 70 && s->geo < WS_GEO_IN; }
+static inline int ws_page(const struct ws_scan *s) { return s->sheet || (s->ok && s->ncam && s->bgc >= 70 && s->geo < WS_GEO_IN); }
 static inline int ws_is_3d(const struct ws_scan *s) { return !s->plane && !ws_page(s) && (s->cam >= 50 || (s->ncam && s->inner)); }
 
 /* Backgrounds that are a picture drawn before (a frozen scene behind a pause menu): brightness on a grid, compared by correlation, so a
@@ -571,10 +580,10 @@ static inline int ws_task(struct ws_state *w, ws_rd_fn rd, void *t, uint32_t dl,
     if (w->idle >= WS_IDLE || (s->ok && !s->ncam && !s->draws))
         w->play = 0;
     w->idle = 0;
-    if (w->play && s->ok && s->ncam && s->bgc >= 70 && s->geo < WS_GEO_IN && ws_faded(w, rd, t))
+    if (w->play && ws_page(s) && ws_faded(w, rd, t))
         w->play = 0;
-    page = s->plane || (s->ok && s->ncam && s->bgc >= 70 && !w->play && s->geo < (w->page ? WS_GEO_OUT : WS_GEO_IN));
-    wait = page && !s->plane && !w->page && !w->wait && !s->geo && w->last;     /* (the first picture of Super Mario 64's file select has its wood only) */
+    page = s->plane || (s->sheet && !w->play) || (s->ok && s->ncam && s->bgc >= 70 && !w->play && s->geo < (w->page ? WS_GEO_OUT : WS_GEO_IN));
+    wait = page && !s->plane && !s->sheet && !w->page && !w->wait && !s->geo && w->last;     /* (the first picture of Super Mario 64's file select has its wood only) */
     w->wait = wait;
     if (s->ncam) w->page = page && !wait;
     memcpy(w->f.box, s->box, sizeof(s->box));

@@ -167,6 +167,10 @@ static void layout(void)
     int n, d;
     /* the picture: what the scissors cover, centred on the image unless the game shows only a part of it */
     game(320, 0, 0, 320, 240); CHECK(wide2d_window().c == 640, "full frame: centre %d", wide2d_window().c);
+    g_w2s.have_sc = 1; g_w2s.sc0 = 80u << 12 | 80u; g_w2s.sc1 = 1200u << 12 | 880u;
+    CHECK(wide2d_window().l == 80 && wide2d_window().r == 1200, "Hey You, Pikachu: %d .. %d (want 20 .. 300)", wide2d_window().l / 4, wide2d_window().r / 4);
+    g_w2s.sc0 = 80u << 12 | 680u;
+    CHECK(wide2d_window().l == 0 && wide2d_window().r == 1280, "a text box's scissor: %d .. %d (want the picture)", wide2d_window().l / 4, wide2d_window().r / 4);
     game(384, 0, 8, 304, 232); CHECK(wide2d_window().c == 608, "Mario Tennis: centre %d (want 152 px)", wide2d_window().c);
     game(320, 0, 12, 308, 228); CHECK(wide2d_window().c == 616 || wide2d_window().c == 640, "Paper Mario: centre %d", wide2d_window().c);
     game(320, 12, 8, 308, 232); CHECK(wide2d_window().c == 640, "Tsumi: centre %d", wide2d_window().c);
