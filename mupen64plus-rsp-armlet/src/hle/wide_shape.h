@@ -192,12 +192,17 @@ static inline void ws_marktri(const struct ws_scan *s, uint8_t *g, int *n, const
     *n = k * 100 / WS_CELLS;
 }
 
+/* the last cycle's blender: colour in * 0 + colour in * 1 is opaque too */
+static inline int ws_opaque(int cyc, uint32_t oml)
+{
+    const int k = cyc == 1 ? 2 : 0;
+    return cyc >= 2 || !(oml & 0x4000) || ((oml >> (26 - k) & 3) == 3 && (oml >> (18 - k) & 3) == 2);
+}
 /* the list draws an opaque single-colour rectangle over all the cameras seen so far: what they drew is gone (Kirby 64's pause page) */
 static inline int ws_covered(const struct ws_scan *s, const int *sc, uint32_t a, uint32_t b, int cyc, uint32_t oml)
 {
     int r[4] = { (int)(b >> 14 & 0x3ff), (int)(b >> 2 & 0x3ff), (int)(a >> 14 & 0x3ff) + (cyc >= 2), (int)(a >> 2 & 0x3ff) + (cyc >= 2) };
-    int k = cyc == 1 ? 2 : 0;                           /* the last cycle's blender: colour in * 0 + colour in * 1 is opaque too */
-    if (cyc < 2 && (oml & 0x4000) && !((oml >> (26 - k) & 3) == 3 && (oml >> (18 - k) & 3) == 2)) return 0;
+    if (!ws_opaque(cyc, oml)) return 0;
     for (int i = 0; i < 2; i++) { if (r[i] < sc[i]) r[i] = sc[i]; if (r[2 + i] > sc[2 + i]) r[2 + i] = sc[2 + i]; }
     for (int i = 0; i < s->ncam; i++)
         if (r[0] > s->cams[i][0] + 1 || r[1] > s->cams[i][1] + 1 || r[2] < s->cams[i][2] - 1 || r[3] < s->cams[i][3] - 1) return 0;
@@ -215,13 +220,15 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
 {
     uint32_t seg[16] = { 0 }, ret[18], timg = 0, zimg = 0xffffffffu, la = 0, half1 = 0;
     int sp = 0, *sc = z->sc, vp[4] = { 0, 0, 0, 0 }, have_pj = 0, cam = 0, added = 0, texon = 0, copy = 0;
-    int tw = 0, tsz = 0, tfm = 0, lw = 0, lblock = 0, lus = 0, lut = 0, l16 = 0, tus[8] = { 0 }, tut[8] = { 0 }, tl[8] = { 0 };
+    int tw = 0, tsz = 0, tfm = 0, lw = 0, lblock = 0, lus = 0, lut = 0, l16 = 0, l32 = 0, tus[8] = { 0 }, tut[8] = { 0 }, tl[8] = { 0 };
     struct f3d_mtx pj, m, r, mv[WS_MTX], fmt;
     int forced = 0, fcam = 0;                            /* the game puts the product there itself (gSPForceMatrix): fmt; one of them was a camera's */
     int mi = 0, mvok = 0, nin = 0, cov = 0, ct = 0;       /* ct: a camera's triangle was seen, so what comes now is not behind the 3D */
     int ntri = 0, above = 0, below = -9, strips = 0;    /* the cameras' triangle commands; the images from side to side below each other: the first's top, the last's bottom, how many */
     int lite = 0, cyc = 0;                              /* lite: the shape is clear unless something covers it, so only that is looked for */
     uint32_t oml = 0x4000;
+    int tu = -1, td = 0, te = 0, tb = -1, nim = 0, tiled = 0;      /* opaque image tiles after the cameras: this row's top, bottom and right end so far, the bottom of the full rows above it */
+    uint32_t im[8], camim = 0;                          /* the images drawn into so far, and the one the last triangles went into */
     float vx[128][3], vw[128], lw0[256], lw1[256];      /* how deep each corner lies, and the corners in use of each load */
     uint8_t vl[128] = { 0 }, load = 0;                  /* the load a corner came with (0: not under a camera) */
     memset(vx, 0, sizeof(vx));
@@ -241,9 +248,27 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
         int ex2 = kind == WS_F3DEX2 || kind == WS_F3DEXBG || kind == WS_S2DEX2, spr = kind == WS_S2DEX1 || kind == WS_S2DEX2;
         s->n++;
         pc = (pc + 8) & 0x7ffff8;
-        if (s->ncam && !s->over && z->cur) {
-            if (ex2 ? op >= 5 && op <= 7 : op == 0xbf || op == 0xb1 || op == 0xb5) ntri++;
-            else if (op == 0xe4 && ntri <= 64) {
+        if (s->ncam && (!s->over || tiled) && z->cur) {
+            if (ex2 ? op >= 5 && op <= 7 : op == 0xbf || op == 0xb1 || op == 0xb5) { ntri++; camim = s->cimg; tu = tb = -1; if (tiled) s->over = tiled = 0; }     /* (Mario Tennis draws its players over a stored picture of the court) */
+            if (op == 0xe4 && ws_opaque(cyc, oml)) {    /* Indy Racing 2000's start page: tiles over a whole hidden race */
+                int own = s->cimg != camim;             /* (Mario Tennis copies its depth and its picture about in strips) */
+                for (int i = 0; i < nim && i < 8; i++) own |= la >= im[i] && la < im[i] + (uint32_t)s->cw * 480;
+                const int l = (int)(b >> 14 & 0x3ff), u = (int)(b >> 2 & 0x3ff), e = (int)(a >> 14 & 0x3ff) + (cyc >= 2), d = (int)(a >> 2 & 0x3ff) + (cyc >= 2);
+                if (l <= s->box[0] + 1 && (u <= s->box[1] + 1 || (tb >= 0 && abs(u - tb) <= 1))) { tu = u; td = d; te = e; }
+                else if (tu >= 0 && u == tu && d == td && l <= te + 1) { if (e > te) te = e; }
+                else tu = -1;
+                if (cyc < 2 && (oml & 0x1000)) {        /* only its solid texels are drawn: a palette's aren't looked up (Bakushou Jinsei 64's overlay) */
+                    own |= !l16 && !l32;
+                    for (int i = 0; i < 16 && !own; i++) {
+                        const uint32_t at = la + (uint32_t)((e - l) * (d - u) * i / 16) * (l32 ? 4 : 2);
+                        const uint32_t x = rd(t, at & 0x7ffffc);
+                        own = l32 ? (x & 0xff) < 0xf0 : !(x >> (at & 2 ? 0 : 16) & 1);
+                    }
+                }
+                if (own) tu = tb = -1;
+                if (tu >= 0 && te >= s->box[2] - 1) { tb = td; tu = -1; if (!s->over) s->over = tiled = s->box[2] > s->box[0] && tb >= s->box[3] - 1; }
+            }
+            if (op == 0xe4 && ntri <= 64 && !s->over) {
                 const int l = (int)(b >> 14 & 0x3ff), u = (int)(b >> 2 & 0x3ff), e = (int)(a >> 14 & 0x3ff) + 1, d = (int)(a >> 2 & 0x3ff) + 1, W = s->box[2] - s->box[0];
                 if (l <= s->box[0] + 4 && e >= s->box[2] - 4 && W > 0 && d - u <= W / 8) {
                     if (abs(u - below) > 1) { above = u; strips = 0; }
@@ -256,7 +281,7 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
             if (op == 0xe4 || op == 0xe5) { pc = (pc + 16) & 0x7ffff8; continue; }
             if (spr ? op < 0xaf || op == 0xda || op == 0xdc : ex2 ? op < 0xd7 || op == 0xd8 || (op == 0xda && ((a ^ 1) & 5) != 5 && !(a & 4)) : (op < 0xaf && op != 0x01 && op != 0x03 && op != 0x06) || (op >= 0xb1 && op <= 0xb3) || op == 0xb5 || op == 0xb6 || op == 0xbd || op == 0xbf || (op == 0x01 && !(a >> 16 & 1)))
                 if (op != (ex2 ? 0xdeu : 0x06u)) continue;
-            if (op > 0xef && op != 0xf6 && op != 0xfe && op != 0xff) continue;
+            if (op > 0xef && op != 0xf3 && op != 0xf4 && op != 0xf6 && op < 0xfd) continue;
         }
         if (op >= 0xe4 && op != 0xe8 && op != 0xe7 && op != 0xe6 && op != 0xe9) {       /* the RDP's own */
             if (op == 0xff) {
@@ -264,6 +289,7 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
                 z->cur = w >= 256 && w <= 640;
                 if (z->cur) {
                     uint32_t at = ws_seg(seg, b);
+                    im[nim++ & 7] = at;
                     if (at == zimg) { z->cur = 0; continue; }
                     if (at != s->cimg && !s->draws && !s->ncam) memset(s->box, 0, sizeof(s->box));
                     s->cimg = z->cimg = at; s->cw = z->cw = w;
@@ -276,7 +302,7 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
             } else if (op == 0xfd) { timg = ws_seg(seg, b); tw = (int)(a & 0xfff) + 1; tsz = a >> 19 & 3; tfm = a >> 21 & 7;
             } else if (op == 0xf5) { int k = b >> 24 & 7; tl[k] = a >> 9 & 0x1ff;
             } else if (op == 0xf2) { int k = b >> 24 & 7; tus[k] = a >> 12 & 0xfff; tut[k] = a & 0xfff;
-            } else if (op == 0xf4 || op == 0xf3) { la = timg; lw = tw; lblock = op == 0xf3; lus = a >> 12 & 0xfff; lut = a & 0xfff; l16 = tsz == 2 && !tfm;
+            } else if (op == 0xf4 || op == 0xf3) { la = timg; lw = tw; lblock = op == 0xf3; lus = a >> 12 & 0xfff; lut = a & 0xfff; l16 = tsz == 2 && !tfm; l32 = tsz == 3 && !tfm;
             } else if (op == 0xef) { cyc = a >> 20 & 3; copy = cyc == 2; oml = b;
             } else if (op == 0xe4 || op == 0xe5) {
                 uint32_t h1 = rd(t, pc + 4), h2 = rd(t, pc + 12);
@@ -296,7 +322,7 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
             }
             if (op == 0xf6 && z->cur && s->ncam && ws_covered(s, sc, a, b, cyc, oml)) {    /* the picture starts again here */
                 s->ncam = s->draws = s->ntex = s->bgc = s->geo = s->over = 0;
-                ntri = strips = 0;
+                ntri = strips = tiled = 0; tu = tb = -1;
                 s->deep = 0; s->relief = s->xl = s->xr = 0;
                 memset(s->gb, 0, sizeof(s->gb)); memset(s->gg, 0, sizeof(s->gg));
                 s->ok = s->full = lite = ct = added = nin = mi = mvok = 0;
