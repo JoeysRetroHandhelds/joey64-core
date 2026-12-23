@@ -79,6 +79,7 @@ struct f3d_task {
     struct f3d_vtx vb[32];              /* the vertex records G_VTX made (DMEM has them too), valid per slot in vb_ok */
     const char *bad;                    /* a reason to decline found where the function could not return one (checked at the head of the loop) */
     uint32_t vb_ok;
+    int skip_tri;                       /* N64_WIDE 2D: the next triangle is drawn already (wide2d_letter) */
     int held;                           /* N64_WIDE 2D: a G_TEXRECT held until its RDPHALF_2 says the steps (hw0 hw1) */
     uint32_t hw0, hw1;
     uint32_t phantom;                   /* slots the microcode's pair store overwrote with the flags of a vertex it computed from stale input (the partner of an odd count): their flags are not the record's */
@@ -272,7 +273,7 @@ void wide_trace(const char *f, ...)
     armlet_log(M64MSG_INFO, "wtr T%d %s", g_wide_tr, b);
 }
 #endif
-int g_wide_ink;                                 /* N64_WIDE_INK=1 (set for a game): letters drawn column by column at native 1x (wide2d_ink) */
+int g_wide_ink;                                 /* N64_WIDE_INK: letters drawn column by column at native 1x: 1 all (set for a game), 2 (unset) those with thin strokes, 0 none (wide2d_ink) */
 int g_wide_wall;                                /* N64_WIDE_WALL=1 (set for a game): panels on a background belong to it (wide2d_wall) */
 int g_wide_bar;                                 /* N64_WIDE_BAR=1 (set for a game): its status bar moves as one item (wide2d_whole) */
 int g_wide_edge;                                /* N64_WIDE_EDGE=1 or 2 (set for a game): an item at the picture's side goes on to the wide picture's (wide2d_edge) */
@@ -490,7 +491,7 @@ void armlet_wide_start(void)
     if (g_wide_own < 1 || g_wide_own > 4)
         g_wide_own = 0;
     e = getenv("N64_WIDE_INK");
-    g_wide_ink = e && *e == '1';
+    g_wide_ink = !e || !*e ? 2 : *e == '1';
     g_wide_down = g_wide_recheck = g_wide_dma16 = g_wide_dma_bal = g_prod = g_wide_seen = g_wide_norm = g_wide_turns = 0;
     g_wide2d_cur = g_ortho_pending = g_sq2d = g_om_restore = g_om_seen = g_cc_seen = g_wide_vt = 0;
     memset(&g_w2s, 0, sizeof(g_w2s));
@@ -1120,6 +1121,22 @@ static int cmd_tri3(struct f3d_task *f, const unsigned idx[3], unsigned flag)
 static int cmd_tri(struct f3d_task *f, uint32_t w1)
 {
     unsigned idx[3] = { (w1 >> 16) & 0xff, (w1 >> 8) & 0xff, w1 & 0xff };
+    if (f->skip_tri) {
+        f->skip_tri = 0;
+        return HLE_OK;
+    }
+    if (g_sq2d && !f->b->tri_wr && !f->b->vtx12 && hle_rd32(f->t, f->k0) >> 24 == 0xbf) {    /* (N64_WIDE 2D: a letter of two triangles) */
+        const uint32_t n1 = hle_rd32(f->t, f->k0 + 4);
+        const unsigned vb = f->L->vtx_base, mul = f->b->vptr_mul, end = vb + nslots_of(f) * F3D_VSTRIDE;
+        const unsigned a[3] = { vb + mul * idx[0], vb + mul * idx[1], vb + mul * idx[2] }, b[3] = { vb + mul * (n1 >> 16 & 0xff), vb + mul * (n1 >> 8 & 0xff), vb + mul * (n1 & 0xff) };
+        int ok = 1, r = 0;
+        for (int i = 0; i < 3; i++) ok = ok && a[i] + 40 <= end && b[i] + 40 <= end && !((a[i] - vb) % F3D_VSTRIDE) && !((b[i] - vb) % F3D_VSTRIDE);
+        if (ok) r = W2_LETTER(f->t, a, b, f, w2e3, hle_dm8(f->t, f->L->texture + 2), w2_src3(f, f->k0));
+        if (r) {
+            f->skip_tri = 1;
+            return r < 0 ? HLE_DECLINE : HLE_OK;
+        }
+    }
     return cmd_tri3(f, idx, w1 >> 24);
 }
 

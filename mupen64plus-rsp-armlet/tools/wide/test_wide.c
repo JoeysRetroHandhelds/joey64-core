@@ -65,6 +65,8 @@ static void xform(const struct f3d_mtx *m, const double v[4], double out[4])
 #define CR(i) ((cap[i][0] >> 12 & 0xfff) / 4.0)
 #define SL(i) ((cap[i][0] >> 12 & 0xfff) / 4.0)                     /* a captured scissor's */
 #define SR(i) ((cap[i][1] >> 12 & 0xfff) / 4.0)
+static uint8_t tex[256];
+static uint32_t tex_rd(void *t, uint32_t a) { (void)t; return a < 256 ? (uint32_t)tex[a] << 24 | tex[a + 1] << 16 | tex[a + 2] << 8 | tex[a + 3] : 0; }
 static uint32_t dl[8192];
 static int ndl;
 static uint32_t dl_rd(void *t, uint32_t a) { (void)t; return a / 4 < 8192 ? dl[a / 4] : 0; }
@@ -397,6 +399,52 @@ static void layout(void)
             lost = wide2d_share(v, n, 4, m, at, to);
             for (int i = 1; i < n; i++) CHECK(to[i] - to[i - 1] == 0 || to[i] - to[i - 1] == 1, "letter %d at %d: column %d", f, x, i);
             CHECK(to[0] == 0 && to[n - 1] == m - 1 && (f || lost < 32), "letter %d at %d: %d pixels, lost %d", f, x, m, lost);
+        }
+    }
+    /* N64_WIDE_INK unset (2): only letters with strokes one pixel wide; and letters of two triangles, the texture upright or turned a quarter (Super Mario 64) */
+    for (int e = 0; e < 400; e++) {
+        const int turned = e & 1, thick = e >> 1 & 1, x = 40 + e / 4, nx = 8, ny = turned ? 16 : 8;
+        struct wide2d_src src = { 0, 0, 0, 0, tex_rd, 0, 0, 0, 0, 0, { 0 } };
+        const int cx = 640, sq = 3;                     /* (squeezed to 3/4 about 160) */
+        struct wide2d_lv q[4];
+        int got[8] = { 0 }, rc, tw = turned ? 16 : 8;
+        game(320, 0, 0, 320, 240);
+        memset(tex, 0, sizeof(tex));
+        for (int c = 0; c < nx; c++) for (int y = 0; y < ny; y++)      /* the letter's column c, row y: strokes at 1 and 4 (thick: 1 2 and 5 6) */
+            if (thick ? c == 1 || c == 2 || c == 5 || c == 6 : c == 1 || c == 4) tex[turned ? (nx - 1 - c) * tw + y : y * tw + c] = 0xff;
+        g_w2s.td[0][0] = 0xf5000000u | 4u << 21 | 1u << 19 | (unsigned)(tw / 8) << 9; g_w2s.td[0][1] = 0; g_w2s.tz[0] = 0;
+        g_w2s.ld[0] = 0xf3000000u; g_w2s.ld[1] = (unsigned)(nx * ny - 1) << 12 | 0x400; g_w2s.ld[2] = 0xfd000000u | 4u << 21 | 1u << 19; g_w2s.ld[3] = 0; g_w2s.ld[4] = g_w2s.td[0][0];
+        g_wide_ink = 2;
+        wide2d_pass(0, capture, 0xfcffffffu, 0xfffcf279u);
+        wide2d_pass(0, capture, 0xef000000u, 0x4000);
+        g_sq2d = 1; g_w2s.bk = g_wide_k; g_w2s.vp_tx = cx;
+        for (int i = 0; i < 4; i++) {
+            const int r = i == 1 || i == 2, b = i >= 2, px = x + r * nx, py = 100 + b * ny;
+            q[i].x = cx + (px * 4 - cx) * sq / 4; q[i].y = py * 4;
+            q[i].s = turned ? (b ? 511 : 0) : r ? 255 : 0; q[i].t = turned ? (r ? 0 : 255) : b ? 255 : 0;
+        }
+        ncap = 0;
+        rc = wide2d_letter(0, capture, q, 0, &src);
+        CHECK(rc == !thick, "letter of triangles at %d, turned %d thick %d: %d", x, turned, thick, rc);
+        for (int i = 0; rc == 1 && i + 1 < ncap; i++) {
+            if (cap[i][0] >> 24 != (turned ? 0xe5 : 0xe4)) continue;
+            for (int p = (int)CL(i); p < (int)CR(i); p++) {
+                const int s0 = (int16_t)(cap[i + 1][0] >> 16), t0 = (int16_t)cap[i + 1][0], ds = (int16_t)(cap[i + 1][1] >> 16), dt = (int16_t)cap[i + 1][1], d = p - (int)CL(i);
+                const int col = turned ? nx - 1 - ((t0 + d * dt / 32) >> 5) : (s0 + d * ds / 32) >> 5;
+                CHECK((turned ? ds : dt) == 1024 && col >= 0 && col < nx, "steps %d %d, column %d", ds, dt, col);
+                CHECK(p >= (int)floor(160 + (x - 160) * .75) && p <= (int)floor(160 + (x + nx - 160) * .75), "column %d at %d", col, p);
+                if (col >= 0 && col < nx) got[col]++;
+            }
+            i++;
+        }
+        for (int c = 0; rc == 1 && c < nx; c++) CHECK(got[c] == 1, "letter at %d, turned %d: column %d drawn %d times", x, turned, c, got[c]);
+        CHECK(!rc || (cap[ncap - 1][0] == om_h_eff() && cap[0][0] == 0xe7000000u && !(cap[1][0] & (3u << 12 | 1u << 19))), "the othermode around it: %08x", cap[ncap - 1][0]);
+        g_sq2d = 0;
+        if (!turned) {                                  /* the same letter as a texture rectangle */
+            ncap = 0;
+            wide2d_rect(0, capture, W0(0xe4, x + nx, 100 + ny), W1(x, 100), 0, 1024u << 16 | 1024, g_omh, g_oml, &src);
+            CHECK(thick ? ncap == 4 || ncap == 6 || ncap == 2 : 1, "thick letter: %d commands", ncap);
+            CHECK(g_w2.rect_ink > 0 || thick, "a thin letter of a rectangle is not drawn by column");
         }
     }
     g_wide_ink = 0;

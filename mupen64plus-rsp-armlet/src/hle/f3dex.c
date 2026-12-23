@@ -711,6 +711,12 @@ static int cmd_tri1(struct f3dex_task *f, uint32_t w1)
 static int cmd_tri2(struct f3dex_task *f, uint32_t w0, uint32_t w1)
 {
     int r;
+    if (g_sq2d && !((w0 | w1) & 0xc1c1c1)) {            /* (N64_WIDE 2D: a letter of two triangles) */
+        const unsigned v = f->L->vbuf, a[3] = { v + 20u * (w1 >> 16 & 0xff), v + 20u * (w1 >> 8 & 0xff), v + 20u * (w1 & 0xff) }, b[3] = { v + 20u * (w0 >> 16 & 0xff), v + 20u * (w0 >> 8 & 0xff), v + 20u * (w0 & 0xff) };
+        r = W2_LETTER(f->t, a, b, f, w2e, hle_dm8(f->t, f->L->texture + 2), w2_src(f, f->k0));
+        if (r)
+            return r < 0 ? HLE_DECLINE : HLE_OK;
+    }
     if (tri_one(f, (w1 >> 16) & 0xff, (w1 >> 8) & 0xff, w1 & 0xff, (w1 >> 16) & 0xff, &r) != HLE_OK)
         return HLE_DECLINE;
     return tri_one(f, (w0 >> 16) & 0xff, (w0 >> 8) & 0xff, w0 & 0xff, (w0 >> 16) & 0xff, &r);

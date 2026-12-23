@@ -1090,6 +1090,15 @@ static int run_loop(struct f3 *f, int *handover)
                 rc = do_tri(f, w0);
             break;
         case K_TRI2:                                    /* the second triangle first */
+            if (g_sq2d && !((w0 | w1) & 0xc1c1c1)) {    /* (N64_WIDE 2D: a letter of two triangles) */
+                unsigned a[3], b[3];
+                for (int i = 0; i < 3; i++) { a[i] = hle_dm16(t, F2_VTAB + ((w1 >> (16 - 8 * i)) & 0xff)); b[i] = hle_dm16(t, F2_VTAB + ((w0 >> (16 - 8 * i)) & 0xff)); }
+                const int l = W2_LETTER(t, a, b, f, w2e2, hle_dm8(t, F2_TEXTURE + 2), w2_src2(f));
+                if (l) {
+                    rc = l < 0 ? HLE_DECLINE : HLE_OK;
+                    break;
+                }
+            }
             rc = tri_consts(f);
             if (rc == HLE_OK)
                 rc = do_tri(f, w1);
