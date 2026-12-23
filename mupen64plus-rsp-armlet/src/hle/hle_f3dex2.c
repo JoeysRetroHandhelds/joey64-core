@@ -1304,7 +1304,7 @@ static void f3_bind(struct f3 *f, const struct f3dex2_build *b)
 
 /* N64_WIDE: a G_LOAD_UCODE of a text without a build (the line microcode L3DEX, which games load for a few lines and then load their own text back).
  * Without this the task would go to the recompiler, and with it the 2D rules and the camera for the whole picture. The interpreter runs the loaded
- * text as it is, from the stub at 0xfac on, up to the start (IMEM 0x80) of the next text with a build. The matrices stay in DMEM meanwhile: the
+ * text as it is, from the stub at 0xfac on, up to the start (IMEM 0x84) of the next text with a build. The matrices stay in DMEM meanwhile: the
  * projection is squeezed there for as long as the text runs, as armlet_wide_dma does with one it loads itself, so what it draws lies on the same
  * wide picture. HLE_STOP: f->nu and f->nb are the build that was loaded, c is at its start; else the task ended or declined. */
 static int f3_guest(struct f3 *f, struct hle_cpu *c)
@@ -1321,7 +1321,7 @@ static int f3_guest(struct f3 *f, struct hle_cpu *c)
         f2_st_mtx(t, F2_P, &sq);
         in = 1;
     }
-    c->stop_pc = 0x80;
+    c->stop_pc = 0x84;                                  /* (the stubs of 2.03 and 2.04 start the next text at 0x80, later ones at 0x84; 0x80 is a vector instruction in all of them) */
     rc = hle_rsp_run(t, c);                             /* (the stub: the text is in IMEM, its own start comes next) */
     for (i = 0; rc == HLE_STOP && i < 64; i++) {
         uint32_t src;
