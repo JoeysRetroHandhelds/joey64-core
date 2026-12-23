@@ -100,6 +100,14 @@ typedef int (*wide_emit_fn)(void *ctx, uint32_t w0, uint32_t w1);     /* returns
  * what the scissors used there cover. Positions in 10.2, as the RDP's. */
 /* A run of 2D read ahead in the display list: its pieces (10.2) in drawing order, and which rectangles or matrices (id) are background. */
 #define W2_PIECES 2048
+/* WIDE_TRACE (dev, never in a build for players): what the rule sees and does, two tasks of every 40, to the log */
+#ifdef WIDE_TRACE
+extern int g_wide_tr;
+void wide_trace(const char *f, ...);
+#define WIDE_TR(...) do { if (g_wide_tr % 40 >= 38) wide_trace(__VA_ARGS__); } while (0)
+#else
+#define WIDE_TR(...) ((void)0)
+#endif
 struct wide2d_piece { int16_t l, t, r, b; uint16_t id; };
 struct wide2d_run {
     int i, n, np;                       /* the next id, how many, how many pieces */
@@ -117,6 +125,7 @@ struct wide2d_state {
     uint32_t sc0, sc1, se0, se1;        /* the game's scissor, and the one the RDP has */
     int have_sc;
     int sm[4], bx[4];                   /* this task's last squeezed scissor clear of both sides, and its last squeezed box of a fill (right 0: none) */
+    int bd[2];                          /* the last band filled from side to side: its top and bottom */
     int vw[4], scr;                     /* the viewport as loaded: its sides (right 0: not seen in this task); it is scratch memory (wide2d_scratch) */
     int vp_sx, vp_tx;                   /* the viewport's scale and translation, x (the last product's) */
     uint32_t ti_w0;                     /* the last G_SETTIMG's first word */
@@ -247,6 +256,7 @@ struct wide2d_src {
     uint32_t msp;                       /* the matrix stack's top, 0 unknown */
     int depth;                          /* the lists to go back to: how many, and where (ret) */
     uint32_t ret[18];
+    int raw;                            /* a texture rectangle is one 16-byte command, not one with two halves after it */
 };
 #define W2_GX 80
 #define W2_GY 60
@@ -554,6 +564,7 @@ static inline int wide2d_layer(const struct wide2d_src *s, uint32_t w0, uint32_t
         if (op == 0xe4 || op == 0xe5) {
             q->p[q->n] = wide2d_box(a, b, excl, q->n);
             q->n++;
+            if (s->raw) pc += 8;
         } else if (op == 0xf6 || op == 0xff || (op >= 0xc8 && op <= 0xcf))
             break;
         else if (op == (ex2 ? 0xdeu : 0x06u)) {
@@ -623,6 +634,10 @@ static inline int wide2d_flat(const struct wide2d_src *s)
     if (wide2d_inner(&w) || (abs(g_w2s.vp_tx - w.c) * 100 > 3 * (w.r - w.l) && !wide2d_inset(g_w2s.vp_sx, g_w2s.vp_tx, &W))) {   /* (a player's part of the picture: Mario Kart 64's sky, one in each of 4) */
         w.l = g_w2s.vp_tx - abs(g_w2s.vp_sx); w.r = g_w2s.vp_tx + abs(g_w2s.vp_sx); w.c = g_w2s.vp_tx;
         w.t = g_w2s.vp_ty - abs(g_w2s.vp_sy); w.b = g_w2s.vp_ty + abs(g_w2s.vp_sy);
+    } else {                                            /* (between the game's own bars, as in wide2d_layer) */
+        int l = g_w2s.bar[0][0] ? g_w2s.bar[0][0] : g_w2s.bar[1][0], r = g_w2s.bar[0][1] ? g_w2s.bar[0][1] : g_w2s.bar[1][1];
+        if (l > w.l) w.l = l;
+        if (r && r < w.r) w.r = r;
     }
     W = w.r - w.l;
     wide2d_fmtx(s->mv, mv);
@@ -871,6 +886,9 @@ static inline void wide2d_task_begin(void)
 {
     if (!g_wide_k)                                      /* (off, or paused: armlet_wide_pause) */
         return;
+#ifdef WIDE_TRACE
+    g_wide_tr++;
+#endif
     if (g_wide2d_cur)
         g_w2s.world = g_w2s.ca;
     g_wide2d_cur = 0;
@@ -882,7 +900,7 @@ static inline void wide2d_task_begin(void)
     g_w2s.fw[0] = g_w2s.cw >= W2_FW_MIN && g_w2s.cw <= W2_FW_MAX ? g_w2s.cw : 0;
     g_w2s.rr.i = g_w2s.rr.n = g_w2s.fr.i = g_w2s.fr.n = g_w2s.mv_n = 0;
     g_w2s.edx = 0;
-    g_w2s.sm[2] = g_w2s.bx[2] = 0;
+    g_w2s.sm[2] = g_w2s.bx[2] = g_w2s.bd[1] = 0;
     if (g_sq2d) {
         g_sq2d = 0;
         g_om_restore = 1;
@@ -906,11 +924,12 @@ static inline void wide2d_recompute_(int persp)
 }
 #define wide2d_recompute(pj) wide2d_recompute_(wide_is_perspective((const struct f3d_mtx *)(const void *)(pj)))
 
-/* a batch comes: 1 when it must be looked at (the first one after an orthographic recompute, or of 4 vertices after a squeezed camera's) */
+/* a batch comes: 1 when it must be looked at (the first one after an orthographic recompute; after a squeezed camera's the first, and the
+ * ones after it while all of it faces the camera: g_ortho_pending 2, then 3; 4 while the squeeze is taken back) */
 static inline int wide2d_pending(unsigned n)
 {
-    if (g_ortho_pending == 2 && n != 4)
-        g_ortho_pending = 0;
+    if ((g_ortho_pending == 2 || g_ortho_pending == 3) && (n < 4 || n > 32))
+        return 0;
     return g_ortho_pending;
 }
 /* A rectangle placed in the 3D scene so that it fills the 4:3 picture to its sides (Pokemon Snap's fade to black): it fills the wide one
@@ -919,6 +938,8 @@ static inline int wide2d_cover3d(const struct f3d_mtx *mp, const double (*v)[3],
 {
     double k = g_wide_k / 65536.0, w0 = 0;
     int seen = 0;
+    if (g_ortho_pending == 4)                           /* (mp has the squeeze taken back) */
+        k = 1;
     if (n != 4)
         return 0;
     for (unsigned i = 0; i < 4; i++) {
@@ -938,8 +959,35 @@ static inline int wide2d_cover3d(const struct f3d_mtx *mp, const double (*v)[3],
     return seen == 15;
 }
 
+/* A piece without a depth test that faces the camera, from one side of what the 4:3 picture shows to the other: a band or a shade placed in the
+ * scene (FIFA 99's demo banner, Chameleon Twist's pause): a background, as a flat piece of the picture's width is. -1: it doesn't face the
+ * camera. */
+static inline int wide2d_band3d(const struct f3d_mtx *mp, const double (*v)[3], unsigned n)
+{
+    const double k = g_ortho_pending == 4 ? 1 : g_wide_k / 65536.0;
+    const struct wide2d_win w = wide2d_window();
+    double w0 = 0, lo = 0, hi = 0, side = 0.98, e;
+    for (unsigned i = 0; i < n; i++) {
+        double x = wide_mtx_get(mp, 3, 0) / 65536.0, q = wide_mtx_get(mp, 3, 3) / 65536.0;
+        for (int r = 0; r < 3; r++) { x += v[i][r] * wide_mtx_get(mp, r, 0) / 65536.0; q += v[i][r] * wide_mtx_get(mp, r, 3) / 65536.0; }
+        if (q <= 0 || (i && fabs(q - w0) > 0.005 * w0))
+            return -1;
+        w0 = q;
+        x /= q * k;
+        if (-x > lo) lo = -x;
+        if (x > hi) hi = x;
+    }
+    if (g_om_seen && (g_oml & 0x30))
+        return 0;
+    if (g_w2s.vp_sx > 0) {                              /* (the scissors drawn under: a picture with a border of its own) */
+        e = (double)(w.r - w.c) / g_w2s.vp_sx;
+        if (e > 0.8 && e < side) side = e - 0.005;
+    }
+    return lo >= side && hi >= side && lo <= 1.3 && hi <= 1.3 && fabs(lo - hi) < 0.03;
+}
+
 /* the first batch after an orthographic recompute: 1 when the product mp is to be squeezed (then g_sq2d is set); v = model x y z */
-static inline int wide2d_batch_(const struct f3d_mtx *mp, const double (*v)[3], unsigned n, const struct wide2d_src *src)
+static inline int wide2d_batch0(const struct f3d_mtx *mp, const double (*v)[3], unsigned n, const struct wide2d_src *src)
 {
     double mn = 1e30, mx = -1e30;
     int past = 0, in, big, d = 0;
@@ -947,12 +995,15 @@ static inline int wide2d_batch_(const struct f3d_mtx *mp, const double (*v)[3], 
     if (!g_ortho_pending)
         return 0;
     g_w2s.bk = g_wide_k;
-    if (g_ortho_pending == 2) {
-        g_ortho_pending = 0;
-        if (g_wide_vt || !wide2d_cover3d(mp, v, n))
+    if (g_ortho_pending >= 2) {
+        const int band = g_wide_vt ? -1 : wide2d_band3d(mp, v, n), full = band >= 0 && (band || wide2d_cover3d(mp, v, n)), was = g_ortho_pending;
+        g_ortho_pending = full ? 4 : band < 0 ? 0 : 3;
+        if (full == (was == 4))
             return 0;
-        g_w2s.bk = (int32_t)(((int64_t)65536 * 65536 + g_wide_k - 1) / g_wide_k);       /* (the squeeze taken back) */
-        g_w2.cover3d++;
+        if (full) {
+            g_w2s.bk = (int32_t)(((int64_t)65536 * 65536 + g_wide_k - 1) / g_wide_k);   /* (the squeeze taken back) */
+            g_w2.cover3d++;
+        }
         return 1;
     }
     g_ortho_pending = 0;
@@ -1003,6 +1054,29 @@ static inline int wide2d_batch_(const struct f3d_mtx *mp, const double (*v)[3], 
     g_w2.ortho_sq++;
     g_sq2d = 1;
     return 1;
+}
+static inline int wide2d_batch_(const struct f3d_mtx *mp, const double (*v)[3], unsigned n, const struct wide2d_src *src)
+{
+#ifdef WIDE_TRACE
+    const int pend = g_ortho_pending, r = wide2d_batch0(mp, v, n, src);
+    if (pend) {
+        double lo[2] = { 1e9, 1e9 }, hi[2] = { -1e9, -1e9 }, wl = 1e9, wh = -1e9;
+        for (unsigned i = 0; i < n; i++) {
+            double o[4];
+            for (int c = 0; c < 4; c++) {
+                o[c] = wide_mtx_get(mp, 3, c) / 65536.0;
+                for (int k = 0; k < 3; k++) o[c] += v[i][k] * wide_mtx_get(mp, k, c) / 65536.0;
+            }
+            if (o[3] < wl) wl = o[3];
+            if (o[3] > wh) wh = o[3];
+            for (int c = 0; c < 2 && o[3] > 0; c++) { if (o[c] / o[3] < lo[c]) lo[c] = o[c] / o[3]; if (o[c] / o[3] > hi[c]) hi[c] = o[c] / o[3]; }
+        }
+        WIDE_TR("batch %s n %u x %.3f..%.3f y %.3f..%.3f w %.1f..%.1f om %08x %08x cc %08x view %d %d -> %s", pend >= 2 ? "3d" : "flat", n, lo[0], hi[0], lo[1], hi[1], wl, wh, g_omh, g_oml, g_cc0, g_w2s.vp_sx, g_w2s.vp_tx, pend >= 2 ? g_ortho_pending == 4 ? "left full" : "as the scene" : r ? "squeezed" : "full");
+    }
+    return r;
+#else
+    return wide2d_batch0(mp, v, n, src);
+#endif
 }
 #define wide2d_batch(mp, v, n, src) wide2d_batch_((const struct f3d_mtx *)(const void *)(mp), (v), (n), (src))
 
@@ -1114,7 +1188,7 @@ static inline int wide2d_sprite_mtx(uint32_t *dm, unsigned obj, unsigned mtx)
 
 /* a fill rectangle: drawn in 1- or 2-cycle mode it is part of the layout (a gauge, a box's shade); in fill mode only a narrow one is,
  * the others clear a view */
-static inline void wide2d_fill(uint32_t *w0, uint32_t *w1)
+static inline void wide2d_fill0(uint32_t *w0, uint32_t *w1)
 {
     int xh = (int)(*w0 >> 12 & 0xfff), yh = (int)(*w0 & 0xfff), xl = (int)(*w1 >> 12 & 0xfff), yl = (int)(*w1 & 0xfff);
     int cyc = (int)(g_omh >> 20 & 3), fill = cyc == 3, W, line, ml, mr, yb;
@@ -1128,12 +1202,12 @@ static inline void wide2d_fill(uint32_t *w0, uint32_t *w1)
     W = w.r - w.l;
     if (fill)
         xh += 4;                                        /* (its right edge is inclusive) */
-    if (fill && yl <= w.t + 16 && yh + 4 >= w.b) {
+    if (fill && yl <= w.t + 16 + (w.b - w.t) / 12 && yh + 4 >= w.b - (w.b - w.t) / 12) {        /* (between bars over the top and bottom: Beetle Adventure Racing) */
         if (xl <= w.l && xh > w.l && (xh - w.l) * 100 <= W * 12) g_w2s.bar[0][0] = xh;
         if (xh >= w.r && xl < w.r && (w.r - xl) * 100 <= W * 12) g_w2s.bar[0][1] = xl;
     }
     /* (a thin line clear of both sides is part of an outline: Smash's pause frame, whose four lines stay together) */
-    line = fill && xl >= w.l + 8 && xh <= w.r - 8 && (yh + 4 - yl <= 16 || xh - xl <= 16);
+    line = fill && xl >= w.l + 8 && xh <= w.r - 8 && (yh + 4 - yl <= 16 || xh - xl <= 16 || (yh + 4 - yl) * 60 <= w.b - w.t || (xh - xl) * 80 <= W);      /* (4 pixels of 320x240) */
     yb = yh + (fill ? 4 : 0);
     if (x[2] && xl >= x[0] - 4 && xh <= x[2] + 4 && yl >= x[1] - 4 && yb <= x[3] + 4)
         line = 1;                                       /* (on a box that moved: Clay Fighter 63 1/3's frame around its text, whose right side is near the picture's) */
@@ -1144,6 +1218,9 @@ static inline void wide2d_fill(uint32_t *w0, uint32_t *w1)
         line = 1;
     /* (over a player's part of the picture, from the middle to the side: the shade of Mario Kart 64's pause menu with 3 or 4 players) */
     if (((xl <= w.l + 4 && abs(xh - w.c) <= 12) || (xh >= w.r - 4 && abs(xl - w.c) <= 12)) && (yb - yl) * 10 >= (w.b - w.t) * 4) { g_w2.fill_kept++; return; }
+    /* (a line at the picture's side, as high as a band from side to side: the band's outline, Iggy-kun no Bura Bura Poyon) */
+    if (!line && xh - xl <= 8 && (xl <= w.l + 4 || xh >= w.r - 4) && g_w2s.bd[1] && yl >= g_w2s.bd[0] - 8 && yb <= g_w2s.bd[1] + 8) { g_w2.fill_kept++; return; }
+    if (!line && (xh - xl) * 10 >= W * 9 && yb - yl > 32 && (yb - yl) * 10 < (w.b - w.t) * 9) { g_w2s.bd[0] = yl; g_w2s.bd[1] = yb; }
     if (!line && ((xh - xl) * 10 >= W * (fill ? 4 : 9) || wide2d_is_side(&w, xl, yl, xh, yh + (fill ? 4 : 0)))) { g_w2.fill_kept++; return; }
     if (fill && g_w2s.have_sc && abs(xl - (int)(g_w2s.sc0 >> 12 & 0xfff)) <= 4 && abs(xh - (int)(g_w2s.sc1 >> 12 & 0xfff)) <= 4) { g_w2.fill_kept++; return; }
     if (!ml && !mr && xh - xl > 32 && yb - yl > 32) { g_w2s.bx[0] = xl; g_w2s.bx[1] = yl; g_w2s.bx[2] = xh; g_w2s.bx[3] = yb; }
@@ -1159,6 +1236,17 @@ static inline void wide2d_fill(uint32_t *w0, uint32_t *w1)
     *w0 = (*w0 & 0xff000fffu) | (uint32_t)xh << 12;
     *w1 = (*w1 & 0xff000fffu) | (uint32_t)xl << 12;
     g_w2.fill_sq++;
+}
+
+static inline void wide2d_fill(uint32_t *w0, uint32_t *w1)
+{
+#ifdef WIDE_TRACE
+    const uint32_t a = *w0, b = *w1;
+    wide2d_fill0(w0, w1);
+    WIDE_TR("fill %u,%u..%u,%u om %08x %08x ci %06x -> %u..%u", b >> 14 & 0x3ff, b >> 2 & 0x3ff, a >> 14 & 0x3ff, a >> 2 & 0x3ff, g_omh, g_oml, g_w2s.ca, *w1 >> 14 & 0x3ff, *w0 >> 14 & 0x3ff);
+#else
+    wide2d_fill0(w0, w1);
+#endif
 }
 
 /* a viewport is loaded (scale and translation, 10.2): the scissor before it is judged again when the view is scratch memory, or no more */
@@ -1481,7 +1569,7 @@ static inline int wide2d_share(uint16_t v[24][16], int n, int h, int m, const in
 /* a texture rectangle (w0 w1: G_TEXRECT / FLIP, h1: s t, h2: dsdx dtdy) while wide2d_on(): squeezed about the frame centre, or as it
  * is (flipped, marked by a code's hook, fill mode, 90% of the frame wide, copy mode without a known combiner). dm_omh / dm_oml: the
  * microcode's othermode copy, used until a mode has been seen going to the RDP. src: the display list after it, or NULL. */
-static inline int wide2d_rect(void *ctx, wide_emit_fn emit, uint32_t w0, uint32_t w1, uint32_t h1, uint32_t h2, uint32_t dm_omh, uint32_t dm_oml, const struct wide2d_src *src)
+static inline int wide2d_rect0(void *ctx, wide_emit_fn emit, uint32_t w0, uint32_t w1, uint32_t h1, uint32_t h2, uint32_t dm_omh, uint32_t dm_oml, const struct wide2d_src *src)
 {
     unsigned xh = (w0 >> 12) & 0xfff, yh = w0 & 0xfff, xl = (w1 >> 12) & 0xfff;
     uint32_t omh = g_om_seen ? g_omh : dm_omh, oml = g_om_seen ? g_oml : dm_oml;
@@ -1494,13 +1582,23 @@ static inline int wide2d_rect(void *ctx, wide_emit_fn emit, uint32_t w0, uint32_
     layer = wide2d_layer(src, w0, w1, copy ? 4 : 0);
     w = wide2d_window();
     c = w.c; W = w.r - w.l;                              /* the centre, 10.2 */
-    if ((w0 >> 24) == 0xe5) { g_w2.rect_flip++; goto as_is; }
     if (w1 & 0x80000000u) { g_w2.rect_marked++; goto as_is; }
     /* (as wide as the picture but well inside one side and past the other: a line of text in a wide texture, Bomberman 64's pause page) */
     if (fill || ((int)(xh - xl) + (copy ? 4 : 0) >= W * 9 / 10 && !((int)xl > w.l + W / 12 && (int)xh > w.r + W / 24))) { g_w2.rect_full++; goto as_is; }
     if (layer) { g_w2.rect_layer++; goto as_is; }
     if (wide2d_is_copy(w1, h1, copy ? dsdx / 4 : dsdx)) { g_w2.rect_frame++; goto as_is; }
     if (wide2d_is_side(&w, (int)xl, (int)(w1 & 0xfff), (int)xh, (int)yh)) { g_w2.rect_side++; goto as_is; }
+    if ((w0 >> 24) == 0xe5) {                           /* flipped: T steps along x, with the second step (the sides of World Driver Championship's pause frame) */
+        int nxl = wide2d_x((int)xl, c), nxh = wide2d_x((int)xh, c), nd = (int)(((int64_t)(int16_t)h2 << 16) / g_wide_k);
+        g_w2.rect_flip++;
+        if (copy || (w1 & 0x80000000u) || xh <= xl) goto as_is;
+        nxl = (nxl + 2) & ~3; nxh = (nxh + 2) & ~3;
+        if (nxl < 0) nxl = 0;
+        if (nxh < nxl + 4) nxh = nxl + 4;
+        nd = nd > 32767 ? 32767 : nd < -32768 ? -32768 : nd;
+        g_w2.rect_sq++;
+        return emit(ctx, (w0 & 0xff000fffu) | (uint32_t)nxh << 12, (w1 & 0xff000fffu) | (uint32_t)nxl << 12) || emit(ctx, h1, (h2 & 0xffff0000u) | (uint16_t)nd);
+    }
     if (copy && !g_cc_seen) { g_w2.rect_nocc++; goto as_is; }
     if (copy) {
         xh += 4;                                        /* copy mode's lower-right edge is inclusive, 1-cycle's is not */
@@ -1598,6 +1696,17 @@ static inline int wide2d_rect(void *ctx, wide_emit_fn emit, uint32_t w0, uint32_
     }
 as_is:
     return emit(ctx, w0, w1) || emit(ctx, h1, h2);
+}
+static inline int wide2d_rect(void *ctx, wide_emit_fn emit, uint32_t w0, uint32_t w1, uint32_t h1, uint32_t h2, uint32_t dm_omh, uint32_t dm_oml, const struct wide2d_src *src)
+{
+#ifdef WIDE_TRACE
+    const unsigned long sq = g_w2.rect_sq;
+    const int r = wide2d_rect0(ctx, emit, w0, w1, h1, h2, dm_omh, dm_oml, src);
+    WIDE_TR("rect %u,%u..%u,%u om %08x %08x ci %06x -> %s", w1 >> 14 & 0x3ff, w1 >> 2 & 0x3ff, w0 >> 14 & 0x3ff, w0 >> 2 & 0x3ff, g_omh, g_oml, g_w2s.ca, g_w2.rect_sq != sq ? "squeezed" : "as it is");
+    return r;
+#else
+    return wide2d_rect0(ctx, emit, w0, w1, h1, h2, dm_omh, dm_oml, src);
+#endif
 }
 
 #endif

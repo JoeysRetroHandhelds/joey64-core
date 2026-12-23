@@ -16,6 +16,7 @@
 #include "wide2d.h"
 
 #define WJ_PC 0x40000000u               /* wide2d_src addresses from here on are the kept commands, below it RDRAM */
+#define WJ_SQ 128
 typedef void (*wj_feed_fn)(const uint32_t *words, unsigned pairs);
 static struct wide_jit {
     int on;
@@ -25,9 +26,11 @@ static struct wide_jit {
     uint32_t *o; unsigned on_, ocap;    /* what goes out */
     const uint8_t *ram;
     wj_feed_fn feed;
-    unsigned long tasks, rects, tris, tri_kept;
+    unsigned long tasks, rects, tris, tri_kept, tri_other;
     int prev; int win[4], bar[2], fw;   /* the last recompiler task's: a declined native run has begun the task before us */
     struct wide2d_run tr;
+    struct wide2d_piece sq[WJ_SQ]; unsigned nsq;        /* the last pieces squeezed into this image, where they were */
+    unsigned long tri_on;
 } g_wj;
 
 static const uint8_t wj_len[64] = {     /* pairs a command */
@@ -104,6 +107,53 @@ static void wj_squeeze(uint32_t *t, int c)
 }
 static int wj_is_flat(uint32_t w0, uint32_t omh) { const unsigned op = w0 >> 24 & 63; return op >= 8 && op < 16 && !(op & 1) && (op & 2) && !(omh & 0x80000u) && (omh >> 20 & 3) < 2; }
 
+static void wj_moved(int l, int t, int r, int b)
+{
+    struct wide2d_piece *p = &g_wj.sq[g_wj.nsq++ % WJ_SQ];
+    p->l = (int16_t)l; p->t = (int16_t)t; p->r = (int16_t)r; p->b = (int16_t)b;
+}
+/* The box a lies on what was squeezed: a gauge's needle, a frame's line drawn as triangles (World Driver Championship, Stunt Racer 64). The
+ * pieces it touches, as one box, hold it, or all of it but an end 12 pixels long (a needle's tail). */
+static int wj_on(const struct wide2d_piece *a)
+{
+    const unsigned n = g_wj.nsq < WJ_SQ ? g_wj.nsq : WJ_SQ;
+    int l = 32767, t = 32767, r = -32768, b = -32768;
+    for (unsigned i = 0; i < n; i++) {
+        const struct wide2d_piece *p = &g_wj.sq[i];
+        if (p->l > a->r + 8 || p->r < a->l - 8 || p->t > a->b + 8 || p->b < a->t - 8)
+            continue;
+        if (p->l < l) l = p->l;
+        if (p->t < t) t = p->t;
+        if (p->r > r) r = p->r;
+        if (p->b > b) b = p->b;
+    }
+    return a->l >= l - 48 && a->r <= r + 48 && a->t >= t - 48 && a->b <= b + 48 && a->r - a->l <= r - l + 8 && a->b - a->t <= b - t + 8;
+}
+/* The fill rectangle at pair i, clear of the picture's sides, is a box: rectangles inside it follow and nothing of the world (Morita Shougi 64's
+ * messages, whose box is cleared in fill mode). */
+static int wj_is_box(unsigned i, int l, int t, int r, int b)
+{
+    const struct wide2d_win w = wide2d_window();
+    unsigned in = 0;
+    if (l < w.l + 8 || r > w.r - 8 || t < w.t + 8 || b > w.b - 8 || r - l < 64 || b - t < 32)
+        return 0;
+    for (i += 1; i < g_wj.scan && in < 4; i += wj_len[g_wj.w[2 * i] >> 24 & 63]) {
+        const uint32_t *q = g_wj.w + 2 * i;
+        const unsigned op = q[0] >> 24 & 63;
+        if (op == 0x3f || op == 0x29 || (op >= 8 && op < 16))
+            break;
+        if (op == 0x24 || op == 0x25 || op == 0x36) {
+            const int x1 = (int)(q[0] >> 12 & 0xfff), y1 = (int)(q[0] & 0xfff), x0 = (int)(q[1] >> 12 & 0xfff), y0 = (int)(q[1] & 0xfff);
+            if (x0 < l - 8 || x1 > r + 8 || y0 < t - 8 || y1 > b + 8) {
+                if (op != 0x36) break;
+                continue;
+            }
+            in += op != 0x36;
+        }
+    }
+    return in >= 4;
+}
+
 /* the flat triangles from pair i on (up to anything that draws otherwise, or another image): which are background */
 static void wj_run(unsigned i, uint32_t omh)
 {
@@ -135,10 +185,19 @@ static void wj_run(unsigned i, uint32_t omh)
         wide2d_judge(q, &v);
 }
 
+/* whole commands to the plugin, and at most one cut one at the end: a block that ended inside a command would stay in its buffer with all
+ * that follows, until that is full and the rest of the picture is dropped */
 static void wj_send(const uint32_t *w, unsigned n)
 {
-    for (unsigned i = 0; i < n; i += 4096)
-        g_wj.feed(w + 2 * i, n - i < 4096 ? n - i : 4096);
+    for (unsigned i = 0; i < n; ) {
+        unsigned k = 0;
+        while (i + k < n && k < 4096)
+            k += wj_len[w[2 * (i + k)] >> 24 & 63];
+        if (k > n - i)
+            k = n - i;
+        g_wj.feed(w + 2 * i, k);
+        i += k;
+    }
 }
 
 /* the whole commands kept so far: judged, and sent on */
@@ -170,9 +229,12 @@ static void wj_flush(void)
         gi += op == 0x24 || op == 0x25 ? 3 : 1;         /* (the next command in the list wide2d_layer reads) */
         if (op == 0x24 || op == 0x25) {
             struct wide2d_src s = { NULL, WJ_PC + 8 * gi, 2, 1, wj_rd, wj_seg, NULL, NULL, 0, 0, { 0 } };
+            const unsigned long sq0 = g_w2.rect_sq;
             bad = soft && (wj_emit(NULL, 0xe7000000u, 0) || wj_emit(NULL, g_omh, g_oml));
             soft = 0;
             bad = bad || wide2d_rect(NULL, wj_emit, w0, t[1], t[2], t[3], g_omh, g_oml, &s);
+            if (g_w2.rect_sq != sq0)
+                wj_moved((int)(t[1] >> 12 & 0xfff), (int)(t[1] & 0xfff), (int)(t[0] >> 12 & 0xfff), (int)(t[0] & 0xfff));
             run = 0;
             g_wj.rects++;
         } else if (op >= 8 && op < 16) {
@@ -190,9 +252,19 @@ static void wj_flush(void)
                     sq = !(g_wj.tr.keep[id >> 3] >> (id & 7) & 1);
                     if (sq) g_wj.tris++; else g_wj.tri_kept++;
                 }
-            } else
+            } else {
                 run = 0;
+                g_wj.tri_other++;
+                if (g_om_seen && !(op & 1) && g_wj.nsq && !wide2d_offscreen()) {
+                    const struct wide2d_piece a = wj_box(t);
+                    sq = wj_on(&a);
+                    g_wj.tri_on += (unsigned)sq;
+                }
+            }
+            WIDE_TR("jit tri %02x %d,%d..%d,%d om %08x %08x cc %08x sq %d", op, wj_box(t).l / 4, wj_box(t).t / 4, wj_box(t).r / 4, wj_box(t).b / 4, g_omh, g_oml, g_cc0, sq);
             if (sq) {
+                const struct wide2d_piece a = wj_box(t);
+                wj_moved(a.l, a.t, a.r, a.b);
                 wj_squeeze(v, wide2d_window().c);
                 if (!soft && wide_soften() && (g_omh >> 12 & 3) == 0) {
                     bad = wj_emit(NULL, 0xe7000000u, 0) || wj_emit(NULL, g_omh | 2u << 12, g_oml);
@@ -205,8 +277,15 @@ static void wj_flush(void)
             for (unsigned j = 0; j < len && !bad; j++)
                 bad = wj_emit(NULL, v[2 * j], v[2 * j + 1]);
         } else {
+            const unsigned long fill0 = g_w2.fill_sq;
+            const int bl = (int)(t[1] >> 12 & 0xfff), bt = (int)(t[1] & 0xfff), br = (int)(t[0] >> 12 & 0xfff) + 4, bb = (int)(t[0] & 0xfff) + 4;
             if (op == 0x36 || op == 0x3f || op == 0x29)
                 run = 0;
+            if (op == 0x3f || op == 0x29)
+                g_wj.nsq = 0;
+            if (op == 0x36 && (g_omh >> 20 & 3) == 3 && wj_is_box(i, bl, bt, br, bb)) {
+                g_w2s.bx[0] = bl; g_w2s.bx[1] = bt; g_w2s.bx[2] = br; g_w2s.bx[3] = bb;
+            }
             if (op == 0x2f)
                 soft = 0;
             else if (soft && (op == 0x36 || op == 0x29)) {
@@ -214,12 +293,14 @@ static void wj_flush(void)
                 soft = 0;
             }
             bad = bad || wide2d_pass(NULL, wj_emit, w0, t[1]);
+            if (g_w2.fill_sq != fill0)
+                wj_moved(bl, bt, br, bb);
         }
         i += len;
     }
     if (soft && !bad)
         bad = wj_emit(NULL, 0xe7000000u, 0) || wj_emit(NULL, g_omh, g_oml);
-    if (bad)                                            /* (no memory: as the microcode made them) */
+    if (bad)                          /* (no memory: as the microcode made them) */
         wj_send(g_wj.w, g_wj.scan);
     else
         wj_send(g_wj.o, g_wj.on_);

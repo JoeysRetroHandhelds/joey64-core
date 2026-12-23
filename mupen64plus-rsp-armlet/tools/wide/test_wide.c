@@ -374,7 +374,17 @@ static void layout(void)
         d = wide2d_pending(4) && wide2d_batch(&mp, v, 4, 0);
         CHECK(d == (i == 0), "3D rectangle %d: taken for a cover: %d", i, d);
         if (d) { wide_squeeze_x(&mp, g_w2s.bk); for (int r = 0; r < 4; r++) CHECK(abs(wide_mtx_get(&mp, r, 0) - wide_mtx_get(&mp0, r, 0)) <= 2, "the squeeze taken back, row %d", r); }
-        CHECK(!g_ortho_pending, "still pending");
+        CHECK(g_ortho_pending == (i == 0 ? 4 : i == 2 ? 0 : 3), "3D rectangle %d: pending %d after it", i, g_ortho_pending);
+        /* the next piece, smaller and facing the camera too, gets the squeeze again after a cover */
+        if (i == 0) {
+            for (int j = 0; j < 4; j++) { v[j][0] *= .3; v[j][1] *= .3; }
+            d = wide2d_pending(4) && wide2d_batch(&mp, v, 4, 0);
+            CHECK(d && g_w2s.bk == g_wide_k && g_ortho_pending == 3, "a piece after a cover not squeezed again");
+            wide_squeeze_x(&mp, g_w2s.bk);
+            for (int j = 0; j < 4; j++) v[j][0] /= .3;
+            d = wide2d_pending(4) && wide2d_batch(&mp, v, 4, 0);    /* a band: low, from side to side */
+            CHECK(d && g_ortho_pending == 4, "a band placed in the scene not left full");
+        }
     }
     /* Perfect Dark's blurred picture behind its menus, three quads each a few pixels off, past the bottom of the 220 lines; its menu's own quad */
     for (int i = 0; i < 4; i++) {
@@ -389,7 +399,8 @@ static void layout(void)
         d = wide2d_pending(4) && wide2d_batch(&mp, v, 4, 0);
         CHECK(d == (i < 3), "Perfect Dark's backdrop, quad %d: %d", i, d);
     }
-    g_ortho_pending = 2; CHECK(!wide2d_pending(8) && !g_ortho_pending, "8 vertices are no cover"); }
+    g_ortho_pending = 2; CHECK(!wide2d_pending(3) && g_ortho_pending == 2, "3 vertices looked at");
+    g_ortho_pending = 4; CHECK(wide2d_pending(3), "3 vertices after a cover not looked at"); g_ortho_pending = 0; }
     /* each row in a list of its own, called one after the other */
     for (int gbi2 = 0; gbi2 < 2; gbi2++) {
         int kept = 0, sub[10];
@@ -462,6 +473,24 @@ static void layout(void)
     CHECK(ncap == 2 && (cap[0][0] >> 12 & 0xfff) == 319 * 4 && abs((int)(cap[0][1] >> 12 & 0xfff) - 1018) <= 4, "right of a small view: %.2f..%.2f", (cap[0][1] >> 12 & 0xfff) / 4., (cap[0][0] >> 12 & 0xfff) / 4.);
     CHECK((cap[1][1] >> 12 & 0xfff) == 0 && abs((int)(cap[1][0] >> 12 & 0xfff) - 258) <= 4, "left of a small view: %.2f..%.2f", (cap[1][1] >> 12 & 0xfff) / 4., (cap[1][0] >> 12 & 0xfff) / 4.);
     ncap = 0; fillrect(286, 140, 319, 200); CHECK((cap[0][0] >> 12 & 0xfff) != 319 * 4 || (cap[0][1] >> 12 & 0xfff) == 286 * 4, "a box beside nothing taken for a mask");
+    /* a frame's line six lines thick in a 640x480 picture (Morita Shougi 64) */
+    memset(&g_w2s, 0, sizeof(g_w2s)); g_om_seen = 1;
+    for (int i = 0; i < 3; i++) { wide2d_task_begin(); g_wide2d_cur = 1; cimg(640); scissor(0, 0, 640, 480); mode(3); fillrect(0, 0, 639, 479); }
+    ncap = 0; fillrect(110, 60, 529, 65); CHECK(CL(0) > 150 && CR(0) < 490, "a thick line kept its place: %.2f..%.2f", CL(0), CR(0));
+    /* a pause shade between the game's own borders (Beetle Adventure Racing), and the same shape without them */
+    for (int e = 0; e < 2; e++) {
+        static const struct tr shade[] = { { 21, 16, 297, 224 }, { 0, 0, 0, 0 } };
+        game(320, 0, 0, 320, 240); mode(3);
+        if (!e) { fillrect(0, 224, 319, 239); fillrect(0, 0, 319, 17); fillrect(0, 17, 21, 223); fillrect(296, 17, 319, 223); }
+        mode(1); ncap = 0; int d = flats(shade, 1, 0, 1, 0); CHECK(d == !e, "a shade %s: %d kept", e ? "without borders" : "between borders", d);
+    }
+    /* a flipped rectangle: a frame's side, one pixel wide */
+    game(320, 0, 0, 320, 240); mode(1); ncap = 0;
+    CHECK(!wide2d_rect(0, capture, W0(0xe5, 226, 155), W1(225, 88), 0, 1024u << 16 | 1024u, 0, 0, 0), "flip emit"); CHECK(ncap == 2 && CL(0) == 209 && CR(0) == 210, "a flipped side at %.2f..%.2f", CL(0), CR(0));
+    ncap = 0; CHECK(!wide2d_rect(0, capture, W0(0xe5, 200, 100), W1(120, 60), 0, 1024u << 16 | 1024u, 0, 0, 0), "flip emit"); CHECK(CL(0) == 130 && CR(0) == 190 && cap[1][1] == (1024u << 16 | 1365u), "a flipped picture at %.2f..%.2f, step %x", CL(0), CR(0), cap[1][1]);
+    /* a band from side to side keeps its side lines; the same line under it moves */
+    game(320, 0, 0, 320, 240); mode(1); ncap = 0; fillrect(0, 0, 320, 45); fillrect(0, 0, 1, 44); fillrect(319, 0, 320, 44); fillrect(0, 100, 1, 130);
+    CHECK(CL(1) == 0 && CR(2) == 320, "a band's side lines moved: %.2f, %.2f", CL(1), CR(2)); CHECK(CL(3) > 30, "a line beside nothing kept: %.2f", CL(3));
     game(320, 0, 0, 320, 240); scissor(0, 4, 320, 235); mode(1); ncap = 0; fillrect(120, 13, 298, 226); mode(3); fillrect(120, 13, 120, 225); fillrect(297, 13, 297, 225);
     CHECK(ncap == 4 && (cap[2][1] >> 12 & 0xfff) == 130 * 4 && abs((int)(cap[3][1] >> 12 & 0xfff) - 1052) <= 4, "the frame's sides at %.2f and %.2f", (cap[2][1] >> 12 & 0xfff) / 4., (cap[3][1] >> 12 & 0xfff) / 4.);
     /* the whole view drawn smaller about the centre (Mario Kart 64's race as it closes): a scissor at its sides stays; one inside it, or a view of another shape, is squeezed */
@@ -736,8 +765,16 @@ static void shapes(void)
 }
 /* a task's RDP commands from the recompiler (wide_jit.h) */
 static uint32_t fd[8192][2];
-static unsigned nfd;
-static void jit_feed(const uint32_t *w, unsigned n) { for (unsigned i = 0; i < n; i++, nfd++) { fd[nfd][0] = w[2 * i]; fd[nfd][1] = w[2 * i + 1]; } }
+static unsigned nfd, fd_all, fd_open;                                    /* all: pairs fed; open: pairs the last command still wants */
+static void jit_feed(const uint32_t *w, unsigned n)
+{
+    for (unsigned i = 0; i < n; i++, fd_all++) {
+        if (nfd < 8192) { fd[nfd][0] = w[2 * i]; fd[nfd][1] = w[2 * i + 1]; nfd++; }
+        fd_open = fd_open ? fd_open - 1 : wj_len[w[2 * i] >> 24 & 63] - 1u;
+    }
+    if (n >= 2048)
+        CHECK(!fd_open, "a block of %u ends inside a command", n);
+}
 static void jit_tri(uint32_t *t, double x0, double y0, double x1, double y1, int lower)      /* half of an upright rectangle, texture step 1 texel a pixel */
 {
     const int yh = (int)(y0 * 4), yl = (int)(y1 * 4);
@@ -792,6 +829,29 @@ static void jit_tests(void)
     for (int i = 0; i < 5; i++) wj_add(t[2 * i], t[2 * i + 1]);
     wj_end();
     CHECK(nfd == 5 && g_wj.need == 7 && !g_wj.n, "a part of a command: %u out, %u to come", nfd, g_wj.need);
+    /* a long picture: blocks of whole commands, nothing lost */
+    fd_open = 0; fd_all = 0; g_wj.need = 0; nfd = 0;
+    for (int k = 0; k < 4000; k++) for (int i = 0; i < 12; i++) wj_add(t[2 * i], t[2 * i + 1]);
+    wj_add(0x29000000u, 0);
+    CHECK(fd_all == 48001 && !fd_open, "a long picture: %u pairs of 48001", fd_all);
+    /* a needle (no texture) on a dial that moved goes with it; one beside it stays */
+    nfd = 0;
+    for (int i = 0; i < 3; i++) wj_add(head[i][0], head[i][1]);
+    wj_add(0x24000000u | 260u << 14 | 200u << 2, 200u << 14 | 140u << 2); wj_add(0, 1024u << 16 | 1024u);
+    jit_tri(t, 220, 150, 240, 170, 1); t[0] = (t[0] & 0xffffffu) | 0x08000000u; for (int i = 0; i < 4; i++) wj_add(t[2 * i], t[2 * i + 1]);
+    jit_tri(t, 40, 150, 60, 170, 1); t[0] = (t[0] & 0xffffffu) | 0x08000000u; for (int i = 0; i < 4; i++) wj_add(t[2 * i], t[2 * i + 1]);
+    at = (unsigned)g_wj.tri_on;
+    wj_add(0x29000000u, 0);
+    CHECK(g_wj.tri_on == at + 1, "a needle on its dial: %lu", g_wj.tri_on - at);
+    /* a message box cleared in fill mode, and letters in it */
+    nfd = 0;
+    wj_add(head[0][0], head[0][1]); wj_add(head[1][0], head[1][1]); wj_add(0xef300cf0u, 0);
+    wj_add(0xf6000000u | 250u << 14 | 160u << 2, 70u << 14 | 60u << 2);
+    wj_add(0xef000cf0u, 0x00504240u);
+    for (unsigned k = 0; k < 5; k++) { wj_add(0x24000000u | (90 + 12 * k) << 14 | 90u << 2, (80 + 12 * k) << 14 | 80u << 2); wj_add(0, 1024u << 16 | 1024u); }
+    wj_add(0x29000000u, 0);
+    for (at = 0; at < nfd && (fd[at][0] >> 24 & 63) != 0x36; at++) { }
+    CHECK(at < nfd && (fd[at][1] >> 14 & 0x3ff) == 93 && (fd[at][0] >> 14 & 0x3ff) == 227, "a message box 70..250 at %u..%u", fd[at][1] >> 14 & 0x3ff, fd[at][0] >> 14 & 0x3ff);
     memset(&g_w2s, 0, sizeof(g_w2s)); g_om_seen = g_cc_seen = 0;
 }
 

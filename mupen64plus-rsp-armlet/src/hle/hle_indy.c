@@ -152,6 +152,28 @@ static int w2i(void *c, uint32_t w0, uint32_t w1)
     return REG(f, R_S0) > OUT_FLUSH && flush(f) != HLE_OK;
 }
 
+/* the list ahead of a texture rectangle, for its rows of tiles (wide2d_layer): the chunks one after the other. `a` is a place in the chunk
+ * the walk is in, less w2i_d; the refill command at a chunk's end goes on in the next one. */
+static uint32_t w2i_d, w2i_ch;
+static uint32_t w2i_rd(void *c, uint32_t a)
+{
+    struct indy *f = (struct indy *)c;
+    struct hle_task *t = f->t;
+    uint32_t w;
+    if (a + w2i_d - w2i_ch >= 0x108)                    /* (not the list: a texel, a colour of the palette) */
+        return hle_rd32(t, a & 0x7ffffc);
+    w = hle_rd32(t, (a + w2i_d) & 0x7ffffc);
+    unsigned op = w >> 24;
+    if (!(a & 4) && (op >> 6) != 3 && classify(hle_dm16(t, (op >> 6) ? ((2 * op) & 0x1fe) - 0x9c : 0xb6 + 2 * op) & 0xfff) == K_REFILL) {
+        w2i_ch = hle_rd32(t, w2i_ch & 0x7ffffc);
+        w2i_d = w2i_ch + 8 - a;
+        w = hle_rd32(t, (a + w2i_d) & 0x7ffffc);
+    }
+    if (!(a & 4) && w == (0xbc000000u | DEFERRED))      /* (the list that loads the next tile's texture: nothing for the walk) */
+        w = 0;
+    return w;
+}
+
 static int cmd_other(struct indy *f, int conditional)
 {
     struct hle_task *t = f->t;
@@ -292,8 +314,11 @@ static int cmd_texrect(struct indy *f, unsigned off)
     REG(f, R_S1) += 8;
     if ((rc = call_deferred(f, RA_TEXRECT)) != HLE_OK)
         return rc;
-    if (g_wide_k > 0 && wide2d_on())
-        return wide2d_rect(f, w2i, chunk_word(f, off), chunk_word(f, off + 4), chunk_word(f, off + 8), chunk_word(f, off + 12), hle_dm32(t, PB + 16), hle_dm32(t, PB + 20), NULL) ? HLE_DECLINE : HLE_OK;
+    if (g_wide_k > 0 && wide2d_on()) {
+        struct wide2d_src src = { f, hle_dm32(t, THIS_CHUNK) + off + 16, 0, 1, w2i_rd, NULL, NULL, NULL, 0, 0, { 0 }, 1 };
+        w2i_d = 0; w2i_ch = hle_dm32(t, THIS_CHUNK);
+        return wide2d_rect(f, w2i, chunk_word(f, off), chunk_word(f, off + 4), chunk_word(f, off + 8), chunk_word(f, off + 12), hle_dm32(t, PB + 16), hle_dm32(t, PB + 20), &src) ? HLE_DECLINE : HLE_OK;
+    }
     s0 = REG(f, R_S0);
     for (i = 0; i < 4; i++)
         hle_st32(t, s0 + 4 * i, chunk_word(f, off + 4 * i));

@@ -11,6 +11,7 @@
  * Copyright (C) 2026 arMLEt contributors
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -239,6 +240,16 @@ static int g_wide_dma16;                        /* armlet_wide_dma saw a 16:9 ca
  * WIDE_ALREADY camera is drawn as it is and only the 2D is squeezed (wide2d.h), with the game's 4:3 cameras the code leaves; nothing stands
  * down. Not for a code that corrects the 2D itself. */
 static int g_wide_code;
+#ifdef WIDE_TRACE
+int g_wide_tr;
+void wide_trace(const char *f, ...)
+{
+    char b[400];
+    va_list a;
+    va_start(a, f); vsnprintf(b, sizeof(b), f, a); va_end(a);
+    armlet_log(M64MSG_INFO, "wtr T%d %s", g_wide_tr, b);
+}
+#endif
 int g_wide_ink;                                 /* N64_WIDE_INK=1 (set for a game): letters drawn column by column at native 1x (wide2d_ink) */
 int g_wide_wall;                                /* N64_WIDE_WALL=1 (set for a game): panels on a background belong to it (wide2d_wall) */
 int g_wide_bar;                                 /* N64_WIDE_BAR=1 (set for a game): its status bar moves as one item (wide2d_whole) */
@@ -440,15 +451,20 @@ void armlet_wide_jit_begin(const struct armlet_ctx *c, int fresh, wj_feed_fn fee
         g_w2s.fw[0] = g_wj.fw;
     }
     wide2d_task_begin();
-    if (g_wj.tasks++ % 4096 == 0)
-        armlet_log(M64MSG_INFO, "wide: 2D of a task on the recompiler kept in proportion (%lu tasks, %lu rectangles, %lu flat triangles squeezed, %lu kept)", g_wj.tasks, g_wj.rects, g_wj.tris, g_wj.tri_kept);
+    if (g_wj.tasks++ % 1024 == 0)
+        armlet_log(M64MSG_INFO, "wide: 2D of tasks on the recompiler: %lu tasks, %lu rectangles, %lu flat triangles squeezed, %lu kept, %lu not flat; since the start %lu rectangles squeezed, as they are: %lu background, %lu full, %lu at the side, %lu off screen, %lu copies of the picture, %lu before a combiner",
+                   g_wj.tasks, g_wj.rects, g_wj.tris, g_wj.tri_kept, g_wj.tri_other, g_w2.rect_sq, g_w2.rect_layer, g_w2.rect_full, g_w2.rect_side, g_w2.rect_off, g_w2.rect_frame, g_w2.rect_nocc);
 }
 int armlet_wide_jit_take(const struct armlet_ctx *c)
 {
     const uint32_t cur = *c->rsp.DPC_CURRENT_REG & 0xfffff8, end = *c->rsp.DPC_END_REG & 0xfffff8;
     const int xbus = (*c->rsp.DPC_STATUS_REG & 1) != 0;                     /* (DPC_STATUS_XBUS) */
-    if (!g_wj.on || end <= cur)
+    if (end <= cur)
         return 0;
+    if (!g_wj.on) {                                     /* (the rest of a command whose start went out) */
+        g_wj.need -= g_wj.need < (end - cur) >> 3 ? g_wj.need : (end - cur) >> 3;
+        return 0;
+    }
     for (uint32_t a = cur; a < end; a += 8) {
         const uint32_t *w = (const uint32_t *)(const void *)(xbus ? (const uint8_t *)c->rsp.DMEM + (a & 0xff8) : (const uint8_t *)c->rsp.RDRAM + (a & 0x7ffff8));
         if (g_wj.need) {
@@ -463,7 +479,7 @@ int armlet_wide_jit_take(const struct armlet_ctx *c)
     *c->rsp.DPC_START_REG = *c->rsp.DPC_CURRENT_REG = *c->rsp.DPC_END_REG;
     return 1;
 }
-void armlet_wide_jit_reset(void) { g_wj.on = g_wj.prev = 0; g_wj.n = g_wj.scan = g_wj.need = 0; g_wj.tasks = g_wj.rects = g_wj.tris = g_wj.tri_kept = 0; }
+void armlet_wide_jit_reset(void) { g_wj.on = g_wj.prev = 0; g_wj.n = g_wj.scan = g_wj.need = 0; g_wj.tasks = g_wj.rects = g_wj.tris = g_wj.tri_kept = g_wj.tri_other = 0; }
 void armlet_wide_jit_end(void)
 {
     if (!g_wj.on)
