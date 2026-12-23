@@ -322,12 +322,28 @@ static inline int wide2d_over(void) { return !g_wide2d_cur && g_w2s.world && g_w
 /* The pieces k0..k1, which don't cover each other: background are those that fill a band across the picture, rows covered over 0.9 of its
  * width one after the other, half its height or pieces 16 pixels wide at least (a line of text is neither). Text above or below is not
  * background; a low band with a step in it is one item and none is (Paper Mario's status bar: all of it moves). 1 when there is one. */
+/* covered along all four sides of the picture */
+static inline int wide2d_rim(const struct wide2d_grid *g)
+{
+    const uint64_t hi = ((uint64_t)1 << (W2_GX - 64)) - 1;
+    for (int y = 0; y < W2_GY; y++)
+        if (y == 0 || y == W2_GY - 1 ? g->row[y][0] != ~(uint64_t)0 || (g->row[y][1] & hi) != hi : !(g->row[y][0] & 1) || !(g->row[y][1] >> (W2_GX - 65) & 1))
+            return 0;
+    return 1;
+}
 static inline int wide2d_whole(struct wide2d_run *q, struct wide2d_grid *g, const struct wide2d_win *w, int k0, int k1)
 {
     int W = w->r - w->l, H = w->b - w->t, l = g->l > w->l ? g->l : w->l, r = g->r < w->r ? g->r : w->r, found = 0;
     wide2d_merge(g);
     if (!g->n || (r - l) * 10 < W * 9)
         return 0;
+    if (g->n >= 24 && l <= w->l && r >= w->r && g->t <= w->t && g->b >= w->b && g->cells * 10 >= W2_GX * W2_GY * 8 && wide2d_rim(g)) {
+        for (int k = k0; k < k1; k++)                   /* (tiles all around, those behind a box in the middle left out: Mini Racers' pause picture) */
+            if (q->p[k].r - q->p[k].l >= 64 && q->p[k].b - q->p[k].t >= 64) {
+                wide2d_keep(q, q->p[k].id);
+                found = 1;
+            }
+    }
 #define W2_FULL(y) ((__builtin_popcountll(g->row[y][0]) + __builtin_popcountll(g->row[y][1]) + 1) * 10 * W >= 9 * W2_GX * (r - l))
 #define W2_ROW(o) (((o)->t + (o)->b) / 2 <= w->t ? 0 : ((o)->t + (o)->b) / 2 >= w->b ? W2_GY - 1 : (((o)->t + (o)->b) / 2 - w->t) * W2_GY / H)
     for (int y0 = 0, y1; y0 < W2_GY; y0 = y1 + 1) {
