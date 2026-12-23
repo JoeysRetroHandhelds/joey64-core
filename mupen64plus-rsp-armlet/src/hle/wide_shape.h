@@ -232,6 +232,7 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
                 }
             } else if (op == 0xed) {
                 sc[0] = (int)(a >> 14 & 0x3ff); sc[1] = (int)(a >> 2 & 0x3ff); sc[2] = (int)((b >> 12 & 0xfff) + 3) >> 2; sc[3] = (int)((b & 0xfff) + 3) >> 2;
+                if (added) added = 2;                   /* (Donkey Kong 64 draws a room through its doors, a scissor each) */
             } else if (op == 0xfe) { zimg = ws_seg(seg, b);
             } else if (op == 0xfd) { timg = ws_seg(seg, b); tw = (int)(a & 0xfff) + 1; tsz = a >> 19 & 3; tfm = a >> 21 & 7;
             } else if (op == 0xf5) { int k = b >> 24 & 7; tl[k] = a >> 9 & 0x1ff;
@@ -393,15 +394,20 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
                     if (mk && i0 < 128 && i1 < 128 && i2 < 128) ws_marktri(s, cam ? s->gg : s->gb, cam ? &s->geo : &s->bgc, vx[i0], vx[i1], vx[i2], vp, sc);
                 }
             }
-            if (!cam || added || vp[2] <= vp[0]) continue;
+            if (!cam || added == 1 || vp[2] <= vp[0]) continue;
+            int c[4], again = added == 2, k;
             added = 1;
-            if (s->ncam < WS_CAMS) {
-                int *c = s->cams[s->ncam];
-                for (int i = 0; i < 2; i++) { c[i] = vp[i] > sc[i] ? vp[i] : sc[i]; c[2 + i] = vp[2 + i] < sc[2 + i] ? vp[2 + i] : sc[2 + i]; }
-                if (c[2] <= c[0] || c[3] <= c[1]) continue;
-                s->ncam++;
-                ws_box(s, sc);
-            }
+            for (int i = 0; i < 2; i++) { c[i] = vp[i] > sc[i] ? vp[i] : sc[i]; c[2 + i] = vp[2 + i] < sc[2 + i] ? vp[2 + i] : sc[2 + i]; }
+            if (c[2] <= c[0] || c[3] <= c[1]) continue;
+            for (k = 0; again && k < s->ncam; k++)
+                if (c[0] >= s->cams[k][0] && c[1] >= s->cams[k][1] && c[2] <= s->cams[k][2] && c[3] <= s->cams[k][3]) break;
+            if (again && k < s->ncam) continue;         /* (inside what the cameras cover) */
+            k = s->ncam;
+            if (again && k && c[0] <= s->cams[k - 1][0] && c[1] <= s->cams[k - 1][1] && c[2] >= s->cams[k - 1][2] && c[3] >= s->cams[k - 1][3]) { k--; nin = -1; }      /* the same view, more of it */
+            else if (k == WS_CAMS) continue;
+            else s->ncam++;
+            memcpy(s->cams[k], c, sizeof(c));
+            ws_box(s, sc);
         }
         if (!lite && s->ncam && s->deep && (s->bgc < 70 || s->geo >= WS_GEO_OUT)) {
             int in;

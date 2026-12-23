@@ -1496,7 +1496,8 @@ static inline int wide2d_rect(void *ctx, wide_emit_fn emit, uint32_t w0, uint32_
     c = w.c; W = w.r - w.l;                              /* the centre, 10.2 */
     if ((w0 >> 24) == 0xe5) { g_w2.rect_flip++; goto as_is; }
     if (w1 & 0x80000000u) { g_w2.rect_marked++; goto as_is; }
-    if (fill || (int)(xh - xl) + (copy ? 4 : 0) >= W * 9 / 10) { g_w2.rect_full++; goto as_is; }
+    /* (as wide as the picture but well inside one side and past the other: a line of text in a wide texture, Bomberman 64's pause page) */
+    if (fill || ((int)(xh - xl) + (copy ? 4 : 0) >= W * 9 / 10 && !((int)xl > w.l + W / 12 && (int)xh > w.r + W / 24))) { g_w2.rect_full++; goto as_is; }
     if (layer) { g_w2.rect_layer++; goto as_is; }
     if (wide2d_is_copy(w1, h1, copy ? dsdx / 4 : dsdx)) { g_w2.rect_frame++; goto as_is; }
     if (wide2d_is_side(&w, (int)xl, (int)(w1 & 0xfff), (int)xh, (int)yh)) { g_w2.rect_side++; goto as_is; }

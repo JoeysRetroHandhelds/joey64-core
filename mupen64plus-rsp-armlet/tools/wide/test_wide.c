@@ -716,6 +716,12 @@ static void shapes(void)
     memset(&ws, 0, sizeof(ws)); ws.last = 1; ws.hint = 1;
     CHECK(ws_shown(&ws, A) == 1, "a loaded wide picture is shown 4:3");
     begin(A); image(P, 0, 0, 320, 240, 320); CHECK(task() == 1, "the frozen scene of a loaded state is 4:3"); ws_shown(&ws, A);
+    /* one camera through two doors, a scissor each: the picture is what they show together */
+    for (int i = 0; i < 2; i++) {
+        begin(B); cmd(0xed000000u | 10u << 14 | 10u << 2, 60u << 14 | 60u << 2); camera(0, 0, 320, 240);
+        if (i) { cmd(0xed000000u | 40u << 14, 300u << 14 | 240u << 2); cmd(0x05000204u, 0); }
+        memset(&ws, 0, sizeof(ws)); CHECK(task() == i, "a camera through %d door(s): %d cameras, %d%%", i + 1, ws.s.ncam, ws.s.cam);
+    }
     /* four triangles in one command (F3DEXBG), and the game's own product in place of the microcode's (gSPForceMatrix) */
     begin(B); camera(0, 0, 320, 240); dlp -= 8; cmd(0x10000000u, 1u << 20 | 2u << 15); cmd(0xdf000000u, 0); memset(&ws, 0, sizeof(ws));
     CHECK(ws_task(&ws, ram_rd, 0, 0x1000, WS_F3DEXBG, -1) == 1 && ws.s.ncam == 1, "a camera's triangles, four to a command: %d cameras", ws.s.ncam);
@@ -970,6 +976,10 @@ int main(void)
         wide2d_rect(0, capture, 0xe4000000u | (240u << 12) | 80u, 0x80000000u | (80u << 12) | 40u, 1, 2, 0, 0, 0);
         wide2d_rect(0, capture, 0xe4000000u | (1280u << 12) | 80u, (4u << 12) | 40u, 1, 2, 0, 0, 0);
         CHECK(ncap == 6 && cap[0][0] >> 24 == 0xe5 && ((cap[2][1] >> 12) & 0xfff) == 80 && ((cap[4][1] >> 12) & 0xfff) == 4, "kept rects: %d commands", ncap);
+        /* as wide, but well inside the left side and past the right one: text in a wide texture is squeezed */
+        ncap = 0;
+        wide2d_rect(0, capture, 0xe4000000u | (1580u << 12) | 80u, (160u << 12) | 40u, 0, (1024u << 16) | 1024u, 0, 0, 0);
+        CHECK(((cap[0][0] >> 24) != 0xe4 || ((cap[0][0] >> 12) & 0xfff) != 1580), "wide text past the right side kept: %d commands", ncap);
         /* othermode tracking: point sampling shown bilinear only while squeezed */
         g_sq2d = 1;
         CHECK(((wide2d_om(0xef000000u, 0) >> 12) & 3) == 2, "point sampling under a squeezed matrix not bilinear");
