@@ -866,6 +866,12 @@ static void shapes(void)
     begin(B); camera(8, 8, 304, 224); CHECK(jit() == 1, "recompiler: the scene after it is 4:3");
     paint(B, 3); paint(P, 3); begin(A); fill(); image(P, 0, 0, 320, 240, 320); CHECK(jit() == 1, "recompiler: the scene copied behind a menu is 4:3");
     begin(B); fill(); image(P, 0, 0, 320, 240, 320); CHECK(jit() == 1, "recompiler: and in the picture after it");
+    /* cleared by a list of its own, then a page in the next one; or a sky there, and the 3D in the one after */
+    paint(P, 1);
+    begin(C); fill(); CHECK(jit() == 1, "recompiler: a cleared picture after the scene is 4:3");
+    begin(C); for (int y = 0; y < 240; y += 8) image(P, 0, y, 320, y + 8, 320); CHECK(jit() == 0, "recompiler: a page cleared by the list before it is wide");
+    begin(A); camera(8, 8, 304, 224); CHECK(jit() == 1, "recompiler: the scene after that page is 4:3");
+    begin(B); fill(); jit(); begin(B); image(P, 0, 0, 320, 120, 320); image(P, 0, 120, 320, 240, 320); CHECK(jit() == 1, "recompiler: a sky after a clear is a page");
     paint(P, 1);
     /* a scene's first picture has its background only, its 3D comes with the next: no single 4:3 picture between. Without 3D the next one is a page */
     for (int i = 0; i < 2; i++) {

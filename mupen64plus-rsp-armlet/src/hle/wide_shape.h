@@ -480,7 +480,7 @@ struct ws_state {
     int wait;                           /* a page whose camera has drawn nothing yet was given one picture to show its 3D */
     int play, page, idle;               /* play: the pictures since the last blank one were 3D, so a painted sky with little 3D before it is no page; page: the last was one; refreshes since the last task */
     int last;                           /* the last picture's shape (1 wide) */
-    uint32_t jimg;                      /* ws_jit: the image of the picture being drawn */
+    uint32_t jimg, jclr;                      /* ws_jit: the image of the picture being drawn */
     int jgeo, jlow, jflat, jlate;       /* its % 3D; less than a page's 2D; it began as a page without a camera; and a camera came after that, here or in the one before */
     int sig_ok, hint;                   /* sig: the last wide picture looked at; hint: a loaded state was in a wide picture */
     int16_t sig[WS_CELLS];
@@ -663,11 +663,16 @@ static inline int ws_jit(struct ws_state *w, ws_rd_fn rd, void *t)
 {
     const struct ws_scan *s = &w->s;
     const int seen = s->ok && s->ncam;
-    int page;
+    int page, full;
     w->z.pg = 0;
-    if (!s->ok || (!s->ncam && !s->draws))              /* (a cleared picture says nothing) */
+    if (!s->ok || (!s->ncam && !s->draws)) {            /* (a cleared picture says nothing) */
+        if (s->ok && s->full) w->jclr = s->cimg;
         return s->ncam || !w->page;
-    if (s->cimg != w->jimg || !s->cimg || s->full) {
+    }
+    /* (cleared by a task of its own: Chameleon Twist 2's title; not a sky's few pieces, the 3D comes in the next list: Evangelion) */
+    full = s->full || (w->jclr && w->jclr == s->cimg && s->draws >= 8);
+    w->jclr = 0;
+    if (s->cimg != w->jimg || !s->cimg || full) {
         int16_t lum[WS_CELLS];
         if (w->jimg && !w->page && s->cimg != w->jimg) {        /* the wide picture just done: is it this one's background? */
             ws_picture(w->jimg, s->cw, s->box, rd, t, w->sig);
@@ -678,7 +683,7 @@ static inline int ws_jit(struct ws_state *w, ws_rd_fn rd, void *t)
             w->jflat = w->jlate = 0;
         } else {
             page = w->page;
-            if (s->full && s->bgc >= 70 && !w->jlate)
+            if (full && s->bgc >= 70 && !w->jlate)
                 page = !(w->sig_ok && ws_background(s, rd, t, lum) && ws_like(lum, w->sig) >= 0.85);
             w->jflat = page;
         }
