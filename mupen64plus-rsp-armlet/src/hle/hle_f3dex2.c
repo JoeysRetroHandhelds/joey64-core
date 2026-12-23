@@ -137,7 +137,8 @@ static int ring_hit(const struct f3 *f, uint32_t a, uint32_t n)
 void f3_dma_rd(struct f3 *f, unsigned mem, uint32_t dram, uint32_t len)
 {
     struct hle_task *t = f->t;
-    if (MUT(243, ring_hit(f, dram, ((len & 0xfff) | 7) + 1), 0))
+    /* (N64_WIDE: only the bytes the command uses count, as in f3dex.c) */
+    if (MUT(243, ring_hit(f, dram, g_wide_k > 0 ? ((len & 0xfff) + 7) & ~7u : ((len & 0xfff) | 7) + 1), 0))
         f->bad = "a read from inside the RDP output ring";
     if (f->lean && !(mem & 0x1000) && !(len >> 12)) {
         unsigned n = ((len & 0xfff) + 1 + 7) & ~7u, m = mem & 0xff8, k;
@@ -893,10 +894,12 @@ static int run_loop(struct f3 *f, int *handover)
             return hle_decline(t, f->bad);
         if (f->k1 == 0) {                               /* the loop head found the buffer empty: refill */
             refill(f);
-            if (MUT(243, ring_hit(f, f->k0 - F2_IN_REFILL, F2_IN_REFILL), 0))
+            if (MUT(243, g_wide_k <= 0 && ring_hit(f, f->k0 - F2_IN_REFILL, F2_IN_REFILL), 0))
                 f->bad = "the display list is inside the RDP output ring";
             continue;
         }
+        if (g_wide_k > 0 && ring_hit(f, f->k0 + f->k1, 8))
+            return hle_decline(t, "the display list is inside the RDP output ring");
         if (f->lean) {
             f->w0 = w0 = hle_rd32(t, f->k0 + f->k1);
             f->w1 = w1 = hle_rd32(t, f->k0 + f->k1 + 4);

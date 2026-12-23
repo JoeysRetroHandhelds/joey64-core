@@ -505,7 +505,8 @@ static inline int ring_hit(const struct f3d_task *f, uint32_t a, uint32_t n)
 static struct src fetch(struct f3d_task *f, uint32_t dram, uint32_t lenreg)
 {
     struct src s;
-    if (MUT(243, ring_hit(f, dram, ((lenreg & 0x1ff) | 7) + 1), 0))
+    /* (N64_WIDE: only the bytes the command uses count, as in f3dex.c) */
+    if (MUT(243, ring_hit(f, dram, g_wide_k > 0 ? ((lenreg & 0x1ff) + 7) & ~7u : ((lenreg & 0x1ff) | 7) + 1), 0))
         f->bad = "a read from inside the RDP output ring";
     if (f->exact) {
         hle_dma_read(f->t, f->L->geombuf, dram, lenreg);
@@ -987,6 +988,8 @@ static int f3d_run(struct hle_task *t, const struct hle_ucode *u)
             return hle_decline(t, f.bad);
         if (++f.ncmds > 30000)
             return hle_decline(t, "more commands than the status polls allow");
+        if (g_wide_k > 0 && ring_hit(&f, f.k0, 8))
+            return hle_decline(t, "the display list is inside the RDP output ring");
         w0 = hle_rd32(t, f.k0);
         w1 = hle_rd32(t, f.k0 + 4);
         f.k0 += 8;
@@ -1173,7 +1176,7 @@ static int f3d_run(struct hle_task *t, const struct hle_ucode *u)
             if (f.exact)
                 hle_dma_read(t, L->cmdbuf, f.k0, 319);
             f.gp = 320;
-            if (MUT(243, ring_hit(&f, f.k0, 320), 0))
+            if (MUT(243, g_wide_k <= 0 && ring_hit(&f, f.k0, 320), 0))
                 f.bad = "the display list is inside the RDP output ring";
         }
     }
