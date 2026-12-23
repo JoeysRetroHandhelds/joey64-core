@@ -2276,43 +2276,73 @@ static void run_job(struct slot *s)
 }
 
 #ifdef __ANDROID__
-/* Dev, N64_P2_HINT_US=<us per generated picture>: the worker's own performance hint session (Android 13), its real work time
- * against that target, so the governor sees when it is late. The host's session only knows the emulation thread's load. */
+/* N64_P2_HINT_US=<us per generated picture>: the worker's own performance hint session (Android 13), its real work time
+ * against that target, so the governor sees when it is late. The host's session only knows the emulation thread's load.
+ * Open only while the worker has work: closed after half a second without a job (paused, turned off, fast-forward). */
 struct AHintManager; struct AHintSession;
 static int (*hint_report)(struct AHintSession *, int64_t);
 static int (*hint_target)(struct AHintSession *, int64_t);
+static void (*hint_end)(struct AHintSession *);
+static struct AHintSession *(*hint_create)(struct AHintManager *, const int32_t *, size_t, int64_t);
+static struct AHintManager *hint_manager;
 static struct AHintSession *hint_session;
 static int64_t hint_us;
+static unsigned hint_last, hint_opens;
 
-static void hint_open(void)
+static void hint_find(void)
 {
     const char *e = getenv("N64_P2_HINT_US");
     void *lib;
     struct AHintManager *(*manager)(void);
-    struct AHintSession *(*create)(struct AHintManager *, const int32_t *, size_t, int64_t);
-    const int32_t tid = gettid();
     if (!e || (hint_us = atoi(e)) <= 0)
         return;
     lib = dlopen("libandroid.so", RTLD_NOW);
     if (lib) {
         manager = (struct AHintManager *(*)(void))dlsym(lib, "APerformanceHint_getManager");
-        create = (struct AHintSession *(*)(struct AHintManager *, const int32_t *, size_t, int64_t))dlsym(lib, "APerformanceHint_createSession");
+        hint_create = (struct AHintSession *(*)(struct AHintManager *, const int32_t *, size_t, int64_t))dlsym(lib, "APerformanceHint_createSession");
         hint_report = (int (*)(struct AHintSession *, int64_t))dlsym(lib, "APerformanceHint_reportActualWorkDuration");
         hint_target = (int (*)(struct AHintSession *, int64_t))dlsym(lib, "APerformanceHint_updateTargetWorkDuration");
-        if (manager && create && hint_report && hint_target && manager())
-            hint_session = create(manager(), &tid, 1, hint_us * 1000);
+        hint_end = (void (*)(struct AHintSession *))dlsym(lib, "APerformanceHint_closeSession");
+        if (manager && hint_create && hint_report && hint_target && hint_end)
+            hint_manager = manager();
     }
-    armlet_log(ITP_INFO, "interp: worker performance hint %s, %lld us a picture", hint_session ? "on" : "not available", (long long)hint_us);
+    if (!hint_manager)
+        armlet_log(ITP_INFO, "interp: worker performance hint not available");
+}
+
+static void hint_open(void)
+{
+    const int32_t tid = gettid();
+    if (!hint_manager || hint_session)
+        return;
+    hint_session = hint_create(hint_manager, &tid, 1, hint_us * 1000);
+    hint_last = 1;
+    if (!hint_session)
+        hint_manager = NULL;                        /* refused: not asked again */
+    if (++hint_opens <= 8 || !hint_session)
+        armlet_log(ITP_INFO, "interp: worker performance hint %s, %lld us a picture", hint_session ? "on" : "refused", (long long)hint_us);
+}
+
+static void hint_close(void)
+{
+    if (!hint_session)
+        return;
+    hint_end(hint_session);
+    hint_session = NULL;
+    if (hint_opens <= 8)
+        armlet_log(ITP_INFO, "interp: worker performance hint off, no work");
 }
 
 static void hint_job(uint64_t ns, unsigned count)
 {
-    static unsigned last;
-    if (!hint_session || !ns || !count)
+    if (!ns || !count)
         return;
-    if (count != last)
+    hint_open();
+    if (!hint_session)
+        return;
+    if (count != hint_last)
         hint_target(hint_session, hint_us * 1000 * count);
-    last = count;
+    hint_last = count;
     hint_report(hint_session, (int64_t)ns);
 }
 #endif
@@ -2329,13 +2359,28 @@ static void *worker(void *arg)
 {
     (void)arg;
 #ifdef __ANDROID__
-    hint_open();
+    hint_find();
 #endif
     for (;;) {
         struct slot *s;
         pthread_mutex_lock(&w_mx);
-        while (!g_pending)
+        while (!g_pending) {
+#ifdef __ANDROID__
+            if (hint_session) {
+                struct timespec until;
+                clock_gettime(CLOCK_REALTIME, &until);
+                until.tv_nsec += 500000000;
+                if (until.tv_nsec >= 1000000000) { until.tv_nsec -= 1000000000; until.tv_sec++; }
+                if (pthread_cond_timedwait(&w_cv, &w_mx, &until) && !g_pending) {
+                    pthread_mutex_unlock(&w_mx);    /* the emulation thread never waits for this */
+                    hint_close();
+                    pthread_mutex_lock(&w_mx);
+                }
+                continue;
+            }
+#endif
             pthread_cond_wait(&w_cv, &w_mx);
+        }
         s = g_pending;
         g_pending = NULL;
         atomic_store(&s->state, 3);
