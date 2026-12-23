@@ -1306,12 +1306,13 @@ static void f3_bind(struct f3 *f, const struct f3dex2_build *b)
  * Without this the task would go to the recompiler, and with it the 2D rules and the camera for the whole picture. The interpreter runs the loaded
  * text as it is, from the stub at 0xfac on, up to the start (IMEM 0x84) of the next text with a build. The matrices stay in DMEM meanwhile: the
  * projection is squeezed there for as long as the text runs, as armlet_wide_dma does with one it loads itself, so what it draws lies on the same
- * wide picture. HLE_STOP: f->nu and f->nb are the build that was loaded, c is at its start; else the task ended or declined. */
+ * wide picture; a small viewport's centre moves with it (Top Gear Rally 2's map). HLE_STOP: f->nu and f->nb are the build that was loaded, c is at its start; else the task ended or declined. */
 static int f3_guest(struct f3 *f, struct hle_cpu *c)
 {
     struct hle_task *t = f->t;
     struct fx2_mtx p, sq, now;
-    int in = 0, rc, i;
+    int in = 0, rc, i, vd = 0;
+    const uint16_t vx = hle_dm16(t, F2_VIEWPORT_TRANS);
     const unsigned long hits = armlet_wide_dma_hits();
     _Static_assert(sizeof(p) == sizeof(struct f3d_mtx), "matrix layout");
     f2_ld_mtx(t, F2_P, &p);
@@ -1320,6 +1321,10 @@ static int f3_guest(struct f3 *f, struct hle_cpu *c)
         wide_squeeze_x((struct f3d_mtx *)(void *)&sq, g_wide_k);
         f2_st_mtx(t, F2_P, &sq);
         in = 1;
+        if (wide2d_inset((int16_t)hle_dm16(t, F2_VIEWPORT_SCALE), (int16_t)vx, &vd) != 1)
+            vd = 0;
+        if (vd)
+            hle_st16(t, F2_VIEWPORT_TRANS, (uint16_t)(vx + vd));
     }
     c->stop_pc = 0x84;                                  /* (the stubs of 2.03 and 2.04 start the next text at 0x80, later ones at 0x84; 0x80 is a vector instruction in all of them) */
     rc = hle_rsp_run(t, c);                             /* (the stub: the text is in IMEM, its own start comes next) */
@@ -1339,6 +1344,8 @@ static int f3_guest(struct f3 *f, struct hle_cpu *c)
         }
         f->nb = NULL;
     }
+    if (vd && hle_dm16(t, F2_VIEWPORT_TRANS) == (uint16_t)(vx + vd))        /* (else the text loaded one of its own) */
+        hle_st16(t, F2_VIEWPORT_TRANS, vx);
     f2_ld_mtx(t, F2_P, &now);
     if (in && !memcmp(&now, &sq, sizeof(now)))
         f2_st_mtx(t, F2_P, &p);
