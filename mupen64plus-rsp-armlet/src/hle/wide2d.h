@@ -145,7 +145,7 @@ struct wide2d_state {
     struct wide2d_run rr, fr;           /* what was read ahead: rectangles, flat (orthographic) triangles by matrix */
 };
 extern struct wide2d_state g_w2s;
-extern int g_wide_edge;                 /* N64_WIDE_EDGE=1, set for a game: wide2d_edge */
+extern int g_wide_edge;                 /* N64_WIDE_EDGE=1 or 2, set for a game: wide2d_edge */
 extern int g_wide_bar;                  /* N64_WIDE_BAR=1, set for a game: a low band from side to side is its status bar and moves as one item with what is on it (Goemon) */
 extern int g_wide_ink;                  /* N64_WIDE_INK=1, set for a game: its letters are drawn column by column at native 1x (wide2d_ink) */
 extern int g_wide_wall;                 /* N64_WIDE_WALL=1, set for a game: what is hung on a background behind the scene belongs to it (Fighters Destiny: wide2d_wall) */
@@ -1516,6 +1516,7 @@ static inline uint32_t wide2d_om(uint32_t omh, uint32_t oml)
 /* N64_WIDE_EDGE: an item that touches the picture's left or right side (Pokemon Snap's film counter) goes on to the wide picture's side, in
  * its shape. The item: the pieces of the run that share a whole side with the one that touches, at most half the picture wide and a quarter
  * high; and what is drawn on it after. Set per game: elsewhere sprites that move past the side, or one of a pair of gauges, would jump.
+ * At 2 (THPS3's name bars) it may also run past the side and be up to two thirds of the picture wide.
  * Returns how far this piece moves on, 10.2. */
 static inline int wide2d_edge(const struct wide2d_win *w, int l, int t, int r, int b)
 {
@@ -1532,11 +1533,12 @@ static inline int wide2d_edge(const struct wide2d_win *w, int l, int t, int r, i
     m[n++] = (uint16_t)id;
     for (int k = 0; k < n; k++) {
         const struct wide2d_piece *a = &q->p[m[k]];
-        if ((bx[2] - bx[0]) * 2 > W || (bx[3] - bx[1]) * 4 > H)
+        const int over = g_wide_edge > 1, at_r = over ? a->r >= w->r - 4 : abs(a->r - w->r) <= 4, at_l = over ? a->l <= w->l + 4 : abs(a->l - w->l) <= 4;
+        if ((bx[2] - bx[0]) * (over ? 3 : 2) > W * (over ? 2 : 1) || (bx[3] - bx[1]) * 4 > H)
             return 0;
-        if (m[k] < first && (abs(a->r - w->r) <= 4 || abs(a->l - w->l) <= 4)) {
+        if (m[k] < first && (at_r || at_l)) {
             first = m[k];
-            side = abs(a->r - w->r) <= 4 ? 1 : -1;
+            side = at_r ? 1 : -1;
         }
         for (int i = id; i < q->n; i++) {
             const struct wide2d_piece *o = &q->p[i];

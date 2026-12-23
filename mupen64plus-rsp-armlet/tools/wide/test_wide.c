@@ -427,6 +427,20 @@ static void layout(void)
         }
     }
     g_wide_edge = 0; }
+    /* THPS3's name bar, past the picture's right side: with N64_WIDE_EDGE=2 the bar, its outline and its letters move on together; else as ever. A wider one stays */
+    { static const double f[5][4] = { { 133, 188, 320, 214 }, { 132, 187, 321, 189 }, { 132, 187, 134, 215 }, { 319, 187, 321, 215 }, { 142.5, 195, 153.25, 211.75 } };
+    double at[3][5];
+    for (int e = 0; e < 3; e++) {
+        g_wide_edge = e;
+        for (n = 0; n < 5; n++) { q[n].l = f[n][0]; q[n].t = f[n][1]; q[n].r = f[n][2]; q[n].b = f[n][3]; }
+        game(320, 8, 8, 311, 231); run(q, n, 1, 1024, 0x05000000u);
+        for (int i = 0; i < 5; i++) at[e][i] = sent[i][0];
+        CHECK(e < 2 ? sent[0][1] < 285 : sent[0][1] >= 311, "name bar, edge %d: ends at %.2f", e, sent[0][1]);
+    }
+    for (int i = 0; i < 5; i++) CHECK(at[1][i] == at[0][i] && fabs(at[2][i] - at[0][i] - (at[2][0] - at[0][0])) < 0.01, "name bar, piece %d: %.2f %.2f %.2f", i, at[0][i], at[1][i], at[2][i]);
+    q[0].l = 90; q[0].r = 320; q[0].t = 188; q[0].b = 214; game(320, 8, 8, 311, 231); run(q, 1, 1, 1024, 0x05000000u);
+    CHECK(sent[0][1] < 285, "a bar over two thirds wide moved: %.2f", sent[0][1]); }
+    g_wide_edge = 0;
     /* a squeezed rectangle starts at a whole pixel, and that pixel reads the rectangle's own first texels, never one before them */
     for (int64_t l = 400; l < 404; l++)
         for (int wd = 4; wd <= 64; wd += 4) {
