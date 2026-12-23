@@ -326,7 +326,7 @@ static void ws_draw(int w)
  * Indiana Jones' inventory, copied in tiles while its page is made)? cam: whether the last three tasks had a camera; sees 192 points of the picture. */
 static int ws_still(uint8_t *ram, int cam)
 {
-    static int16_t sig[WS_CELLS], prev[WS_CELLS];       /* the last picture with a camera, and the one before this */
+    static int16_t sig[WS_CELLS], prev[2][WS_CELLS];    /* the last picture with a camera, and the two before this */
     static int ok;
     int16_t pic[WS_CELLS];
     struct wide2d_win w;
@@ -348,12 +348,18 @@ static int ws_still(uint8_t *ram, int cam)
     ws_picture(g_w2s.ca & 0x7fffff, g_w2s.cw, box, ws_rdram, ram, pic);
     if (cam) {
         memcpy(sig, pic, sizeof(sig));
-        memcpy(prev, pic, sizeof(prev));
+        memcpy(prev[0], pic, sizeof(pic));
+        memcpy(prev[1], pic, sizeof(pic));
         return ok = 1;
     }
-    /* (Mickey's Speedway USA blurs the race behind its pause menu a little more with each picture: 0.8 like the one before and 0.5 to 0.88 like the first, or as its two images take turns 0.65 and 0.78) */
-    ok = ok && (ws_like(pic, sig) >= 0.7 || (ws_like(pic, prev) >= 0.75 && ws_like(pic, sig) >= 0.4));
-    memcpy(prev, pic, sizeof(prev));
+    /* (Mickey's Speedway USA blurs the race behind its pause menu a little more with each picture, in two images that take turns: always 0.9 like
+     * one of the two before, less and less like the first. Another screen comes at once and is like none.) */
+    if (ok) {
+        const double a = ws_like(pic, prev[0]), b = ws_like(pic, prev[1]), l = a > b ? a : b, f = ws_like(pic, sig);
+        ok = f >= 0.7 || l >= 0.88 || (l >= 0.75 && f >= 0.4);
+    }
+    memcpy(prev[1], prev[0], sizeof(pic));
+    memcpy(prev[0], pic, sizeof(pic));
     return ok;
 }
 /* before a fresh graphics task (under the front-end lock: the validator pauses N64_WIDE for its own) */
