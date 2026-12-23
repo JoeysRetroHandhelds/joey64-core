@@ -437,6 +437,11 @@ void armlet_wide_scanout(uint32_t origin, const uint8_t *rdram, const uint8_t *d
         g_ws.last = 0;
     g_ws_shown = ws_shown(&g_ws, origin);
 }
+/* a refresh that repeats the last picture and isn't scanned out: counted too, 1 when the picture is a 4:3 one from here (a page drawn once is only repeated) */
+__attribute__((visibility("default"))) int armlet_wide_repeat(void)
+{
+    return g_wide_on > 0 && !g_ws_off && g_ws_old && g_ws_old <= 10 && ++g_ws_old > 10;
+}
 /* for the app: 0 N64_WIDE is off, 1 the picture shown is a 4:3 one, 2 a wide one. It goes with a save state (joey64_wide_shape_set after the load). */
 __attribute__((visibility("default"))) int joey64_wide_shape(void) { return g_wide_on <= 0 ? 0 : g_ws_off || g_ws_shown ? 2 : 1; }
 __attribute__((visibility("default"))) void joey64_wide_shape_set(int shape)

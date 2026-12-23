@@ -62,6 +62,7 @@ static const bool granite_log_hooked = (Util::set_android_log_hook(granite_to_co
 #endif
 extern retro_environment_t environ_cb;
 extern "C" void *g_rdram_alias;
+extern "C" __attribute__((weak)) int armlet_wide_repeat(void);
 extern "C" __attribute__((weak)) void armlet_wide_scanout(uint32_t origin, const uint8_t *rdram, const uint8_t *dmem);
 // N64_RDP_CPUCOPY: foir's CPU copy of the RDP (foir/cpucopy.h). Stage 1 compares only (N64_RDP_CPUCOPY_VERIFY=1).
 #if defined(__aarch64__) && defined(__ANDROID__)
@@ -6499,6 +6500,9 @@ void complete_frame()
 					RaNative::drew_run = 0;
 			}
 		}
+		// N64_WIDE: a repeat whose shape has just been settled is shown once more
+		if (same && armlet_wide_repeat && armlet_wide_repeat())
+			same = false;
 		if (++(same ? Dup::skipped : Dup::scanned), Dup::skipped + Dup::scanned >= 600)
 		{
 			log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: %u of the last 600 refreshes were repeats (not scanned out); new because: VI %u, drew %u (overflow %u), hash %u\n",
