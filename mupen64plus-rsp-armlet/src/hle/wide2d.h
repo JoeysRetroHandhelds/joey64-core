@@ -1643,13 +1643,14 @@ static inline int wide2d_keyed(uint32_t omh, const struct wide2d_src *src)
     return g_w2s.tl_key;
 }
 
+#define W2_GN 64                                        /* the widest letter, or piece with a word (Daikatana's, 32 wide) */
 /* N64_WIDE_INK: a letter with strokes one pixel wide, squeezed at native 1x: three pixels for four texels, so a stroke between two of them is
  * drawn at a third of its strength or not at all. Such a letter goes out in pieces of whole columns, none left out: two of every four share a
  * pixel. 1 when this rectangle (10.2) is one: blended, 1 (an i) to 24 pixels wide, 16 high at most, and not one of tiles on top of each other. */
 static inline int wide2d_ink(int l, int t, int r, int b, uint32_t oml, int copy)
 {
     const struct wide2d_run *q = &g_w2s.rr;
-    if (g_wide_ink <= 0 || !(copy || (oml & 0x5001)) || r - l < 4 || r - l > 96 || b - t > 64)
+    if (g_wide_ink <= 0 || !(copy || (oml & 0x5001)) || r - l < 4 || r - l > 4 * W2_GN || b - t > 64)
         return 0;
     for (int i = q->i - 5 < 0 ? 0 : q->i - 5; i < q->n && i < q->i + 4; i++)
         if (q->p[i].l == l && q->p[i].r == r && (q->p[i].t == b || q->p[i].b == t))
@@ -1658,7 +1659,7 @@ static inline int wide2d_ink(int l, int t, int r, int b, uint32_t oml, int copy)
 }
 
 /* A letter with an upright stroke one column wide, three rows high or more: what is lost when it is squeezed (v, n, h: wide2d_glyph's). */
-static inline int wide2d_thin(uint16_t v[24][16], int n, int h)
+static inline int wide2d_thin(uint16_t v[W2_GN][16], int n, int h)
 {
     for (int x = 0; x < n; x++)
         for (int y = 0, run = 0; y < h; y++) {
@@ -1670,9 +1671,9 @@ static inline int wide2d_thin(uint16_t v[24][16], int n, int h)
 
 /* The letter's texels, from the last load: v[column][row], 0 where nothing is drawn, or a dark outline is. 0 when they can't be read (another load, a format or a
  * shift not handled, every texel drawn). s1: its S T, n x h: its size at one texel a pixel. */
-static inline int wide2d_glyph_(const struct wide2d_src *src, uint32_t w1, uint32_t s1, const int st[4], int n, int h, uint16_t v[24][16])
+static inline int wide2d_glyph_(const struct wide2d_src *src, uint32_t w1, uint32_t s1, const int st[4], int n, int h, uint16_t v[W2_GN][16])
 {
-    uint8_t lit[24][16] = { { 0 } }, lum[24][16] = { { 0 } };
+    uint8_t lit[W2_GN][16] = { { 0 } }, lum[W2_GN][16] = { { 0 } };
     int bright = 0, dark = 0, light = 0;
     const uint32_t *d = g_w2s.td[w1 >> 24 & 7], *l = g_w2s.ld, z = g_w2s.tz[w1 >> 24 & 7];
     const int fmt = (int)(d[0] >> 21 & 7), siz = (int)(d[0] >> 19 & 3), line = (int)(d[0] >> 9 & 0x1ff) * 8, block = l[0] >> 24 == 0xf3;
@@ -1728,7 +1729,7 @@ static inline int wide2d_glyph_(const struct wide2d_src *src, uint32_t w1, uint3
     }
     return blank > 0;
 }
-static inline int wide2d_glyph(const struct wide2d_src *src, uint32_t w1, uint32_t s1, int dtdy, int n, int h, uint16_t v[24][16])
+static inline int wide2d_glyph(const struct wide2d_src *src, uint32_t w1, uint32_t s1, int dtdy, int n, int h, uint16_t v[W2_GN][16])
 {
     const int st[4] = { 1024, 0, 0, dtdy };             /* S and T a pixel to the right, S and T a pixel down (1024: a texel) */
     return wide2d_glyph_(src, w1, s1, st, n, h, v);
@@ -1737,10 +1738,10 @@ static inline int wide2d_glyph(const struct wide2d_src *src, uint32_t w1, uint32
 /* Which pixel (from the first) each of a letter's n columns goes to, m pixels: a pixel takes one column or two next to each other. Two alike lose
  * nothing; a gap that strokes are drawn over from one side or both is lost, and so is the space beside the letter (with space on both sides the
  * left one goes first). Returns what is lost, -1 when it doesn't fit. at: where a column would go by its place alone, for ties. */
-static inline int wide2d_share(uint16_t v[24][16], int n, int h, int m, const int *at, int *to)
+static inline int wide2d_share(uint16_t v[W2_GN][16], int n, int h, int m, const int *at, int *to)
 {
-    int f[25][13][2], from[25][13][2], sh = n - m, le = 1, re = 1, best;    /* f[i][k][s]: i columns placed, k shares, s: the last two share */
-    if (sh < 0 || sh > 12 || sh * 2 > n)
+    int f[W2_GN + 1][W2_GN / 4 + 2][2], from[W2_GN + 1][W2_GN / 4 + 2][2], sh = n - m, le = 1, re = 1, best;    /* f[i][k][s]: i columns placed, k shares, s: the last two share */
+    if (sh < 0 || sh > W2_GN / 4 + 1 || sh * 2 > n)
         return -1;
     for (int y = 0; y < h; y++) { le &= !v[0][y]; re &= !v[n - 1][y]; }
     for (int i = 0; i <= n; i++) for (int k = 0; k <= sh; k++) f[i][k][0] = f[i][k][1] = 1 << 28;
@@ -1779,15 +1780,15 @@ static inline int wide2d_share(uint16_t v[24][16], int n, int h, int m, const in
 }
 
 /* The same for a letter made of two triangles through a squeezed orthographic matrix (Super Mario 64's menus, its texture turned a quarter): when they make an upright rectangle on
- * whole pixels, one texel a pixel before the squeeze, with a stroke one pixel wide, not shaded and without depth, it goes out as rectangles of whole columns.
+ * whole pixels, one texel a pixel across before the squeeze (down, one texel may be missing: 15 rows on 16 pixels), with a stroke one pixel wide, not shaded and without depth, it goes out as rectangles of whole columns.
  * q: the four corners, x y in 10.2 and S T, the first triangle's and the one it does not have. 1 drawn, 0 not such a letter, -1 the output failed. */
 struct wide2d_lv { int x, y, s, t; };
 static inline int wide2d_letter(void *ctx, wide_emit_fn emit, const struct wide2d_lv q[4], int tile, const struct wide2d_src *src)
 {
     const int cyc = (int)(g_omh >> 20 & 3), c = g_w2s.vp_tx;
-    int x[4], y[4], l, r, t, b, st[4], n, h, at[25] = { 0 }, to[25] = { 0 }, t2[25] = { 0 }, turned;
+    int x[4], y[4], l, r, t, b, st[4], n, h, at[W2_GN + 1] = { 0 }, to[W2_GN + 1] = { 0 }, t2[W2_GN + 1] = { 0 }, turned;
     const struct wide2d_lv *k[2][2] = { { NULL } };
-    uint16_t v[24][16];
+    uint16_t v[W2_GN][16];
     if (!g_sq2d || g_wide_ink <= 0 || !wide_soften() || g_wide_k <= 0 || g_w2s.bk != g_wide_k || c <= 0 || !g_om_seen || !g_cc_seen || cyc > 1 || (g_oml & 0x30) || !(g_oml & 0x5001))
         return 0;
     for (int p = 0; p < 2; p++) {                       /* (a rectangle has no shade) */
@@ -1807,7 +1808,7 @@ static inline int wide2d_letter(void *ctx, wide_emit_fn emit, const struct wide2
     l = r = x[0]; t = b = y[0];
     for (int i = 1; i < 4; i++) { if (x[i] < l) l = x[i]; if (x[i] > r) r = x[i]; if (y[i] < t) t = y[i]; if (y[i] > b) b = y[i]; }
     n = r - l; h = b - t;
-    if (n < 2 || n > 24 || h < 4 || h > 16 || l < 0 || t < 0 || r > 1023 || b > 1023)
+    if (n < 2 || n > W2_GN || h < 4 || h > 16 || l < 0 || t < 0 || r > 1023 || b > 1023)
         return 0;
     for (int i = 0; i < 4; i++) {
         if ((x[i] != l && x[i] != r) || (y[i] != t && y[i] != b)) return 0;
@@ -1821,12 +1822,15 @@ static inline int wide2d_letter(void *ctx, wide_emit_fn emit, const struct wide2
     turned = abs(st[0]) <= 2;
     const int want[4] = { turned ? 0 : n * 32, turned ? h * 32 : 0, turned ? n * 32 : 0, turned ? 0 : h * 32 };
     for (int i = 0; i < 4; i++) {                       /* one texel a pixel (the texture scale 0xffff makes 511 of 512) */
-        const int e = want[i], sg = st[i] < 0 ? -1 : 1;
-        if (abs(abs(st[i]) - e) > 2) return 0;
-        st[i] = e ? 1024 * sg : 0;
+        const int e = want[i], sg = st[i] < 0 ? -1 : 1, a = abs(st[i]);
+        if (abs(a - e) <= 2) st[i] = e ? 1024 * sg : 0;
+        else if ((i & 1) && e && a >= e - 34 && a < e) st[i] = st[i] * 32 / h;
+        else return 0;
     }
-    const uint32_t s1 = (uint32_t)(uint16_t)k[0][0]->s << 16 | (uint16_t)k[0][0]->t, w1 = (uint32_t)(tile & 7) << 24;
-    if (!wide2d_glyph_(src, w1, s1, st, n, h, v) || !wide2d_thin(v, n, h))
+    /* (filtered, the pixel shows the nearest texel most) */
+    const int near = g_omh >> 12 & 3 ? 16 : 0;
+    const uint32_t w1 = (uint32_t)(tile & 7) << 24;
+    if (!wide2d_glyph_(src, w1, (uint32_t)(uint16_t)(k[0][0]->s + near) << 16 | (uint16_t)(k[0][0]->t + near), st, n, h, v) || !wide2d_thin(v, n, h))
         return 0;
     for (int i = -1; i < n; i++)
         at[i + 1] = (int)(c + ((int64_t)((l + i) * 4 + 2 - c) * g_wide_k >> 16)) >> 2;
@@ -1841,7 +1845,7 @@ static inline int wide2d_letter(void *ctx, wide_emit_fn emit, const struct wide2
             if (a2 >= 0 && (a < 0 || a2 <= a + 128)) for (int i = 0; i < n; i++) to[i] = t2[i] + 1;
         }
     }
-    if (emit(ctx, 0xe7000000u, 0) || emit(ctx, g_omh & ~(3u << 12 | 1u << 19), g_oml))     /* point sampled, no perspective */
+    if (emit(ctx, 0xe7000000u, 0) || emit(ctx, g_omh & ~(1u << 19), g_oml))     /* no perspective; its own filter, which leaves whole columns as they are */
         return -1;
     for (int i = 0, e; i < n; i = e) {
         const uint32_t p = (uint32_t)(p0 + to[i]) & 0x3ff;
@@ -2007,17 +2011,17 @@ static inline int wide2d_rect0(void *ctx, wide_emit_fn emit, uint32_t w0, uint32
             if (emit(ctx, 0xe7000000u, 0) || emit(ctx, (omh & ~(3u << 12)) | (2u << 12), oml))
                 return 1;
         }
-        uint16_t v[24][16];
+        uint16_t v[W2_GN][16];
         int ink = soft && nd > 0 && wide2d_ink((int)xl, (int)(w1 & 0xfff), (int)xh, (int)yh, oml, copy), read = 0;
         if (ink) {
             const int gn = (((int)xh + 3) >> 2) - ((int)xl >> 2), gh = (((int)yh + 3) >> 2) - ((int)(w1 & 0xfff) >> 2), fmt = (int)(g_w2s.td[w1 >> 24 & 7][0] >> 21 & 7);
-            read = dsdx == 1024 && gn <= 24 && gh <= 16 && wide2d_glyph(src, w1, s1, (int16_t)h2, gn, gh, v);
-            if (g_wide_ink == 2) ink = read && (fmt == 0 || fmt >= 2) && wide2d_thin(v, gn, gh);
+            read = dsdx == 1024 && gn <= W2_GN && gh <= 16 && wide2d_glyph(src, w1, s1, (int16_t)h2, gn, gh, v);
+            if (g_wide_ink == 2 || gn > 24) ink = read && (fmt == 0 || fmt >= 2) && wide2d_thin(v, gn, gh);
         }
         if (ink) {
             const int x0 = (int)xl >> 2, y0 = (int)(w1 & 0xfff) >> 2, h = (((int)yh + 3) >> 2) - y0;
-            int n = (((int)xh + 3) >> 2) - x0, at[25] = { 0 }, to[25] = { 0 }, t2[25] = { 0 };
-            if (n > 24) n = 24;
+            int n = (((int)xh + 3) >> 2) - x0, at[W2_GN + 1] = { 0 }, to[W2_GN + 1] = { 0 }, t2[W2_GN + 1] = { 0 };
+            if (n > W2_GN) n = W2_GN;
             for (int i = -1; i < n; i++)
                 at[i + 1] = (int)(c + e_ + ((int64_t)((x0 + i) * 4 + 2 - c) * g_wide_k >> 16)) >> 2;
             const int before = at[0], p0 = at[1], m = at[n] - p0 + 1;
