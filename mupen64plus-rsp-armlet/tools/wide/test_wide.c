@@ -427,6 +427,15 @@ static void layout(void)
         }
     }
     g_wide_edge = 0; }
+    /* point sampled and drawn larger both ways it stays point sampled at 1x; at one texel a pixel, or bilinear already, it is as ever */
+    for (int e = 0; e < 3; e++) {
+        const uint32_t step = e == 1 ? 1024 : 512, omh = e == 2 ? 2u << 12 : 0;
+        game(320, 0, 0, 320, 240); wide2d_pass(0, capture, 0xef000000u | omh, 0x00504240u); ncap = 0;
+        const unsigned was = (unsigned)g_w2.rect_relin;
+        CHECK(!wide2d_rect(0, capture, W0(0xe4, 118, 134), W1(70, 86), 0, step << 16 | step, 0, 0, 0) && ncap, "a larger sprite: emit failed");
+        CHECK(g_w2.rect_relin - was == (e == 1), "a larger sprite, %d: made bilinear %u", e, (unsigned)(g_w2.rect_relin - was));
+        CHECK(g_w2.rect_sq, "a larger sprite, %d: not squeezed", e);
+    }
     /* THPS3's name bar, past the picture's right side: with N64_WIDE_EDGE=2 the bar, its outline and its letters move on together; else as ever. A wider one stays */
     { static const double f[5][4] = { { 133, 188, 320, 214 }, { 132, 187, 321, 189 }, { 132, 187, 134, 215 }, { 319, 187, 321, 215 }, { 142.5, 195, 153.25, 211.75 } };
     double at[3][5];

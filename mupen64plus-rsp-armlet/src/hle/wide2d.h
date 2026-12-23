@@ -1815,7 +1815,9 @@ static inline int wide2d_rect0(void *ctx, wide_emit_fn emit, uint32_t w0, uint32
     {
         int64_t nxl = c + ((int64_t)((int32_t)xl - c) * g_wide_k >> 16), nxh = c + ((int64_t)((int32_t)xh - c) * g_wide_k >> 16);
         int64_t nd = ((int64_t)dsdx << 16) / g_wide_k;
-        int keyed = wide2d_keyed(omh, src), soft = wide_soften() && !keyed;
+        /* (a point-sampled sprite drawn larger both ways: squeezed it still shows every texel, and bilinear its last row would mix in the row past it: ISS '98's letters) */
+        int big = !copy && ((omh >> 12) & 3) == 0 && (int16_t)h2 > 0 && (int16_t)h2 < 1024 && nd > 0 && nd <= 1024;
+        int keyed = wide2d_keyed(omh, src), soft = wide_soften() && !keyed && !big;
         int point = keyed || ((omh >> 12) & 3) == 0, repoint = !copy && keyed && ((omh >> 12) & 3) != 0;
         int relin = !copy && ((omh >> 12) & 3) != 2 && soft;
         int fine = nd > 0 && (copy || point) && !wide_soften();
