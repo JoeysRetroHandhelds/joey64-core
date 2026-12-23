@@ -447,6 +447,29 @@ static void layout(void)
             CHECK(g_w2.rect_ink > 0 || thick, "a thin letter of a rectangle is not drawn by column");
         }
     }
+    /* an S, whose strokes all slant, goes out by column too; a dash only in a line of such letters */
+    for (int e = 0; e < 4; e++) {                       /* 0: a dash alone, 1: an S, 2: the dash after it, 3: the dash a line lower */
+        static const char *const S_[8] = { "...##...", "..#..#..", "..#.....", "...#....", "....#...", ".....#..", "..#..#..", "...##..." };
+        struct wide2d_src src = { 0, 0, 0, 0, tex_rd, 0, 0, 0, 0, 0, { 0 } };
+        struct wide2d_lv q[4];
+        int rc;
+        if (!e) game(320, 0, 0, 320, 240);
+        memset(tex, 0, sizeof(tex));
+        for (int c = 0; c < 8; c++) for (int y = 0; y < 8; y++) if (e == 1 ? S_[y][c] == '#' : (y == 3 || y == 4) && c > 1 && c < 6) tex[y * 8 + c] = 0xff;
+        g_w2s.td[0][0] = 0xf5000000u | 4u << 21 | 1u << 19 | 1u << 9; g_w2s.td[0][1] = 0; g_w2s.tz[0] = 0;
+        g_w2s.ld[0] = 0xf3000000u; g_w2s.ld[1] = 63u << 12 | 0x400; g_w2s.ld[2] = 0xfd000000u | 4u << 21 | 1u << 19; g_w2s.ld[3] = 0; g_w2s.ld[4] = g_w2s.td[0][0];
+        g_wide_ink = 2;
+        wide2d_pass(0, capture, 0xfcffffffu, 0xfffcf279u);
+        wide2d_pass(0, capture, 0xef000000u, 0x4000);
+        g_sq2d = 1; g_w2s.bk = g_wide_k; g_w2s.vp_tx = 640;
+        for (int i = 0; i < 4; i++) {
+            const int r = i == 1 || i == 2, b = i >= 2, px = 40 + e * 8 + r * 8, py = (e == 3 ? 120 : 100) + b * 8;
+            q[i].x = 640 + (px * 4 - 640) * 3 / 4; q[i].y = py * 4; q[i].s = r ? 255 : 0; q[i].t = b ? 255 : 0;
+        }
+        rc = wide2d_letter(0, capture, q, 0, &src);
+        CHECK(rc == (e == 1 || e == 2), "an S and a dash, %d: %d", e, rc);
+        g_sq2d = 0;
+    }
     g_wide_ink = 0;
     /* Snowboard Kids 2's title: a logo of tiles from side to side, by a task without a camera on the world the task before it drew; without that world, or with the picture cleared first (Fighters Destiny's title), it is a band like others */
     for (int e = 0; e < 3; e++) {

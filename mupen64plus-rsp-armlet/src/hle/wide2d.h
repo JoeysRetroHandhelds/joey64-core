@@ -131,6 +131,8 @@ struct wide2d_state {
     int sm[4], bx[4];                   /* this task's last squeezed scissor clear of both sides, and its last squeezed box of a fill (right 0: none) */
     uint32_t bdo;                       /* the othermode bd was drawn with */
     int lr[4];                          /* this task's last squeezed rectangle over the picture's middle column (right 0: none) */
+    int lt[3];                          /* this task's last letter of two triangles that went out by column: its size and top (0: none) */
+    uint32_t lto;                       /* the othermode it was drawn with */
     int sky[3];                         /* the last thin line behind the 3D: its sides and bottom */
     int bd[2];                          /* the last band filled from side to side: its top and bottom */
     int vw[4], scr;                     /* the viewport as loaded: its sides (right 0: not seen in this task); it is scratch memory (wide2d_scratch) */
@@ -955,7 +957,7 @@ static inline void wide2d_task_begin(void)
     g_w2s.fw[0] = g_w2s.cw >= W2_FW_MIN && g_w2s.cw <= W2_FW_MAX ? g_w2s.cw : 0;
     g_w2s.rr.i = g_w2s.rr.n = g_w2s.fr.i = g_w2s.fr.n = g_w2s.mv_n = 0;
     g_w2s.edx = g_w2s.zs[0] = g_w2s.zs[1] = 0;
-    g_w2s.sm[2] = g_w2s.bx[2] = g_w2s.lr[2] = g_w2s.bd[1] = 0;
+    g_w2s.sm[2] = g_w2s.bx[2] = g_w2s.lr[2] = g_w2s.bd[1] = g_w2s.lt[0] = 0;
     if (g_w2s.pn.pair) g_w2s.pn.pair--;
     g_w2s.pn.age++;
     if (g_sq2d) {
@@ -1669,6 +1671,16 @@ static inline int wide2d_thin(uint16_t v[W2_GN][16], int n, int h)
     return 0;
 }
 
+/* Half of its texels or more are strokes one column wide, whatever way they run (an S). */
+static inline int wide2d_fine(uint16_t v[W2_GN][16], int n, int h)
+{
+    int lit = 0, one = 0;
+    for (int x = 0; x < n; x++)
+        for (int y = 0; y < h; y++)
+            if (v[x][y]) { lit++; one += (!x || !v[x - 1][y]) && (x == n - 1 || !v[x + 1][y]); }
+    return lit && one * 2 >= lit;
+}
+
 /* The letter's texels, from the last load: v[column][row], 0 where nothing is drawn, or a dark outline is. 0 when they can't be read (another load, a format or a
  * shift not handled, every texel drawn). s1: its S T, n x h: its size at one texel a pixel. */
 static inline int wide2d_glyph_(const struct wide2d_src *src, uint32_t w1, uint32_t s1, const int st[4], int n, int h, uint16_t v[W2_GN][16])
@@ -1830,8 +1842,11 @@ static inline int wide2d_letter(void *ctx, wide_emit_fn emit, const struct wide2
     /* (filtered, the pixel shows the nearest texel most) */
     const int near = g_omh >> 12 & 3 ? 16 : 0;
     const uint32_t w1 = (uint32_t)(tile & 7) << 24;
-    if (!wide2d_glyph_(src, w1, (uint32_t)(uint16_t)(k[0][0]->s + near) << 16 | (uint16_t)(k[0][0]->t + near), st, n, h, v) || !wide2d_thin(v, n, h))
+    if (!wide2d_glyph_(src, w1, (uint32_t)(uint16_t)(k[0][0]->s + near) << 16 | (uint16_t)(k[0][0]->t + near), st, n, h, v))
         return 0;
+    if (!wide2d_thin(v, n, h) && !wide2d_fine(v, n, h) && !(g_w2s.lt[0] == n && g_w2s.lt[1] == h && g_w2s.lt[2] == t && g_w2s.lto == g_oml))     /* (or what stands in a line of such letters: a dash) */
+        return 0;
+    g_w2s.lt[0] = n; g_w2s.lt[1] = h; g_w2s.lt[2] = t; g_w2s.lto = g_oml;
     for (int i = -1; i < n; i++)
         at[i + 1] = (int)(c + ((int64_t)((l + i) * 4 + 2 - c) * g_wide_k >> 16)) >> 2;
     const int before = at[0], p0 = at[1], m = at[n] - p0 + 1;
