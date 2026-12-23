@@ -199,6 +199,7 @@ static void layout(void)
     game(320, 0, 12, 308, 228); CHECK(wide2d_window().c == 616 || wide2d_window().c == 640, "Paper Mario: centre %d", wide2d_window().c);
     game(320, 12, 8, 308, 232); CHECK(wide2d_window().c == 640, "Tsumi: centre %d", wide2d_window().c);
     game(640, 0, 0, 320, 240); CHECK(wide2d_window().c == 640, "a picture in half of a 640 image: centre %d", wide2d_window().c);
+    game(640, 16, 20, 304, 460); CHECK(wide2d_window().c == 640, "NBA in the Zone 2000, the frame in half of a 640 image: centre %d", wide2d_window().c);
     /* Banjo-Kazooie's pause: the last picture drawn back in 32 x 32 pieces from an image as wide as the picture */
     game(292, 0, 0, 292, 216);
     wide2d_pass(0, capture, 0xfd100000u | 291u, 0x200000);

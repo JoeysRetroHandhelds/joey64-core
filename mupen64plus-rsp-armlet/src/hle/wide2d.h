@@ -169,7 +169,7 @@ static inline struct wide2d_win wide2d_window(void)
     }
     if (w.r > cw)
         w.r = cw;
-    if ((w.r - w.l) * 10 < cw * 6 && !(w.l == 0 && w.r * 2 == cw)) {    /* (nothing drawn yet but a small part; half the columns from the left: an interlaced picture) */
+    if ((w.r - w.l) * 10 < cw * 6 && !(w.l == 0 && w.r * 2 == cw) && !(w.l * 24 <= cw && w.r * 2 <= cw && abs((w.l + w.r) * 2 - cw) <= 32 && (w.b - w.t) * 10 >= cw * 6)) {    /* (nothing drawn yet but a small part; half the columns from the left: an interlaced picture) */
         w.l = 0; w.r = cw;
         w.t = 0; w.b = cw * 3 / 4;
     }

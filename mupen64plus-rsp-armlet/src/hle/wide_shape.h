@@ -423,7 +423,9 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
             if ((s->box[2] - s->box[0]) * 10 >= s->cw * 8 && cov >= 90) s->ok = lite = 1;
         }
     }
-    if (s->cw && ((s->box[2] - s->box[0]) * 10 < s->cw * 6 || s->box[3] - s->box[1] < 100)) {   /* (only a small part's scissor: the whole image) */
+    /* (half the columns from the left and all the lines: an interlaced picture in an image two lines wide, NBA in the Zone 2000) */
+    const int half = s->box[0] * 24 <= s->cw && s->box[2] * 2 <= s->cw && abs((s->box[0] + s->box[2]) * 2 - s->cw) <= 8 && (s->box[3] - s->box[1]) * 10 >= s->cw * 6;
+    if (s->cw && !half && ((s->box[2] - s->box[0]) * 10 < s->cw * 6 || s->box[3] - s->box[1] < 100)) {   /* (only a small part's scissor: the whole image) */
         s->box[0] = s->box[1] = 0; s->box[2] = s->cw; s->box[3] = s->cw * 3 / 4;
     }
     s->cam = ws_cover(s, &s->inner);
