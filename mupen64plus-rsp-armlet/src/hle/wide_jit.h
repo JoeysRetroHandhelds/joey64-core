@@ -155,7 +155,8 @@ static int wj_is_box(unsigned i, int l, int t, int r, int b)
 }
 
 /* Backgrounds of S2DEX side by side (V-Rally 99's sky, wide2d_bgs), here as the strips they are drawn in: columns of rectangles a quarter of
- * the picture wide or more (less at its sides), one after the other and as high as each other, that make a band across it. end: the pair after
+ * the picture wide or more (less at its sides), one after the other and as high as each other, that make a band across it (the same
+ * image may be set again between them). end: the pair after
  * the last rectangle looked at that this answer holds for. */
 static int wj_band(unsigned i, unsigned *end)
 {
@@ -166,7 +167,7 @@ static int wj_band(unsigned i, unsigned *end)
     for (;; i += wj_len[g_wj.w[2 * i] >> 24 & 63]) {
         const uint32_t *q = g_wj.w + 2 * i;
         const unsigned op = i < g_wj.scan ? q[0] >> 24 & 63 : 0x29;
-        const int stop = op == 0x25 || op == 0x36 || op == 0x3f || op == 0x29 || (op >= 8 && op < 16);
+        const int stop = op == 0x25 || op == 0x36 || (op == 0x3f && (q[1] & 0xffffff) != g_w2s.ca) || op == 0x29 || (op >= 8 && op < 16);
         int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
         if (op != 0x24 && !stop)
             continue;
