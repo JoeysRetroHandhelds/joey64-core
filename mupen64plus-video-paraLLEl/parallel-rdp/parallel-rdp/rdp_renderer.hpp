@@ -159,6 +159,8 @@ public:
 	                           unsigned &num_urgent, unsigned &num_background);
 	// Returns once the worker has built the first kind.
 	void wait_pipelines_ahead();
+	// Pre-build off (no launch wait): compile threads may go idle from load (N64_COMPILE_IDLE only).
+	void allow_idle_compiles();
 	// Joey64 (2026-12-17, pipeline warm-up without a game): waits for every queued build, with [helpers] more threads.
 	unsigned wait_all_pipelines(unsigned helpers);
 
@@ -619,6 +621,11 @@ private:
 	// from the renderer's own options, built at load even on a first run. Each draw sets its specialisation
 	// constants through the same setter, so the two cannot differ.
 	std::vector<Vulkan::DeferredPipelineCompile> known_pipelines(bool native_only = false);
+public:
+	// Joey64 (shader-prep 1221, idea 2): more known pipelines from outside the renderer (the scan-out's), taken by the
+	// next known_pipelines() that is not native_only.
+	std::vector<Vulkan::DeferredPipelineCompile> joey_extra_known;
+private:
 	bool native_draws_prewarmed = false;
 public:
 	void prewarm_native_draws();

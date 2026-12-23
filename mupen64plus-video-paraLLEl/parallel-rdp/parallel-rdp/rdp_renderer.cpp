@@ -3271,6 +3271,11 @@ void Renderer::init_snap()
         snap_single = device->request_program(one.data,one.size,&dl);
         plain_single = device->request_program(plain.data,plain.size,&plain_layout);
     }
+    // Joey64 (shader-prep 1221): names for the pipeline lists, so a list can carry the snap variants.
+    device->tag_program(snap_r, "joey.snap_r");
+    if (snap_p) device->tag_program(snap_p, "joey.snap_p");
+    if (snap_d) device->tag_program(snap_d, "joey.snap_d");
+    if (snap_count) device->tag_program(snap_count, "joey.snap_count");
     LOGI("Snap active mode=%c scale=%u bank=%u subgroup=%u\n",*mode,unsigned(caps.upscaling),i,unsigned(caps.subgroup_depth_blend));
 }
 
@@ -6437,6 +6442,19 @@ static bool slowest_cores(cpu_set_t &set)
 }
 #endif
 
+// Set when the launch has no pre-build wait (pre-build off, Adreno): the worker's queue then holds only demand requests whose
+// draws already fell back, so nothing waits for it from load and N64_COMPILE_IDLE may apply at once. A flag of its own
+// (not pipeline_worker_may_idle), so N64_VARIANTS_FIRST's order is unchanged.
+static std::atomic<bool> joey_idle_without_wait{false};
+
+void Renderer::allow_idle_compiles()
+{
+	if (!compile_idle_wanted())
+		return;
+	joey_idle_without_wait.store(true, std::memory_order_release);
+	LOGI("paraLLEl-RDP: no pre-build wait at load: compile threads may go idle from the start (N64_COMPILE_IDLE).\n");
+}
+
 static void compile_thread_idle(const char *who)
 {
 	thread_local bool done = false;
@@ -6524,10 +6542,14 @@ void Renderer::PipelineExecutor::perform_work(const Vulkan::DeferredPipelineComp
 	    compile.program->get_pipeline(compile.hash).pipeline != VK_NULL_HANDLE)
 		return;
 	// Past launch's wait, everything queued has a fallback or is a prewarm: nothing waits for it.
-	if (may_idle && may_idle->load(std::memory_order_acquire))
+	if ((may_idle && may_idle->load(std::memory_order_acquire)) || joey_idle_without_wait.load(std::memory_order_acquire))
 		compile_thread_idle("the pipeline worker");
 	auto start_ts = device->write_calibrated_timestamp();
 	const auto joey_t0 = std::chrono::steady_clock::now();
+	// Joey64 (shader-prep 1221, idea 2): the scan-out's graphics pipelines come through here too (warm-up).
+	if (!compile.program->get_shader(Vulkan::ShaderStage::Compute))
+		Vulkan::CommandBuffer::build_graphics_pipeline(device, compile, Vulkan::CommandBuffer::CompileMode::AsyncThread);
+	else
 	Vulkan::CommandBuffer::build_compute_pipeline(device, compile, Vulkan::CommandBuffer::CompileMode::AsyncThread);
 	joey_note_worker_build(std::chrono::steady_clock::now() - joey_t0);
 	auto end_ts = device->write_calibrated_timestamp();
@@ -6835,15 +6857,22 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 	// above had: a cold Duo 4x start after the warm-up still compiled three compute pipelines in play, one for 230 ms.
 	// The same constants as submit_update_upscaled_domain / submit_clear_super_sample_write_mask; only for the warm-up
 	// (joey_known_extended), so a game's own load builds what it did before.
-	if (joey_known_extended && !native_only && caps.upscaling > 1 && caps.super_sample_readback)
+	// Joey64 (shader-prep 1221, idea 2): the pre/post passes run in every upscaled render pass, read back or not, so they
+	// are listed whenever upscaled; the clear and the SSAA resolve only with read back. N64_KNOWN_FULL=1: also at a game's
+	// own load, not only in the warm-up (as parallel-n64).
+	static const bool known_full = [] { const char *e = getenv("N64_KNOWN_FULL"); return e && e[0] == '1'; }();
+	if ((joey_known_extended || known_full) && !native_only && caps.upscaling > 1)
 	{
-		cmd.set_program(shader_bank->clear_super_sampled_write_mask);
-		cmd.set_specialization_constant_mask(1);
-		cmd.set_specialization_constant(0, ImplementationConstants::DefaultWorkgroupSize);
-		add();
+		if (caps.super_sample_readback)
+		{
+			cmd.set_program(shader_bank->clear_super_sampled_write_mask);
+			cmd.set_specialization_constant_mask(1);
+			cmd.set_specialization_constant(0, ImplementationConstants::DefaultWorkgroupSize);
+			add();
+		}
 		Vulkan::Program *stages[3] = { shader_bank->update_upscaled_domain_pre, shader_bank->update_upscaled_domain_post,
 		                               shader_bank->update_upscaled_domain_resolve };
-		for (unsigned stage = 0; stage < 3; stage++)
+		for (unsigned stage = 0; stage < (caps.super_sample_readback ? 3u : 2u); stage++)
 			for (unsigned pixel_size_log2 = 0; pixel_size_log2 <= 2; pixel_size_log2++)
 				for (unsigned same_addr = 0; same_addr < 2; same_addr++)
 				{
@@ -6861,11 +6890,25 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 					}
 					if (stage == 2)
 					{
-						cmd.set_specialization_constant(5, uint32_t(caps.super_sample_readback_dither));
+						// As submit_update_upscaled_domain: bit 1 the four-sample read (N64_RESOLVE_VEC, on by default since
+						// cd36fb8d; without it the warm-up built a resolve play never binds).
+						const char *resolve_vec_env = getenv("N64_RESOLVE_VEC");
+						const bool vec = !sample_major() && !(resolve_vec_env && *resolve_vec_env == '0') &&
+						                 (caps.upscaling * caps.upscaling) % 4 == 0;
+						cmd.set_specialization_constant(5, uint32_t(caps.super_sample_readback_dither) | (uint32_t(vec) << 1u));
 						cmd.set_specialization_constant(6, uint32_t(!is_host_coherent));
 					}
 					add();
 				}
+	}
+
+	// Joey64 (shader-prep 1221, idea 2): the fill fast path's part-row program (no constants, one pipeline), compiled by
+	// the first part-row fill otherwise. Warm-up (or N64_KNOWN_FULL) only.
+	if ((joey_known_extended || known_full) && !native_only && fill_rect_ready())
+	{
+		cmd.set_program(fill_rect_program);
+		cmd.set_specialization_constant_mask(0);
+		add();
 	}
 
 	// Joey64 (2026-12-19, shader lane S1): the import warm-up also builds the snap programs (init_snap, mode 4), which
@@ -6874,7 +6917,11 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 	// snap_d (104 ms) and the general snap_p (326 ms) in play, frames of 425 and 330 ms. The constants are the ones the
 	// draws' fallbacks use: snap_r / snap_p as the generic rasterizer (mask 7), snap_d as the upscaled depth blend, every
 	// format, snap_count with none. Same conditions as submit_rasterization's init_snap. Warm-up only, as above.
-	if (joey_known_extended && !native_only && caps.upscaling > 1 && !use_planes && !texpack_bank &&
+	// Joey64 (shader-prep 1221, idea 2): a game start builds them too (N64_SNAP_KNOWN=0: warm-up only, as before). Cold
+	// starts at 2x on the 735/740/830 compiled the general snap_r / snap_p in play (9e72ea31, fef10d59: 270-410 ms each)
+	// even with no-limit pre-build, because the programs did not exist when the known list was made.
+	static const bool snap_in_game = [] { const char *e = getenv("N64_SNAP_KNOWN"); return !(e && e[0] == '0'); }();
+	if ((joey_known_extended || snap_in_game) && !native_only && caps.upscaling > 1 && !use_planes && !texpack_bank &&
 	    !debug_channel && !quad_ready())
 	{
 		if (!snap_checked)
@@ -6929,6 +6976,29 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 	}
 	cmd.set_specialization_constant_mask(0);
 	device->submit(cmd_handle);
+
+	// The draws' generic rasterizers first (the stand-ins every first draw needs, 270-410 ms each cold), so a no-wait
+	// build at load has them before the first draw. N64_KNOWN_GENERAL_FIRST=0: list order as before.
+	static const bool general_first = [] { const char *e = getenv("N64_KNOWN_GENERAL_FIRST"); return !(e && e[0] == '0'); }();
+	if (general_first)
+		std::stable_partition(list.begin(), list.end(), [this](const Vulkan::DeferredPipelineCompile &c) {
+			const bool raster = c.program && (c.program == shader_bank->rasterizer || c.program == snap_r || c.program == snap_p);
+			return raster && c.potential_static_state.spec_constant_mask == 7;
+		});
+
+	if (!native_only && !joey_extra_known.empty())
+	{
+		unsigned added = 0;
+		for (auto &compile : joey_extra_known)
+			if (compile.program && compile.program->get_pipeline(compile.hash).pipeline == VK_NULL_HANDLE &&
+			    seen.insert(compile.hash).second)
+			{
+				list.push_back(std::move(compile));
+				added++;
+			}
+		LOGI("paraLLEl-RDP: known: %u scan-out pipelines added.\n", added);
+		joey_extra_known.clear();
+	}
 
 	// Joey64 (2026-12-07, low-end cold freeze): the general rasterizer first. It is by far the slowest to compile (RG353P
 	// Mali-G52 6.1 s, Pocket Block 2.4 s, the rest 10-500 ms) and the game's first draws need it, so the worker starts it

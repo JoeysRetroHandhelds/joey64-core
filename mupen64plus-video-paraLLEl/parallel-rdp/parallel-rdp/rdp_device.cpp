@@ -212,6 +212,8 @@ void CommandProcessor::begin_frame_context()
 	vi.begin_frame_context();
 }
 
+extern bool joey_known_extended;
+
 void CommandProcessor::build_pipelines_ahead(const Vulkan::PipelineRecord *records, size_t count,
                                              unsigned &num_urgent, unsigned &num_background)
 {
@@ -219,13 +221,31 @@ void CommandProcessor::build_pipelines_ahead(const Vulkan::PipelineRecord *recor
 	num_background = 0;
 	if (!is_supported)
 		return;
+	// Joey64 (shader-prep 1221, idea 2): the import warm-up also builds the scan-out's pipelines (graphics, never
+	// recorded); the renderer adds them to its known set.
+	static const bool known_full = [] { const char *e = getenv("N64_KNOWN_FULL"); return e && e[0] == '1'; }();
+	// Joey64 (shader-prep 1221, idea 2): game starts add the VI scan-out pipelines too (N64_VI_KNOWN_GAME=0: warm-up
+	// only). Cold starts on the 735/740/830 compiled the VI graphics pipeline e9e0ecce (8-12 ms) in play every time.
+	static const bool vi_in_game = [] { const char *e = getenv("N64_VI_KNOWN_GAME"); return !(e && e[0] == '0'); }();
+	if (joey_known_extended || known_full || vi_in_game)
+		vi.known_pipelines(renderer.joey_extra_known, renderer.get_scaling_factor());
 	renderer.build_pipelines_ahead(records, count, num_urgent, num_background);
-	renderer.wait_pipelines_ahead();
+	// The warm-up waits for every build itself (wait_all_pipelines, with its helper threads); a launch's bounded wait
+	// before that left the worker building alone for 1 s in each of its two phases. N64_WARM_AHEAD_WAIT=1: as before.
+	static const bool warm_waits = [] { const char *e = getenv("N64_WARM_AHEAD_WAIT"); return e && e[0] == '1'; }();
+	if (!joey_known_extended || warm_waits)
+		renderer.wait_pipelines_ahead();
 }
 
 unsigned CommandProcessor::wait_all_pipelines(unsigned helpers)
 {
 	return is_supported ? renderer.wait_all_pipelines(helpers) : 0;
+}
+
+void CommandProcessor::allow_idle_compiles()
+{
+	if (is_supported)
+		renderer.allow_idle_compiles();
 }
 
 void CommandProcessor::init_renderer()

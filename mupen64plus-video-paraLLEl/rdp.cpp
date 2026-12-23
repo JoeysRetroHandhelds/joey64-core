@@ -130,6 +130,7 @@ static const uint64_t EARLY_CONTEXT_WORDS = 1u << 20;
 // 600 frames as before.
 static unsigned cache_check_interval = 600;
 static size_t pipelines_at_last_save;
+static size_t pipelines_at_list_save; // the lists' own saves (N64_RDP_LIST_EVERY)
 // The periodic save runs on its own thread (Joey64, 2026-11-08): on the Flip's Mali the cache is 18-20 MB in Goemon
 // and grows ~160 KB every 10 s, and reading it out of the driver and writing it stalled the emulation thread
 // ~120 ms each time (one dropped burst every 600 frames). Vulkan pipeline caches are internally synchronized
@@ -366,7 +367,13 @@ static void build_pipelines_ahead()
 	// variants on the worker, with no wait (Renderer::build_pipelines_ahead), with N64_RDP_EARLY=1 or 2 (rf1-1217: off by default for A/B).
 	const char *early = getenv("N64_RDP_EARLY");
 	if ((env && env[0] == '0' && !(early && (early[0] == '1' || early[0] == '2'))) || !frontend)
+	{
+		// No launch wait to end, so wait_pipelines_ahead never marks the worker free to idle: N64_COMPILE_IDLE did
+		// nothing on Adreno alone (O2P rf1 arm I, 12-18: no idle line in 8 launches).
+		if (frontend)
+			frontend->allow_idle_compiles();
 		return;
+	}
 	static const bool all = [] { const char *e = getenv("N64_RDP_PREBUILD_LIST"); return e && strcmp(e, "all") == 0; }();
 	// No game id (CRCs both zero): the shared list, as before.
 	const vector<PipelineRecord> &prebuild_list = all || pipeline_game_path.empty() ? pipeline_list : pipeline_game_list;
@@ -504,6 +511,7 @@ static void load_pipeline_cache()
 	early_frame_contexts = 0;
 	cache_check_interval = 600;
 	pipelines_at_last_save = 0;
+	pipelines_at_list_save = 0;
 	log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: pipeline cache %u bytes from %s.\n",
 	       unsigned(data.size()), pipeline_cache_path.c_str());
 	load_pipeline_list();
@@ -6322,6 +6330,23 @@ void complete_frame()
 			frames_since_cache_check = 1;
 		}
 		size_t built = device->get_pipelines_built();
+		// Joey64 (2026-12-21): the pipeline lists (a few KB) are written within 2 s of a new pipeline, apart from the
+		// cache file's doubling gap: a play killed between cache saves (force-stop, Android ending the process, a crash)
+		// lost every pipeline built since the last one, up to 32 s of them, from the list the next start pre-builds and
+		// the per-game lists are recorded from (the lab's 45 s plays saved at 30 s and lost the rest).
+		// N64_RDP_LIST_EVERY=0 saves the lists with the cache only, as before.
+		static const bool list_every = !(getenv("N64_RDP_LIST_EVERY") && *getenv("N64_RDP_LIST_EVERY") == '0');
+		static auto last_list_save = std::chrono::steady_clock::now();
+		if (list_every && built != pipelines_at_list_save)
+		{
+			auto now = std::chrono::steady_clock::now();
+			if (now - last_list_save >= std::chrono::milliseconds(2000))
+			{
+				save_pipeline_list();
+				pipelines_at_list_save = built;
+				last_list_save = now;
+			}
+		}
 		if (built != pipelines_at_last_save)
 		{
 			auto now = std::chrono::steady_clock::now();
@@ -6812,7 +6837,19 @@ extern "C" __attribute__((visibility("default"))) int joey64_rdp_warmup(PFN_vkGe
 			// 8 MB of RDRAM, aligned for host import as mupen64plus' own is (64 KiB).
 			const unsigned rdram_size = 8 * 1024 * 1024;
 			void *rdram = nullptr;
-			if (posix_memalign(&rdram, 64 * 1024, rdram_size) != 0)
+			// Joey64 (shader-prep 1221, idea 2): mapped, as mupen64plus' own is, not from the heap: Android 11+ tags heap
+			// pointers, a tagged one doesn't import, and the warm-up then built the not-imported variants a game that does
+			// import (our Turnip) never binds. N64_WARM_MMAP=0: from the heap, as before.
+			static const bool warm_mmap = !(getenv("N64_WARM_MMAP") && getenv("N64_WARM_MMAP")[0] == '0');
+			const size_t map_size = rdram_size + 64 * 1024;
+			void *map = MAP_FAILED;
+			if (warm_mmap)
+			{
+				map = mmap(nullptr, map_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+				if (map != MAP_FAILED)
+					rdram = reinterpret_cast<void *>((reinterpret_cast<uintptr_t>(map) + 0xffff) & ~uintptr_t(0xffff));
+			}
+			else if (posix_memalign(&rdram, 64 * 1024, rdram_size) != 0)
 				rdram = nullptr;
 			unsigned built = 0, urgent = 0, background = 0;
 			vector<PipelineRecord> records;
@@ -6858,6 +6895,9 @@ extern "C" __attribute__((visibility("default"))) int joey64_rdp_warmup(PFN_vkGe
 				RDP::joey_known_extended = ssrb_as_app;
 				{
 					unique_ptr<CommandProcessor> proc(new CommandProcessor(*device, rdram, 0, rdram_size, rdram_size / 2, flags));
+					// Warning level: the Duo's log filter drops info lines.
+					log_cb(RETRO_LOG_WARN, "paraLLEl-RDP: warm-up RDRAM %s, %s.\n", warm_mmap ? "mapped" : "from the heap",
+					       proc->forwarding_possible() ? "copied (not imported)" : "imported");
 					if (proc->device_is_supported())
 					{
 						RDP::Quirks quirks;
@@ -6968,7 +7008,10 @@ extern "C" __attribute__((visibility("default"))) int joey64_rdp_warmup(PFN_vkGe
 				log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: warm-up %s: %u pipelines (%u listed), %u bytes, %.0f ms.\n", hex, built,
 				       unsigned(records.size()), unsigned(size), ms);
 			}
-			free(rdram);
+			if (map != MAP_FAILED)
+				munmap(map, map_size);
+			else
+				free(rdram);
 		}
 	}
 	device.reset();

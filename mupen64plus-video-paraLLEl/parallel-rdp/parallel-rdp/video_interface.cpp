@@ -22,6 +22,7 @@
 
 #define NOMINMAX
 #include "video_interface.hpp"
+#include <unordered_set>
 #include "rdp_renderer.hpp"
 #include "luts.hpp"
 #include "bitops.hpp"
@@ -438,6 +439,177 @@ const VIImagePool::Entry &VideoInterface::create_pooled_image(
 		}
 	}
 	return *e;
+}
+
+// Joey64 (shader-prep 1221, idea 2): the scan-out's pipelines, which no list had (graphics pipelines are never
+// recorded; Duo census 12-21: e9e0ecce, a 12 ms sync build at every start; 613: e9e0ecce and 79989e79 missed by the
+// warm-up). Every combination the stages can bind, in the order one frame binds them (one command buffer, the spec
+// constants carried from stage to stage as there): extract_vram (type x AA, at this scale and at 1x), then per fetch
+// bug the AA fetch (AA, dither filter) followed by the divot pass, the scale pass (gamma, gamma dither, scale, AA)
+// with and without the previous-frame blend, and the deinterlace pass after either. Bound inside empty render passes
+// on 1x1 targets of the stages' own formats and attachment counts, so the hashes are the ones the stages ask for;
+// nothing is drawn. N64_KNOWN_VI=0: none.
+void VideoInterface::known_pipelines(std::vector<Vulkan::DeferredPipelineCompile> &list, unsigned scaling_factor) const
+{
+#ifndef PARALLEL_RDP_SHADER_DIR
+	static const bool on = !(getenv("N64_KNOWN_VI") && getenv("N64_KNOWN_VI")[0] == '0');
+	if (!on || !device || !shader_bank || !renderer)
+		return;
+	std::unordered_set<Util::Hash> seen;
+	const auto add = [&](Vulkan::CommandBuffer &cmd) {
+		Vulkan::DeferredPipelineCompile compile;
+		cmd.extract_pipeline_state(compile);
+		if (!compile.program || compile.program->get_pipeline(compile.hash).pipeline != VK_NULL_HANDLE ||
+		    !seen.insert(compile.hash).second)
+			return;
+		list.push_back(std::move(compile));
+	};
+
+	{
+		auto cmd = device->request_command_buffer(Vulkan::CommandBuffer::Type::AsyncCompute);
+		cmd->set_program(shader_bank->extract_vram);
+		const unsigned scales[2] = { scaling_factor, 1u };
+		for (unsigned s = 0; s < (scaling_factor > 1 ? 2u : 1u); s++)
+			for (uint32_t type = 0; type < 4; type++)
+				for (uint32_t aa = 0; aa < 2; aa++)
+				{
+					cmd->set_specialization_constant_mask(0xf);
+					cmd->set_specialization_constant(0, uint32_t(rdram_size));
+					cmd->set_specialization_constant(1, type | (aa ? uint32_t(VI_CONTROL_META_AA_BIT) : 0u));
+					cmd->set_specialization_constant(2, Util::trailing_zeroes(scales[s]));
+					cmd->set_specialization_constant(3, uint32_t(scales[s] > 1 && renderer->joey_upscale_flat()));
+					add(*cmd);
+				}
+		cmd->set_specialization_constant_mask(0);
+		device->submit(cmd);
+	}
+
+	Vulkan::ImageCreateInfo uint_info = Vulkan::ImageCreateInfo::render_target(1, 1, VK_FORMAT_R8G8B8A8_UINT);
+	uint_info.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+	uint_info.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+	uint_info.layers = 2;
+	uint_info.misc = Vulkan::IMAGE_MISC_FORCE_ARRAY_BIT;
+	Vulkan::ImageHandle uint_image = device->create_image(uint_info);
+	Vulkan::ImageCreateInfo unorm_info = Vulkan::ImageCreateInfo::render_target(1, 1, VK_FORMAT_R8G8B8A8_UNORM);
+	unorm_info.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+	unorm_info.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+	unorm_info.misc = Vulkan::IMAGE_MISC_MUTABLE_SRGB_BIT;
+	Vulkan::ImageHandle unorm_image = device->create_image(unorm_info);
+	if (!uint_image || !unorm_image)
+		return;
+	Vulkan::ImageViewHandle layer_views[2];
+	{
+		Vulkan::ImageViewCreateInfo view_info = {};
+		view_info.image = uint_image.get();
+		view_info.view_type = VK_IMAGE_VIEW_TYPE_2D;
+		view_info.layers = 1;
+		for (unsigned layer = 0; layer < 2; layer++)
+		{
+			view_info.base_layer = layer;
+			layer_views[layer] = device->create_image_view(view_info);
+		}
+	}
+
+	auto cmd = device->request_command_buffer();
+	cmd->image_barrier(*uint_image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+	                   0, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+	cmd->image_barrier(*unorm_image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+	                   0, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+
+	// The scale pass and what follows it in the frame (blend, deinterlace), from the state the pass before left.
+	const auto scale_and_after = [&](bool fetch_bug) {
+		for (uint32_t bits = 0; bits < 16; bits++)
+		{
+			const uint32_t status = ((bits & 1) ? uint32_t(VI_CONTROL_GAMMA_ENABLE_BIT) : 0u) |
+			                        ((bits & 2) ? uint32_t(VI_CONTROL_GAMMA_DITHER_ENABLE_BIT) : 0u) |
+			                        ((bits & 4) ? uint32_t(VI_CONTROL_META_SCALE_BIT) : 0u) |
+			                        ((bits & 8) ? uint32_t(VI_CONTROL_META_AA_BIT) : 0u);
+			for (unsigned blend = 0; blend < 2; blend++)
+			{
+				Vulkan::RenderPassInfo rp;
+				rp.color_attachments[0] = &unorm_image->get_view();
+				memset(&rp.clear_color[0], 0, sizeof(rp.clear_color[0]));
+				rp.num_color_attachments = 1;
+				rp.clear_attachments = 1;
+				rp.store_attachments = 1;
+				cmd->begin_render_pass(rp);
+				cmd->set_specialization_constant_mask((1 << 1) | (1 << 2));
+				cmd->set_specialization_constant(1, status);
+				cmd->set_specialization_constant(2, uint32_t(fetch_bug));
+				cmd->set_opaque_state();
+				cmd->set_program(device->request_program(shader_bank->fullscreen, shader_bank->vi_scale));
+				add(*cmd);
+				if (blend)
+				{
+					cmd->set_blend_enable(true);
+					cmd->set_blend_factors(VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA, VK_BLEND_FACTOR_DST_ALPHA);
+					cmd->set_color_write_mask(0x7);
+					cmd->set_specialization_constant_mask(0);
+					cmd->set_program(device->request_program(shader_bank->fullscreen, shader_bank->vi_blend_fields));
+					add(*cmd);
+				}
+				cmd->end_render_pass();
+
+				Vulkan::RenderPassInfo drp;
+				drp.color_attachments[0] = &unorm_image->get_view();
+				drp.num_color_attachments = 1;
+				drp.store_attachments = 1;
+				cmd->begin_render_pass(drp);
+				cmd->set_opaque_state();
+				cmd->set_program(device->request_program(shader_bank->vi_deinterlace_vert, shader_bank->vi_deinterlace_frag));
+				add(*cmd);
+				cmd->end_render_pass();
+			}
+		}
+	};
+
+	// Degenerate frames: the scale pass first in the command buffer.
+	cmd->set_specialization_constant_mask(0);
+	for (unsigned fetch_bug = 0; fetch_bug < 2; fetch_bug++)
+		scale_and_after(fetch_bug != 0);
+
+	for (unsigned fetch_bug = 0; fetch_bug < 2; fetch_bug++)
+	{
+		Vulkan::RenderPassInfo rp;
+		rp.color_attachments[0] = layer_views[0].get();
+		rp.clear_attachments = 0;
+		if (fetch_bug)
+		{
+			rp.color_attachments[1] = layer_views[1].get();
+			rp.num_color_attachments = 2;
+			rp.store_attachments = 3;
+		}
+		else
+		{
+			rp.num_color_attachments = 1;
+			rp.store_attachments = 1;
+		}
+		for (uint32_t bits = 0; bits < 4; bits++)
+		{
+			const uint32_t status = ((bits & 1) ? uint32_t(VI_CONTROL_META_AA_BIT) : 0u) |
+			                        ((bits & 2) ? uint32_t(VI_CONTROL_DITHER_FILTER_ENABLE_BIT) : 0u);
+			cmd->set_specialization_constant_mask(0);
+			cmd->begin_render_pass(rp);
+			cmd->set_opaque_state();
+			cmd->set_program(device->request_program(shader_bank->fullscreen, shader_bank->vi_fetch[fetch_bug]));
+			cmd->set_specialization_constant_mask(3);
+			cmd->set_specialization_constant(0, uint32_t(rdram_size));
+			cmd->set_specialization_constant(1, status);
+			add(*cmd);
+			cmd->end_render_pass();
+			cmd->begin_render_pass(rp);
+			cmd->set_opaque_state();
+			cmd->set_program(device->request_program(shader_bank->fullscreen, shader_bank->vi_divot[fetch_bug]));
+			add(*cmd);
+			cmd->end_render_pass();
+		}
+	}
+	cmd->set_specialization_constant_mask(0);
+	device->submit(cmd);
+#else
+	(void)list;
+	(void)scaling_factor;
+#endif
 }
 
 Vulkan::ImageHandle VideoInterface::vram_fetch_stage(const Registers &regs, unsigned scaling_factor) const
