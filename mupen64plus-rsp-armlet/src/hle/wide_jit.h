@@ -154,6 +154,47 @@ static int wj_is_box(unsigned i, int l, int t, int r, int b)
     return in >= 4;
 }
 
+/* Backgrounds of S2DEX side by side (V-Rally 99's sky, wide2d_bgs), here as the strips they are drawn in: columns of rectangles a quarter of
+ * the picture wide or more (less at its sides), one after the other and as high as each other, that make a band across it. end: the pair after
+ * the last rectangle looked at that this answer holds for. */
+static int wj_band(unsigned i, unsigned *end)
+{
+    const struct wide2d_win w = wide2d_window();
+    const int W = w.r - w.l;
+    int l = 0, r = 0, t = 0, b = 0, cl = 0, cr = 0, ct = 0, cb = 0, n = 0, open = 0, ok = 1;     /* the band; the column being read */
+    unsigned last = i, first = 0;
+    for (;; i += wj_len[g_wj.w[2 * i] >> 24 & 63]) {
+        const uint32_t *q = g_wj.w + 2 * i;
+        const unsigned op = i < g_wj.scan ? q[0] >> 24 & 63 : 0x29;
+        const int stop = op == 0x25 || op == 0x36 || op == 0x3f || op == 0x29 || (op >= 8 && op < 16);
+        int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+        if (op != 0x24 && !stop)
+            continue;
+        if (!stop) {
+            x1 = (int)(q[0] >> 12 & 0xfff); y1 = (int)(q[0] & 0xfff); x0 = (int)(q[1] >> 12 & 0xfff); y0 = (int)(q[1] & 0xfff);
+            if (open && x0 == cl && x1 == cr && abs(y0 - cb) <= 4) { cb = y1; last = i; continue; }
+        }
+        if (open) {                                     /* a column ends */
+            if (!first) first = last;
+            if (cr - cl < W / 4 && cl > w.l + 4 && cr < w.r - 4) ok = 0;
+            if (!n) { l = cl; r = cr; t = ct; b = cb; }
+            else if (abs(ct - t) > 4 || abs(cb - b) > 4) break;
+            else if (abs(cl - r) <= 4) r = cr;
+            else if (abs(cr - l) <= 4) l = cl;
+            else break;
+            if (!ok) break;
+            n++;
+            *end = last + 2;
+        }
+        if (stop) break;
+        cl = x0; cr = x1; ct = y0; cb = y1; last = i; open = 1;
+    }
+    if (ok && n >= 2 && b - t >= W / 8 && l <= w.l + W / 24 && r >= w.r - W / 24)
+        return 1;
+    *end = first + 2;                                   /* (the first column only) */
+    return 0;
+}
+
 /* the flat triangles from pair i on (up to anything that draws otherwise, or another image): which are background */
 static void wj_run(unsigned i, uint32_t omh)
 {
@@ -206,6 +247,7 @@ static void wj_flush(void)
     const int vp[8] = { g_w2s.vp_sx, g_w2s.vp_tx, g_w2s.vp_sy, g_w2s.vp_ty, g_w2s.vw[2], g_w2s.scr, g_sq2d, g_ortho_pending };
     unsigned i, gi = 0, run = 0;        /* run: flat triangles left of the ones judged */
     int bad = 0, soft = 0;              /* soft: the RDP has a bilinear othermode of ours */
+    unsigned band = 0; int in = 0;      /* wj_band's answer for the rectangles before this pair */
     if (!g_wj.scan)
         return;
     g_w2s.vp_sx = g_w2s.vp_tx = g_w2s.vp_sy = g_w2s.vp_ty = g_w2s.vw[2] = g_w2s.scr = g_sq2d = g_ortho_pending = 0;    /* (viewports are not seen here) */
@@ -232,7 +274,11 @@ static void wj_flush(void)
             const unsigned long sq0 = g_w2.rect_sq;
             bad = soft && (wj_emit(NULL, 0xe7000000u, 0) || wj_emit(NULL, g_omh, g_oml));
             soft = 0;
+            if (op == 0x25) in = 0;
+            else if (i >= band) in = wj_band(i, &band);
+            g_w2_keep = in;
             bad = bad || wide2d_rect(NULL, wj_emit, w0, t[1], t[2], t[3], g_omh, g_oml, &s);
+            g_w2_keep = 0;
             if (g_w2.rect_sq != sq0)
                 wj_moved((int)(t[1] >> 12 & 0xfff), (int)(t[1] & 0xfff), (int)(t[0] >> 12 & 0xfff), (int)(t[0] & 0xfff));
             run = 0;

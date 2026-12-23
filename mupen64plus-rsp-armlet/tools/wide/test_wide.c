@@ -944,6 +944,19 @@ static void jit_tests(void)
     wj_add(0x29000000u, 0);
     for (at = 0; at < nfd && (fd[at][0] >> 24 & 63) != 0x36; at++) { }
     CHECK(at < nfd && (fd[at][1] >> 14 & 0x3ff) == 93 && (fd[at][0] >> 14 & 0x3ff) == 227, "a message box 70..250 at %u..%u", fd[at][1] >> 14 & 0x3ff, fd[at][0] >> 14 & 0x3ff);
+    /* a sky of two pictures side by side, each in strips (V-Rally 99), and a row of icons that doesn't reach the sides */
+    for (int far_ = 0; far_ < 2; far_++) {
+        const unsigned long sq = g_w2.rect_sq;
+        wj_add(head[0][0], head[0][1]); wj_add(head[1][0], head[1][1]); wj_add(head[2][0], head[2][1]);
+        for (unsigned c = 0; c < 2; c++)
+            for (unsigned k = 0; k < 5; k++) {
+                const unsigned l = c ? 144 : far_ ? 40 : 0, r = c ? far_ ? 280 : 327 : 143;
+                wj_add(0x35000000u, 0);
+                wj_add(0x24000000u | (r * 4 + 3) << 12 | (k * 13 + 12) << 2, l << 14 | (k * 13) << 2); wj_add(0, 1024u << 16 | 1024u);
+            }
+        wj_add(0x29000000u, 0);
+        CHECK(g_w2.rect_sq - sq == (far_ ? 10u : 0u), "side by side backgrounds, %d: %lu squeezed", far_, g_w2.rect_sq - sq);
+    }
     memset(&g_w2s, 0, sizeof(g_w2s)); g_om_seen = g_cc_seen = 0;
 }
 
