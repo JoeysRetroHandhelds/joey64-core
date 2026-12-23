@@ -212,6 +212,15 @@ static void layout(void)
         g_w2_band.h = 0;
         CHECK(bgs(one, 1) == 0 && bgs(two, 2) == 0 && bgs(part, 2) == 0, "backgrounds that are no band were kept%s", "");
     }
+    {                                                   /* a sky in strips as wide as the world, whose scissor is set in, under a full scissor in a task of its own */
+        struct tr sky[34];
+        int full, in;
+        for (int i = 0; i < 34; i++) { sky[i].l = 20; sky[i].r = 300; sky[i].t = 16 + 6 * i; sky[i].b = 22 + 6 * i; }
+        game(320, 0, 0, 320, 240); wide2d_task_begin(); cimg(320); scissor(0, 0, 320, 240); full = run(sky, 34, 0, 1024, 0xe7000000u);
+        game(320, 0, 0, 320, 240); wide2d_task_begin(); cimg(320); scissor(20, 16, 300, 224);
+        wide2d_task_begin(); cimg(320); scissor(0, 0, 320, 240); in = run(sky, 34, 0, 1024, 0xe7000000u);
+        CHECK(full == 0 && in == 34, "GT 64's sky: %d of 34 kept, a panel that wide %d", in, full);
+    }
     CHECK(used4(0) == 1 && used4(1) == 0, "F-Zero X's sky: %d %d", used4(0), used4(1)); g_ortho_pending = g_om_seen = 0;
     game(384, 0, 8, 304, 232); CHECK(wide2d_window().c == 608, "Mario Tennis: centre %d (want 152 px)", wide2d_window().c);
     game(320, 0, 12, 308, 228); CHECK(wide2d_window().c == 616 || wide2d_window().c == 640, "Paper Mario: centre %d", wide2d_window().c);

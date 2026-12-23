@@ -123,6 +123,7 @@ struct wide2d_state {
     int win[2][4];                      /* the scissors drawn under in it, their union: left, top, right, bottom (right 0: none) */
     int bar[2][2];                      /* the game's own bars at the sides (fills as high as the picture): the left one's right edge, the right one's left edge (0: none), this task and the last */
     uint32_t sc0, sc1, se0, se1;        /* the game's scissor, and the one the RDP has */
+    int in[3];                          /* the last scissor set in evenly at the picture's sides, by up to a twelfth: its sides, and how many tasks ago */
     int have_sc;
     int sm[4], bx[4];                   /* this task's last squeezed scissor clear of both sides, and its last squeezed box of a fill (right 0: none) */
     int bd[2];                          /* the last band filled from side to side: its top and bottom */
@@ -572,6 +573,10 @@ static inline int wide2d_layer(const struct wide2d_src *s, uint32_t w0, uint32_t
         if (l > w.l) w.l = l;
         if (r && r < w.r) w.r = r;
     }
+    if (g_w2s.in[1]) {                                  /* (one as wide as the world, whose scissor is set in: GT 64's sky, under a full one in a task of its own) */
+        const struct wide2d_piece p = wide2d_box(w0, w1, excl, 0);
+        if (abs(p.l - g_w2s.in[0]) <= 4 && abs(p.r - g_w2s.in[1]) <= 4) { w.l = g_w2s.in[0]; w.r = g_w2s.in[1]; }
+    }
     ex2 = s->gbi == 2;
     for (sp = 0; sp < s->depth && sp < 18; sp++) st[sp] = s->ret[sp];
     memset(q->keep, 0, sizeof(q->keep));
@@ -921,6 +926,8 @@ static inline void wide2d_task_begin(void)
     g_w2s.rr.i = g_w2s.rr.n = g_w2s.fr.i = g_w2s.fr.n = g_w2s.mv_n = 0;
     g_w2s.edx = 0;
     g_w2s.sm[2] = g_w2s.bx[2] = g_w2s.bd[1] = 0;
+    if (g_w2s.in[1] && ++g_w2s.in[2] > 6)
+        g_w2s.in[1] = 0;
     if (g_sq2d) {
         g_sq2d = 0;
         g_om_restore = 1;
@@ -1364,6 +1371,12 @@ static inline int wide2d_pass(void *ctx, wide_emit_fn emit, uint32_t w0, uint32_
     if (op == 0xed) {
         g_w2s.sc0 = w0; g_w2s.sc1 = w1; g_w2s.have_sc = 1;
         wide2d_scratch();
+        if (g_w2s.cw && !wide2d_offscreen()) {
+            const int l = (int)(w0 >> 12 & 0xfff), r = (int)(w1 >> 12 & 0xfff), W = g_w2s.cw * 4;
+            if (l > 0 && r < W && abs(l - (W - r)) <= 16 && l * 12 <= W && ((int)(w1 & 0xfff) - (int)(w0 & 0xfff)) * 2 >= W) {
+                g_w2s.in[0] = l; g_w2s.in[1] = r; g_w2s.in[2] = 0;
+            }
+        }
         wide2d_scissor_eff(&g_w2s.se0, &g_w2s.se1);
         if (((g_w2s.se0 ^ w0) >> 12 & 0xfff) && ((g_w2s.se1 ^ w1) >> 12 & 0xfff) && !g_w2s.scr) {
             g_w2s.sm[0] = (int)(w0 >> 12 & 0xfff); g_w2s.sm[1] = (int)(w0 & 0xfff); g_w2s.sm[2] = (int)(w1 >> 12 & 0xfff); g_w2s.sm[3] = (int)(w1 & 0xfff);
