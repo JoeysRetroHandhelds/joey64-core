@@ -784,6 +784,14 @@ static void shapes(void)
     begin(A); fill(); CHECK(task() == 1 && ws_shown(&ws, A) == 1, "the blank picture after play");
     begin(B); image(P, 0, 0, 320, 240, 320); camera(0, 0, 320, 240); CHECK(task() == 0 && ws_shown(&ws, B) == 0, "a title after a blank picture is wide");
     far_ = -50; begin(C); image(P, 0, 0, 320, 240, 320); camera(0, 0, 320, 240); CHECK(task() == 1 && ws_shown(&ws, C) == 1, "play before a painted sky is not wide (2D %d%%, 3D %d%%)", ws.s.bgc, ws.s.geo); far_ = 0;
+    /* a page in two tasks (Perfect Striker's team pages): its background and a flat box first, then the players in 3D. In play the same first task has none before it */
+    memset(&ws, 0, sizeof(ws)); far_ = 300;
+    for (int k = 0; k < 3; k++) {
+        const uint32_t I = k & 1 ? B : A;
+        page = 0; begin(I); fill(); image(P, 0, 0, 320, 240, 320); camera(0, 0, 320, 240); CHECK(task() == 0, "a page's first task is wide");
+        begin(I); camera(8, 8, 304, 224); CHECK(task() == 0 && ws_shown(&ws, I) == 0, "a page is wide for the small models its second task draws (2D %d%%, 3D %d%%)", ws.s.bgc, ws.s.geo);
+    }
+    begin(C); camera(8, 8, 304, 224); CHECK(task() == 1 && ws_shown(&ws, C) == 1, "the next picture is taken for the page before it");
     /* a scene's first picture has its background only, its 3D comes with the next: no single 4:3 picture between. Without 3D the next one is a page */
     for (int i = 0; i < 2; i++) {
         memset(&ws, 0, sizeof(ws)); begin(B); camera(0, 0, 320, 240); task(); ws_shown(&ws, B); begin(A); fill(); task(); ws_shown(&ws, A);

@@ -30,7 +30,9 @@ struct ws_tex { int l, t, r, b; int32_t s, tt, ds, dt; uint32_t a; int w; };    
 #define WS_GEO_OUT 22
 #define WS_RELIEF 0.2f                  /* corners loaded together that lie further apart than this are a scene */
 #define WS_IDLE 12                      /* so many refreshes without a task: another scene */
-struct ws_rdp { uint32_t cimg; int cw, cur, sc[4]; };    /* what the RDP keeps from task to task: a picture can be made of several */
+/* what the RDP keeps from task to task: a picture can be made of several. pg: the image of a page whose first task had its background, with what that
+ * task covered (2D, 3D): the 3D its next tasks draw is judged together with it (Jikkyou J.League Perfect Striker's players on its team pages) */
+struct ws_rdp { uint32_t cimg; int cw, cur, sc[4]; uint32_t pg; int pbgc, pgeo; uint8_t pgg[WS_CELLS]; };
 struct ws_scan {
     int ok;                             /* the list was read to its end, or to a camera over the whole picture */
     int n;                              /* commands read */
@@ -190,6 +192,14 @@ static inline int ws_covered(const struct ws_scan *s, const int *sc, uint32_t a,
         if (r[0] > s->cams[i][0] + 1 || r[1] > s->cams[i][1] + 1 || r[2] < s->cams[i][2] - 1 || r[3] < s->cams[i][3] - 1) return 0;
     return s->ncam > 0;
 }
+static inline void ws_carry(struct ws_scan *s, const struct ws_rdp *z)      /* the image was set, nothing drawn yet */
+{
+    const int on = z->pg && z->pg == s->cimg;
+    s->bgc = on ? z->pbgc : 0;
+    s->geo = on ? z->pgeo : 0;
+    if (on) memcpy(s->gg, z->pgg, sizeof(s->gg));
+    else memset(s->gg, 0, sizeof(s->gg));
+}
 static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc, int kind, struct ws_rdp *z)
 {
     uint32_t seg[16] = { 0 }, ret[18], timg = 0, zimg = 0xffffffffu, la = 0, half1 = 0;
@@ -210,6 +220,7 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
     if (!z->cw) { z->cw = 320; z->cur = 1; }            /* (a list from a save state: its colour image was set before) */
     s->cimg = z->cimg;
     s->cw = z->cw;
+    if (z->pg) ws_carry(s, z);
     pc &= 0x7ffff8;
     while (s->n < 40000) {
         uint32_t a = rd(t, pc), b = rd(t, pc + 4);
@@ -232,6 +243,7 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
                     if (at == zimg) { z->cur = 0; continue; }
                     if (at != s->cimg && !s->draws && !s->ncam) memset(s->box, 0, sizeof(s->box));
                     s->cimg = z->cimg = at; s->cw = z->cw = w;
+                    if (z->pg && !s->draws && !s->ncam) ws_carry(s, z);
                 }
             } else if (op == 0xed) {
                 sc[0] = (int)(a >> 14 & 0x3ff); sc[1] = (int)(a >> 2 & 0x3ff); sc[2] = (int)((b >> 12 & 0xfff) + 3) >> 2; sc[3] = (int)((b & 0xfff) + 3) >> 2;
@@ -564,8 +576,10 @@ static inline int ws_task(struct ws_state *w, ws_rd_fn rd, void *t, uint32_t dl,
     struct ws_scan *s = &w->s;
     struct ws_buf *b;
     int in, is3d, page, wait;
-    if (cam < 0)
+    if (cam < 0) {
+        if (w->z.pg && ws_find(w, w->z.pg)->shown) w->z.pg = 0;
         ws_scan(s, rd, t, dl, kind, &w->z);
+    }
     else
         return w->last = cam;                           /* (no colour image known: the scanout takes the last shape) */
     b = ws_find(w, s->cimg);
@@ -604,6 +618,11 @@ static inline int ws_task(struct ws_state *w, ws_rd_fn rd, void *t, uint32_t dl,
         else
             w->fwide = ws_frozen(w, rd, t);
         if (!w->fwide) w->play = 0;
+    }
+    if (w->fwide || w->z.pg != w->fa) w->z.pg = 0;
+    if (!w->fwide && page && s->bgc >= 70) {
+        w->z.pg = w->fa; w->z.pbgc = s->bgc; w->z.pgeo = s->geo;
+        memcpy(w->z.pgg, s->gg, sizeof(s->gg));
     }
     if (s->draws) w->ftasks++;
     b->cw = s->cw;
