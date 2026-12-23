@@ -257,7 +257,7 @@ static enum wide_kind wide_kind_of(double a, int sx, int sy)
 }
 static int g_prod;                              /* wide_product: > 0 the 4:3 cameras lead, < 0 the widescreen ones */
 static int g_wide_recheck;                      /* a state was loaded since the last camera (armlet_wide_loaded) */
-static int g_wide_dma16;                        /* armlet_wide_dma saw a 16:9 camera */
+static int g_wide_dma16, g_wide_dma_bal;        /* most cameras armlet_wide_dma sees are 16:9; how many more of them than of the game's own (-32..32) */
 /* N64_WIDE_CODE=1 (dev, with N64_WIDE): played with a widescreen code, whose camera makes the game itself keep the scenery at the sides. A
  * WIDE_ALREADY camera is drawn as it is and only the 2D is squeezed (wide2d.h), with the game's 4:3 cameras the code leaves; nothing stands
  * down. Not for a code that corrects the 2D itself. */
@@ -477,7 +477,7 @@ void armlet_wide_start(void)
         g_wide_own = 0;
     e = getenv("N64_WIDE_INK");
     g_wide_ink = e && *e == '1';
-    g_wide_down = g_wide_recheck = g_wide_dma16 = g_prod = g_wide_seen = g_wide_norm = g_wide_turns = 0;
+    g_wide_down = g_wide_recheck = g_wide_dma16 = g_wide_dma_bal = g_prod = g_wide_seen = g_wide_norm = g_wide_turns = 0;
     g_wide2d_cur = g_ortho_pending = g_sq2d = g_om_restore = g_om_seen = g_cc_seen = g_wide_vt = 0;
     memset(&g_w2s, 0, sizeof(g_w2s));
     if (g_wide_k > 0)
@@ -488,7 +488,7 @@ void armlet_wide_start(void)
 void armlet_wide_loaded(void)
 {
     g_wide_recheck = 1;
-    g_wide_dma16 = 0;
+    g_wide_dma16 = g_wide_dma_bal = 0;
     memset(g_ws.buf, 0, sizeof(g_ws.buf));
     g_ws.have = g_ws.late = g_ws.sig_ok = g_ws.hint = 0;
     g_ws_load = g_ws_old = 1;
@@ -575,17 +575,32 @@ void armlet_wide_jit_end(void)
 /* the recompiler's 64-byte copies from RDRAM to DMEM, with N64_WIDE on (rsp_wide_dma, parallel-RSP's cp0.cpp): microcodes without a native
  * build. Their 2D isn't corrected. Once a 16:9 camera was seen here the picture is a widescreen code's, and nothing more is squeezed. */
 static unsigned long g_wide_dma_n;
-static struct { uint32_t w[4][16]; unsigned n; } g_wide_ours;   /* the last matrices squeezed here: a microcode that changes to another one saves and loads them again */
+static struct { uint32_t w[32][16]; unsigned n; } g_wide_ours;   /* the last matrices squeezed here: a microcode that changes to another one saves and loads them again */
 unsigned long armlet_wide_dma_hits(void) { return g_wide_dma_n; }
 int wide_camera(const struct f3d_mtx *pj, int sx, int sy)
 {
     double a;
     return g_wide_k > 0 && !g_wide_down && wide_persp_aspect(pj, &a) && wide_kind_of(a, sx, sy) == WIDE_NORMAL;
 }
+/* A widescreen code's cameras are 16:9 and never squeezed again. One such matrix is only left alone itself (Dark Rift, Ken Griffey Jr.'s Slugfest);
+ * with 8 more of them than of the game's own the rest are left alone too, until those lead by 8. */
+static int wide_dma_vote(int r)
+{
+    g_wide_dma_bal += r == 2 ? g_wide_dma_bal < 32 : r == 1 ? -(g_wide_dma_bal > -32) : 0;
+    if (g_wide_dma_bal >= 8) g_wide_dma16 = 1;
+    if (g_wide_dma_bal <= -8) g_wide_dma16 = 0;
+    return g_wide_dma16;
+}
 void armlet_wide_dma(uint32_t *w)
 {
-    if (g_wide_on <= 0 || g_wide_paused || g_wide_down || g_wide_dma16)
+    if (g_wide_on <= 0 || g_wide_paused || g_wide_down)
         return;
+    if (g_wide_dma16) {                                 /* (a flyover's 16:9 cameras are over: this one's own come back) */
+        uint32_t m[16];
+        memcpy(m, w, sizeof(m));
+        if (wide_dma_vote(wide_words_squeeze(m, g_wide_on)))
+            return;
+    }
     if (g_wide_k <= 0) {                                /* a picture drawn at 4:3: the next one is wide if this has a camera */
         uint32_t m[16];
         memcpy(m, w, sizeof(m));
@@ -595,15 +610,16 @@ void armlet_wide_dma(uint32_t *w)
     }
     int r = wide_words_squeeze(w, g_wide_k);
     if (r == 2) {
-        for (int i = 0; i < 4; i++)
+        for (int i = 0; i < 32; i++)
             if (!memcmp(g_wide_ours.w[i], w, sizeof(g_wide_ours.w[i]))) {
                 g_ws_seen = 3;
                 return;
             }
-        g_wide_dma16 = 1;
-        armlet_log(M64MSG_INFO, "wide: a microcode without a native build loads a widescreen camera: its matrices are left alone for this run");
+        if (wide_dma_vote(2))
+            armlet_log(M64MSG_INFO, "wide: a microcode without a native build loads a widescreen camera: its matrices are left alone while most are");
     } else if (r == 1) {
-        memcpy(g_wide_ours.w[g_wide_ours.n++ & 3], w, sizeof(g_wide_ours.w[0]));
+        memcpy(g_wide_ours.w[g_wide_ours.n++ & 31], w, sizeof(g_wide_ours.w[0]));
+        wide_dma_vote(1);
         g_ws_seen = 3;
         g_wide2d_cur = 1;
         if (g_wide_dma_n++ % 4096 == 0)
