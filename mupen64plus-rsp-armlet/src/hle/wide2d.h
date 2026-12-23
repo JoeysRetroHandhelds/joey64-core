@@ -372,6 +372,18 @@ static inline int wide2d_whole(struct wide2d_run *q, struct wide2d_grid *g, cons
         /* (small tiles from side to side, a fifth of its height: the band behind Pokemon Snap's scores) */
         if (low && bl <= w->l && br >= w->r && (b - t) * 5 >= H)
             minw = 64;
+        if (low && bl > w->l && br < w->r) {            /* (a face with lines of text beside it, clear of both sides: Batman Beyond's messages) */
+            int hi = 0, lo = 0x7fff;
+            for (int k = k0; k < k1; k++) {
+                const struct wide2d_piece *o = &q->p[k];
+                if (o->r <= o->l || o->b <= o->t || W2_ROW(o) < y0 || W2_ROW(o) >= y1)
+                    continue;
+                if (o->b - o->t > hi) hi = o->b - o->t;
+                if (o->b - o->t < lo) lo = o->b - o->t;
+            }
+            if (hi >= lo * 3)
+                continue;
+        }
         if (low && (minw < 64 || (bl - w->l) * 32 > W || (w->r - br) * 32 > W))     /* (a low one goes from side to side: a row of buttons does not) */
             continue;
         for (int k = 0; k < k1 && low; k++) {          /* (a wide piece on the band, or through it, that goes on past it) */
