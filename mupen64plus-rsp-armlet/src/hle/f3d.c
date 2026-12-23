@@ -356,7 +356,7 @@ static int ws_still(uint8_t *ram, int cam)
      * one of the two before, less and less like the first. Another screen comes at once and is like none.) */
     if (ok) {
         const double a = ws_like(pic, prev[0]), b = ws_like(pic, prev[1]), l = a > b ? a : b, f = ws_like(pic, sig);
-        ok = f >= 0.7 || l >= 0.88 || (l >= 0.75 && f >= 0.4);
+        ok = f >= 0.6 || l >= 0.88 || (l >= 0.75 && f >= 0.4);
     }
     memcpy(prev[1], prev[0], sizeof(pic));
     memcpy(prev[0], pic, sizeof(pic));
@@ -401,7 +401,7 @@ void armlet_wide_task_jit(const struct armlet_ctx *c)
         g_ws_kind = ws_kind_at(ws_rdram, c->rsp.RDRAM, armlet_dmem32(c, ARMLET_TASK_UCODE_DATA));
         if (g_ws_kind != WS_NONE) {
             ws_scan(&g_ws.s, ws_rdram, c->rsp.RDRAM, armlet_dmem32(c, ARMLET_TASK_DATA_PTR), g_ws_kind, &g_ws.z);
-            w = ws_jit(&g_ws);
+            w = ws_jit(&g_ws, ws_rdram, c->rsp.RDRAM);
         }
     }
     memset(g_ws.buf, 0, sizeof(g_ws.buf));              /* (the scanout goes by the last shape) */

@@ -779,7 +779,7 @@ static void fill(void) { cmd(0xf6000000u | 319u << 14 | 239u << 2, 0); }
 static void paint(uint32_t at, int k) { for (int y = 0; y < 240; y++) for (int x = 0; x < 320; x++) { int v = (x * 7 / (10 + 3 * k) + y * (3 + k) / 11) & 31; half(at + 2 * (y * 320 + x), v << 11 | v << 6 | v << 1 | 1); } }
 static struct ws_state ws;
 static int task(void) { cmd(0xdf000000u, 0); return ws_task(&ws, ram_rd, 0, 0x1000, WS_F3DEX2, -1); }
-static int jit(void) { cmd(0xdf000000u, 0); ws_scan(&ws.s, ram_rd, 0, 0x1000, WS_F3DEX2, &ws.z); return ws_jit(&ws); }
+static int jit(void) { cmd(0xdf000000u, 0); ws_scan(&ws.s, ram_rd, 0, 0x1000, WS_F3DEX2, &ws.z); return ws_jit(&ws, ram_rd, 0); }
 static void shapes(void)
 {
     const uint32_t A = 0x200000, B = 0x240000, C = 0x280000, P = 0x300000;
@@ -831,6 +831,14 @@ static void shapes(void)
     page = 1; begin(B); camera(0, 0, 320, 240); CHECK(jit() == 0, "recompiler: a flat page is wide"); page = 0;
     begin(B); camera(8, 8, 304, 224); CHECK(jit() == 0, "recompiler: a flat page's second list is wide");
     begin(A); camera(8, 8, 304, 224); CHECK(jit() == 1, "recompiler: the scene after a flat page is 4:3");
+    page = 1; begin(A); camera(0, 0, 320, 240); CHECK(jit() == 1, "recompiler: a scene's flat HUD is 4:3"); page = 0;
+    paint(B, 3); paint(A, 3); begin(B); camera(8, 8, 304, 224); jit(); paint(P, 1); far_ = 300;
+    begin(A); fill(); image(P, 0, 0, 320, 240, 320); CHECK(jit() == 0, "recompiler: a page without a camera is wide after the scene");
+    begin(A); image(P, 0, 0, 100, 40, 320); CHECK(jit() == 0, "recompiler: its next list is wide");
+    begin(B); camera(8, 8, 304, 224); CHECK(jit() == 1, "recompiler: the scene after it is 4:3");
+    paint(B, 3); paint(P, 3); begin(A); fill(); image(P, 0, 0, 320, 240, 320); CHECK(jit() == 1, "recompiler: the scene copied behind a menu is 4:3");
+    begin(B); fill(); image(P, 0, 0, 320, 240, 320); CHECK(jit() == 1, "recompiler: and in the picture after it");
+    paint(P, 1);
     /* a scene's first picture has its background only, its 3D comes with the next: no single 4:3 picture between. Without 3D the next one is a page */
     for (int i = 0; i < 2; i++) {
         memset(&ws, 0, sizeof(ws)); begin(B); camera(0, 0, 320, 240); task(); ws_shown(&ws, B); begin(A); fill(); task(); ws_shown(&ws, A);

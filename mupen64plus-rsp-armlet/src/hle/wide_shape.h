@@ -457,7 +457,8 @@ struct ws_state {
     int wait;                           /* a page whose camera has drawn nothing yet was given one picture to show its 3D */
     int play, page, idle;               /* play: the pictures since the last blank one were 3D, so a painted sky with little 3D before it is no page; page: the last was one; refreshes since the last task */
     int last;                           /* the last picture's shape (1 wide) */
-    uint32_t jpg;                       /* ws_jit: the image the last task's page is on, 0 it was none */
+    uint32_t jimg;                      /* ws_jit: the image of the picture being drawn */
+    int jgeo, jlow, jflat, jlate;       /* its % 3D; less than a page's 2D; it began as a page without a camera; and a camera came after that, here or in the one before */
     int sig_ok, hint;                   /* sig: the last wide picture looked at; hint: a loaded state was in a wide picture */
     int16_t sig[WS_CELLS];
     struct ws_scan f;                   /* (cams of the picture so far; box) */
@@ -632,20 +633,44 @@ static inline int ws_task(struct ws_state *w, ws_rd_fn rd, void *t, uint32_t dl,
     b->age = w->age;
     return w->last = w->fwide;
 }
-/* The same for a task that runs on the recompiler, after ws_scan: 0 it is a flat page, by itself or with the page's tasks before it on the
- * same image. One without a camera goes by the last that had one. */
-static inline int ws_jit(struct ws_state *w)
+/* The same for a task that runs on the recompiler, after ws_scan: 0 its picture is a flat page. The list that begins a picture (on another
+ * image, or covering all of it) tells, with or without a camera, and the ones after it have its shape (Perfect Striker's HUD is a flat
+ * camera's), unless they bring the 3D. */
+static inline int ws_jit(struct ws_state *w, ws_rd_fn rd, void *t)
 {
     const struct ws_scan *s = &w->s;
-    const int seen = s->ok && s->ncam, page = seen && (s->plane || ws_page(s) || (s->geo < WS_GEO_OUT && ((w->page && s->bgc >= 70) || (w->jpg && w->jpg == s->cimg))));
-    if (seen) { w->page = page; w->jpg = page ? s->cimg : 0; }
+    const int seen = s->ok && s->ncam;
+    int page;
     w->z.pg = 0;
-    if (w->page && s->bgc >= 70) {
+    if (!s->ok || (!s->ncam && !s->draws))              /* (a cleared picture says nothing) */
+        return s->ncam || !w->page;
+    if (s->cimg != w->jimg || !s->cimg || s->full) {
+        int16_t lum[WS_CELLS];
+        if (w->jimg && !w->page && s->cimg != w->jimg) {        /* the wide picture just done: is it this one's background? */
+            ws_picture(w->jimg, s->cw, s->box, rd, t, w->sig);
+            w->sig_ok = 1;
+        }
+        if (seen) {
+            page = !ws_is_3d(s) || (w->page && s->bgc >= 70 && s->geo < WS_GEO_OUT && s->geo <= w->jgeo + 4);
+            w->jflat = w->jlate = 0;
+        } else {
+            page = w->page;
+            if (s->full && s->bgc >= 70 && !w->jlate)
+                page = !(w->sig_ok && ws_background(s, rd, t, lum) && ws_like(lum, w->sig) >= 0.85);
+            w->jflat = page;
+        }
+        if (w->jlate) w->jlate--;
+        w->jimg = s->cimg; w->jgeo = s->geo; w->jlow = s->bgc < 70 && !s->plane;
+    } else {
+        page = w->page && !(seen && !s->plane && (s->geo >= WS_GEO_OUT || (w->jlow && ws_is_3d(s))));
+        if (w->page && !page && w->jflat) { w->jlate = 2; w->jflat = 0; }
+    }
+    w->page = page;
+    if (page && s->bgc >= 70) {
         w->z.pg = s->cimg; w->z.pbgc = s->bgc; w->z.pgeo = s->geo;
         memcpy(w->z.pgg, s->gg, sizeof(s->gg));
     }
-    if (!seen) return s->ncam || !w->page;
-    return !page && ws_is_3d(s);
+    return !page;
 }
 /* the shape of the picture the VI shows from this address */
 static inline int ws_shown(struct ws_state *w, uint32_t origin)
