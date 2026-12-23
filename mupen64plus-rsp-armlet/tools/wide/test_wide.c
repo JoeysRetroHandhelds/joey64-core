@@ -825,6 +825,17 @@ static void shapes(void)
         begin(I); camera(8, 8, 304, 224); CHECK(task() == 0 && ws_shown(&ws, I) == 0, "a page is wide for the small models its second task draws (2D %d%%, 3D %d%%)", ws.s.bgc, ws.s.geo);
     }
     begin(C); camera(8, 8, 304, 224); CHECK(task() == 1 && ws_shown(&ws, C) == 1, "the next picture is taken for the page before it");
+    {   /* a microcode without a version string (SETA's): known by its first 256 bytes */
+        static const uint32_t seta[64] = {
+              0x28001e0u, 0x1ff0000u, 0x28001e0u, 0x1ff0000u, 0x1000000u, 0xff0000u, 0xffaf006u, 0x7fff0000u, 0x1u, 0x2ffffu, 0x40000004u, 0x6330200u, 0x7ffffff8u, 0x80040u, 0x208000u, 0x1ccccccu,
+              0x20002u, 0x20002u, 0x20002u, 0x20002u, 0x10000u, 0x1u, 0x1u, 0x1u, 0x10000u, 0xffffu, 0x1u, 0xffffu, 0x0u, 0x1ffffu, 0x0u, 0x10001u,
+              0x10002u, 0x1000200u, 0x4000004u, 0xffffffu, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0xffffu, 0x0u, 0xef080cffu, 0x0u,
+              0x0u, 0x0u, 0x0u, 0x80000040u, 0x40004000u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u };
+        for (int i = 0; i < 64; i++) ram[0x380000 / 4 + i] = seta[i];
+        for (int i = 64; i < 512; i++) ram[0x380000 / 4 + i] = 0;
+        CHECK(ws_kind_at(ram_rd, 0, 0x380000) == WS_F3D, "SETA's microcode is not read as F3D");
+        ram[0x380000 / 4 + 9] ^= 1; CHECK(ws_kind_at(ram_rd, 0, 0x380000) == WS_NONE, "an unknown microcode is read as F3D");
+    }
     /* a camera's few triangles, and after them a page in strips from side to side (The New Tetris); a scene with one strip over it stays wide */
     memset(&ws, 0, sizeof(ws)); far_ = 0; page = 0;
     begin(A); fill(); camera(0, 0, 320, 240); for (int y = 0; y < 240; y += 8) image(P, 0, y, 320, y + 8, 320); CHECK(task() == 0 && ws_shown(&ws, A) == 0, "a page of strips after a camera is wide");

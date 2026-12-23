@@ -77,6 +77,15 @@ static inline int ws_kind_of(const char *s)
         return v2 ? WS_F3DEX2 : WS_F3DEX;
     return strstr(s, "SW Version") ? WS_F3D : WS_NONE;
 }
+/* a microcode whose data has no version string, by its first 256 bytes (FNV-1a over the words). SETA's games (Pachinko 365 Nichi, Morita Shougi 64,
+ * Eikou no Saint Andrews): plain F3D lists */
+static inline int ws_unnamed(ws_rd_fn rd, void *t, uint32_t data)
+{
+    uint32_t h = 2166136261u;
+    for (int i = 0; i < 0x100; i += 4)
+        h = (h ^ rd(t, (data + i) & 0x7ffffc)) * 16777619u;
+    return h == 0xb245be1eu ? WS_F3D : WS_NONE;
+}
 static inline int ws_kind_at(ws_rd_fn rd, void *t, uint32_t data)
 {
     char b[0x801];
@@ -88,7 +97,7 @@ static inline int ws_kind_at(ws_rd_fn rd, void *t, uint32_t data)
         }
     }
     b[0x800] = 0;
-    { char *p = strstr(b, "RSP "); return p ? (p[60 < 0x800 - (p - b) ? 60 : 0x800 - (p - b)] = 0, ws_kind_of(p)) : WS_NONE; }
+    { char *p = strstr(b, "RSP "); return p ? (p[60 < 0x800 - (p - b) ? 60 : 0x800 - (p - b)] = 0, ws_kind_of(p)) : ws_unnamed(rd, t, data); }
 }
 /* the picture is at least what a draw's scissor covers in its image; a scissor taller than any picture says nothing of its height */
 static inline void ws_box(struct ws_scan *s, const int *sc)
