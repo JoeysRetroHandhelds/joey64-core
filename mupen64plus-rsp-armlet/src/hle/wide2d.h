@@ -126,6 +126,7 @@ struct wide2d_state {
     int have_sc;
     struct { uint32_t at; float x0, x1, y0, y1, w; int age, pair; } pn;     /* the last panel of a sky (wide2d_panel); pair: tasks left in which two of it count as side by side */
     int sm[4], bx[4];                   /* this task's last squeezed scissor clear of both sides, and its last squeezed box of a fill (right 0: none) */
+    uint32_t bdo;                       /* the othermode bd was drawn with */
     int bd[2];                          /* the last band filled from side to side: its top and bottom */
     int vw[4], scr;                     /* the viewport as loaded: its sides (right 0: not seen in this task); it is scratch memory (wide2d_scratch) */
     int vp_sx, vp_tx;                   /* the viewport's scale and translation, x (the last product's) */
@@ -1342,13 +1343,18 @@ static inline void wide2d_fill0(uint32_t *w0, uint32_t *w1)
     /* (from the picture's side to a small view, as high as it: what hides the rest around it, BattleTanx: Global Assault) */
     ml = m[2] && xl <= w.l + 4 && abs(xh - m[0]) <= 4 && yl <= m[1] + 4 && yb >= m[3] - 4;
     mr = m[2] && xh >= w.r - 4 && abs(xl - m[2]) <= 4 && yl <= m[1] + 4 && yb >= m[3] - 4;
+    /* (a shade around a panel: a band from side to side, and from it down or up a piece at each side of the panel, Virtual Pool 64) */
+    if (!fill && g_w2s.bd[1] && g_w2s.bdo == g_oml && (abs(yl - g_w2s.bd[1]) <= 4 || abs(yb - g_w2s.bd[0]) <= 4) && yb - yl > 32 && xh - xl > 32 && (xh - xl) * 2 < W && !wide2d_is_side(&w, xl, yl, xh, yh)) {
+        ml = ml || xl <= w.l + 4;
+        mr = mr || xh >= w.r - 4;
+    }
     if (ml || mr)
         line = 1;
     /* (over a player's part of the picture, from the middle to the side: the shade of Mario Kart 64's pause menu with 3 or 4 players) */
     if (((xl <= w.l + 4 && abs(xh - w.c) <= 12) || (xh >= w.r - 4 && abs(xl - w.c) <= 12)) && (yb - yl) * 10 >= (w.b - w.t) * 4) { g_w2.fill_kept++; return; }
     /* (a line at the picture's side, as high as a band from side to side: the band's outline, Iggy-kun no Bura Bura Poyon) */
     if (!line && xh - xl <= 8 && (xl <= w.l + 4 || xh >= w.r - 4) && g_w2s.bd[1] && yl >= g_w2s.bd[0] - 8 && yb <= g_w2s.bd[1] + 8) { g_w2.fill_kept++; return; }
-    if (!line && (xh - xl) * 10 >= W * 9 && yb - yl > 32 && (yb - yl) * 10 < (w.b - w.t) * 9) { g_w2s.bd[0] = yl; g_w2s.bd[1] = yb; }
+    if (!line && (xh - xl) * 10 >= W * 9 && yb - yl > 32 && (yb - yl) * 10 < (w.b - w.t) * 9) { g_w2s.bd[0] = yl; g_w2s.bd[1] = yb; g_w2s.bdo = g_oml; }
     if (!line && ((xh - xl) * 10 >= W * (fill ? 4 : 9) || wide2d_is_side(&w, xl, yl, xh, yh + (fill ? 4 : 0)))) { g_w2.fill_kept++; return; }
     if (fill && g_w2s.have_sc && abs(xl - (int)(g_w2s.sc0 >> 12 & 0xfff)) <= 4 && abs(xh - (int)(g_w2s.sc1 >> 12 & 0xfff)) <= 4) { g_w2.fill_kept++; return; }
     if (!ml && !mr && xh - xl > 32 && yb - yl > 32) { g_w2s.bx[0] = xl; g_w2s.bx[1] = yl; g_w2s.bx[2] = xh; g_w2s.bx[3] = yb; }

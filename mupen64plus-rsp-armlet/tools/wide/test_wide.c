@@ -308,6 +308,15 @@ static void layout(void)
       mode(3); f0 = 0xf6000000u | (14 * 4) << 12 | 248 * 4; f1 = 4 * 4; wide2d_fill(&f0, &f1);
       f0 = 0xf6000000u | (320 * 4) << 12 | 248 * 4; f1 = (302 * 4) << 12 | 4 * 4; wide2d_fill(&f0, &f1); mode(0);
       d = run(z, m, 1, 1024, 0x05000000u); CHECK(d == m, "tiles between the bars: %d of %d kept", d, m); memset(g_w2s.bar, 0, sizeof(g_w2s.bar)); }
+    /* a shade around a panel (Virtual Pool 64: 640 x 480): the pieces at its sides go on to the picture's; without the band above they are boxes */
+    for (int band = 0; band < 2; band++) {
+        uint32_t f0 = 0xf6000000u | 2560u << 12 | 280, f1 = 0, l0 = 0xf6000000u | 480u << 12 | 1640, l1 = 280, r0 = 0xf6000000u | 2560u << 12 | 1640, r1 = 2080u << 12 | 280;
+        game(640, 0, 0, 640, 480);
+        if (band) wide2d_fill(&f0, &f1);
+        wide2d_fill(&l0, &l1); wide2d_fill(&r0, &r1);
+        CHECK((l1 >> 12 & 0xfff) == (band ? 0u : 320u) && (l0 >> 12 & 0xfff) == 680 && (r1 >> 12 & 0xfff) == 1880 && (r0 >> 12 & 0xfff) == (band ? 2560u : 2240u), "a shade's sides, band %d: %u..%u %u..%u",
+              band, l1 >> 12 & 0xfff, l0 >> 12 & 0xfff, r1 >> 12 & 0xfff, r0 >> 12 & 0xfff);
+    }
     /* a panel at the side as high as the picture keeps its outer side, a wider one does not */
     game(320, 0, 0, 320, 240); ncap = 0; trect(0, 0, 92, 240, 0, 1024, 0, 0); CHECK(CL(0) == 0 && CR(0) == 109, "a side panel: %.2f .. %.2f", CL(0), CR(0));
     game(320, 0, 0, 320, 240); ncap = 0; trect(0, 0, 200, 240, 0, 1024, 0, 0); CHECK(CL(0) == 40 && CR(0) == 190, "a panel over half the picture: %.2f .. %.2f", CL(0), CR(0));
