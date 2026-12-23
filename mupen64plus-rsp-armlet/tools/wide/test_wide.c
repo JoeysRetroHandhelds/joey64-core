@@ -828,6 +828,9 @@ static void shapes(void)
     begin(A); fill(); image(P, 0, 0, 320, 240, 320); camera(0, 0, 320, 240); CHECK(jit() == 0, "recompiler: a page is wide");
     begin(A); image(P, 0, 0, 100, 40, 320); CHECK(jit() == 0, "recompiler: a page's list without a camera is wide");
     begin(A); camera(8, 8, 304, 224); CHECK(jit() == 0, "recompiler: the page is lost after its list without a camera");
+    page = 1; begin(B); camera(0, 0, 320, 240); CHECK(jit() == 0, "recompiler: a flat page is wide"); page = 0;
+    begin(B); camera(8, 8, 304, 224); CHECK(jit() == 0, "recompiler: a flat page's second list is wide");
+    begin(A); camera(8, 8, 304, 224); CHECK(jit() == 1, "recompiler: the scene after a flat page is 4:3");
     /* a scene's first picture has its background only, its 3D comes with the next: no single 4:3 picture between. Without 3D the next one is a page */
     for (int i = 0; i < 2; i++) {
         memset(&ws, 0, sizeof(ws)); begin(B); camera(0, 0, 320, 240); task(); ws_shown(&ws, B); begin(A); fill(); task(); ws_shown(&ws, A);

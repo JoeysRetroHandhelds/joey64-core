@@ -457,6 +457,7 @@ struct ws_state {
     int wait;                           /* a page whose camera has drawn nothing yet was given one picture to show its 3D */
     int play, page, idle;               /* play: the pictures since the last blank one were 3D, so a painted sky with little 3D before it is no page; page: the last was one; refreshes since the last task */
     int last;                           /* the last picture's shape (1 wide) */
+    uint32_t jpg;                       /* ws_jit: the image the last task's page is on, 0 it was none */
     int sig_ok, hint;                   /* sig: the last wide picture looked at; hint: a loaded state was in a wide picture */
     int16_t sig[WS_CELLS];
     struct ws_scan f;                   /* (cams of the picture so far; box) */
@@ -636,8 +637,8 @@ static inline int ws_task(struct ws_state *w, ws_rd_fn rd, void *t, uint32_t dl,
 static inline int ws_jit(struct ws_state *w)
 {
     const struct ws_scan *s = &w->s;
-    const int seen = s->ok && s->ncam, page = seen && (ws_page(s) || (w->page && s->bgc >= 70 && s->geo < WS_GEO_OUT));
-    if (seen) w->page = page;
+    const int seen = s->ok && s->ncam, page = seen && (s->plane || ws_page(s) || (s->geo < WS_GEO_OUT && ((w->page && s->bgc >= 70) || (w->jpg && w->jpg == s->cimg))));
+    if (seen) { w->page = page; w->jpg = page ? s->cimg : 0; }
     w->z.pg = 0;
     if (w->page && s->bgc >= 70) {
         w->z.pg = s->cimg; w->z.pbgc = s->bgc; w->z.pgeo = s->geo;
