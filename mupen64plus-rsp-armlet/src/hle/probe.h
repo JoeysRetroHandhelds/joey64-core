@@ -74,6 +74,9 @@ void armlet_wide_loaded(void);                          /* a save state was load
 int armlet_wide_env(void);
 void armlet_wide_task_jit(const struct armlet_ctx *c);          /* the same for a microcode without a native build */
 void armlet_wide_dma(uint32_t *w);
+void armlet_wide_jit_begin(const struct armlet_ctx *c, int fresh, void (*feed)(const uint32_t *words, unsigned pairs));        /* the 2D of a task on the recompiler (wide_jit.h) */
+int armlet_wide_jit_take(const struct armlet_ctx *c);
+void armlet_wide_jit_end(void);
 
 #ifdef __cplusplus
 }

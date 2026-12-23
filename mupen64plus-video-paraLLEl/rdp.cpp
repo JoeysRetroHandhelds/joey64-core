@@ -5723,6 +5723,16 @@ void ra_state(bool restore)
 		frontend->ra_state(restore);
 }
 
+static const uint32_t *feed_words;
+static unsigned feed_pairs;
+void feed_commands(const uint32_t *words, unsigned pairs)
+{
+	feed_words = words;
+	feed_pairs = pairs;
+	process_commands();
+	feed_words = nullptr;
+}
+
 void process_commands()
 {
 	const uint32_t DP_CURRENT = *GET_GFX_INFO(DPC_CURRENT_REG) & 0x00FFFFF8;
@@ -5731,7 +5741,7 @@ void process_commands()
 	// Angrylion does not clear this bit here.
 	//*GET_GFX_INFO(DPC_STATUS_REG) &= ~DP_STATUS_FREEZE;
 
-	int length = DP_END - DP_CURRENT;
+	int length = feed_words ? int(feed_pairs << 3) : int(DP_END - DP_CURRENT);
 	if (length <= 0)
 		return;
 
@@ -5740,7 +5750,12 @@ void process_commands()
 		return;
 
 	uint32_t offset = DP_CURRENT;
-	if (*GET_GFX_INFO(DPC_STATUS_REG) & DP_STATUS_XBUS_DMA)
+	if (feed_words)
+	{
+		memcpy(&cmd_data[2 * cmd_ptr], feed_words, size_t(length) * 8);
+		cmd_ptr += length;
+	}
+	else if (*GET_GFX_INFO(DPC_STATUS_REG) & DP_STATUS_XBUS_DMA)
 	{
 		do
 		{

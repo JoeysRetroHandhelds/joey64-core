@@ -19,6 +19,7 @@ void deinit();
 void begin_frame();
 
 void process_commands();
+void feed_commands(const uint32_t *words, unsigned pairs);
 int pending_commands();
 // Joey64 (run-ahead copy-on-write): smart sync tracks every RDRAM page the RDP draws; settle waits for what it drew
 bool smart_on();

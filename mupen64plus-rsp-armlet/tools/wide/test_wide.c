@@ -7,6 +7,7 @@
 #include "wide.h"
 #include "wide2d.h"
 #include "wide_shape.h"
+#include "wide_jit.h"
 
 /* wide2d.h's state (f3d.c's in the core) */
 int32_t g_wide_k = 49152;
@@ -733,6 +734,67 @@ static void shapes(void)
     CHECK(ws_kind_of("RSP Gfx ucode F3DEXBG     fifo 2.08  Yoshitaka") == WS_F3DEXBG, "Conker's microcode");
     CHECK(ws_kind_of("RSP Gfx ucode F3DEX       fifo 2.08  Yoshitaka") == WS_F3DEX2 && ws_kind_of("RSP Gfx ucode S2DEX  1.06 Yoshitaka") == WS_S2DEX1 && ws_kind_of("RSP Gfx ucode F3DEX.NoN 1.23") == WS_F3DEX && ws_kind_of("RSP SW Version: 2.0D, 04-01-96") == WS_F3D, "microcode names");
 }
+/* a task's RDP commands from the recompiler (wide_jit.h) */
+static uint32_t fd[8192][2];
+static unsigned nfd;
+static void jit_feed(const uint32_t *w, unsigned n) { for (unsigned i = 0; i < n; i++, nfd++) { fd[nfd][0] = w[2 * i]; fd[nfd][1] = w[2 * i + 1]; } }
+static void jit_tri(uint32_t *t, double x0, double y0, double x1, double y1, int lower)      /* half of an upright rectangle, texture step 1 texel a pixel */
+{
+    const int yh = (int)(y0 * 4), yl = (int)(y1 * 4);
+    const double d = (x1 - x0) / (y1 - y0);
+    memset(t, 0, 12 * 8);
+    t[0] = 0x0a000000u | (lower ? 0u : 1u << 23) | (uint32_t)(yl & 0x3fff);
+    t[1] = (uint32_t)((lower ? yh : yl) & 0x3fff) << 16 | (uint32_t)(yh & 0x3fff);
+    t[2] = (uint32_t)(int32_t)(x1 * 65536); t[4] = (uint32_t)(int32_t)((lower ? x0 : x0) * 65536);
+    t[5] = (uint32_t)(int32_t)((lower ? d : 0) * 65536); t[6] = (uint32_t)(int32_t)((lower ? x1 : x0) * 65536);
+    t[7] = (uint32_t)(int32_t)((lower ? 0 : d) * 65536);
+    t[8 + 2] = 32u << 16;                                                       /* DsDx 32.0 (S10.5) */
+}
+static void jit_tests(void)
+{
+    static uint32_t ram[1024];
+    static const uint32_t head[][2] = { { 0xff10013f, 0x100000 }, { 0xed000000, 0x005003c0 }, { 0xef000cf0, 0x00504240 } };      /* 320 wide; whole picture; 1-cycle, point */
+    uint32_t t[24];
+    unsigned at;
+    memset(&g_w2s, 0, sizeof(g_w2s)); memset(&g_wj, 0, sizeof(g_wj));
+    g_wide_k = 49152; g_om_seen = g_cc_seen = g_wide2d_cur = g_sq2d = g_ortho_pending = g_om_restore = 0;
+    g_wj.feed = jit_feed; g_wj.ram = (const uint8_t *)ram; nfd = 0;
+    for (int i = 0; i < 3; i++) wj_add(head[i][0], head[i][1]);
+    wj_add(0x24000000u | 200u << 14 | 60u << 2, 160u << 14 | 40u << 2); wj_add(0, 1024u << 16 | 1024u);                          /* a rectangle 160..200 */
+    jit_tri(t, 200, 100, 240, 120, 1); for (int i = 0; i < 12; i++) wj_add(t[2 * i], t[2 * i + 1]);
+    jit_tri(t, 200, 100, 240, 120, 0); for (int i = 0; i < 12; i++) wj_add(t[2 * i], t[2 * i + 1]);
+    CHECK(nfd == 0, "commands went out before the end (%u)", nfd);
+    wj_add(0x29000000u, 0);
+    CHECK(nfd > 0 && g_wj.n == 0 && (fd[nfd - 1][0] >> 24 & 63) == 0x29, "a full sync sends what was kept (%u, %u left)", nfd, g_wj.n);
+    for (at = 0; at < nfd && (fd[at][0] >> 24 & 63) != 0x24; at++) { }
+    CHECK(at < nfd && (fd[at][1] >> 14 & 0x3ff) == 160 && (fd[at][0] >> 14 & 0x3ff) == 190, "rectangle 160..200 at %u..%u", fd[at][1] >> 14 & 0x3ff, fd[at][0] >> 14 & 0x3ff);
+    for (at = 0; at < nfd && (fd[at][0] >> 24 & 63) != 0x0a; at++) { }
+    CHECK(at < nfd && g_wj.tris == 2, "flat triangles squeezed: %lu", g_wj.tris);
+    if (at < nfd) {
+        const int32_t xh = (int32_t)fd[at + 2][0], xl = (int32_t)fd[at + 1][0];
+        const uint32_t dx = (fd[at + 5][0] & 0xffff0000u) | fd[at + 7][0] >> 16;
+        CHECK(abs(xh - 190 * 65536) < 8 && abs(xl - 220 * 65536) < 8, "triangle edges %.3f %.3f", xh / 65536.0, xl / 65536.0);
+        CHECK(abs((int32_t)dx - (int32_t)(32.0 / 0.75 * 65536)) < 64, "texture step %.4f", (int32_t)dx / 65536.0);
+    }
+    /* from side to side: a fade stays; one with depth or perspective (the world's) too */
+    nfd = 0;
+    jit_tri(t, 0, 0, 320, 240, 1); for (int i = 0; i < 12; i++) wj_add(t[2 * i], t[2 * i + 1]);
+    jit_tri(t, 0, 0, 320, 240, 0); for (int i = 0; i < 12; i++) wj_add(t[2 * i], t[2 * i + 1]);
+    wj_add(0x29000000u, 0);
+    CHECK(nfd == 25 && g_wj.tri_kept == 2 && !memcmp(fd[12], t, sizeof(t)), "a fade kept: %u out, %lu", nfd, g_wj.tri_kept);
+    nfd = 0;
+    wj_add(0xef080cf0, 0x00504240);
+    jit_tri(t, 200, 100, 240, 120, 1); for (int i = 0; i < 12; i++) wj_add(t[2 * i], t[2 * i + 1]);
+    wj_flush();
+    CHECK(nfd == 13 && !memcmp(fd[1], t, sizeof(t)) && g_wj.tris == 2, "a perspective triangle stays (%u out)", nfd);
+    /* a task that ends inside a command: its start goes out, the rest straight on */
+    nfd = 0;
+    for (int i = 0; i < 5; i++) wj_add(t[2 * i], t[2 * i + 1]);
+    wj_end();
+    CHECK(nfd == 5 && g_wj.need == 7 && !g_wj.n, "a part of a command: %u out, %u to come", nfd, g_wj.need);
+    memset(&g_w2s, 0, sizeof(g_w2s)); g_om_seen = g_cc_seen = 0;
+}
+
 int main(void)
 {
     struct f3d_mtx p, q, id, mp, mp2, s;
@@ -989,6 +1051,7 @@ int main(void)
     }
     layout();
     shapes();
+    jit_tests();
     printf(fails ? "%d FAILED\n" : "all passed\n", fails);
     return fails != 0;
 }

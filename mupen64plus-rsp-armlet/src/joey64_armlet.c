@@ -38,6 +38,9 @@ extern void (*rsp_wide_dma)(uint32_t *words);           /* parallel-RSP, cp0.cpp
 /* parallel-RDP's RDP list entry (mupen64plus-video-paraLLEl/parallel.cpp); weak: a build without parallel-RDP has none */
 void parallelProcessRDPList(void);
 #pragma weak parallelProcessRDPList
+/* the same for commands given as words, two a pair (rdp.cpp) */
+void parallel_feed_rdp(const uint32_t *words, unsigned pairs);
+#pragma weak parallel_feed_rdp
 
 /* The core's hooks for RDRAM parallel-RDP may still be using (mupen64plus-core rdram.c / memory.h), which parallel-RSP's own DMA goes through: the async DMA guard
  * (NULL unless parallel-RDP set it; rdram_dma_guard_src tags the call as the RSP's) and smart sync's copy alias (a weak default in memory.c returns NULL). */
@@ -90,7 +93,7 @@ static void prof_rdp(void)
 }
 static void stream_rdp(void)
 {
-    if (!armlet_hle_stream_skip())
+    if (!armlet_hle_stream_skip() && !armlet_wide_jit_take(&l_ctx))
         armlet_host_process_rdp_list();
 }
 
@@ -228,6 +231,8 @@ static unsigned int joey64_armlet_do_rsp_cycles_(unsigned int cycles)
     armlet_valid_jit_begin(c);          /* (a task the validator samples: captured; src/hle/validate.c) */
     ARMLET_NATIVE_TASK_BEGIN(c);
     armlet_rdp_defer_task_begin(c);
+    if (armlet_wide_env() && armlet_host_process_rdp_list && armlet_dmem32(c, ARMLET_TASK_TYPE) == 1)
+        armlet_wide_jit_begin(c, !(*c->rsp.SP_PC_REG & 0xfff) && !(armlet_dmem32(c, ARMLET_TASK_FLAGS) & 1), parallel_feed_rdp);
     if (armlet_ustats_on) {
         uint64_t t0 = armlet_ustats_now();
         r = prsp_jit_task(cycles);
@@ -235,6 +240,7 @@ static unsigned int joey64_armlet_do_rsp_cycles_(unsigned int cycles)
     } else {
         r = prsp_jit_task(cycles);
     }
+    armlet_wide_jit_end();
     armlet_rdp_defer_task_end();
     armlet_valid_jit_end(c);
     armlet_hle_task_end(c);

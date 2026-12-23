@@ -365,6 +365,7 @@ __attribute__((visibility("default"))) void joey64_wide_shape_set(int shape)
     g_ws_shown = g_ws.last = shape == 2;
     g_ws.hint = shape == 2;
 }
+void armlet_wide_jit_reset(void);
 /* A game starts (its N64_WIDE settings are read here: the process can have run another game with others), or is reset. */
 void armlet_wide_start(void)
 {
@@ -372,6 +373,7 @@ void armlet_wide_start(void)
     g_wide_on = g_wide_k = wide_parse_env(getenv("N64_WIDE"));
     memset(&g_ws, 0, sizeof(g_ws));
     g_ws_cam = g_ws_seen = g_ws_native = g_ws_shown = g_ws_load = 0;
+    armlet_wide_jit_reset();
     g_ws_said = 0;
     g_ws_kind = WS_NONE;
     { const char *f = getenv("N64_WIDE_FLAT"); g_ws_off = f && *f == '0'; }
@@ -412,6 +414,66 @@ static void wide_note(void)
         g_wide.widened = g_wide.other_persp = g_wide.flat = 0;
         memset(&g_w2, 0, sizeof(g_w2));
     }
+}
+
+/* the 2D of a wide picture's graphics task on the recompiler (wide_jit.h). begin: before it runs, fresh unless it is a call that continues one; take: its
+ * list DPC_CURRENT .. DPC_END, 1 when it is kept here; end: after it. N64_WIDE_JIT2D=0 (dev): without it. */
+#include "wide_jit.h"
+void armlet_wide_jit_begin(const struct armlet_ctx *c, int fresh, wj_feed_fn feed)
+{
+    static int off = -1;
+    if (off < 0) {
+        const char *e = getenv("N64_WIDE_JIT2D");
+        off = e && *e == '0';
+    }
+    g_wj.on = 0;
+    if (off || !feed || g_wide_on <= 0 || g_wide_paused || !wide2d_on() || g_wide_dma16)
+        return;
+    g_wj.on = 1;
+    g_wj.feed = feed;
+    g_wj.ram = c->rsp.RDRAM;
+    if (!fresh)
+        return;
+    if (g_wj.prev) {
+        memcpy(g_w2s.win[0], g_wj.win, sizeof(g_wj.win));
+        memcpy(g_w2s.bar[0], g_wj.bar, sizeof(g_wj.bar));
+        g_w2s.fw[0] = g_wj.fw;
+    }
+    wide2d_task_begin();
+    if (g_wj.tasks++ % 4096 == 0)
+        armlet_log(M64MSG_INFO, "wide: 2D of a task on the recompiler kept in proportion (%lu tasks, %lu rectangles, %lu flat triangles squeezed, %lu kept)", g_wj.tasks, g_wj.rects, g_wj.tris, g_wj.tri_kept);
+}
+int armlet_wide_jit_take(const struct armlet_ctx *c)
+{
+    const uint32_t cur = *c->rsp.DPC_CURRENT_REG & 0xfffff8, end = *c->rsp.DPC_END_REG & 0xfffff8;
+    const int xbus = (*c->rsp.DPC_STATUS_REG & 1) != 0;                     /* (DPC_STATUS_XBUS) */
+    if (!g_wj.on || end <= cur)
+        return 0;
+    for (uint32_t a = cur; a < end; a += 8) {
+        const uint32_t *w = (const uint32_t *)(const void *)(xbus ? (const uint8_t *)c->rsp.DMEM + (a & 0xff8) : (const uint8_t *)c->rsp.RDRAM + (a & 0x7ffff8));
+        if (g_wj.need) {
+            g_wj.need--;
+            wj_send(w, 1);
+        } else if (wj_add(w[0], w[1])) {                /* (no memory: this one and all after it as they are) */
+            wj_end();
+            g_wj.on = 0;
+            wj_send(w, 1);
+        }
+    }
+    *c->rsp.DPC_START_REG = *c->rsp.DPC_CURRENT_REG = *c->rsp.DPC_END_REG;
+    return 1;
+}
+void armlet_wide_jit_reset(void) { g_wj.on = g_wj.prev = 0; g_wj.n = g_wj.scan = g_wj.need = 0; g_wj.tasks = g_wj.rects = g_wj.tris = g_wj.tri_kept = 0; }
+void armlet_wide_jit_end(void)
+{
+    if (!g_wj.on)
+        return;
+    wj_end();
+    g_wj.on = 0;
+    g_wj.prev = 1;
+    memcpy(g_wj.win, g_w2s.win[0], sizeof(g_wj.win));
+    memcpy(g_wj.bar, g_w2s.bar[0], sizeof(g_wj.bar));
+    g_wj.fw = g_w2s.fw[0];
 }
 
 /* the recompiler's 64-byte copies from RDRAM to DMEM, with N64_WIDE on (rsp_wide_dma, parallel-RSP's cp0.cpp): microcodes without a native

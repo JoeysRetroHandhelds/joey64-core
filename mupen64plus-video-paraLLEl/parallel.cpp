@@ -53,6 +53,12 @@ void parallelProcessRDPList(void)
 	RDP::process_commands();
 }
 
+// commands from memory of the caller's, two words a pair (arMLEt's wide_jit.h)
+extern "C" void parallel_feed_rdp(const uint32_t *words, unsigned pairs)
+{
+	RDP::feed_commands(words, pairs);
+}
+
 extern "C" int parallel_pending_commands(void)
 {
 	return RDP::pending_commands();
