@@ -84,9 +84,10 @@ ifeq ($(HAVE_PARALLEL_RSP),1)
   COREFLAGS += -DJOEY64_ARMLET
 endif
 endif
-# development only (the interpolation study P0): INTERP_TRACE=1 compiles the frame trace in (mupen64plus-rsp-armlet/src/interp_trace.c,
-# switched on by N64_ITR=<file>); without it none of the hooks exist
-ifeq ($(INTERP_TRACE),1)
+# Interpolation (the app's Settings > Video, off by default; mupen64plus-rsp-armlet/src/interp_trace.c and interp_gen.c, video rdp.cpp):
+# in every build with arMLEt. It runs only when the app or the environment turns it on. INTERP_TRACE=0 builds without any of it.
+INTERP_TRACE ?= 1
+ifeq ($(INTERP_TRACE)$(JOEY64_ARMLET),11)
   COREFLAGS += -DJOEY64_INTERP_TRACE
 endif
 # development: JOEY64_NO_NATIVE_NEON=1 builds parallel-RSP's vector multiplies through SSE2NEON (RSP_NO_NATIVE_NEON), to check 502d881 against arMLEt's verify
