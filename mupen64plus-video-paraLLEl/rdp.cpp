@@ -63,7 +63,7 @@ static const bool granite_log_hooked = (Util::set_android_log_hook(granite_to_co
 extern retro_environment_t environ_cb;
 extern "C" void *g_rdram_alias;
 extern "C" __attribute__((weak)) int armlet_wide_repeat(void);
-extern "C" __attribute__((weak)) void armlet_wide_scanout(uint32_t origin, const uint8_t *rdram, const uint8_t *dmem);
+extern "C" __attribute__((weak)) void armlet_wide_scanout(uint32_t origin, uint32_t width, const uint8_t *rdram, const uint8_t *dmem);
 // N64_RDP_CPUCOPY: foir's CPU copy of the RDP (foir/cpucopy.h). Stage 1 compares only (N64_RDP_CPUCOPY_VERIFY=1).
 #if defined(__aarch64__) && defined(__ANDROID__)
 #include "foir/cpucopy.h"
@@ -6515,7 +6515,7 @@ void complete_frame()
 	frame_valid = true;
 	// N64_WIDE: is the picture in this image a wide one or a 4:3 one (arMLEt's wide_shape.h)
 	if (armlet_wide_scanout)
-		armlet_wide_scanout(*GET_GFX_INFO(VI_ORIGIN_REG) & 0xffffff, gfx_info.RDRAM, gfx_info.DMEM);
+		armlet_wide_scanout(*GET_GFX_INFO(VI_ORIGIN_REG) & 0xffffff, *GET_GFX_INFO(VI_WIDTH_REG) & 0xfff, gfx_info.RDRAM, gfx_info.DMEM);
 
 	frontend->set_vi_register(VIRegister::Control, *GET_GFX_INFO(VI_STATUS_REG));
 	frontend->set_vi_register(VIRegister::Origin, *GET_GFX_INFO(VI_ORIGIN_REG));

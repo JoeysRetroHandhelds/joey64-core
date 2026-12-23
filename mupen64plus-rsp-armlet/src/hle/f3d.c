@@ -305,6 +305,8 @@ void armlet_wide_pause(int on)
 int32_t g_wide_on;                       /* the game's N64_WIDE, whatever the picture being drawn has */
 static struct ws_state g_ws;
 static int g_ws_off, g_ws_kind = WS_NONE, g_ws_cam, g_ws_shown, g_ws_load;
+static int g_ws_quiet, g_ws_cpu;                        /* refreshes since the last graphics task; the image shown now has another width than the one shown behind that task */
+static uint32_t g_ws_viw;                               /* (that one's, 0 not known) */
 static int g_ws_old;                                    /* scanouts since a state without a shape was loaded (1 on), 0 once the game draws */
 static int g_ws_seen;                           /* tasks for which a camera armlet_wide_dma saw still counts */
 static int g_ws_read;                           /* the same for lists read of tasks on the recompiler */
@@ -371,7 +373,7 @@ void armlet_wide_task(const struct armlet_ctx *c, int own)
     if (g_wide_on <= 0 || g_ws_off)
         return;
     wide_back_task();
-    g_ws_load = g_ws_old = 0;
+    g_ws_load = g_ws_old = g_ws_quiet = g_ws_cpu = 0;
     if (!own)
         g_ws_native = 4;
     g_ws_kind = own ? WS_NONE : ws_kind_at(ws_rdram, c->rsp.RDRAM, armlet_dmem32(c, ARMLET_TASK_UCODE_DATA));
@@ -390,7 +392,7 @@ void armlet_wide_task_jit(const struct armlet_ctx *c)
     if (g_wide_on <= 0 || g_ws_off)
         return;
     wide_back_task();
-    g_ws_load = g_ws_old = 0;
+    g_ws_load = g_ws_old = g_ws_quiet = g_ws_cpu = 0;
     w = g_ws_seen > 0;
     if (g_ws_seen > 0)
         g_ws_seen--;
@@ -415,7 +417,7 @@ void armlet_wide_task_jit(const struct armlet_ctx *c)
     ws_draw(g_ws.last = w);
 }
 /* the VI is about to show the image at origin (video plugin) */
-void armlet_wide_scanout(uint32_t origin, const uint8_t *rdram, const uint8_t *dmem)
+void armlet_wide_scanout(uint32_t origin, uint32_t width, const uint8_t *rdram, const uint8_t *dmem)
 {
     if (g_wide_on <= 0 || g_ws_off)
         return;
@@ -436,11 +438,23 @@ void armlet_wide_scanout(uint32_t origin, const uint8_t *rdram, const uint8_t *d
     if (g_ws_old && ++g_ws_old > 10)
         g_ws.last = 0;
     g_ws_shown = ws_shown(&g_ws, origin);
+    /* A picture the CPU made, in place of the 3D: no task for 12 refreshes and an image of another width (Rayman 2's title). A frozen scene has its own width. */
+    if (!g_ws_quiet)
+        g_ws_viw = width;
+    g_ws_cpu = g_ws_viw && width != g_ws_viw;
+    if (g_ws_quiet < 12)
+        g_ws_quiet++;
+    if (g_ws_quiet >= 12 && g_ws_cpu)
+        g_ws_shown = 0;
 }
 /* a refresh that repeats the last picture and isn't scanned out: counted too, 1 when the picture is a 4:3 one from here (a page drawn once is only repeated) */
 __attribute__((visibility("default"))) int armlet_wide_repeat(void)
 {
-    return g_wide_on > 0 && !g_ws_off && g_ws_old && g_ws_old <= 10 && ++g_ws_old > 10;
+    int now;
+    if (g_wide_on <= 0 || g_ws_off)
+        return 0;
+    now = g_ws_cpu && g_ws_shown && (g_ws_quiet >= 12 || ++g_ws_quiet >= 12);
+    return (g_ws_old && g_ws_old <= 10 && ++g_ws_old > 10) || now;
 }
 /* for the app: 0 N64_WIDE is off, 1 the picture shown is a 4:3 one, 2 a wide one. It goes with a save state (joey64_wide_shape_set after the load). */
 __attribute__((visibility("default"))) int joey64_wide_shape(void) { return g_wide_on <= 0 ? 0 : g_ws_off || g_ws_shown ? 2 : 1; }
@@ -459,7 +473,7 @@ void armlet_wide_start(void)
     const char *e = getenv("N64_WIDE_CODE");
     g_wide_on = g_wide_k = wide_parse_env(getenv("N64_WIDE"));
     memset(&g_ws, 0, sizeof(g_ws));
-    g_ws_cam = g_ws_seen = g_ws_read = g_ws_native = g_ws_shown = g_ws_load = g_ws_old = 0;
+    g_ws_cam = g_ws_seen = g_ws_read = g_ws_native = g_ws_shown = g_ws_load = g_ws_old = g_ws_quiet = g_ws_cpu = g_ws_viw = 0;
     armlet_wide_jit_reset();
     g_ws_said = 0;
     g_ws_kind = WS_NONE;
@@ -492,6 +506,7 @@ void armlet_wide_loaded(void)
     memset(g_ws.buf, 0, sizeof(g_ws.buf));
     g_ws.have = g_ws.late = g_ws.sig_ok = g_ws.hint = 0;
     g_ws_load = g_ws_old = 1;
+    g_ws_quiet = g_ws_cpu = g_ws_viw = 0;
 }
 int armlet_wide_env(void) { return wide_parse_env(getenv("N64_WIDE")) > 0; }
 static void wide_note(void)
