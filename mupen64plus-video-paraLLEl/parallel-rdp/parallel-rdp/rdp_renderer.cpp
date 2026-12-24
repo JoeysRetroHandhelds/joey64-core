@@ -3357,7 +3357,7 @@ void Renderer::init_snap()
     if (const char *e = getenv("N64_SNAP"); e && e[0] == '0')
         return;
     if (!mode || *mode < '1' || *mode > '5' || caps.ubershader || texpack_bank ||
-        debug_channel || (caps.upscaling != 2 && caps.upscaling != 4 && caps.upscaling != 8) ||
+        debug_channel || any_scale(caps.upscaling) || (caps.upscaling != 2 && caps.upscaling != 4 && caps.upscaling != 8) ||
         ImplementationConstants::TileWidth != 8 || ImplementationConstants::TileHeight != 8)
         return;
     struct Blob { const uint32_t *data; size_t size; };

@@ -77,6 +77,16 @@ struct BankDevice
 		select(code, size);
 		return dev.request_program(code, size, layout);
 	}
+	// A program that takes a bank program's place.
+	Vulkan::Program *request_extra(AnyExtra extra, const uint32_t *code, size_t size, const Vulkan::ResourceLayout *layout)
+	{
+		if (use_any)
+		{
+			code = any_code() + any_extra[int(extra)].word;
+			size = any_extra[int(extra)].size;
+		}
+		return dev.request_program(code, size, layout);
+	}
 };
 }
 }

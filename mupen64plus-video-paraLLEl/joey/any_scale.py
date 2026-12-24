@@ -57,6 +57,14 @@ def compile_module(job):
     subprocess.check_call([os.path.join(TOOLS, 'spirv-val'), '--target-env', 'vulkan1.1', out])
     return open(out, 'rb').read()
 
+# Programs rdp_device.cpp puts in the bank's place on some GPUs (small_arith_shaders.py, texel_data_shaders.py).
+NS = {'NO_STORAGE_8BIT': 1, 'NO_STORAGE_16BIT': 1}
+EXTRA = [('SmallRasterizer', 'rasterizer', dict(NS, SMALL_TYPES=1)),
+         ('SmallDepthBlend0', 'depth_blend', dict(NS, SMALL_TYPES=1, SUBGROUP=0)),
+         ('SmallDepthBlend1', 'depth_blend', dict(NS, SMALL_TYPES=1, SUBGROUP=1)),
+         ('TexelRasterizer0', 'rasterizer', dict(NS, TB=1, TB_TMEM=1, SMALL_TYPES=0)),
+         ('TexelRasterizer1', 'rasterizer', dict(NS, TB=1, TB_TMEM=1, SMALL_TYPES=1))]
+
 entries, blobs = [], []
 with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(os.cpu_count()) as pool:
     for header, bank in (('slangmosh.hpp', 'spirv_bank'), ('slangmosh_texpack.hpp', 'texpack_spirv_bank')):
@@ -81,6 +89,11 @@ with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(os.cpu_count()) as
             entries.append((bank, offset, size, blobs.index(scaled)))
             swapped[name] = swapped.get(name, 0) + 1
         print(header, len(found), 'modules, swapped:', swapped)
+    extra = []
+    for data in pool.map(compile_module, [(n, d, 1, os.path.join(tmp, name + '.spv')) for name, n, d in EXTRA]):
+        if data not in blobs:
+            blobs.append(data)
+        extra.append(blobs.index(data))
 
 # One zstd frame for all of them (10 MB of modules much like each other become 2 MB), unpacked when a session first
 # needs them (sample_bank.hpp). Node's zlib has zstd; Python's got it only in 3.14.
@@ -103,4 +116,7 @@ with open(os.path.join(SHADERS, 'any_scale.inc'), 'w', newline='\n') as out:
     for bank, offset, size, i in entries:
         out.write('\t{%s + %d, %d, %d, %d},\n' % (bank, offset, size, starts[i], len(blobs[i])))
     out.write('};\n')
+    out.write('enum class AnyExtra { %s };\n' % ', '.join(name for name, _, _ in EXTRA))
+    out.write('static const struct { size_t word, size; } any_extra[] = {%s};\n' %
+              ', '.join('{%d, %d}' % (starts[i], len(blobs[i])) for i in extra))
 print(len(entries), 'replacements,', len(blobs), 'modules,', len(raw), 'bytes packed to', len(packed))

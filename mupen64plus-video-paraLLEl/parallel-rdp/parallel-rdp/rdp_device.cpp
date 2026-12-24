@@ -294,7 +294,8 @@ void CommandProcessor::init_renderer()
 
 #ifndef PARALLEL_RDP_SHADER_DIR
 	Vulkan::ResourceLayout layout;
-	BankDevice bank_device{device, renderer.sample_major(), any_scale(renderer.get_scaling_factor())};	shader_bank.reset(new ShaderBank(bank_device, layout, [&](const char *name, const char *define) -> int {
+	BankDevice bank_device{device, renderer.sample_major(), any_scale(renderer.get_scaling_factor())};
+	shader_bank.reset(new ShaderBank(bank_device, layout, [&](const char *name, const char *define) -> int {
 		if (strncmp(name, "vi_", 3) == 0)
 			return vi.resolve_shader_define(name, define);
 		else
@@ -318,9 +319,9 @@ void CommandProcessor::init_renderer()
 				auto rl = shader_bank->rasterizer->get_shader(Vulkan::ShaderStage::Compute)->get_layout();
 				auto dl = shader_bank->depth_blend->get_shader(Vulkan::ShaderStage::Compute)->get_layout();
 				const bool sg = renderer.resolve_shader_define("depth_blend", "SUBGROUP") != 0;
-				auto *r = device.request_program(sa_rasterizer_spirv, sizeof(sa_rasterizer_spirv), &rl);
-				auto *d = sg ? device.request_program(sa_depth_blend_spirv_sg1, sizeof(sa_depth_blend_spirv_sg1), &dl)
-				             : device.request_program(sa_depth_blend_spirv_sg0, sizeof(sa_depth_blend_spirv_sg0), &dl);
+				auto *r = bank_device.request_extra(AnyExtra::SmallRasterizer, sa_rasterizer_spirv, sizeof(sa_rasterizer_spirv), &rl);
+				auto *d = sg ? bank_device.request_extra(AnyExtra::SmallDepthBlend1, sa_depth_blend_spirv_sg1, sizeof(sa_depth_blend_spirv_sg1), &dl)
+				             : bank_device.request_extra(AnyExtra::SmallDepthBlend0, sa_depth_blend_spirv_sg0, sizeof(sa_depth_blend_spirv_sg0), &dl);
 				if (r && d)
 				{
 					shader_bank->rasterizer = r;
@@ -380,8 +381,8 @@ void CommandProcessor::init_renderer()
 			auto tl = shader_bank->rasterizer->get_shader(Vulkan::ShaderStage::Compute)->get_layout();
 			tl.sets[0].storage_buffer_mask &= ~Renderer::TexelDataMask;
 			tl.sets[0].sampled_texel_buffer_mask |= Renderer::TexelDataMask;
-			auto *r = small ? device.request_program(td_rasterizer_spirv_st1, sizeof(td_rasterizer_spirv_st1), &tl)
-			                : device.request_program(td_rasterizer_spirv_st0, sizeof(td_rasterizer_spirv_st0), &tl);
+			auto *r = small ? bank_device.request_extra(AnyExtra::TexelRasterizer1, td_rasterizer_spirv_st1, sizeof(td_rasterizer_spirv_st1), &tl)
+			                : bank_device.request_extra(AnyExtra::TexelRasterizer0, td_rasterizer_spirv_st0, sizeof(td_rasterizer_spirv_st0), &tl);
 			if (r && renderer.init_texel_data())
 			{
 				shader_bank->rasterizer = r;
