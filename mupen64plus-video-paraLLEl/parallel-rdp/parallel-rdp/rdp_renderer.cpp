@@ -1044,7 +1044,10 @@ bool Renderer::init_internal_upscaling_factor(const RendererOptions &options)
 	}
 
 	{
-		auto cmd = device->request_command_buffer();
+		// On the queue that draws: nothing waits for this, so on the graphics queue it could run after the first
+		// drawing whenever that queue was sent later, and put the empty page table over the one in use (every page
+		// then shares one slot: a scrambled picture).
+		auto cmd = device->request_command_buffer(Vulkan::CommandBuffer::Type::AsyncCompute);
 		cmd->fill_buffer(*upscaling_multisampled_hidden_rdram,
 		                 caps.no_storage_16bit ? 0x00000003u : caps.no_storage_8bit ? 0x00030003u : 0x03030303u);
 		// The flat layout has no header: its colour buffer starts with sample 0's RDRAM.
