@@ -13,8 +13,29 @@ struct ModulePair
 	const uint32_t *planes;
 	size_t plane_size;
 };
+struct AnyModule
+{
+	const uint32_t *current;
+	size_t current_size;
+	size_t word; // in the unpacked modules
+	size_t size;
+};
 #include "shaders/sample_major.inc"
 #include "shaders/any_scale.inc"
+
+static const uint32_t *any_code()
+{
+	static const std::vector<uint32_t> code = [] {
+		std::vector<uint32_t> c(any_size / 4);
+		if (ZSTD_decompress(c.data(), any_size, any_packed, any_packed_size) != any_size)
+		{
+			LOGE("The any-scale shader modules don't unpack.\n");
+			abort();
+		}
+		return c;
+	}();
+	return code.data();
+}
 
 struct BankDevice
 {
@@ -22,24 +43,28 @@ struct BankDevice
 	bool use_planes;
 	bool use_any;
 
-	template <size_t N>
-	static void swap(const ModulePair (&modules)[N], const uint32_t *&code, size_t &size)
-	{
-		for (const auto &m : modules)
-			if (code == m.current && size == m.current_size)
-			{
-				code = m.planes;
-				size = m.plane_size;
-				return;
-			}
-	}
-
 	void select(const uint32_t *&code, size_t &size) const
 	{
 		if (use_any)
-			swap(any_modules, code, size);
+		{
+			for (const auto &m : any_modules)
+				if (code == m.current && size == m.current_size)
+				{
+					code = any_code() + m.word;
+					size = m.size;
+					return;
+				}
+		}
 		else if (use_planes)
-			swap(sample_modules, code, size);
+		{
+			for (const auto &m : sample_modules)
+				if (code == m.current && size == m.current_size)
+				{
+					code = m.planes;
+					size = m.plane_size;
+					return;
+				}
+		}
 	}
 
 	Vulkan::Shader *request_shader(const uint32_t *code, size_t size, const Vulkan::ResourceLayout *layout)

@@ -39,6 +39,7 @@
 #ifndef PARALLEL_RDP_SHADER_DIR
 #include "shaders/slangmosh.hpp"
 #include "shaders/slangmosh_texpack.hpp"
+#include "../../joey/zstd/zstd.h"
 #include "sample_bank.hpp"
 #endif
 
