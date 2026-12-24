@@ -1176,6 +1176,25 @@ static const struct hle_dead_range l_dead_dkr[] = { { 0x0b4, 0x0b6 }, { 0x106, 0
 static const struct hle_dead_range l_dead_jfg[] = { { 0x0b4, 0x0b6 }, { 0x106, 0x108 }, { 0x158, 0x15a }, { 0x730, 0xe70 } };
 
 HLE_UCODE(l_rare_dkr) = { .id = 0x909f82e8f8da6456ull, .name = "Diddy Kong Racing (Rare)", .fam = &l_fam, .flags = HLE_F_XBUS_OK, .fam_data = &l_dkr, .dead = l_dead_dkr, .n_dead = 4 };
+#ifdef JOEY64_INTERP_TRACE
+/* Diddy Kong Racing's first release (USA, Europe, Japan): the same microcode with one store's load moved into a jump's delay slot (0x498) and a nop
+ * for it at 0x51c; every other word is the later release's, the branches' distances apart. Its tasks run on the JIT except while a picture generator
+ * records them; ARMLET_RARE_DKR0=1 always, 0 never. */
+extern int itp_on;
+static int rare_dkr0_run(struct hle_task *t, const struct hle_ucode *u)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("ARMLET_RARE_DKR0");
+        on = e && *e ? e[0] != '0' : 2;
+    }
+    if (!(on == 2 ? itp_on : on))
+        return hle_decline(t, "Diddy Kong Racing's first release, not recorded");
+    return rare_run(t, u);
+}
+static const struct hle_family l_fam_dkr0 = { .name = "rare", .run = rare_dkr0_run };
+HLE_UCODE(l_rare_dkr0) = { .id = 0x4c2d05c7ba941fe0ull, .name = "Diddy Kong Racing, first release (Rare)", .fam = &l_fam_dkr0, .flags = HLE_F_XBUS_OK, .fam_data = &l_dkr, .dead = l_dead_dkr, .n_dead = 4 };
+#endif
 HLE_UCODE(l_rare_jfg) = { .id = 0xc2aca403f282af1bull, .name = "Jet Force Gemini (Rare)", .fam = &l_fam, .flags = HLE_F_XBUS_OK | HLE_F_REGS_LIVE, .live_sregs = 1u << 4, .fam_data = &l_jfg, .dead = l_dead_jfg, .n_dead = 4 };
 
 #endif
