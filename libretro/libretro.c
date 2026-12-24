@@ -471,7 +471,7 @@ static void emu_step_initialize(void)
     plugin_connect_all();
 }
 
-/* Joey64 (2026-11-10): a join that fails stops the game instead of playing it alone (approved Play together v2:
+/* Joey64 (2026-11-10): a join that fails stops the game instead of playing it alone (Play together v2:
  * the app shows why). The app reads the code from this line: 4 = the room can't be reached (or is not a
  * netplay room of this version), 5 = the room turned us down (that player is taken, the room is full),
  * 6 = our ROM is not the host's. */
