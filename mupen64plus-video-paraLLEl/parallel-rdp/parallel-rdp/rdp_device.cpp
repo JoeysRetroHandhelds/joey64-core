@@ -49,6 +49,9 @@ using namespace Vulkan;
     if (cond) (flag) |= (mask); \
 } while(0)
 
+// arMLEt (mupen64plus-rsp-armlet/src/hle/f3d.c): 0 with automatic widescreen off. Weak: arm64 only.
+extern "C" __attribute__((weak)) int joey64_wide_shape(void);
+
 namespace RDP
 {
 CommandProcessor::CommandProcessor(Vulkan::Device &device_, void *rdram_ptr,
@@ -1511,8 +1514,8 @@ void CommandProcessor::op_texture_rectangle(const uint32_t *words)
 	const bool rect_replaced = renderer.tile_replaced(tile) ||
 	                           ((static_state.flags & RASTERIZATION_MULTI_CYCLE_BIT) != 0 && renderer.tile_replaced(tile + 1));
 	// Joey64 widescreen: a point sampled rectangle squeezed by arMLEt (WIDE2D_FINE in wide2d.h; the RDP ignores the bit) is
-	// sampled once per upscaled pixel: once per native pixel loses a texel in four.
-	const bool wide_fine = (words[1] & 0x40000000u) != 0 && renderer.get_scaling_factor() > 1;
+	// sampled once per upscaled pixel: once per native pixel loses a texel in four. Only with it on: a game can set the bit itself.
+	const bool wide_fine = (words[1] & 0x40000000u) != 0 && renderer.get_scaling_factor() > 1 && joey64_wide_shape && joey64_wide_shape() != 0;
 	setup.flags = TRIANGLE_SETUP_FLIP_BIT |
 	              (quirks.u.options.native_resolution_tex_rect && !rect_replaced && !wide_fine ? TRIANGLE_SETUP_DISABLE_UPSCALING_BIT : 0) |
 	              (quirks.u.options.native_texture_lod ? TRIANGLE_SETUP_NATIVE_LOD_BIT : 0);
