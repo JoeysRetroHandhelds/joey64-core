@@ -3938,6 +3938,9 @@ void Renderer::init_tile_hide()
 	layout.sets[0].array_size[9] = 1;
 	layout.sets[0].array_size[10] = 1;
 	layout.push_constant_size = 16;
+	// Granite only passes the constants this mask lists, and the stock layout has no constant 7 (HIDE_MEMORY). Without it the
+	// shader takes the default 0: an RDRAM size of 0, paged and interleaved, whatever the buffer is.
+	layout.spec_constant_mask |= 1u << 7;
 	const bool sg = caps.subgroup_tile_binning, ns = caps.no_storage_8bit || caps.no_storage_16bit;
 	hide_program = sg ? (ns ? device->request_program(th_binning_sg1_ns1, sizeof(th_binning_sg1_ns1), &layout)
 	                        : device->request_program(th_binning_sg1_ns0, sizeof(th_binning_sg1_ns0), &layout))
