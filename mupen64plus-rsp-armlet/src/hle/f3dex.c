@@ -389,6 +389,7 @@ static struct src fetch(struct f3dex_task *f, uint32_t dram, uint32_t lenreg)
         s.img = f->t->dmem; s.base = f->L->operand; s.ram = 0;
     } else {
         s.img = (const uint32_t *)f->t->rdram; s.base = dram & 0x7ffff8; s.ram = 1;
+        HLE_SEEN(f->t, s.base, ((lenreg & 0x3ff) | 7) + 9);
     }
     return s;
 }
@@ -869,6 +870,7 @@ static const struct hle_ucode *loaded_build(const struct hle_task *t, uint32_t s
     const struct hle_ucode *u;
     uint64_t key = 0;
     unsigned i;
+    HLE_SEEN(t, src, 0x1000);
     for (i = 0; i < 2; i++)
         if (slot[i].used && slot[i].addr == src && !memcmp(slot[i].text, t->rdram + src, 0xf48)) {
             key = slot[i].key;
@@ -1029,6 +1031,8 @@ static int load_ucode(struct f3dex_task *f, struct hle_cpu *c, uint32_t w0, uint
             load_note(f);
         return hle_decline(t, "G_LOAD_UCODE outside RDRAM");
     }
+    HLE_SEEN(t, src, 0x1000);
+    HLE_SEEN(t, cur, 0x1000);
     if (memcmp(t->rdram + src, t->rdram + cur, 0x1000)) {
         const struct hle_ucode *nu = loaded_build(t, src);
         if (MUT(463, 1, 0))                             /* (the probe derives a loaded text too, from a replay as well: the data image is what DMA fills DMEM 0 with, `size` bytes) */
@@ -1102,6 +1106,110 @@ static int load_ucode(struct f3dex_task *f, struct hle_cpu *c, uint32_t w0, uint
     return HLE_STOP;
 }
 
+#ifdef JOEY64_INTERP_TRACE
+#include "../interp_trace.h"
+#include "../interp_gen.h"
+#include <math.h>
+/* (developer only, interpolation P2, interp_gen.c) F3D fixed-point matrices as doubles and back */
+static void itp_mtx_d(const struct f3dex_mtx *m, double *o)
+{
+    for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 4; c++)
+            o[4 * r + c] = (double)(int32_t)((uint32_t)(uint16_t)m->i[r][c] << 16 | m->f[r][c]) / 65536.0;
+}
+static void itp_d_mtx(const double *o, struct f3dex_mtx *m)
+{
+    for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 4; c++) {
+            double x = o[4 * r + c] * 65536.0;
+            long long v = x > 2147483647.0 ? 2147483647ll : x < -2147483648.0 ? -2147483647ll - 1 : llround(x);
+            m->i[r][c] = (int16_t)((uint32_t)v >> 16);
+            m->f[r][c] = (uint16_t)v;
+        }
+}
+/* the real run: what the replay will read, each vertex load's matrices, the render state of its draws */
+static void itp_f3dex_rec(struct f3dex_task *f, unsigned op, uint32_t w0, uint32_t w1)
+{
+    struct hle_task *t = f->t;
+    unsigned kd;
+    itp_mark(f->k0 - 8, 320);
+    if (op >= 0xc0) {
+        if (op == 0xfc)
+            itp_rec_cmd(ITP_K_STATE, 0, 0, (uint64_t)(w0 & 0xffffff) << 32 | w1);
+        else if (op == 0xfd)
+            itp_rec_cmd(ITP_K_TIMG, seg(f, w1), 0, 0);
+        else if (op == 0xff)
+            itp_rec_cmd(ITP_K_CIMG, seg(f, w1), w0 & 0xffffff, 0);
+        return;
+    }
+    if (f->s2 || (op >= 0x40 && op < 0x80))             /* (S2DEX 1.x: no matrices or vertices to record; its objects are read by hle_dma_read, which marks them) */
+        return;
+    kd = f->kind[op];
+    if (op < 0x40)
+        itp_mark(seg(f, w1), (w0 & 0x3ff) + 1);
+    switch (kd) {
+    case K1_MTX: {
+        unsigned pp = (w0 >> 16) & 0xff;
+        if (pp & 1)
+            itp_rec_cmd(ITP_K_PROJ, 0, 0, 0);
+        else if (pp & 2) {
+            uint64_t h = 0xcbf29ce484222325ull;
+            uint32_t a = seg(f, w1);
+            for (int i = 0; i < 16; i++) {
+                h ^= hle_rd32(t, a + 4 * i);
+                h *= 0x100000001b3ull;
+            }
+            itp_rec_cmd(ITP_K_MTX_LOAD, 0, 0, h);
+        } else
+            itp_rec_cmd(ITP_K_MTX_MUL, 0, 0, 0);
+        break;
+    }
+    case K1_POPMTX:
+        itp_mark(hle_dm32(t, f->L->mtx_sp) - 64, 64);
+        itp_rec_cmd(ITP_K_POP, 0, 0, 0);
+        break;
+    case K1_VTX: {
+        struct f3dex_mtx a, b;
+        double mv[16], pj[16];
+        f3dex_load_mtx(&a, t->dmem, f->L->mv, 0);
+        f3dex_load_mtx(&b, t->dmem, f->L->proj, 0);
+        itp_mtx_d(&a, mv);
+        itp_mtx_d(&b, pj);
+        itp_rec_vtx(f->k0 - 8, seg(f, w1), (w0 >> 10) & 0x3f, mv, pj);
+        break;
+    }
+    case K1_TRI1: itp_rec_cmd(ITP_K_TRI, 1, 0, 0); break;
+    case K1_QUAD: itp_rec_cmd(ITP_K_TRI, 2, 0, 0); break;
+    case K1_TRI2: itp_rec_cmd(ITP_K_TRI, 2, 0, 0); break;
+    case K1_OML: itp_rec_cmd(ITP_K_STATE, 1, w0, w1); break;
+    case K1_OMH: itp_rec_cmd(ITP_K_STATE, 2, w0, w1); break;
+    case K1_SETGEOM: itp_rec_cmd(ITP_K_STATE, 3, w1, 0); break;
+    case K1_CLRGEOM: itp_rec_cmd(ITP_K_STATE, 4, w1, 0); break;
+    case K1_TEXTURE: itp_rec_cmd(ITP_K_STATE, 5, 0, (uint64_t)w0 << 32 | w1); break;
+    }
+}
+/* the shadow replay: this vertex load's matrices replaced by the generated frame's (DMEM left alone when they are the same) */
+static void itp_f3dex_shadow(struct f3dex_task *f)
+{
+    struct hle_task *t = f->t;
+    const struct f3dex_layout *L = f->L;
+    double mv[16], pj[16];
+    struct f3dex_mtx a, b, ca, cb;
+    if (!itp_shadow_vtx(f->k0 - 8, mv, pj))
+        return;
+    itp_d_mtx(mv, &a);
+    itp_d_mtx(pj, &b);
+    f3dex_load_mtx(&ca, t->dmem, L->mv, 0);
+    f3dex_load_mtx(&cb, t->dmem, L->proj, 0);
+    if (!memcmp(&a, &ca, sizeof(a)) && !memcmp(&b, &cb, sizeof(b)))
+        return;
+    f3dex_store_mtx(&a, t->dmem, L->mv);
+    f3dex_store_mtx(&b, t->dmem, L->proj);
+    mvp_recompute(f);
+    hle_st8(t, L->lights, 0xff);
+}
+#endif
+
 static int f3dex_run(struct hle_task *t, const struct hle_ucode *u)
 {
     const struct f3dex1_build *b = (const struct f3dex1_build *)u->fam_data;
@@ -1169,6 +1277,14 @@ static int f3dex_run(struct hle_task *t, const struct hle_ucode *u)
         op = w0 >> 24;
         if (hle_cmd(t, op))                             /* (the latch policy's command-kind gate; the count of a replay under validation) */
             return HLE_DECLINE;
+#ifdef JOEY64_INTERP_TRACE
+        if (f.s2 || !f.b->rej) {                        /* (S2DEX 1.x too: a task that starts in it sets the colour image there, Yoshi's Story) */
+            if (itp_live && !t->dx)
+                itp_f3dex_rec(&f, op, w0, w1);
+            else if (!f.s2 && itp_shadow_dx && (void *)t->dx == itp_shadow_dx && op < 0x40 && f.kind[op] == K1_VTX)
+                itp_f3dex_shadow(&f);
+        }
+#endif
         if (f.trace) fprintf(stderr, "F3DEX cmd %u: %08x %08x\n", f.ncmds, w0, w1);
         if (wide2d_before_cmd(&f, w2e))                 /* (N64_WIDE 2D: the game's othermode back after a squeezed orthographic matrix) */
             return HLE_DECLINE;

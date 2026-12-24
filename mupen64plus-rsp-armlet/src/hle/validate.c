@@ -21,6 +21,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#ifdef JOEY64_INTERP_TRACE
+#include "../interp_gen.h"
+#endif
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <time.h>
@@ -596,6 +599,9 @@ void armlet_valid_stop(void)
         atomic_store_explicit(&V.stop, 1, memory_order_release);
         sem_post(&V.sem);
         pthread_join(V.th, NULL);
+#ifdef JOEY64_INTERP_TRACE
+        if (!itp_started())                             /* interpolation's worker still replays */
+#endif
         armlet_hle_fe_enable(0);
         sem_destroy(&V.sem);
         V.on = 0;

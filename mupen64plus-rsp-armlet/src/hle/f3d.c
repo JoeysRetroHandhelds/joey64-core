@@ -11,6 +11,11 @@
  * Copyright (C) 2026 arMLEt contributors
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
+#ifdef JOEY64_INTERP_TRACE
+#include "../interp_trace.h"
+#include "../interp_gen.h"
+#include <math.h>
+#endif
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -827,6 +832,7 @@ static struct src fetch(struct f3d_task *f, uint32_t dram, uint32_t lenreg)
         s.img = f->t->dmem; s.base = f->L->geombuf; s.ram = 0;
     } else {
         s.img = (const uint32_t *)f->t->rdram; s.base = dram & 0x7ffff8; s.ram = 1;
+        HLE_SEEN(f->t, s.base, ((lenreg & 0x1ff) | 7) + 9);
     }
     return s;
 }
@@ -1259,6 +1265,133 @@ static unsigned geom_dead_end(const struct hle_ucode *u, unsigned a)
     return a;
 }
 
+#ifdef JOEY64_INTERP_TRACE
+/* (developer only, the interpolation study P0) one command as the loop is about to execute it, with the operand the matrix, vertex
+ * and movemem commands read: read from RDRAM here, before the handler (which may write the matrix stack) runs; nothing is changed */
+static void itr_f3d_cmd(struct f3d_task *f, unsigned op, uint32_t w0, uint32_t w1)
+{
+    uint32_t pay[64];
+    unsigned n = 0, i, kd = op < 0xc0 && !(op >= 0x40 && op < 0x80) ? f->kind[op] : K3_NOP;
+    uint32_t a = op < 0x40 || kd == K3_DL || op >= 0xfd ? seg(f, w1) : w1;
+    uint8_t depth = (uint8_t)hle_dm8(f->t, f->L->depth);
+    if (kd == K3_MTX)
+        n = 16;
+    else if (kd == K3_VTX)
+        n = (((w0 >> 20) & 0xf) + 1) * 4;
+    else if (kd == K3_MOVEMEM)
+        n = ((w0 & 0xffff) + 3) / 4 > 16 ? 16 : ((w0 & 0xffff) + 3) / 4;
+    if (n > 64)
+        n = 64;
+    for (i = 0; i < n; i++)
+        pay[i] = hle_rd32(f->t, a + 4 * i);
+    itr_cmd(f->k0 - 8, w0, w1, depth | (uint32_t)kd << 8, a, pay, n);
+}
+#endif
+
+#ifdef JOEY64_INTERP_TRACE
+/* (developer only, interpolation P2, interp_gen.c) F3D fixed-point matrices as doubles and back */
+static void itp_mtx_d(const struct f3d_mtx *m, double *o)
+{
+    for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 4; c++)
+            o[4 * r + c] = (double)(int32_t)((uint32_t)(uint16_t)m->i[r][c] << 16 | m->f[r][c]) / 65536.0;
+}
+static void itp_d_mtx(const double *o, struct f3d_mtx *m)
+{
+    for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 4; c++) {
+            double x = o[4 * r + c] * 65536.0;
+            long long v = x > 2147483647.0 ? 2147483647ll : x < -2147483648.0 ? -2147483647ll - 1 : llround(x);
+            m->i[r][c] = (int16_t)((uint32_t)v >> 16);
+            m->f[r][c] = (uint16_t)v;
+        }
+}
+/* the real run: what the replay will read, each vertex load's matrices, the render state of its draws */
+static void itp_f3d_rec(struct f3d_task *f, unsigned op, uint32_t w0, uint32_t w1)
+{
+    struct hle_task *t = f->t;
+    unsigned kd;
+    itp_mark(f->k0 - 8, 320);
+    if (op >= 0xc0) {
+        if (op == 0xfc)
+            itp_rec_cmd(ITP_K_STATE, 0, 0, (uint64_t)(w0 & 0xffffff) << 32 | w1);
+        else if (op == 0xfd)
+            itp_rec_cmd(ITP_K_TIMG, seg(f, w1), 0, 0);
+        else if (op == 0xff)
+            itp_rec_cmd(ITP_K_CIMG, seg(f, w1), w0 & 0xffffff, 0);
+        else if (op == 0xed)
+            itp_rec_cmd(ITP_K_CLIP, w0, w1, 0);
+        return;
+    }
+    if (op >= 0x40 && op < 0x80)
+        return;
+    kd = f->kind[op];
+    if (op < 0x40)
+        itp_mark(seg(f, w1), (w0 & 0x1ff) + 1);
+    switch (kd) {
+    case K3_MTX: {
+        unsigned pp = (w0 >> 16) & 0xff;
+        if (pp & 1)
+            itp_rec_cmd(ITP_K_PROJ, 0, 0, 0);
+        else if (pp & 2) {
+            uint64_t h = 0xcbf29ce484222325ull;
+            uint32_t a = seg(f, w1);
+            for (int i = 0; i < 16; i++) {
+                h ^= hle_rd32(t, a + 4 * i);
+                h *= 0x100000001b3ull;
+            }
+            itp_rec_cmd(ITP_K_MTX_LOAD, 0, 0, h);
+        } else
+            itp_rec_cmd(ITP_K_MTX_MUL, 0, 0, 0);
+        break;
+    }
+    case K3_POPMTX:
+        itp_mark(hle_dm32(t, f->L->mtx_sp) - 64, 64);
+        itp_rec_cmd(ITP_K_POP, 0, 0, 0);
+        break;
+    case K3_VTX: {
+        struct f3d_mtx a, b;
+        double mv[16], pj[16];
+        f3d_load_mtx(&a, t->dmem, f->L->mv, 0);
+        f3d_load_mtx(&b, t->dmem, f->L->mv + 0x40, 0);
+        itp_mtx_d(&a, mv);
+        itp_mtx_d(&b, pj);
+        itp_rec_vtx(f->k0 - 8, seg(f, w1), ((w0 >> 20) & 0xf) + 1, mv, pj);
+        break;
+    }
+    case K3_TRI1: itp_rec_cmd(ITP_K_TRI, 1, 0, 0); break;
+    case K3_QUAD: itp_rec_cmd(ITP_K_TRI, 2, 0, 0); break;
+    case K3_TRI4: itp_rec_cmd(ITP_K_TRI, 4, 0, 0); break;
+    case K3_OML: itp_rec_cmd(ITP_K_STATE, 1, w0, w1); break;
+    case K3_OMH: itp_rec_cmd(ITP_K_STATE, 2, w0, w1); break;
+    case K3_SETGEOM: itp_rec_cmd(ITP_K_STATE, 3, w1, 0); break;
+    case K3_CLRGEOM: itp_rec_cmd(ITP_K_STATE, 4, w1, 0); break;
+    case K3_TEXTURE: itp_rec_cmd(ITP_K_STATE, 5, 0, (uint64_t)w0 << 32 | w1); break;
+    }
+}
+/* the shadow replay: this vertex load's matrices replaced by the generated frame's (DMEM left alone when they are the same) */
+static void itp_f3d_shadow(struct f3d_task *f)
+{
+    struct hle_task *t = f->t;
+    const struct f3d_layout *L = f->L;
+    double mv[16], pj[16];
+    struct f3d_mtx a, b, ca, cb;
+    if (!itp_shadow_vtx(f->k0 - 8, mv, pj))
+        return;
+    itp_d_mtx(mv, &a);
+    itp_d_mtx(pj, &b);
+    f3d_load_mtx(&ca, t->dmem, L->mv, 0);
+    f3d_load_mtx(&cb, t->dmem, L->mv + 0x40, 0);
+    if (!memcmp(&a, &ca, sizeof(a)) && !memcmp(&b, &cb, sizeof(b)))
+        return;
+    f3d_store_mtx(&a, t->dmem, L->mv);
+    f3d_store_mtx(&b, t->dmem, L->mv + 0x40);
+    mtx_recompute(t, L);
+    hle_st8(t, L->lights, 0xff);
+    f->ctx_ok = 0;
+}
+#endif
+
 static int f3d_run(struct hle_task *t, const struct hle_ucode *u)
 {
     const struct f3d_build *b = (const struct f3d_build *)u->fam_data;
@@ -1310,6 +1443,12 @@ static int f3d_run(struct hle_task *t, const struct hle_ucode *u)
     if ((f.k0 & 7) || f.gp != 320)
         return hle_decline(t, "unusual state at the command loop");
     make_kinds(&f);
+#ifdef JOEY64_INTERP_TRACE
+    if (itr_live)
+        itr_f3d_begin((uint32_t)u->id);
+    if (itp_live && !t->dx)
+        itp_rec_restart();
+#endif
 
     for (;;) {
         uint32_t w0, w1;
@@ -1328,6 +1467,18 @@ static int f3d_run(struct hle_task *t, const struct hle_ucode *u)
         if (hle_cmd(t, op))                             /* (the latch policy's command-kind gate; the count of a replay under validation) */
             return HLE_DECLINE;
         if (f.trace) fprintf(stderr, "F3D cmd %u @%06x: %08x %08x\n", f.ncmds, f.k0 - 8, w0, w1);
+#ifdef JOEY64_INTERP_TRACE
+        if (itr_live)
+            itr_f3d_cmd(&f, op, w0, w1);
+#endif
+#ifdef JOEY64_INTERP_TRACE
+        if (itp_live && !t->dx)
+            itp_f3d_rec(&f, op, w0, w1);
+        else if (itp_shadow_dx && (void *)t->dx == itp_shadow_dx && op < 0xc0 && !(op >= 0x40 && op < 0x80) && f.kind[op] == K3_VTX)
+            itp_f3d_shadow(&f);
+        else if (op == 0xed && itp_shadow_dx && (void *)t->dx == itp_shadow_dx)
+            itp_shadow_clip(&w0, &w1);
+#endif
         if (g_pr.ops) opn[op]++;
         if (g_om_restore) {                             /* (N64_WIDE 2D: the game's own othermode back after a squeezed orthographic matrix) */
             g_om_restore = 0;

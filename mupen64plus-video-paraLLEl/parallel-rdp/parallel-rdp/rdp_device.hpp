@@ -178,6 +178,9 @@ public:
 	const uint8_t *debug_write_mask() { return renderer.debug_write_mask(); }
 	void idle();
 	void begin_frame_context();
+	// Joey64: a second processor on a device that another processor drives (interpolation) never calls
+	// begin_frame_context(); its VI follows that one's frame contexts with this, so its image pool reuses and trims.
+	void follow_frame_context();
 
 	// Builds the compute pipelines an earlier run listed, ahead of their first
 	// use, and returns once those a draw cannot do without are built (the rest

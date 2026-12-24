@@ -215,6 +215,11 @@ void CommandProcessor::begin_frame_context()
 	vi.begin_frame_context();
 }
 
+void CommandProcessor::follow_frame_context()
+{
+	vi.begin_frame_context();
+}
+
 extern bool joey_known_extended;
 
 void CommandProcessor::build_pipelines_ahead(const Vulkan::PipelineRecord *records, size_t count,

@@ -8,6 +8,7 @@
 #define ARMLET_HLE_INTERNAL_H
 
 #include <stdlib.h>
+#include <string.h>
 
 #include "hle.h"
 #include "latch.h"
@@ -28,6 +29,7 @@ struct hle_stream {
     unsigned (*size)(unsigned first_byte);      /* the ucode's own sizing of a command, or NULL */
     uint32_t cmd_pos, cmd_end, ignore_from;     /* the command being parsed, carried over from one list to the next (a command split over lists normalises as one) */
     uint64_t keep;                              /* bytes kept at most (0: HLE_STREAM_KEEP) */
+    int plain;                                  /* the bytes as written, nothing hashed or zeroed: a stream that is drawn, not compared (interp_gen.c) */
 };
 
 static inline void hle_stream_reset(struct hle_stream *s, const struct hle_ucode *uc)
@@ -61,6 +63,38 @@ static inline void hle_stream_add(struct hle_stream *s, const PrspNativeEvent *e
     uint32_t a;
     if (e->kind != PRSP_EV_CMD_END || e->b <= e->a || e->b - e->a > (1u << 20))
         return;
+    if (s->plain && !((e->a | e->b) & 3)) {
+        const uint32_t *src = e->c & 1 ? dmem : rdram, mask = e->c & 1 ? 0x3ff : 0x1fffff;
+        const uint32_t n = e->b - e->a;
+        if (s->len + n <= (s->keep ? s->keep : HLE_STREAM_KEEP)) {
+            uint32_t w = e->a >> 2, left = n >> 2;
+            uint8_t *to;
+            if (s->len + n > s->cap) {
+                size_t cap = s->cap ? s->cap : 1u << 16;
+                while (cap < s->len + n)
+                    cap *= 2;
+                s->bytes = (uint8_t *)realloc(s->bytes, cap);
+                if (!s->bytes)
+                    abort();
+                s->cap = cap;
+            }
+            to = s->bytes + s->len;
+            while (left) {                      /* up to where the memory wraps */
+                uint32_t at = w & mask, run = mask + 1 - at, i;
+                if (run > left)
+                    run = left;
+                for (i = 0; i < run; i++) {
+                    uint32_t v = __builtin_bswap32(src[at + i]);
+                    memcpy(to + 4 * (size_t)i, &v, 4);
+                }
+                to += 4 * (size_t)run;
+                w += run;
+                left -= run;
+            }
+        }
+        s->len += n;
+        return;
+    }
     for (a = e->a; a < e->b; a++) {
         uint8_t byte = e->c & 1 ? ((const uint8_t *)dmem)[(a & 0xfff) ^ 3] : ((const uint8_t *)rdram)[(a & 0x7fffff) ^ 3];
         if (s->cmd_pos == s->cmd_end) {         /* a command starts */
