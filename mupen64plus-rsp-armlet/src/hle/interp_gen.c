@@ -85,6 +85,7 @@ struct unit {
     double model[16], world[3], eye_z, scr[2], det;
     uint64_t key, loose;        /* loose: the key without the render state, for sprites whose texture changes */
     int ortho, stat, used;
+    int shape;                  /* its vertices are not the usual 16-byte ones: flat_take leaves them */
     double sub[16];
 };
 
@@ -594,6 +595,7 @@ void itp_rec_vtx(uint32_t cmd_addr, uint32_t vsrc, unsigned nv, const double mv[
     u->vsrc = vsrc;
     u->nv = nv;
     u->tris = 0;
+    u->shape = 0;
     u->state = 0;
     u->mvw = r_mvw;
     u->cimg = r_cimg;
@@ -601,6 +603,12 @@ void itp_rec_vtx(uint32_t cmd_addr, uint32_t vsrc, unsigned nv, const double mv[
     memcpy(u->mv, mv, sizeof(u->mv));
     memcpy(u->pj, pj, sizeof(u->pj));
     r_cur = u;
+}
+
+void itp_rec_shape(void)
+{
+    if (g_fill && r_cur)
+        r_cur->shape = 1;
 }
 
 void itp_rec_cmd(unsigned kind, uint32_t a, uint32_t b, uint64_t hash)
@@ -1235,7 +1243,7 @@ static void flat_take(struct slot *s)
         const struct unit *u = &s->r.u[i];
         struct flat *f = &fl_cur[i];
         f->addr = u->vsrc & 0x7fffff;
-        f->nv = u->nv <= FLATVTX && !(f->addr & 3) && f->addr + u->nv * 16 <= RD_SIZE ? u->nv : 0;
+        f->nv = !u->shape && u->nv <= FLATVTX && !(f->addr & 3) && f->addr + u->nv * 16 <= RD_SIZE ? u->nv : 0;
         f->stepped = f->wrote = 0;
         memcpy(f->v, s->rdram + f->addr, f->nv * 16);
     }

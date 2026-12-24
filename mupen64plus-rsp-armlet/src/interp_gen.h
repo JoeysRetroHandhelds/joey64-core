@@ -35,6 +35,7 @@ enum { ITP_K_MTX_LOAD = 1, ITP_K_MTX_MUL, ITP_K_POP, ITP_K_TRI, ITP_K_STATE, ITP
 void itp_rec_cmd(unsigned kind, uint32_t a, uint32_t b, uint64_t hash);
 void itp_rec_restart(void);              /* f3d_run starts (again) in the real task: the units start again, the marks stay */
 void itp_rec_vtx(uint32_t cmd_addr, uint32_t vsrc, unsigned nv, const double mv[16], const double pj[16]);
+void itp_rec_shape(void);                /* the load just recorded holds other vertices than the usual 16-byte ones */
 /* f3d.c (shadow replay): the matrices to transform this vertex load with; 0: leave DMEM as it is */
 int itp_shadow_vtx(uint32_t cmd_addr, double mv[16], double pj[16]);
 void itp_shadow_clip(uint32_t *w0, uint32_t *w1);
