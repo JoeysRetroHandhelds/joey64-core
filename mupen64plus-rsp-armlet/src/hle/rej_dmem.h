@@ -41,7 +41,7 @@ static const struct f2_layout l_lay_rej_fifo206 __attribute__((unused)) = {
     .mv = 0x00, .p = 0x40, .mvp = 0x80, .persp_norm = 0xdc, .viewport_scale = 0xe0, .viewport_trans = 0xe8, .clip_ratio = 0x186, .const31 = 0x1b0, .const30 = 0x1c0,
     .fog_mul = 0x1e0, .fog_ofs = 0x1e2, .texture = 0x1e4, .tex_scale_s = 0x1e8, .tex_scale_t = 0x1ea, .geom = 0x1ec, .mvp_valid = 0x1d9, .lights_valid = 0x1dc, .lights_size = 0x1dd,
     .light_raw = 0x1f8, .light_base = 0x200, .tg = 0x1d0, .light_scale = 0x1ce, .light_scale_zex = 0x1ce, .vtab = 0x380, .clipmask = 0, .culltab = 0x402, .in = 0x910, .in_end = 0x9b8,
-    .jump_table = 0x36e, .mw_max = 14, .geom_def = F2_GEOM_DEF, .movemem_tab = 0x2f0, .moveword_adj = 10238, .desc_light = 0x2e0, .desc_clip = 0x2e8, .out_bytes = 592, .out_toggle = 0x300 };
+    .jump_table = 0x36e, .mw_max = 14, .geom_def = F2_GEOM_DEF, .movemem_tab = 0x2f0, .moveword_adj = 10238, .desc_light = 0x2e0, .desc_clip = 0x2e8, .out_bytes = 592, .out_toggle = 0x300, .no_lit = 1 };
 /* F-Zero X's F3DFLX.Rej 2.03F: the state at other addresses (the jump table at 0x30e, the slots at 0x3b0 .. 0x8c4 with the table at 0x320, the cull table at 0x3a2, the display list buffer ending at 0xa58, output buffers of 512 bytes 0x350 apart) */
 static const struct f2_layout l_lay_rej_flx __attribute__((unused)) = {
     .mv = 0x00, .p = 0x40, .mvp = 0x80, .persp_norm = 0xdc, .viewport_scale = 0xe0, .viewport_trans = 0xe8, .clip_ratio = 0x186, .const31 = 0x1b0, .const30 = 0x1c0,
@@ -130,14 +130,16 @@ static inline void rej_ld_flx(const struct hle_task *t, struct rej_flx_lit *fl)
 }
 
 #include <stdlib.h>
+extern int itp_on;
+/* F3DEX.Rej 2.06's lighting (F3DEX2's, the scale at 0x1ce) runs here while interpolation records the tasks: the JIT's leave nothing to record. ARMLET_REJ206_LIT=1 always, 0 never. */
 static inline int rej206_lit_on(void)
 {
     static int on = -1;
     if (on < 0) {
         const char *e = getenv("ARMLET_REJ206_LIT");
-        on = !(e && e[0] == '0');
+        on = e && *e ? e[0] != '0' : 2;
     }
-    return on;
+    return f2L == &l_lay_rej_fifo206 && (on == 2 ? itp_on : on);
 }
 
 /* G_VTX, the part before the vertices: the lights set up when they changed (lit vertices), the MVP matrix when it is stale. Returns NULL, or the reason the task declines. */
@@ -148,9 +150,7 @@ static inline const char *rej_vtx_pre(struct hle_task *t, uint32_t w0)
         return "G_VTX with an unusual count";
     if (MUT(382, hle_dm16(t, F2_CLIP_RATIO) & 0x8000, 0))      /* the guard-band ratio multiplies as a signed lane in the microcode; the ratios of the GBI are 1 .. 6 */
         return "guard-band ratio out of range";
-    if (lit && f2L == &l_lay_rej_fifo206 && !rej206_lit_on())    /* (A/B switch: ARMLET_REJ206_LIT=0 keeps the old decline) */
-        return "lit vertices of a Rej text whose lighting is not modelled";
-    if (lit && f2L->no_lit)
+    if (lit && f2L->no_lit && !rej206_lit_on())
         return "lit vertices of a Rej text whose lighting is not modelled";
     if (lit && (f2L->rej_flags & REJ_LIT_FLX)) {
         {   /* (the valid byte is stored before it is tested) */
