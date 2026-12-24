@@ -22,6 +22,8 @@
 
 #pragma once
 
+#include <stdlib.h>
+
 namespace Vulkan
 {
 class Program;
@@ -31,10 +33,12 @@ class Shader;
 namespace RDP
 {
 // An upscale the shader banks' shifts can't do (3x, 5x, 6x, 7x): drawn with shaders/any_scale.inc's modules, whose
-// specialization constants hold the factor itself, across and down, instead of its log2.
+// specialization constants hold the factor itself, across and down, instead of its log2. Dev: N64_SCALE_ANY=1 draws
+// 2x, 4x and 8x with them too, to check them against the banks' own.
 static inline bool any_scale(unsigned factor)
 {
-	return (factor & (factor - 1)) != 0;
+	static const bool all = [] { const char *e = getenv("N64_SCALE_ANY"); return e && e[0] == '1'; }();
+	return (factor & (factor - 1)) != 0 || (all && factor > 1);
 }
 
 template <typename Program, typename Shader> struct Shaders;
