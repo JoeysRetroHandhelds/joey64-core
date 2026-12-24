@@ -793,6 +793,20 @@ static int rec_flat(const struct rec *r)
     }
     return 1;
 }
+/* A flat task that draws only into targets at most half as wide as the last scene's makes a texture (Jet Force Gemini and Mickey's Speedway draw each
+ * shadow, 64 wide, in a task of its own), not a picture: it is no part of the next one and does not end the history. The scene reads the texture
+ * from its own copy of RDRAM. */
+static unsigned g_scene_w, g_side;
+static int side_picture(const struct rec *r)
+{
+    unsigned i;
+    if (!two_on() || !g_scene_w || !r->ncimg || r->ncimg > 8)
+        return 0;
+    for (i = 0; i < r->ncimg; i++)
+        if (((r->cimg_fmt[i] & 0x3ff) + 1) * 2 > g_scene_w)
+            return 0;
+    return rec_flat(r);
+}
 static void let_go(struct slot *s)
 {
     unsigned i;
@@ -878,6 +892,13 @@ void itp_task_end(int native, const char *why)
                        (unsigned)(itr_offer_id >> 32), (unsigned)itr_offer_id);
         if (!native && why)
             note_declined(why);
+        return;
+    }
+    if (side_picture(&s->r)) {
+        unsigned n = ++g_side;
+        atomic_store(&s->state, 0);
+        if (n == 1 || n == 100 || n % 2000 == 0)
+            armlet_log(ITP_INFO, "interp: small pictures drawn on the side (shadows and the like), not the screen's: %u", n);
         return;
     }
     s->seq = ++g_seq;
@@ -971,6 +992,7 @@ void itp_task_end(int native, const char *why)
         }
         g_npre = 0;
         s->cimg = r_cimg;
+        g_scene_w = (s->r.cimg_fmt[s->r.ncimg - 1] & 0x3ff) + 1;
         g_tails_due = g_tails;
         g_tails = 0;
         if (g_tails_due)
