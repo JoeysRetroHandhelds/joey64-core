@@ -5,12 +5,13 @@
 #endif
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "m64p_plugin.h"
+#include "m64p_types.h"
 #include "rsp_1.1.h"
 #include "prsp_rdp_defer.h"
 #ifdef PRSP_NATIVE
-#include <string.h>
 #include "prsp_native.h"
 #endif
 
@@ -37,7 +38,17 @@ extern "C"
 	// knows run there, everything else on this RSP.
 	void hleInitiateRSP(RSP_INFO Rsp_Info, unsigned int *CycleCount);
 	int hleTryAudioTask(void);
+	extern m64p_rom_header ROM_HEADER; // the game's own header, zeroed when it closes (mupen64plus-core main/rom.c)
+	void DebugMessage(int level, const char *message, ...);
 	static bool hle_audio;
+
+	// Gauntlet Legends (NGX, Japan NGD) keeps its audio tasks on this RSP: mixed by the HLE plugin its RDRAM differs from
+	// cxd4's from the first task. Read when a game starts, so it never carries over to the next one. N64_HLE_AUDIO=1 or 0 wins.
+	static bool game_keeps_lle_audio(void)
+	{
+		const unsigned char *code = (const unsigned char *)&ROM_HEADER + 0x3b;
+		return memcmp(code, "NGX", 3) == 0 || memcmp(code, "NGD", 3) == 0;
+	}
 
 #ifdef PRSP_NATIVE
 	// Joey64 switch N64_RSP_NATIVE=1 (with N64_RSP_BJIT=1; the app sets both on every GPU): beebono's arMLEt task-level native graphics path
@@ -254,7 +265,10 @@ extern "C"
 #endif
 		RSP::rsp = Rsp_Info;
 		const char *env = getenv("N64_HLE_AUDIO");
-		hle_audio = !(env && *env == '0');
+		const bool lle_game = game_keeps_lle_audio();
+		hle_audio = env && *env ? *env != '0' : !lle_game;
+		if (lle_game || !hle_audio)
+			DebugMessage(M64MSG_INFO, "parallel-RSP: %s audio%s", hle_audio ? "HLE" : "LLE", lle_game ? " (Gauntlet Legends)" : "");
 		if (hle_audio)
 			hleInitiateRSP(Rsp_Info, nullptr);
 		*RSP::rsp.SP_PC_REG = 0x04001000 & 0x00000FFF; /* task init bug on Mupen64 */
