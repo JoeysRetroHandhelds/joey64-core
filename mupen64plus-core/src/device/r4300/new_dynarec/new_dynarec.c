@@ -3885,6 +3885,18 @@ void invalidate_cached_code_new_dynarec(struct r4300_core* r4300, uint32_t addre
     }
 }
 
+/* Joey64 (2026-12-24, reports 149, 736 and 4101: GoldenEye crashing on three stray words): the physical page
+ * (0x80000 + n) behind a TLB-mapped page of code, or -1 when it isn't in the TLB's 512 MB from RDRAM's start.
+ * GoldenEye's 0x7F000000 pages point into the cartridge (tlb_speed_hacks), whose buffer is its own allocation: more than
+ * 2 GB from RDRAM the page number fell outside memory_map and invalid_code, and compiling a block wrote there (an
+ * empty hash_table slot became 0x4000000000000000, read as a pointer later). The cartridge is never written, so such a
+ * page has no physical page to protect. */
+static int tlb_code_page(u_int vpage)
+{
+  uintptr_t offset=((uintptr_t)vpage<<12)+(uintptr_t)(g_dev.r4300.new_dynarec_hot_state.memory_map[vpage]<<2)-(uintptr_t)g_dev.rdram.dram;
+  return offset<0x20000000?(int)(offset>>12)+0x80000:-1;
+}
+
 // If a code block was found to be unmodified (bit was set in
 // restore_candidate) and it remains unmodified (bit is clear
 // in invalid_code) then move the entries for that 4K page from
@@ -3900,7 +3912,8 @@ void clean_blocks(u_int page)
       if((((uintptr_t)head->addr-(uintptr_t)out)<<(32-TARGET_SIZE_2))>0x60000000+(MAX_OUTPUT_BLOCK_SIZE<<(32-TARGET_SIZE_2))) {
         if(verify_dirty(head)==0) {
           //DebugMessage(M64MSG_VERBOSE, "Possibly Restore %x (%x)",head->vaddr, (intptr_t)head->addr);
-          u_int i,j;
+          u_int i;
+          int j;
           u_int inv=0;
           u_int start,end;
           if((signed int)head->vaddr>=0x80000000&&(signed int)head->vaddr<0x80800000) {
@@ -3919,13 +3932,12 @@ void clean_blocks(u_int page)
             for(i=start;i<=end;i++) {
               inv|=g_dev.r4300.cached_interp.invalid_code[i];
               assert((g_dev.r4300.new_dynarec_hot_state.memory_map[i]<<2)==(map_value<<2)); //mapping was already checked in verify_dirty
-              /* Joey64 (2026-11-30, player report 149: Odin 3, GoldenEye, SIGSEGV reading invalid_code[j] here from
-               * cc_interrupt): a page that isn't mapped now gives a j billions past the 1M-entry table. Such a block
-               * isn't restored (it stays dirty and is verified again before it runs). */
+              /* Joey64: a page that isn't mapped now: the block isn't restored (it stays dirty and is verified again
+               * before it runs). One in the cartridge has no physical page to check. */
               if((intptr_t)g_dev.r4300.new_dynarec_hot_state.memory_map[i]<0) { inv=1; break; }
-              j=(((uintptr_t)i<<12)+(uintptr_t)(g_dev.r4300.new_dynarec_hot_state.memory_map[i]<<2)-(uintptr_t)g_dev.rdram.dram+(uintptr_t)0x80000000)>>12;
-              if(j>=sizeof(g_dev.r4300.cached_interp.invalid_code)) { inv=1; break; }
-              inv|=g_dev.r4300.cached_interp.invalid_code[j];
+              j=tlb_code_page(i);
+              if(j>=0)
+                inv|=g_dev.r4300.cached_interp.invalid_code[j];
             }
           }
           else if((signed int)head->vaddr>=(signed int)0x80800000) {
@@ -13220,9 +13232,11 @@ static int new_recompile_block_once(int addr)
     if((signed int)start>=(signed int)0xC0000000) {
       assert(using_tlb);
       assert(g_dev.r4300.new_dynarec_hot_state.memory_map[i]!=-1);
-      j=(((uintptr_t)i<<12)+(uintptr_t)(g_dev.r4300.new_dynarec_hot_state.memory_map[i]<<2)-(uintptr_t)g_dev.rdram.dram+(uintptr_t)0x80000000)>>12;
-      g_dev.r4300.cached_interp.invalid_code[j]=0;
-      g_dev.r4300.new_dynarec_hot_state.memory_map[j]|=WRITE_PROTECT;
+      j=tlb_code_page(i);
+      if(j>=0) {
+        g_dev.r4300.cached_interp.invalid_code[j]=0;
+        g_dev.r4300.new_dynarec_hot_state.memory_map[j]|=WRITE_PROTECT;
+      }
       //DebugMessage(M64MSG_VERBOSE, "write protect physical page: %x (virtual %x)",j<<12,start);
     }
   }
