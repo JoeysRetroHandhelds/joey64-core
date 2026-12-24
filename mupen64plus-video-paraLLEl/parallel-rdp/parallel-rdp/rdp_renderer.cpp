@@ -3353,6 +3353,9 @@ void Renderer::init_snap()
     snap_checked = true;
     // Indexed counts, adaptive grouping, original blend on single-cycle draws.
     constexpr const char *mode = "4";
+    // Dev: N64_SNAP=0 leaves it off, to time a scale without it.
+    if (const char *e = getenv("N64_SNAP"); e && e[0] == '0')
+        return;
     if (!mode || *mode < '1' || *mode > '5' || caps.ubershader || texpack_bank ||
         debug_channel || (caps.upscaling != 2 && caps.upscaling != 4 && caps.upscaling != 8) ||
         ImplementationConstants::TileWidth != 8 || ImplementationConstants::TileHeight != 8)

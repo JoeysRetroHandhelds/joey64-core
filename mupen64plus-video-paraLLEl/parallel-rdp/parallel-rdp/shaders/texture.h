@@ -978,8 +978,8 @@ int texpack_levels(ivec2 size)
 // gradients at this pixel, perspective-correct: (ds/dx, dt/dx, ds/dy, dt/dy). Zero where w has no valid value.
 vec4 texpack_st_derivs(ivec4 stzw, ivec4 dstzw_dx, ivec4 dstzw_dy, int dx, bool perspective)
 {
-	ivec3 sx = SDX(dstzw_dx.xyw & ~0x1f);
-	ivec3 sy = SDY(dstzw_dy.xyw & ~0x7fff);
+	ivec3 sx = SLX(dstzw_dx.xyw & ~0x1f);
+	ivec3 sy = SLY(dstzw_dy.xyw & ~0x7fff);
 	ivec3 stw = stzw.xyw + sx * dx;
 	vec3 v = vec3(stw), gx = vec3(sx), gy = vec3(sy);
 	if (!perspective)

@@ -50,7 +50,7 @@ u8x4 interpolate_rgba(ivec4 rgba, ivec4 drgba_dx, ivec4 drgba_dy, int dx, int co
 #if SCALE_ANY
 	// (4 v + xoff dx / SCALE_X + yoff dy / SCALE_Y) / 16, in one floor.
 	ivec4 first_sub = (int(xoff) * SCALE_Y) * ivec4(i16x4(drgba_dx >> 14)) + (int(yoff) * SCALE_X) * ivec4(i16x4(drgba_dy >> 14));
-	snapped_rgba += i16x4(scale_floor(first_sub, 4 * SCALE_X * SCALE_Y));
+	snapped_rgba += i16x4(scale_small(first_sub, 4 * SCALE_X * SCALE_Y));
 	snapped_rgba >>= I16_C(2);
 #else
 	snapped_rgba <<= I16_C(2 + SCALING_LOG2);
@@ -119,8 +119,8 @@ void interpolate_stz(ivec4 stzw, ivec4 dstzw_dx, ivec4 dstzw_dy, int dx, int cov
 		// abs(flip_direction) is SCALE_X for a native-resolution LOD: a whole N64 pixel's step each way.
 		bool native_lod = abs(flip_direction) == SCALE_X;
 		ivec3 step_x = dstzw_dx.xyw & ~0x1f, step_y = dstzw_dy.xyw & ~0x7fff;
-		stw_dx = stw + sign(flip_direction) * (native_lod ? step_x : SDX(step_x));
-		stw_dy = stw + (native_lod ? step_y : SDY(step_y));
+		stw_dx = stw + sign(flip_direction) * (native_lod ? step_x : SLX(step_x));
+		stw_dy = stw + (native_lod ? step_y : SLY(step_y));
 #else
 		stw_dx = stw + flip_direction * ((dstzw_dx.xyw & ~0x1f) >> SCALING_LOG2);
 		if (SCALING_FACTOR > 1)
@@ -151,7 +151,7 @@ void interpolate_stz(ivec4 stzw, ivec4 dstzw_dx, ivec4 dstzw_dy, int dx, int cov
 
 	// Ensure that interpolation snaps as we expect on every "main" pixel,
 	// for subpixels, interpolate with quantized step factor.
-	z = stzw.z + dstzw_dx.z * SDX(dx) + SDX(dstzw_dx.z) * SMX(dx);
+	z = stzw.z + dstzw_dx.z * SDX(dx) + SZX(dstzw_dx.z) * SMX(dx);
 
 	int snapped_z = z >> 10;
 	int first_coverage = findLSB(coverage);

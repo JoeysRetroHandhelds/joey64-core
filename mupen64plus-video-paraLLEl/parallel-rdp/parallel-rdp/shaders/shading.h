@@ -43,7 +43,7 @@ const int SCALING_FACTOR = 1 << SCALING_LOG2;
 // interpolate_stz's depth alone.
 int interpolate_z_only(ivec4 stzw, ivec4 dstzw_dx, ivec4 dstzw_dy, int dx, int coverage)
 {
-	int z = stzw.z + dstzw_dx.z * SDX(dx) + SDX(dstzw_dx.z) * SMX(dx);
+	int z = stzw.z + dstzw_dx.z * SDX(dx) + SZX(dstzw_dx.z) * SMX(dx);
 	int snapped_z = z >> 10;
 	int first_coverage = findLSB(coverage);
 	int yoff = first_coverage >> 1;
