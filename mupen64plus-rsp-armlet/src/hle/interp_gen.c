@@ -61,7 +61,7 @@
 #define RD_SIZE 0x800000u
 #define BLK 64u
 #define NBLK (RD_SIZE / BLK)
-#define NSLOT 5             /* filling, waiting and running, and a second task beside two of them (g_over) */
+#define NSLOT 6             /* filling, waiting and running, each with the flat task before it (g_pre) */
 #define MAXU 4096
 
 int itp_on;
@@ -108,8 +108,9 @@ struct slot {
     unsigned path_n;
     _Atomic int state;          /* 0 free, 1 filling, 2 pending, 3 running */
     uint64_t seq;
+    uint64_t after;             /* the picture before this one: seq - 1, or the one before pre's */
+    struct slot *pre;           /* the flat task this picture began with */
     unsigned gen;
-    int over;                   /* a flat task drawn over the picture of the scene task with the same seq */
     PrspNativeSnap s0;
     const struct hle_ucode *uc;
     uint8_t *rdram;             /* 8 MiB, only the marked blocks meaningful */
@@ -757,15 +758,13 @@ int itp_nohold(void)
 }
 
 static struct slot *g_pending;
-/* A picture drawn by two tasks (Paper Mario: the scene, then its flat layer). The second one, all orthographic and into the image
- * the scene task ended in, is no picture of its own: it takes the scene's number, the history stays with the scenes, and its
- * commands go behind every generated picture of that scene. */
-static struct slot *g_over;             /* the second task waiting for the worker (g_pending's, or the one in work) */
-static _Atomic int g_two;               /* the scene before this one had a second task: the worker keeps its pictures until it comes */
-static uint32_t g_scene_cimg;           /* what the last scene task drew into last (0: it was flat, or a second task came already) */
-static unsigned g_scene_gen;
-static _Atomic uint64_t s_over;
-static int over_on(void)
+/* A picture drawn by two tasks (Paper Mario: one clears and draws a flat layer, the next the scene, into the same image). A flat
+ * task waits here for the next one. A scene into its image takes it along: its commands go in front of the scene's in every
+ * generated picture, and the scene's history is the scene before it. Anything else, and it was a picture of its own. */
+static struct slot *g_pre;
+static uint32_t g_pre_cimg;
+static _Atomic uint64_t s_two;
+static int two_on(void)
 {
     static int v = -1;
     if (v < 0) {
@@ -778,10 +777,19 @@ static int pj_flat(const double *pj);
 static int rec_flat(const struct rec *r)
 {
     unsigned i;
-    for (i = 0; i < r->n; i++)
-        if (r->u[i].tris && !pj_flat(r->u[i].pj))
-            return 0;
+    for (i = 0; i < r->n; i++) {
+        const struct unit *u = &r->u[i];
+        if (u->tris && (!pj_flat(u->pj) || fabs(u->mv[3]) + fabs(u->mv[7]) + fabs(u->mv[11]) > 1e-6))
+            return 0;           /* (a perspective the CPU multiplied into the model matrix counts too) */
+    }
     return 1;
+}
+static void let_go(struct slot *s)
+{
+    if (s->pre)
+        atomic_store(&s->pre->state, 0);
+    s->pre = NULL;
+    atomic_store(&s->state, 0);
 }
 static uint32_t g_real_bytes[8];
 static uint32_t g_real_cimg[8];  /* the colour images real tasks drew last, and which task (the present matches the generated frame to it) */
@@ -847,33 +855,9 @@ void itp_task_end(int native, const char *why)
             note_declined(why);
         return;
     }
-    {
-        const int flat = rec_flat(&s->r);
-        const uint32_t last = s->r.ncimg ? s->r.cimg[s->r.ncimg - 1] : 0;
-        s->over = over_on() && flat && last && last == g_scene_cimg && s->gen == g_scene_gen;
-        if (s->over) {
-            static int logged;
-            g_scene_cimg = 0;
-            atomic_store(&g_two, 1);
-            s->seq = g_seq;
-            if (!logged++)
-                armlet_log(ITP_INFO, "interp: a flat task draws over the scene's picture (%06x): taken as one picture", last);
-            atomic_fetch_add(&s_copy_bytes, (uint64_t)s->nblocks * BLK);
-            pthread_mutex_lock(&w_mx);
-            if (g_over)
-                atomic_store(&g_over->state, 0);
-            atomic_store(&s->state, 2);
-            g_over = s;
-            pthread_cond_signal(&w_cv);
-            pthread_mutex_unlock(&w_mx);
-            return;
-        }
-        if (g_scene_cimg)
-            atomic_store(&g_two, 0);            /* the scene before had none */
-        g_scene_cimg = flat ? 0 : last;
-        g_scene_gen = s->gen;
-    }
     s->seq = ++g_seq;
+    s->after = s->seq - 1;
+    s->pre = NULL;
     {
         unsigned i, j;
         for (i = 0; i < s->r.ncimg; i++) {
@@ -911,13 +895,36 @@ void itp_task_end(int native, const char *why)
         }
     }
     atomic_fetch_add(&s_copy_bytes, (uint64_t)s->nblocks * BLK);
+    if (two_on()) {
+        struct slot *pre = g_pre;
+        const uint32_t to = g_pre_cimg;
+        g_pre = NULL;
+        if (rec_flat(&s->r)) {
+            if (r_cimg) {
+                g_pre = s;
+                g_pre_cimg = r_cimg;
+                s = pre;                /* two flat ones in a row: the first was a picture */
+                if (!s)
+                    return;
+            } else if (pre)
+                atomic_store(&pre->state, 0);
+        } else if (pre) {
+            unsigned i;
+            for (i = 0; i < s->r.ncimg && s->r.cimg[i] != to; i++)
+                ;
+            if (i < s->r.ncimg && pre->gen == s->gen) {
+                static int logged;
+                s->pre = pre;
+                s->after = pre->seq - 1;
+                if (!logged++)
+                    armlet_log(ITP_INFO, "interp: a flat task begins the scene's picture (%06x): taken as one", to);
+            } else
+                atomic_store(&pre->state, 0);   /* a picture of its own; the numbers end the history */
+        }
+    }
     pthread_mutex_lock(&w_mx);
     if (g_pending) {
-        if (g_over && g_over->seq == g_pending->seq) {
-            atomic_store(&g_over->state, 0);
-            g_over = NULL;
-        }
-        atomic_store(&g_pending->state, 0);         /* the worker is behind: the older one is dropped */
+        let_go(g_pending);         /* the worker is behind: the older one is dropped */
         atomic_fetch_add(&s_dropped_busy, 1);
     }
     atomic_store(&s->state, 2);
@@ -1707,7 +1714,7 @@ static int plan(struct slot *s)
     }
     for (i = 0; i < n; i++)
         c[i].stat = c[i].mvw == cam;
-    if (!w_prev_has_view || w_prev_gen != s->gen || w_prev_seq + 1 != s->seq) {
+    if (!w_prev_has_view || w_prev_gen != s->gen || w_prev_seq != s->after) {
         atomic_fetch_add(&s_no_prev, 1);
         return 0;
     }
@@ -2108,8 +2115,8 @@ static void log_stats(void)
              atomic_load(&s_job_ns) / 1e6 / (double)(jobs ? jobs : 1), atomic_load(&s_job_max_ns) / 1e6,
              atomic_load(&s_wait_ns) / 1e6 / (double)(jobs ? jobs : 1));
     armlet_log(ITP_INFO, "%s", line);
-    if (atomic_load(&s_over))
-        armlet_log(ITP_INFO, "interp: pictures drawn by two tasks: %llu", (unsigned long long)atomic_load(&s_over));
+    if (atomic_load(&s_two))
+        armlet_log(ITP_INFO, "interp: pictures drawn by two tasks: %llu", (unsigned long long)atomic_load(&s_two));
     if (atomic_load(&s_own_w))
         armlet_log(ITP_INFO, "interp: draws whose modelview has its own w: %llu", (unsigned long long)atomic_load(&s_own_w));
     if (g_ident)
@@ -2123,9 +2130,8 @@ static _Atomic unsigned point_count = 1;
 static struct itp_stream replay_streams[5];
 /* Only the replay worker writes these. Include failed attempts in the cost. */
 static uint64_t stage_plan, stage_shadow, stage_submit;
-static int stash;                       /* this scene's pictures wait for its second task (g_two) */
-static unsigned stash_count;
-static struct slot *w_held;             /* the scene they are of */
+static uint8_t *pre_bytes;              /* the flat task's commands, in front of this job's pictures */
+static size_t pre_size, pre_cap;
 
 void itp_set_points(unsigned count)
 {
@@ -2299,13 +2305,13 @@ static int replay_point(struct slot *s, unsigned index, unsigned count)
             struct itp_stream *p = &replay_streams[index];
             if (!w_dx.st.len || w_dx.st.len > w_dx.st.keep)
                 return 0;
-            p->size = (size_t)w_dx.st.len;
+            p->size = pre_size + (size_t)w_dx.st.len;
             static int early;           /* the display can change its mind during a job */
             /* Also when the real picture waits: its first swap needs one point, not all three or five of them. */
             static int all = -1;
             if (all < 0) all = getenv("N64_P2_HOLD_ALL") != NULL; /* dev: the hold gets them all at once, as before */
             if (!index) early = itp_nohold() || (count > 1 && !all);
-            const int own = count > 1 || early || stash;
+            const int own = count > 1 || early || pre_size;
             if (own) {
                 if (p->capacity < p->size) {
                     void *larger = realloc(p->data, p->size);
@@ -2313,11 +2319,8 @@ static int replay_point(struct slot *s, unsigned index, unsigned count)
                     p->data = (uint8_t *)larger;
                     p->capacity = p->size;
                 }
-                memcpy(p->data, w_dx.st.bytes, p->size);
-                if (stash) {
-                    stash_count = index + 1;
-                    return 1;
-                }
+                memcpy(p->data, pre_bytes, pre_size);
+                memcpy(p->data + pre_size, w_dx.st.bytes, (size_t)w_dx.st.len);
                 if (early) {
                     if (index) {
                         itp_gpu_append(p, index, s->seq);
@@ -2348,82 +2351,63 @@ static int replay_point(struct slot *s, unsigned index, unsigned count)
     return 0;
 }
 
-/* The second task of the picture w_held's scene began: replayed as it is, once, behind each of the scene's pictures. */
-static void run_over(struct slot *s)
+/* The flat task the picture began with, replayed as it is. 0: it can't be, and the picture without it would be wrong. */
+static int run_pre(struct slot *s)
 {
-    struct slot *h = w_held;
-    static uint32_t *tex;
-    uint32_t cf[16];
-    unsigned i, n = stash_count, total = atomic_load(&point_count);
-    int rc, early;
-    if (!h || h->seq != s->seq || h->gen != s->gen || s->gen != atomic_load(&g_gen) || !n)
-        return;
-    for (i = 0; i < s->r.n; i++) {
-        memcpy(s->r.u[i].sub, s->r.u[i].mv, sizeof(s->r.u[i].sub));
-        s->r.u[i].ortho = 1;
-        s->r.u[i].hw = 1;
+    struct slot *q = s->pre;
+    unsigned i;
+    int rc;
+    pre_size = 0;
+    if (!q)
+        return 1;
+    for (i = 0; i < q->r.n; i++) {
+        memcpy(q->r.u[i].sub, q->r.u[i].mv, sizeof(q->r.u[i].sub));
+        q->r.u[i].ortho = 1;
+        q->r.u[i].hw = 1;
     }
-    w_cur_units = s->r.u;
-    w_cur_n = s->r.n;
+    w_cur_units = q->r.u;
+    w_cur_n = q->r.n;
     w_cur_rec = NULL;
     w_clip = 0;
     w_k = w_diverged = 0;
     fl_n = 0;
     probe_current = NULL;
-    w_dx.rdram = s->rdram;
-    w_dx.cand = s->uc;
+    w_dx.rdram = q->rdram;
+    w_dx.cand = q->uc;
     w_dx.st.keep = 8u << 20;
     w_dx.st.plain = 1;
     armlet_hle_fe_lock();
     itp_shadow_dx = &w_dx;
-    rc = armlet_hle_dx_run(&w_dx, s->uc, &s->s0);
+    rc = armlet_hle_dx_run(&w_dx, q->uc, &q->s0);
     itp_shadow_dx = NULL;
     armlet_hle_fe_unlock();
     if (rc != HLE_OK || w_diverged || w_k != w_cur_n || w_dx.st.len > w_dx.st.keep) {
         atomic_fetch_add(rc != HLE_OK ? &s_declined : &s_diverged, 1);
-        return;
+        return 0;
     }
-    if (!tex && !(tex = (uint32_t *)malloc(2 * NBLK * sizeof(uint32_t))))
-        return;
-    for (i = 0; i < n; i++) {
-        struct itp_stream *p = &replay_streams[i];
-        const size_t size = p->size + (size_t)w_dx.st.len;
-        if (p->capacity < size) {
-            void *larger = realloc(p->data, size);
-            if (!larger)
-                return;
-            p->data = (uint8_t *)larger;
-            p->capacity = size;
-        }
-        memcpy(p->data + p->size, w_dx.st.bytes, (size_t)w_dx.st.len);
-        p->size = size;
+    if (pre_cap < w_dx.st.len) {
+        void *larger = realloc(pre_bytes, (size_t)w_dx.st.len);
+        if (!larger)
+            return 0;
+        pre_bytes = (uint8_t *)larger;
+        pre_cap = (size_t)w_dx.st.len;
     }
-    /* the second task's textures, copied into the scene's snapshot: one list of blocks from one memory */
-    memcpy(tex, h->tex, h->ntex * sizeof(uint32_t));
-    {
-        unsigned nt = h->ntex;
-        for (i = 0; i < s->ntex; i++) {
-            const uint32_t b = s->tex[i];
-            mark_blk(h, b);
-            memcpy(h->rdram + b * BLK, s->rdram + b * BLK, BLK);
-            if (!(h->tmark[b >> 3] & (1u << (b & 7))))
-                tex[nt++] = b;
+    memcpy(pre_bytes, w_dx.st.bytes, (size_t)w_dx.st.len);
+    pre_size = (size_t)w_dx.st.len;
+    for (i = 0; i < q->ntex; i++) {             /* its textures join the scene's: one memory for both */
+        const uint32_t b = q->tex[i];
+        if (s->tmark[b >> 3] & (1u << (b & 7)))
+            continue;
+        if (!(s->mark[b >> 3] & (1u << (b & 7)))) {
+            s->mark[b >> 3] |= (uint8_t)(1u << (b & 7));
+            s->blocks[s->nblocks++] = b;
+            memcpy(s->rdram + b * BLK, q->rdram + b * BLK, BLK);
         }
-        for (i = 0; i < h->r.ncimg; i++) {
-            cf[2 * i] = h->r.cimg[i];
-            cf[2 * i + 1] = h->r.cimg_fmt[i];
-        }
-        early = itp_nohold() || total > 1;
-        if (!early && n > 1)
-            n = 1;
-        if (itp_gpu_submit(replay_streams, n, h->rdram, tex, nt, h->seq, cf, h->r.ncimg, early)) {
-            atomic_fetch_add(&s_submitted, 1);
-            atomic_fetch_add(&s_over, 1);
-            for (i = 1; early && i < n; i++)
-                itp_gpu_append(&replay_streams[i], i, h->seq);
-        } else
-            atomic_fetch_add(&s_gpu_fail, 1);
+        s->tmark[b >> 3] |= (uint8_t)(1u << (b & 7));
+        s->tex[s->ntex++] = b;
     }
+    atomic_fetch_add(&s_two, 1);
+    return 1;
 }
 
 #ifdef __ANDROID__
@@ -2440,9 +2424,9 @@ static void run_job(struct slot *s)
     uint64_t t0 = now_ns(), dt;
     atomic_fetch_add(&s_jobs, 1);
     unsigned count = g_ident ? 1 : atomic_load(&point_count);
+    if (!run_pre(s))
+        count = 0;
     flat_take(s);
-    stash = over_on() && atomic_load(&g_two);
-    stash_count = 0;
     for (unsigned point = 0; point < count; ++point)
         if (!replay_point(s, point, count)) break;
     keep_prev(s);
@@ -2585,14 +2569,14 @@ static void *worker(void *arg)
     for (;;) {
         struct slot *s;
         pthread_mutex_lock(&w_mx);
-        while (!g_pending && !g_over) {
+        while (!g_pending) {
 #ifdef __ANDROID__
             if (hint_session) {
                 struct timespec until;
                 clock_gettime(CLOCK_REALTIME, &until);
                 until.tv_nsec += 500000000;
                 if (until.tv_nsec >= 1000000000) { until.tv_nsec -= 1000000000; until.tv_sec++; }
-                if (pthread_cond_timedwait(&w_cv, &w_mx, &until) && !g_pending && !g_over) {
+                if (pthread_cond_timedwait(&w_cv, &w_mx, &until) && !g_pending) {
                     pthread_mutex_unlock(&w_mx);    /* the emulation thread never waits for this */
                     hint_close();
                     pthread_mutex_lock(&w_mx);
@@ -2602,32 +2586,12 @@ static void *worker(void *arg)
 #endif
             pthread_cond_wait(&w_cv, &w_mx);
         }
-        if (g_over && (!g_pending || g_over->seq < g_pending->seq)) {
-            s = g_over;
-            g_over = NULL;
-        } else {
-            s = g_pending;
-            g_pending = NULL;
-        }
+        s = g_pending;
+        g_pending = NULL;
         atomic_store(&s->state, 3);
         pthread_mutex_unlock(&w_mx);
-        if (s->over)
-            run_over(s);
-        else {
-            if (w_held)
-                atomic_store(&w_held->state, 0);        /* its second task never came */
-            w_held = NULL;
-            run_job(s);
-            if (stash && stash_count) {
-                w_held = s;
-                continue;
-            }
-        }
-        if (w_held && s->over) {
-            atomic_store(&w_held->state, 0);
-            w_held = NULL;
-        }
-        atomic_store(&s->state, 0);
+        run_job(s);
+        let_go(s);
     }
     return NULL;
 }
