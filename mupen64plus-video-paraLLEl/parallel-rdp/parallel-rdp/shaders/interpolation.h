@@ -26,10 +26,11 @@
 #include "data_structures.h"
 #include "clamping.h"
 #include "perspective.h"
+#include "scale_math.h"
 
 u8x4 interpolate_rgba(ivec4 rgba, ivec4 drgba_dx, ivec4 drgba_dy, int dx, int coverage)
 {
-	rgba += ((drgba_dx & ~0x1f) >> SCALING_LOG2) * dx;
+	rgba += SCALE_STEP_X(drgba_dx & ~0x1f, dx);
 
 	// RGBA is interpolated to 9-bit. The last bit is used to deal with clamping.
 	// Slight underflow below 0 is clamped to 0 and slight overflow above 0xff is clamped to 0xff.
@@ -46,9 +47,16 @@ u8x4 interpolate_rgba(ivec4 rgba, ivec4 drgba_dx, ivec4 drgba_dy, int dx, int co
 	int first_coverage = findLSB(coverage);
 	i16 yoff = i16(first_coverage >> 1);
 	i16 xoff = i16((first_coverage & 1) << 1) + (yoff & I16_C(1));
+#if SCALE_ANY
+	// (4 v + xoff dx / SCALE_X + yoff dy / SCALE_Y) / 16, in one floor.
+	ivec4 first_sub = (int(xoff) * SCALE_Y) * ivec4(i16x4(drgba_dx >> 14)) + (int(yoff) * SCALE_X) * ivec4(i16x4(drgba_dy >> 14));
+	snapped_rgba += i16x4(scale_floor(first_sub, 4 * SCALE_X * SCALE_Y));
+	snapped_rgba >>= I16_C(2);
+#else
 	snapped_rgba <<= I16_C(2 + SCALING_LOG2);
 	snapped_rgba += xoff * i16x4(drgba_dx >> 14) + yoff * i16x4(drgba_dy >> 14);
 	snapped_rgba >>= I16_C(4 + SCALING_LOG2);
+#endif
 	return clamp_9bit(snapped_rgba);
 }
 
@@ -58,7 +66,7 @@ void interpolate_st_copy(SpanSetup span, ivec4 dstzw_dx, int x, bool perspective
 	int dx = flip ? (x - span.start_x) : (span.end_x - x);
 
 	// For copy pipe, we should duplicate pixels when scaling, there is no filtering we can (or should!) do.
-	dx >>= SCALING_LOG2;
+	dx = SDX(dx);
 
 	// Snap DX to where we perform interpolation (once per N output pixels).
 	int snapped_dx = dx & global_constants.fb_info.dx_mask;
@@ -75,9 +83,16 @@ void interpolate_st_copy(SpanSetup span, ivec4 dstzw_dx, int x, bool perspective
 		st = no_perspective_divide(stw >> 16);
 }
 
+#if SCALE_ANY
+int scale_centroid_z(int snapped_z, int xoff, int yoff, int dzdx, int dzdy)
+{
+	return (snapped_z + scale_floor(xoff * SCALE_Y * dzdx + yoff * SCALE_X * dzdy, 4 * SCALE_X * SCALE_Y)) >> 3;
+}
+#endif
+
 ivec2 interpolate_st_single(ivec4 stzw, ivec4 dstzw_dx, int dx, bool perspective)
 {
-	ivec3 stw = stzw.xyw + ((dstzw_dx.xyw & ~0x1f) >> SCALING_LOG2) * dx;
+	ivec3 stw = stzw.xyw + SCALE_STEP_X(dstzw_dx.xyw & ~0x1f, dx);
 	stw >>= 16;
 	ivec2 st;
 
@@ -95,16 +110,24 @@ ivec2 interpolate_st_single(ivec4 stzw, ivec4 dstzw_dx, int dx, bool perspective
 void interpolate_stz(ivec4 stzw, ivec4 dstzw_dx, ivec4 dstzw_dy, int dx, int coverage, bool perspective, bool uses_lod,
                      int flip_direction, out ivec2 st, out ivec2 st_dx, out ivec2 st_dy, out int z, inout bool st_overflow)
 {
-	ivec3 stw = stzw.xyw + ((dstzw_dx.xyw & ~0x1f) >> SCALING_LOG2) * dx;
+	ivec3 stw = stzw.xyw + SCALE_STEP_X(dstzw_dx.xyw & ~0x1f, dx);
 	ivec3 stw_dx, stw_dy;
 
 	if (uses_lod)
 	{
+#if SCALE_ANY
+		// abs(flip_direction) is SCALE_X for a native-resolution LOD: a whole N64 pixel's step each way.
+		bool native_lod = abs(flip_direction) == SCALE_X;
+		ivec3 step_x = dstzw_dx.xyw & ~0x1f, step_y = dstzw_dy.xyw & ~0x7fff;
+		stw_dx = stw + sign(flip_direction) * (native_lod ? step_x : SDX(step_x));
+		stw_dy = stw + (native_lod ? step_y : SDY(step_y));
+#else
 		stw_dx = stw + flip_direction * ((dstzw_dx.xyw & ~0x1f) >> SCALING_LOG2);
 		if (SCALING_FACTOR > 1)
 			stw_dy = stw + abs(flip_direction) * ((dstzw_dy.xyw & ~0x7fff) >> SCALING_LOG2);
 		else
 			stw_dy = stw + ((dstzw_dy.xyw & ~0x7fff) >> SCALING_LOG2);
+#endif
 	}
 
 	if (perspective)
@@ -128,15 +151,19 @@ void interpolate_stz(ivec4 stzw, ivec4 dstzw_dx, ivec4 dstzw_dy, int dx, int cov
 
 	// Ensure that interpolation snaps as we expect on every "main" pixel,
 	// for subpixels, interpolate with quantized step factor.
-	z = stzw.z + dstzw_dx.z * (dx >> SCALING_LOG2) + (dstzw_dx.z >> SCALING_LOG2) * (dx & (SCALING_FACTOR - 1));
+	z = stzw.z + dstzw_dx.z * SDX(dx) + SDX(dstzw_dx.z) * SMX(dx);
 
 	int snapped_z = z >> 10;
 	int first_coverage = findLSB(coverage);
 	int yoff = first_coverage >> 1;
 	int xoff = ((first_coverage & 1) << 1) + (yoff & I16_C(1));
+#if SCALE_ANY
+	snapped_z = scale_centroid_z(snapped_z, xoff, yoff, dstzw_dx.z >> 10, dstzw_dy.z >> 10);
+#else
 	snapped_z <<= 2 + SCALING_LOG2;
 	snapped_z += xoff * (dstzw_dx.z >> 10) + yoff * (dstzw_dy.z >> 10);
 	snapped_z >>= 5 + SCALING_LOG2;
+#endif
 
 	z = clamp_z(snapped_z);
 }

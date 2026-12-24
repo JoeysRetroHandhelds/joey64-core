@@ -271,6 +271,8 @@ void CommandProcessor::init_renderer()
 		factor = 4;
 	else if (flags & COMMAND_PROCESSOR_FLAG_UPSCALING_2X_BIT)
 		factor = 2;
+	else if (flags & COMMAND_PROCESSOR_UPSCALING_FACTOR_MASK)
+		factor = std::min(8u, unsigned(flags & COMMAND_PROCESSOR_UPSCALING_FACTOR_MASK) >> COMMAND_PROCESSOR_UPSCALING_FACTOR_SHIFT);
 
 	if (factor != 1)
 		LOGI("Enabling upscaling: %ux.\n", factor);
@@ -291,7 +293,7 @@ void CommandProcessor::init_renderer()
 
 #ifndef PARALLEL_RDP_SHADER_DIR
 	Vulkan::ResourceLayout layout;
-	BankDevice bank_device{device, renderer.sample_major()};	shader_bank.reset(new ShaderBank(bank_device, layout, [&](const char *name, const char *define) -> int {
+	BankDevice bank_device{device, renderer.sample_major(), any_scale(renderer.get_scaling_factor())};	shader_bank.reset(new ShaderBank(bank_device, layout, [&](const char *name, const char *define) -> int {
 		if (strncmp(name, "vi_", 3) == 0)
 			return vi.resolve_shader_define(name, define);
 		else
@@ -534,7 +536,7 @@ void *CommandProcessor::enable_texpack(size_t max_bytes, size_t &bytes, TexpackI
 		{
 			texpack_image = img;
 			Vulkan::ResourceLayout layout;
-			BankDevice bank_device{device, renderer.sample_major()};			texpack_bank.reset(new TexpackShaderBank(bank_device, layout, [&](const char *name, const char *define) -> int {
+			BankDevice bank_device{device, renderer.sample_major(), any_scale(renderer.get_scaling_factor())};			texpack_bank.reset(new TexpackShaderBank(bank_device, layout, [&](const char *name, const char *define) -> int {
 				return renderer.resolve_shader_define(name, define);
 			}));
 			renderer.set_texpack(texpack_bank.get(), {}, img);
@@ -569,7 +571,7 @@ void *CommandProcessor::enable_texpack(size_t max_bytes, size_t &bytes, TexpackI
 		return nullptr;
 
 	Vulkan::ResourceLayout layout;
-	BankDevice bank_device{device, renderer.sample_major()};	texpack_bank.reset(new TexpackShaderBank(bank_device, layout, [&](const char *name, const char *define) -> int {
+	BankDevice bank_device{device, renderer.sample_major(), any_scale(renderer.get_scaling_factor())};	texpack_bank.reset(new TexpackShaderBank(bank_device, layout, [&](const char *name, const char *define) -> int {
 		return renderer.resolve_shader_define(name, define);
 	}));
 	renderer.set_texpack(texpack_bank.get(), std::move(texels), {});
@@ -1569,7 +1571,7 @@ void CommandProcessor::op_texture_rectangle(const uint32_t *words)
 		{
 			setup.yl = setup.yl + 1;
 			const int32_t sf_x = int32_t(renderer.get_scaling_factor());
-			setup.xl += ((sf_x - 1) << 15) / sf_x;
+			setup.xl += (((sf_x - 1) << 15) + sf_x - 1) / sf_x; // up: times sf_x it has to reach that sub-column
 			setup.xm = setup.xl;
 		}
 	}
@@ -1649,7 +1651,7 @@ void CommandProcessor::op_texture_rectangle_flip(const uint32_t *words)
 		{
 			setup.yl = setup.yl + 1;
 			const int32_t sf_x = int32_t(renderer.get_scaling_factor());
-			setup.xl += ((sf_x - 1) << 15) / sf_x;
+			setup.xl += (((sf_x - 1) << 15) + sf_x - 1) / sf_x; // up: times sf_x it has to reach that sub-column
 			setup.xm = setup.xl;
 		}
 	}

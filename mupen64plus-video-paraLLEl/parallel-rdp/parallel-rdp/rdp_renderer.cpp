@@ -951,7 +951,7 @@ bool Renderer::init_internal_upscaling_factor(const RendererOptions &options)
 	}
 
 	caps.upscaling = factor;
-	use_planes = factor > 1 && use_sample_planes(device->get_gpu_properties().deviceName);
+	use_planes = factor > 1 && !any_scale(factor) && use_sample_planes(device->get_gpu_properties().deviceName);
 	caps.super_sample_readback = options.super_sampled_readback;
 	caps.super_sample_readback_dither = options.super_sampled_readback_dither;
 
@@ -3440,7 +3440,7 @@ bool Renderer::quad_ready()
 		unsigned v = e ? unsigned(strtoul(e, nullptr, 0)) : 0u;
 		return v == 1 ? 4u : v;
 	}();
-	if (from == 0 || caps.upscaling < from || caps.upscaling < 2 || quad_failed)
+	if (from == 0 || caps.upscaling < from || caps.upscaling < 2 || any_scale(caps.upscaling) || quad_failed)
 		return false;
 	if (texpack_bank || caps.no_storage_8bit || caps.no_storage_16bit || debug_channel ||
 	    ImplementationConstants::TileWidth != 8 || ImplementationConstants::TileHeight != 8)
@@ -3728,7 +3728,7 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 	if (caps.timestamp >= 2)
 		start_ts = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
-	uint32_t scale_log2_bit = (upscaling ? Util::trailing_zeroes(caps.upscaling) : 0u) << RASTERIZATION_UPSCALING_LOG2_BIT_OFFSET;
+	const uint32_t scale_log2_bit = raster_scale_log2_bits(upscaling), scale_any_bits = raster_scale_any_bits(upscaling);
 
 	for (size_t i = 0; i < num_raster_states(); i++)
 	{
@@ -3766,7 +3766,7 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 
 		cmd.set_specialization_constant(7, state.dither |
 		                                   (state.texture_size << 8u) |
-		                                   (state.texture_fmt << 16u));
+		                                   (state.texture_fmt << 16u) | scale_any_bits);
 		cmd.set_specialization_constant_mask(0xff);
 		bool use_native = false;
 		if (native_raster && !upscaling && !texpack_bank)
@@ -3781,7 +3781,8 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 					// The bank's program draws it: without the shortcut marks, so no extra pipeline is made for them.
 					cmd.set_program(shader_bank->rasterizer);
 					cmd.set_specialization_constant(7, (state.dither & ~((state.dither & 128u) ? 224u : 192u)) |
-					                                   (state.texture_size << 8u) | (state.texture_fmt << 16u));
+					                                   (state.texture_size << 8u) | (state.texture_fmt << 16u) |
+					                                   scale_any_bits);
 				}
 			}
 		}
@@ -3886,8 +3887,10 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 				else
 					pipeline_worker->push(std::move(compile));
 			}
-			cmd.set_specialization_constant_mask(7);
+			cmd.set_specialization_constant_mask(scale_any_bits ? 0x87 : 7);
 			cmd.set_specialization_constant(2, scale_log2_bit);
+			if (scale_any_bits)
+				cmd.set_specialization_constant(7, scale_any_bits);
             // Only a fallback dispatch with the very same hash needs this job.
             if (cbef_general_only && cbef_early_key.load(std::memory_order_acquire))
             {
@@ -7017,11 +7020,33 @@ void Renderer::PipelineExecutor::notify_work_locked(const Vulkan::DeferredPipeli
 	done->fetch_add(1, std::memory_order_release);
 }
 
+// The rasterizer's scale: its log2 in constant 2, or with any_scale the factor in constant 7, across in bits 24-27 and
+// down in bits 28-31 (0 = not used: the bank's own modules).
+uint32_t Renderer::raster_scale_log2_bits(bool upscale) const
+{
+	return (upscale && !any_scale(caps.upscaling) ? Util::trailing_zeroes(caps.upscaling) : 0u) << RASTERIZATION_UPSCALING_LOG2_BIT_OFFSET;
+}
+
+uint32_t Renderer::raster_scale_any_bits(bool upscale) const
+{
+	return any_scale(caps.upscaling) ? (upscale ? caps.upscaling : 1u) * 0x11000000u : 0u;
+}
+
+// A rasterizer pipeline's constants are for this renderer's upscaled passes (its native ones at 1x).
+bool Renderer::raster_at_scale(const uint32_t *constants) const
+{
+	return any_scale(caps.upscaling) ? (constants[7] & 0xff000000u) == raster_scale_any_bits(true) :
+	       ((constants[2] >> RASTERIZATION_UPSCALING_LOG2_BIT_OFFSET) & 3u) == Util::trailing_zeroes(caps.upscaling);
+}
+
 void Renderer::set_span_setup_constants(Vulkan::CommandBuffer &cmd, bool upscale)
 {
 	cmd.set_specialization_constant_mask(3);
 	cmd.set_specialization_constant(0, (upscale ? caps.upscaling : 1) * ImplementationConstants::DefaultWorkgroupSize);
-	cmd.set_specialization_constant(1, upscale ? Util::trailing_zeroes(caps.upscaling) : 0u);
+	if (any_scale(caps.upscaling))
+		cmd.set_specialization_constant(1, (upscale ? caps.upscaling : 1u) * 0x11u); // across, down << 4
+	else
+		cmd.set_specialization_constant(1, upscale ? Util::trailing_zeroes(caps.upscaling) : 0u);
 }
 
 // Joey64 (2026-12-12): writes each raster state's work-list base at .x of the second run of indirect entries (the binning shader adds it
@@ -7147,8 +7172,10 @@ void Renderer::set_depth_blend_constants(Vulkan::CommandBuffer &cmd, uint32_t fm
 	cmd.set_specialization_constant(5, joey_max_prims());
 	cmd.set_specialization_constant(6, upscaled ? caps.max_width : Limits::MaxWidth);
 	// Bit 8: the flat upscaled RDRAM layout (memory_interfacing.h JOEY_UP_FLAT).
-	cmd.set_specialization_constant(7, uint32_t(force_write_mask || (!is_host_coherent && !upscaled)) |
-	                                   ((upscaled ? Util::trailing_zeroes(caps.upscaling) : 0u) << 1u) |
+	// Bits 1-7: the scale's log2, or with any_scale bits 9-12 across and 13-16 down.
+	const uint32_t scale_bits = any_scale(caps.upscaling) ? (upscaled ? caps.upscaling : 1u) * 0x2200u :
+	                            (upscaled ? Util::trailing_zeroes(caps.upscaling) : 0u) << 1u;
+	cmd.set_specialization_constant(7, uint32_t(force_write_mask || (!is_host_coherent && !upscaled)) | scale_bits |
 	                                   (upscaled && joey_up_flat ? 0x100u : 0u));
 	// Joey64 DEV N64_DB_STRIP=1..11 (1-7: Tennis plan step 5 M2/M2b, timing only, pictures wrong; 8-11: register-cut candidates, pictures exact): depth_blend.comp's JOEY_STRIP,
 	// in bits 16+ of constant 6 (MAX_WIDTH stays in the low 16). Not for the ubershader, which reads constant 6 whole.
@@ -7271,11 +7298,13 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 		{
 			cmd.set_program(texpack_bank ? (texpack_image ? texpack_bank->rasterizer_img : texpack_bank->rasterizer) :
 			                shader_bank->rasterizer);
-			cmd.set_specialization_constant_mask(7);
+			const uint32_t scale_any_bits = raster_scale_any_bits(upscaled != 0);
+			cmd.set_specialization_constant_mask(scale_any_bits ? 0x87 : 7);
 			cmd.set_specialization_constant(0, ImplementationConstants::TileWidth);
 			cmd.set_specialization_constant(1, ImplementationConstants::TileHeight);
-			cmd.set_specialization_constant(2, (upscaled ? Util::trailing_zeroes(caps.upscaling) : 0u)
-			                                   << RASTERIZATION_UPSCALING_LOG2_BIT_OFFSET);
+			cmd.set_specialization_constant(2, raster_scale_log2_bits(upscaled != 0));
+			if (scale_any_bits)
+				cmd.set_specialization_constant(7, scale_any_bits);
 			add();
 		}
 
@@ -7558,8 +7587,7 @@ void Renderer::build_pipelines_ahead(const Vulkan::PipelineRecord *records, size
                     item.program->get_pipeline(item.hash).pipeline != VK_NULL_HANDLE)
                     continue;
                 if (item.program == shader_bank->rasterizer && item.potential_static_state.spec_constant_mask == 0xff &&
-                    ((item.potential_static_state.spec_constants[2] >> RASTERIZATION_UPSCALING_LOG2_BIT_OFFSET) & 3u)
-                        != Util::trailing_zeroes(caps.upscaling))
+                    !raster_at_scale(item.potential_static_state.spec_constants))
                     continue;
                 job->list.push_back(std::move(item));
             }
@@ -7621,8 +7649,7 @@ void Renderer::build_pipelines_ahead(const Vulkan::PipelineRecord *records, size
                 if (!device->resolve_pipeline_record(records[i], item) ||
                     item.program != shader_bank->rasterizer ||
                     item.potential_static_state.spec_constant_mask != 0xff ||
-                    ((item.potential_static_state.spec_constants[2] >> RASTERIZATION_UPSCALING_LOG2_BIT_OFFSET) & 3u)
-                       != Util::trailing_zeroes(caps.upscaling) ||
+                    !raster_at_scale(item.potential_static_state.spec_constants) ||
                     item.program->get_pipeline(item.hash).pipeline != VK_NULL_HANDLE)
                     continue;
                 LOGI("paraLLEl-RDP early: learned queued %016llx from %u\n", (unsigned long long)item.hash, unsigned(i));

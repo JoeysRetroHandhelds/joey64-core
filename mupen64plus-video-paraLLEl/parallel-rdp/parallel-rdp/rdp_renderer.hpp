@@ -679,6 +679,9 @@ private:
 public:
 	void prewarm_native_draws();
 private:
+	uint32_t raster_scale_log2_bits(bool upscale) const;
+	uint32_t raster_scale_any_bits(bool upscale) const;
+	bool raster_at_scale(const uint32_t *constants) const;
 	void set_span_setup_constants(Vulkan::CommandBuffer &cmd, bool upscale);
 	void set_tile_binning_constants(Vulkan::CommandBuffer &cmd, bool upscale);
 	void set_depth_blend_constants(Vulkan::CommandBuffer &cmd, uint32_t fmt, bool same_addr,

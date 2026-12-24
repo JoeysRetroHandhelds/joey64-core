@@ -35,11 +35,20 @@ layout(constant_id = 0) const uint RDRAM_SIZE = 0;
 layout(constant_id = 7) const int RDRAM_INCOHERENT_SCALING = 0;
 const bool RDRAM_INCOHERENT = (RDRAM_INCOHERENT_SCALING & 1) != 0;
 // Bits 1-7 the upscale's log2; bit 8 (Joey64) the flat upscaled RDRAM layout (joey_upscale_pages.h).
+// SCALE_ANY: bits 9-12 the factor across, 13-16 down, instead of the log2.
+#if SCALE_ANY
+const int SCALE_X = (RDRAM_INCOHERENT_SCALING >> 9) & 15;
+const int SCALE_Y = (RDRAM_INCOHERENT_SCALING >> 13) & 15;
+#else
 const int SCALING_LOG2 = (RDRAM_INCOHERENT_SCALING >> 1) & 0x7f;
+#endif
 const bool JOEY_UP_FLAT = (RDRAM_INCOHERENT_SCALING & 0x100) != 0;
+#if !SCALE_ANY
 const int SCALING_FACTOR = 1 << SCALING_LOG2;
-const bool RDRAM_UNSCALED_WRITE_MASK = RDRAM_INCOHERENT && SCALING_LOG2 == 0;
-const bool RDRAM_SCALED_WRITE_MASK = RDRAM_INCOHERENT && SCALING_LOG2 != 0;
+#endif
+#include "scale_math.h"
+const bool RDRAM_UNSCALED_WRITE_MASK = RDRAM_INCOHERENT && SCALE_NATIVE;
+const bool RDRAM_SCALED_WRITE_MASK = RDRAM_INCOHERENT && SCALE_UP;
 
 const uint RDRAM_MASK_8 = RDRAM_SIZE - 1u;
 const uint RDRAM_MASK_16 = RDRAM_MASK_8 >> 1u;
@@ -47,11 +56,11 @@ const uint RDRAM_MASK_32 = RDRAM_MASK_8 >> 2u;
 
 // Joey64 (2026-12-13): upscaled RDRAM is paged (joey_upscale_pages.h); native RDRAM (SCALING_LOG2 0) is not.
 #define JOEY_UP_WORD(i) vram32.data[i]
-#define JOEY_LAYOUT_SAMPLES (1u << (2u * uint(SCALING_LOG2)))
+#define JOEY_LAYOUT_SAMPLES SCALE_SAMPLES
 #include "joey_upscale_pages.h"
 uint joey_up(uint e, uint k, uint slice)
 {
-	return SCALING_LOG2 == 0 ? e : joey_paged(e, k, slice);
+	return SCALE_NATIVE ? e : joey_paged(e, k, slice);
 }
 
 layout(constant_id = 1) const int FB_FMT = 0;
@@ -327,15 +336,15 @@ void init_tile(uvec2 coord, uint fb_width, uint fb_height, uint fb_addr_index, u
 	current_depth_dirty = false;
 	if (all(lessThan(coord, uvec2(fb_width, fb_height))))
 	{
-		uvec2 slice2d = coord & (SCALING_FACTOR - 1);
-		coord >>= SCALING_LOG2;
-		uint slice = slice2d.y * SCALING_FACTOR + slice2d.x;
+		uvec2 slice2d = SCALE_SUB(uvec2, coord);
+		coord = SCALE_PIXEL(uvec2, coord);
+		uint slice = slice2d.y * SCALE_X + slice2d.x;
 
-		uint index = fb_addr_index + (fb_width >> SCALING_LOG2) * coord.y + coord.x;
+		uint index = fb_addr_index + SDX(fb_width) * coord.y + coord.x;
 		color_fb_index = index;
 		load_vram_color(index, slice);
 
-		index = fb_depth_addr_index + (fb_width >> SCALING_LOG2) * coord.y + coord.x;
+		index = fb_depth_addr_index + SDX(fb_width) * coord.y + coord.x;
 		load_vram_depth(index, slice);
 	}
 }
@@ -390,11 +399,11 @@ void finish_tile(uvec2 coord, uint fb_width, uint fb_height, uint fb_addr_index,
 		current_depth_dirty = false;
 	}
 
-	uint unscaled_fb_width = fb_width >> SCALING_LOG2;
+	uint unscaled_fb_width = SDX(fb_width);
 
-	uvec2 slice2d = coord & (SCALING_FACTOR - 1);
-	coord >>= SCALING_LOG2;
-	uint slice = slice2d.y * SCALING_FACTOR + slice2d.x;
+	uvec2 slice2d = SCALE_SUB(uvec2, coord);
+	coord = SCALE_PIXEL(uvec2, coord);
+	uint slice = slice2d.y * SCALE_X + slice2d.x;
 
 	uint index = fb_addr_index + unscaled_fb_width * coord.y + coord.x;
 	store_vram_color(index, slice);

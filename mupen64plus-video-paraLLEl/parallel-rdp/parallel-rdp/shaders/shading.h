@@ -24,8 +24,13 @@
 #define SHADING_H_
 
 #ifdef RASTERIZER_SPEC_CONSTANT
+#if SCALE_ANY
+const int SCALE_X = (DITHER_TEX_SIZE_TEX_FMT >> 24) & 15;
+const int SCALE_Y = (DITHER_TEX_SIZE_TEX_FMT >> 28) & 15;
+#else
 const int SCALING_LOG2 = int((uint(STATIC_STATE_FLAGS) >> uint(RASTERIZATION_UPSCALING_LOG2_BIT_OFFSET)) & 3u);
 const int SCALING_FACTOR = 1 << SCALING_LOG2;
+#endif
 #endif
 
 #include "coverage.h"
@@ -38,14 +43,18 @@ const int SCALING_FACTOR = 1 << SCALING_LOG2;
 // interpolate_stz's depth alone.
 int interpolate_z_only(ivec4 stzw, ivec4 dstzw_dx, ivec4 dstzw_dy, int dx, int coverage)
 {
-	int z = stzw.z + dstzw_dx.z * (dx >> SCALING_LOG2) + (dstzw_dx.z >> SCALING_LOG2) * (dx & (SCALING_FACTOR - 1));
+	int z = stzw.z + dstzw_dx.z * SDX(dx) + SDX(dstzw_dx.z) * SMX(dx);
 	int snapped_z = z >> 10;
 	int first_coverage = findLSB(coverage);
 	int yoff = first_coverage >> 1;
 	int xoff = ((first_coverage & 1) << 1) + (yoff & I16_C(1));
+#if SCALE_ANY
+	snapped_z = scale_centroid_z(snapped_z, xoff, yoff, dstzw_dx.z >> 10, dstzw_dy.z >> 10);
+#else
 	snapped_z <<= 2 + SCALING_LOG2;
 	snapped_z += xoff * (dstzw_dx.z >> 10) + yoff * (dstzw_dy.z >> 10);
 	snapped_z >>= 5 + SCALING_LOG2;
+#endif
 	return clamp_z(snapped_z);
 }
 
@@ -62,7 +71,7 @@ struct QuadShared
 
 bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded, inout QuadShared qs)
 #else
-#define JOEY_NEXT_SPAN (SCALING_FACTOR * span_offsets.offset + (y - SCALING_FACTOR * span_offsets.ylo + 1))
+#define JOEY_NEXT_SPAN (SCALE_Y * span_offsets.offset + (y - SCALE_Y * span_offsets.ylo + 1))
 #if TB
 #define JOEY_NEXT_VALID (uint(texelFetch(tb_span, JOEY_NEXT_SPAN * 4 + 3).w) >> 16u) != 0u
 #define JOEY_NEXT_STW texelFetch(tb_span, JOEY_NEXT_SPAN * 4 + 1).xyw >> 16
@@ -80,20 +89,25 @@ bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded)
 #endif
 {
 	SpanInfoOffsets span_offsets = load_span_offsets(primitive_index);
-	if ((y < (SCALING_FACTOR * span_offsets.ylo)) || (y > (span_offsets.yhi * SCALING_FACTOR + (SCALING_FACTOR - 1))))
+	if ((y < (SCALE_Y * span_offsets.ylo)) || (y > (span_offsets.yhi * SCALE_Y + (SCALE_Y - 1))))
 		return false;
 
 	uint setup_flags = uint(triangle_setup_flags(primitive_index));
-	if (SCALING_FACTOR > 1)
+	if (SCALE_X > 1)
 	{
 		if ((setup_flags & TRIANGLE_SETUP_DISABLE_UPSCALING_BIT) != 0u)
 		{
+#if SCALE_ANY
+			x -= SMX(x);
+			y -= SMY(y);
+#else
 			x &= ~(SCALING_FACTOR - 1);
 			y &= ~(SCALING_FACTOR - 1);
+#endif
 		}
 	}
 
-	SpanSetup span_setup = load_span_setup(SCALING_FACTOR * span_offsets.offset + (y - SCALING_FACTOR * span_offsets.ylo));
+	SpanSetup span_setup = load_span_setup(SCALE_Y * span_offsets.offset + (y - SCALE_Y * span_offsets.ylo));
 	if (span_setup.valid_line == U16_C(0))
 		return false;
 
@@ -204,7 +218,7 @@ bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded)
 		{
 			int dx_full = flip ? (x - span_setup.start_x) : (span_setup.end_x - x);
 			ivec2 st_fine = st;
-			st_fine.x += (s_offset << 5) + (((dx_full & (SCALING_FACTOR - 1)) << 5) >> SCALING_LOG2);
+			st_fine.x += (s_offset << 5) + SDX(SMX(dx_full) << 5);
 			// at the sub-pixel's centre, as GLideN64 samples (else up to (SF - 1) / (2 SF) of a texel past the
 			// last one at the right and bottom edges, wrapping in the other edge). t steps by 1/SF texel per
 			// upscaled row when dtdy is 1, as copy mode draws nearly always.
@@ -212,11 +226,19 @@ bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded)
 			// 2026-12-08: always filtered before). Bilinear reads take a whole st as a texel's centre, point reads as
 			// its corner, so the centring differs as in op_texture_rectangle.
 			if (sample_quad)
+#if SCALE_ANY
+				st_fine -= ivec2(SDX(16 * (SCALE_X - 1)), SDY(16 * (SCALE_Y - 1)));
+			else
+				st_fine += ivec2(SDX(16), SDY(16));
+			i16x4 c = sample_replacement(tile_info0, rep0, st_fine, sample_quad, false, i16x4(0),
+			                             vec4(32.0 / float(SCALE_X), 0.0, 0.0, 32.0 / float(SCALE_Y)));
+#else
 				st_fine -= ivec2((16 * (SCALING_FACTOR - 1)) >> SCALING_LOG2);
 			else
 				st_fine += ivec2(16 >> SCALING_LOG2);
 			const float d = 32.0 / float(SCALING_FACTOR);
 			i16x4 c = sample_replacement(tile_info0, rep0, st_fine, sample_quad, false, i16x4(0), vec4(d, 0.0, 0.0, d));
+#endif
 			ivec4 ci = clamp(ivec4(c), ivec4(0), ivec4(255));
 			texel0 = ((ci.r >> 3) << 11) | ((ci.g >> 3) << 6) | ((ci.b >> 3) << 1) | (ci.a >= 128 ? 1 : 0);
 		}
@@ -264,7 +286,7 @@ bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded)
 
 #if QUAD_SHADE
 	// Not for what reads its own pixel's place: noise, the pipelined texel1 (the next pixel), native-res primitives.
-	bool quad_ok = SCALING_FACTOR > 1 && (setup_flags & TRIANGLE_SETUP_DISABLE_UPSCALING_BIT) == 0u &&
+	bool quad_ok = SCALE_X > 1 && (setup_flags & TRIANGLE_SETUP_DISABLE_UPSCALING_BIT) == 0u &&
 	               !uses_pipelined_texel1 && (static_state_flags & RASTERIZATION_NEED_NOISE_BIT) == 0u;
 	if (quad_ok && qs.valid)
 	{
@@ -282,9 +304,9 @@ bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded)
 	                         dx, coverage);
 
 	int tex_interpolation_direction = interpolation_direction;
-	if (SCALING_FACTOR > 1 && uses_lod)
+	if (SCALE_X > 1 && uses_lod)
 		if ((setup_flags & TRIANGLE_SETUP_NATIVE_LOD_BIT) != 0)
-			tex_interpolation_direction *= SCALING_FACTOR;
+			tex_interpolation_direction *= SCALE_X;
 
 	interpolate_stz(span_setup.stzw, attr.dstzw_dx, attr.dstzw_dy, dx, coverage, perspective, uses_lod,
 	                tex_interpolation_direction, st, st_dx, st_dy, z, perspective_overflow);
@@ -345,7 +367,7 @@ bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded)
 				st = no_perspective_divide(stw);
 		}
 		else
-			st = interpolate_st_single(span_setup.stzw, attr.dstzw_dx, dx + interpolation_direction * SCALING_FACTOR, perspective);
+			st = interpolate_st_single(span_setup.stzw, attr.dstzw_dx, dx + interpolation_direction * SCALE_X, perspective);
 
 		tile1 = tile0;
 		uses_texel1 = true;
@@ -477,7 +499,7 @@ bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded)
 	{
 		// The same interpolation from the same setup words, read again here, so that neither z nor its inputs are live
 		// across the texel fetches (Mali register pressure). The early z is then dead code in specialised pipelines.
-		uint z_span_index = SCALING_FACTOR * span_offsets.offset + (y - SCALING_FACTOR * span_offsets.ylo);
+		uint z_span_index = SCALE_Y * span_offsets.offset + (y - SCALE_Y * span_offsets.ylo);
 		z = interpolate_z_only(JOEY_Z_SPAN, JOEY_Z_DX,
 		                       JOEY_Z_DY, dx, coverage);
 	}

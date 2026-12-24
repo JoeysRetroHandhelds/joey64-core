@@ -53,7 +53,10 @@ enum CommandProcessorFlagBits
 	COMMAND_PROCESSOR_FLAG_UPSCALING_8X_BIT = 1 << 4,
 	COMMAND_PROCESSOR_FLAG_SUPER_SAMPLED_READ_BACK_BIT = 1 << 5,
 	COMMAND_PROCESSOR_FLAG_SUPER_SAMPLED_DITHER_BIT = 1 << 6,
-	COMMAND_PROCESSOR_FLAG_NO_HOST_IMPORT_BIT = 1 << 7 // RDRAM is copied for the GPU even where it could be imported
+	COMMAND_PROCESSOR_FLAG_NO_HOST_IMPORT_BIT = 1 << 7, // RDRAM is copied for the GPU even where it could be imported
+	// Bits 8-11: the upscaling factor itself, for one without a bit of its own (3, 5, 6, 7); 0 for the others.
+	COMMAND_PROCESSOR_UPSCALING_FACTOR_SHIFT = 8,
+	COMMAND_PROCESSOR_UPSCALING_FACTOR_MASK = 0xf << 8
 };
 using CommandProcessorFlags = uint32_t;
 

@@ -526,7 +526,7 @@ void VideoInterface::known_pipelines(std::vector<Vulkan::DeferredPipelineCompile
 					cmd->set_specialization_constant_mask(0xf);
 					cmd->set_specialization_constant(0, uint32_t(rdram_size));
 					cmd->set_specialization_constant(1, type | (aa ? uint32_t(VI_CONTROL_META_AA_BIT) : 0u));
-					cmd->set_specialization_constant(2, Util::trailing_zeroes(scales[s]));
+					cmd->set_specialization_constant(2, any_scale(scaling_factor) ? scales[s] * 0x11u : Util::trailing_zeroes(scales[s]));
 					cmd->set_specialization_constant(3, uint32_t(scales[s] > 1 && renderer->joey_upscale_flat()));
 					add(*cmd);
 				}
@@ -768,7 +768,8 @@ Vulkan::ImageHandle VideoInterface::vram_fetch_stage(const Registers &regs, unsi
 	async_cmd->set_specialization_constant_mask(dither ? 1 : 0xf);
 	async_cmd->set_specialization_constant(0, uint32_t(rdram_size));
 	async_cmd->set_specialization_constant(1, regs.status & (VI_CONTROL_TYPE_MASK | VI_CONTROL_META_AA_BIT));
-	async_cmd->set_specialization_constant(2, Util::trailing_zeroes(scaling_factor));
+	// The scale's log2, or with any_scale across | down << 4.
+	async_cmd->set_specialization_constant(2, any_scale(scaling_factor) ? scaling_factor * 0x11u : Util::trailing_zeroes(scaling_factor));
 	// extract_vram.comp's JOEY_UP_FLAT (joey_upscale_pages.h).
 	async_cmd->set_specialization_constant(3, uint32_t(scaling_factor > 1 && renderer->joey_upscale_flat()));
 
@@ -1141,7 +1142,7 @@ Vulkan::ImageHandle VideoInterface::scale_stage(Vulkan::CommandBuffer &cmd, cons
 		uint32_t info_y_shift;
 	} push = {};
 
-	uint32_t info_y_shift = Util::floor_log2(scaling_factor);
+	uint32_t info_y_shift = any_scale(scaling_factor) ? scaling_factor : Util::floor_log2(scaling_factor);
 
 	if (serrate)
 	{
@@ -1151,9 +1152,9 @@ Vulkan::ImageHandle VideoInterface::scale_stage(Vulkan::CommandBuffer &cmd, cons
 		push.serrate_mask = 1;
 		bool field_state = regs.v_current_line == 0;
 		push.serrate_select = int(field_state);
-		info_y_shift++;
+		info_y_shift = any_scale(scaling_factor) ? info_y_shift * 2 : info_y_shift + 1;
 	}
-	// Low byte: the row shift; bits 8-9: the column shift (vi_scale.frag).
+	// Low byte: the row shift, or with any_scale the rows a line has; bits 8-9: the column shift (vi_scale.frag).
 	push.info_y_shift = (info_y_shift & 0xffu) | (uint32_t(xs) << 8u);
 
 	push.h_offset = int(crop_left);
@@ -1520,7 +1521,8 @@ void VideoInterface::end_vi_register_per_scanline()
 
 Vulkan::ImageHandle VideoInterface::scanout(VkImageLayout target_layout, const ScanoutOptions &options, unsigned scaling_factor_)
 {
-	unsigned downscale_steps = std::min(8u, options.downscale_steps);
+	// A step halves the picture, so an odd factor (3x) has none.
+	unsigned downscale_steps = std::min(Util::trailing_zeroes(scaling_factor_), options.downscale_steps);
 	int scaling_factor = int(scaling_factor_);
 	Vulkan::ImageHandle scanout;
 	HorizontalInfoLines lines;

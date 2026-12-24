@@ -30,6 +30,13 @@ class Shader;
 
 namespace RDP
 {
+// An upscale the shader banks' shifts can't do (3x, 5x, 6x, 7x): drawn with shaders/any_scale.inc's modules, whose
+// specialization constants hold the factor itself, across and down, instead of its log2.
+static inline bool any_scale(unsigned factor)
+{
+	return (factor & (factor - 1)) != 0;
+}
+
 template <typename Program, typename Shader> struct Shaders;
 using ShaderBank = Shaders<Vulkan::Program *, Vulkan::Shader *>;
 // Joey64 texture packs: the TEXPACK variants of the ubershader and rasterizer (shaders/slangmosh_texpack.hpp).
