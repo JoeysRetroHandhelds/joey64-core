@@ -429,6 +429,16 @@ static void itp_rare_mtx(struct rare *f, unsigned dst, int mul, unsigned right)
         itp_mul4(m, f->cam_inv[i], q);
         e = fabs(q[3]) + fabs(q[7]) + fabs(q[11]);
         if (e < 2e-3 && fabs(q[15] - 1) < 0.02) {
+            /* The product's depth column was rounded to 16.16, and the inverse camera takes that error to the row that is the
+             * camera's own place (4 numbers, w last): thousands of units from the origin, a kart's wheels came out 10 to 20
+             * beside the kart. What w is off by says how much of that row to take out. */
+            const double *eye = f->cam_inv[i] + 8;
+            unsigned r, k;
+            for (r = 0; r < 4 && fabs(eye[3]) > 1e-12; r++) {
+                const double off = (q[4 * r + 3] - (r == 3)) / eye[3];
+                for (k = 0; k < 3; k++)
+                    q[4 * r + k] -= off * eye[k];
+            }
             q[3] = q[7] = q[11] = 0;
             q[15] = 1;
             memcpy(f->split[dst].mv, q, sizeof(q));
