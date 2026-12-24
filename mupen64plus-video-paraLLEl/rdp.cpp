@@ -7009,6 +7009,27 @@ void begin_frame()
 	//pending_timeline_value = timeline_value;
 }
 
+// Whether the GPU works in the game's own RDRAM (VK_EXT_external_memory_host) rather than in a copy. Set in init.
+static bool host_import;
+
+static bool host_import_wanted()
+{
+	if (!device->get_device_features().supports_external_memory_host)
+		return false;
+	if (const char *env = getenv("PARALLEL_RDP_ALLOW_EXTERNAL_HOST"))
+		return strtol(env, nullptr, 0) > 0;
+	// Gauntlet Legends (NGX, Japan NGD) writes over a texture while the RDP still has to load it. With smart sync the
+	// CPU runs on after a SyncFull, so a GPU reading the game's own RDRAM gets the new bytes: a wrong floor glow in the
+	// opening on the Adreno 613, 650 and 740 with a Turnip that imports. The copy is taken when the work is submitted.
+	const unsigned char *code = reinterpret_cast<const unsigned char *>(&ROM_HEADER) + 0x3b;
+	if (memcmp(code, "NGX", 3) == 0 || memcmp(code, "NGD", 3) == 0)
+	{
+		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: RDRAM is copied, not imported, for this game.\n");
+		return false;
+	}
+	return true;
+}
+
 bool init()
 {
 	// a pipeline cache save still running holds the old Device (audit 3 L5): deinit joins it, but an init without a
@@ -7058,11 +7079,12 @@ bool init()
 	uintptr_t aligned_rdram = reinterpret_cast<uintptr_t>(gfx_info.RDRAM);
 	uintptr_t offset = 0;
 
+	host_import = host_import_wanted();
 	// Smart sync without host import: paraLLEl-RDP's copies go through the second RDRAM mapping.
-	if (Smart::requested() && g_rdram_alias && !device->get_device_features().supports_external_memory_host)
+	if (Smart::requested() && g_rdram_alias && !host_import)
 		aligned_rdram = reinterpret_cast<uintptr_t>(g_rdram_alias);
 
-	if (device->get_device_features().supports_external_memory_host)
+	if (host_import)
 	{
 		size_t align = device->get_device_features().host_memory_properties.minImportedHostPointerAlignment;
 		offset = aligned_rdram & (align - 1);
@@ -7100,7 +7122,7 @@ bool init()
 	pending_timeline_value = 0;
 	width = 0;
 	height = 0;
-	Smart::init(gfx_info.RDRAM, rdram_size, device->get_device_features().supports_external_memory_host);
+	Smart::init(gfx_info.RDRAM, rdram_size, host_import);
 	AGuard::init();
 	// Repeat-frame skipping hashes RDRAM, which smart sync may have protected: only with its alias, or without it.
 	const char *dup = getenv("N64_RDP_SKIP_DUP");
@@ -7149,6 +7171,8 @@ static bool create_frontend()
 		flags |= COMMAND_PROCESSOR_FLAG_SUPER_SAMPLED_READ_BACK_BIT;
 	if (super_sampled_dither)
 		flags |= COMMAND_PROCESSOR_FLAG_SUPER_SAMPLED_DITHER_BIT;
+	if (!host_import)
+		flags |= COMMAND_PROCESSOR_FLAG_NO_HOST_IMPORT_BIT;
 
 	log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: Using RDRAM size of %u bytes.\n", frontend_rdram_size);
 	frontend.reset(new CommandProcessor(*device, reinterpret_cast<void *>(frontend_rdram),

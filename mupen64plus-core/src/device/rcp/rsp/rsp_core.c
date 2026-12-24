@@ -516,7 +516,8 @@ void rsp_interrupt_event(void* opaque)
      * Keep running the task instead of waiting for the CPU to write
      * SP_STATUS: Pokemon Stadium 2's GB Tower leaves its RSP task running
      * and never writes SP_STATUS again, so it hung on a black screen.
-     * cxd4 and the two Boss racing games wait for the CPU instead.
+     * cxd4, the two Boss racing games and Gauntlet Legends (NGX, Japan NGD) wait
+     * for the CPU instead: run on, Gauntlet's RDRAM differs from cxd4's.
      * N64_RSP_KEEPRUN=0 never, =1 on every RSP. */
     /* Joey64 (2026-11-29, queue 5y): deliver an SP interrupt the task raised itself. It was dropped unless INTR_BREAK
      * was set, so libdragon's rspq_syncpoint_wait never saw its syncpoint (Alien Sun: "wait loop timed out"). simple64
@@ -538,7 +539,8 @@ void rsp_interrupt_event(void* opaque)
         const unsigned char *code = (const unsigned char *)&ROM_HEADER + 0x3b;
         const int wait_for_cpu = current_rsp_type == RSP_PLUGIN_CXD4 ||
             (current_rsp_type == RSP_PLUGIN_PARALLEL &&
-             (memcmp(code, "NWO", 3) == 0 || memcmp(code, "NR3", 3) == 0));
+             (memcmp(code, "NWO", 3) == 0 || memcmp(code, "NR3", 3) == 0 ||
+              memcmp(code, "NGX", 3) == 0 || memcmp(code, "NGD", 3) == 0));
         if (keeprun == 1 || (keeprun == 2 && !wait_for_cpu))
         {
             do_SP_Task(sp);
