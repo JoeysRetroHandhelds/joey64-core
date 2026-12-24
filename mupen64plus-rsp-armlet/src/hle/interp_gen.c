@@ -166,7 +166,7 @@ static unsigned w_cur_n, w_k, w_diverged, w_first_miss, w_next_gap;
 
 /* statistics (worker and emulation thread; read for the log only) */
 static _Atomic uint64_t s_tasks, s_dropped_busy, s_no_slot, s_jobs, s_no_prev, s_cut, s_no_cam, s_diverged, s_declined, s_submitted,
-    s_gpu_fail, s_exact, s_mismatch, s_matched, s_unmatched, s_snapped, s_loose, s_static, s_units, s_copy_bytes, s_job_ns, s_job_max_ns,
+    s_gpu_fail, s_exact, s_mismatch, s_matched, s_unmatched, s_snapped, s_loose, s_follow, s_static, s_units, s_copy_bytes, s_job_ns, s_job_max_ns,
     s_wait_ns, s_resets, s_own_w;
 
 static uint64_t now_ns(void)
@@ -1325,6 +1325,16 @@ static int loose_on(void)
     return on;
 }
 
+static int follow_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("N64_P2_FOLLOW");
+        on = !(e && *e == '0');
+    }
+    return on;
+}
+
 static uint32_t cimg_ord(const struct rec *r, uint32_t cimg)
 {
     unsigned i;
@@ -1348,6 +1358,7 @@ static struct flat fl_cur[FLATMAX], fl_prev[FLATMAX];
 static unsigned fl_n, fl_prev_n;
 static double fl_pj[FLATMAX][16];
 static int fl_match[FLATMAX];
+static uint64_t st_own;
 static uint64_t st_flat, st_flat_moved, st_flat_tex, st_flat_edge;
 
 static int flat_on(void)
@@ -1568,6 +1579,395 @@ static void flat_blend(struct slot *s, double t)
  * always plans point zero. All later fractions use the same two poses. */
 static double batch_view[16];
 static int batch_match[MAXU];
+static uint8_t posed[MAXU];        /* 1: paired and in its place, 2: turned too far */
+
+/* ---- draws alike that move with something ----
+ * A kart's four wheels are the same draw four times. By place alone each is paired with the nearest wheel of the previous
+ * picture, and a kart that moves about its own length between two pictures has another wheel standing there, or two as near:
+ * the wheels then run ahead of the body. A draw that both pictures have once is paired for certain, so its motion is known.
+ * Draws alike near one are tried with that motion too, and take it when they fit clearly better that way as a group: things
+ * that stand still while a kart passes them (coins, posts) fit best where they were and are left to the match by place. */
+struct lead { unsigned cur, whole, weak; double m[16]; };    /* whole: the first lead it moves in one piece with */
+static struct lead fw_lead[MAXU];
+static int fw_ref[MAXU], fw_pick[2][MAXU];
+static uint16_t fw_np[MAXU], fw_nc[MAXU];
+static int fw_one[MAXU];
+static uint64_t fw_pk[MAXU], fw_ck[MAXU], fw_mv[MAXU];     /* what the searches below read, side by side: a unit is large. 0: a flat one */
+
+/* how many units have each key, and the last of them */
+struct count { uint64_t key; uint16_t n; uint16_t last; };
+#define COUNTS (4 * MAXU)
+static struct count *count_of(struct count *t, uint64_t key)
+{
+    unsigned at = (unsigned)((key * 0x9e3779b97f4a7c15ull) >> 50);
+    while (t[at].n && t[at].key != key)
+        at = (at + 1) & (COUNTS - 1);
+    return &t[at];
+}
+
+static void count_all(struct count *t, const uint64_t *key, unsigned n)
+{
+    unsigned i;
+    memset(t, 0, COUNTS * sizeof(*t));
+    for (i = 0; i < n; i++)
+        if (key[i]) {
+            struct count *e = count_of(t, key[i]);
+            e->key = key[i];
+            e->n++;
+            e->last = (uint16_t)i;
+        }
+}
+static unsigned fw_leads;
+static int fw_carry[MAXU];         /* no partner in the previous picture, but it moves with this lead (-1: none) */
+
+/* a paired draw at t; one that turned too far for its turn to be known (a wheel) keeps its own, its place is still between the two */
+static void pose_between(const struct unit *a, const struct unit *b, double t, double *m)
+{
+    int k;
+    if (rot_deg(a->model, b->model) <= 90) {
+        blend(a->model, b->model, t, m);
+        return;
+    }
+    memcpy(m, b->model, 16 * sizeof(*m));
+    for (k = 12; k < 15; k++)
+        m[k] = a->model[k] + (b->model[k] - a->model[k]) * t;
+}
+
+static double point_cost(const double *a, const struct unit *b, double z)
+{
+    double d = 0;
+    int k;
+    for (k = 0; k < 3; k++)
+        d += (a[k] - b->world[k]) * (a[k] - b->world[k]);
+    return sqrt(d) / (fabs(z) > 50 ? fabs(z) : 50);
+}
+
+static void moved_by(const double *w, const double *m, double *o)
+{
+    int k;
+    for (k = 0; k < 3; k++)
+        o[k] = w[0] * m[k] + w[1] * m[4 + k] + w[2] * m[8 + k] + m[12 + k];
+}
+
+static int own_drawn(unsigned i);
+/* Draws under the very same matrix are one thing: one without a pair (a wheel's picture, another texture for every turn of it)
+ * takes the pair of the one that has it (the point the wheel hangs on). */
+static int same_mv(const struct unit *c, unsigned a, unsigned b)
+{
+    return fw_mv[a] == fw_mv[b] && !memcmp(c[a].mv, c[b].mv, sizeof(c[a].mv));
+}
+
+static void same_carry(const struct unit *c, unsigned i, unsigned from)
+{
+    if (fw_carry[from] >= 0 && fw_carry[i] < 0 && batch_match[i] < 0 && !c[i].ortho && !c[i].stat && !own_drawn(i) && same_mv(c, i, from))
+        fw_carry[i] = fw_carry[from];
+}
+
+static void hash_mv(const struct unit *c, unsigned n)
+{
+    unsigned i, k;
+    for (i = 0; i < n; i++) {
+        uint64_t h = 0, w;
+        for (k = 0; k < 16; k++) {
+            memcpy(&w, &c[i].mv[k], sizeof(w));
+            h = (h ^ w) * 0x9e3779b97f4a7c15ull;
+            h ^= h >> 32;
+        }
+        fw_mv[i] = h;
+    }
+}
+
+static unsigned same_thing(struct unit *c, unsigned n)
+{
+    unsigned i, d, count = 0;
+    for (i = 1; i < n; i++)
+        same_carry(c, i, i - 1);
+    for (i = n; i-- > 1;)
+        same_carry(c, i - 1, i);
+    for (i = 0; i < n; i++) {
+        int found = -1;
+        if (fw_carry[i] >= 0)
+            continue;
+        if (batch_match[i] >= 0 || c[i].ortho || c[i].stat)
+            continue;
+        for (d = 1; d < n && found < 0 && (d <= i || i + d < n); d++) {     /* the nearest in the list first */
+            if (d <= i && batch_match[i - d] >= 0 && same_mv(c, i, i - d))
+                found = batch_match[i - d];
+            else if (i + d < n && batch_match[i + d] >= 0 && same_mv(c, i, i + d))
+                found = batch_match[i + d];
+        }
+        if (found >= 0) {
+            batch_match[i] = found;
+            count++;
+        }
+    }
+    return count;
+}
+
+/* a draw without a partner, carried along with its lead: from where the lead's motion says it was, turning about its own place */
+static int carry_pose(const struct unit *u, const struct lead *l, const double *at, double t, double *m)
+{
+    double inv[16], a[16], b[16], q[16];
+    int k;
+    if (!inv_affine(l->m, inv))
+        return 0;
+    memcpy(b, u->model, sizeof(b));
+    if (at)
+        for (k = 0; k < 3; k++)
+            b[12 + k] = at[0] * u->model[k] + at[1] * u->model[4 + k] + at[2] * u->model[8 + k] + u->model[12 + k];
+    mmul(b, inv, a);
+    blend(a, b, t, q);
+    if (at)
+        for (k = 0; k < 3; k++)
+            q[12 + k] -= at[0] * q[k] + at[1] * q[4 + k] + at[2] * q[8 + k];
+    memcpy(m, q, sizeof(q));
+    return 1;
+}
+
+/* ---- draws in world coordinates that the game writes anew every picture ----
+ * A kart's shadow lies on the road's own triangles: it is drawn under the bare camera, its place is in its vertices. Drawn as
+ * they are, it runs half a step ahead of its kart. Its vertices tell where it was: when that place, carried along with the
+ * lead next to it, is where it is now, it moves with that lead. */
+struct own { double c[3]; uint64_t h; };        /* h: the vertices' places hashed, 0: not such a draw */
+static struct own ow_cur[MAXU], ow_prev[MAXU];
+static uint8_t ow_new[MAXU], ow_gone[MAXU];
+
+static void own_take(const struct slot *s, const struct unit *u, unsigned n, struct own *o)
+{
+    static const double one[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+    unsigned i, k, a;
+    double view[16];
+    uint64_t cam = 0;
+    const int kind = find_camera((struct unit *)u, n, &cam, view);
+    for (i = 0; i < n; i++) {
+        const unsigned size = u[i].shape ? 10 : 16;
+        const uint32_t at = u[i].vsrc & 0x7fffff;
+        uint64_t h = 0xcbf29ce484222325ull;
+        o[i].h = 0;
+        if (!kind || !u[i].tris || !u[i].nv || u[i].nv > 32 || (at & 1) || at + u[i].nv * size > RD_SIZE ||
+            (kind == 2 ? memcmp(u[i].mv, one, sizeof(one)) : !u[i].mvw || u[i].mvw != cam))
+            continue;
+        o[i].c[0] = o[i].c[1] = o[i].c[2] = 0;
+        for (k = 0; k < u[i].nv; k++)
+            for (a = 0; a < 3; a++) {
+                const int16_t v = *(const int16_t *)(s->rdram + ((at + k * size + 2 * a) ^ 2));
+                h = (h ^ (uint16_t)v) * 0x100000001b3ull;
+                o[i].c[a] += v;
+            }
+        for (a = 0; a < 3; a++)
+            o[i].c[a] /= u[i].nv;
+        o[i].h = h ? h : 1;
+    }
+}
+
+static int own_drawn(unsigned i)
+{
+    return ow_cur[i].h != 0;
+}
+
+static double dist3(const double *a, const double *b)
+{
+    return sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]));
+}
+
+static void own_follow(const struct unit *c, unsigned n, unsigned pn)
+{
+    static struct count t[COUNTS];
+    static uint64_t h[MAXU];
+    unsigned i, j, k;
+    /* what both pictures have in the same place stands still: the level */
+    for (j = 0; j < pn; j++)
+        h[j] = ow_prev[j].h;
+    count_all(t, h, pn);
+    for (i = 0; i < n; i++)
+        ow_new[i] = ow_cur[i].h && !count_of(t, ow_cur[i].h)->n;
+    for (i = 0; i < n; i++)
+        h[i] = ow_cur[i].h;
+    count_all(t, h, n);
+    for (j = 0; j < pn; j++)
+        ow_gone[j] = ow_prev[j].h && !count_of(t, ow_prev[j].h)->n;
+    for (i = 0; i < n; i++) {
+        double near = 0.3, step, w[3];
+        int l = -1;
+        if (!ow_new[i])
+            continue;
+        for (k = 0; k < fw_leads; k++) {
+            const double d = point_cost(ow_cur[i].c, &c[fw_lead[k].cur], c[fw_lead[k].cur].eye_z);
+            if (!fw_lead[k].weak && d < near) {
+                near = d;
+                l = (int)k;
+            }
+        }
+        if (l < 0)
+            continue;
+        moved_by(ow_cur[i].c, fw_lead[l].m, w);
+        step = dist3(w, ow_cur[i].c);
+        for (j = 0; j < pn && fw_carry[i] < 0; j++)
+            if (ow_gone[j]) {
+                moved_by(ow_prev[j].c, fw_lead[l].m, w);
+                if (dist3(w, ow_cur[i].c) < 0.25 * step)
+                    fw_carry[i] = l;
+            }
+    }
+    /* the other pieces of the same shadow */
+    for (i = 1; i < n; i++)
+        if (ow_new[i] && fw_carry[i] < 0 && ow_new[i - 1] && fw_carry[i - 1] >= 0 && c[i].state == c[i - 1].state)
+            fw_carry[i] = fw_carry[i - 1];
+    for (i = n; i-- > 1;)
+        if (ow_new[i - 1] && fw_carry[i - 1] < 0 && ow_new[i] && fw_carry[i] >= 0 && c[i].state == c[i - 1].state)
+            fw_carry[i - 1] = fw_carry[i];
+    for (i = 0; i < n; i++)
+        st_own += ow_new[i] && fw_carry[i] >= 0;
+}
+
+/* A draw both pictures have once, under the matrix of one that has look-alikes: a wheel's picture at this turn, which the
+ * previous picture may have had on another kart's wheel. */
+static int among_many(const struct unit *c, unsigned n, unsigned i)
+{
+    unsigned k;
+    for (k = i; k-- && !memcmp(c[k].mv, c[i].mv, sizeof(c[i].mv));)
+        if (fw_np[k] > 1 || fw_nc[k] > 1)
+            return 1;
+    for (k = i + 1; k < n && !memcmp(c[k].mv, c[i].mv, sizeof(c[i].mv)); k++)
+        if (fw_np[k] > 1 || fw_nc[k] > 1)
+            return 1;
+    return 0;
+}
+
+static void follow_match(struct unit *p, unsigned pn, struct unit *c, unsigned n)
+{
+    static uint8_t taken[MAXU], done[MAXU];
+    static struct count prev[COUNTS], cur[COUNTS];
+    unsigned i, j, k, leads = 0;
+    int way;
+    for (j = 0; j < pn; j++)
+        fw_pk[j] = p[j].ortho ? 0 : p[j].key | 1;
+    for (i = 0; i < n; i++)
+        fw_ck[i] = c[i].ortho ? 0 : c[i].key | 1;
+    count_all(prev, fw_pk, pn);
+    count_all(cur, fw_ck, n);
+    for (i = 0; i < n; i++) {
+        const struct count *e;
+        fw_ref[i] = -1;
+        fw_np[i] = fw_nc[i] = 0;
+        done[i] = 0;
+        if (c[i].ortho || c[i].stat)
+            continue;
+        e = count_of(prev, fw_ck[i]);
+        fw_np[i] = e->n;
+        fw_one[i] = e->last;
+        fw_nc[i] = e->n == 1 ? count_of(cur, fw_ck[i])->n : 0;
+    }
+    for (i = 0; i < n; i++) {
+        const int one = fw_one[i];
+        const unsigned nc = fw_nc[i];
+        double inv[16];
+        if (c[i].ortho || c[i].stat || fw_np[i] != 1)
+            continue;
+        if (nc == 1 && pair_cost(&p[one], &c[i]) > 0.6)
+            fw_np[i] = 2;                       /* close by and fast: too far to be taken alone, not with what it is part of */
+        if (nc != 1 || (p[one].det > 0) != (c[i].det > 0) || pair_cost(&p[one], &c[i]) > 0.6 ||
+            rot_deg(p[one].model, c[i].model) > 90 || !inv_affine(p[one].model, inv))
+            continue;
+        if (leads && !memcmp(c[fw_lead[leads - 1].cur].mv, c[i].mv, sizeof(c[i].mv)))
+            continue;                           /* another piece of the same thing */
+        fw_lead[leads].cur = i;
+        fw_lead[leads].weak = among_many(c, n, i);
+        mmul(inv, c[i].model, fw_lead[leads].m);
+        for (j = 0; j < leads; j++) {
+            double w[3];
+            if (fw_lead[j].whole != j)
+                continue;
+            moved_by(p[one].world, fw_lead[j].m, w);
+            if (point_cost(w, &c[i], c[i].eye_z) <= 0.002 + 0.1 * pair_cost(&p[one], &c[i]))
+                break;
+        }
+        fw_lead[leads].whole = j;
+        leads++;
+    }
+    fw_leads = leads;
+    if (!leads)
+        return;
+    for (i = 0; i < n; i++) {
+        unsigned weak;
+        if (fw_np[i] < 2)
+            continue;
+        for (weak = 0; weak < 2 && fw_ref[i] < 0; weak++) {
+            double best = 0.6;
+            for (k = 0; k < leads; k++) {
+                const double d = point_cost(c[fw_lead[k].cur].world, &c[i], c[i].eye_z);
+                if (fw_lead[k].weak == weak && d < best) {
+                    best = d;
+                    fw_ref[i] = (int)k;
+                }
+            }
+        }
+    }
+    for (i = 0; i < n; i++) {
+        double sum[2] = { 0, 0 };
+        unsigned fit[2] = { 0, 0 };
+        unsigned whole;
+        if (fw_ref[i] < 0 || done[i])
+            continue;
+        whole = fw_lead[fw_ref[i]].whole;
+        for (way = 0; way < 2; way++) {         /* 0: where they were, 1: carried along */
+            memset(taken, 0, pn);
+            for (k = i; k < n; k++) {
+                double best = 0.6, step, to[3];
+                int at = -1;
+                if (fw_ref[k] < 0 || fw_lead[fw_ref[k]].whole != whole || fw_ck[k] != fw_ck[i])
+                    continue;
+                done[k] = 1;
+                for (j = 0; j < pn; j++) {
+                    double w[3], d;
+                    if (fw_pk[j] != fw_ck[k] || p[j].used || taken[j])
+                        continue;
+                    if (way)
+                        moved_by(p[j].world, fw_lead[fw_ref[k]].m, w);
+                    else
+                        memcpy(w, p[j].world, sizeof(w));
+                    d = point_cost(w, &c[k], p[j].eye_z);
+                    if (d < best) {
+                        best = d;
+                        at = (int)j;
+                    }
+                }
+                if (at >= 0)
+                    taken[at] = 1;
+                fw_pick[way][k] = at;
+                /* how well it fits, against how far the thing moved: one new in the picture fits neither way */
+                moved_by(c[k].world, fw_lead[fw_ref[k]].m, to);
+                step = point_cost(to, &c[k], c[k].eye_z);
+                fit[way] += best <= 0.25 * step;
+                sum[way] += best < step ? best : step;
+            }
+        }
+        if (fit[1] < fit[0] || (fit[1] == fit[0] && sum[1] >= 0.5 * sum[0]))
+            continue;
+        for (k = i; k < n; k++) {
+            const int at = fw_ref[k] >= 0 && fw_lead[fw_ref[k]].whole == whole && fw_ck[k] == fw_ck[i] ? fw_pick[1][k] : -1;
+            double w[3], z;
+            if (fw_ref[k] < 0 || fw_lead[fw_ref[k]].whole != whole || fw_ck[k] != fw_ck[i])
+                continue;
+            if (at < 0) {
+                fw_carry[k] = fw_ref[k];        /* the previous picture didn't draw this one: with the others all the same */
+                continue;
+            }
+            z = p[at].eye_z;
+            moved_by(p[at].world, fw_lead[fw_ref[k]].m, w);
+            /* no nearer for having been carried along: not a part of it */
+            if (point_cost(w, &c[k], z) > 0.5 * point_cost(p[at].world, &c[k], z))
+                continue;
+            if ((p[at].det > 0) != (c[k].det > 0)) {
+                fw_carry[k] = fw_ref[k];        /* drawn mirrored now (a wheel seen from its other side) */
+                p[at].used = 1;
+                continue;
+            }
+            batch_match[k] = at;
+            p[at].used = 1;
+        }
+    }
+}
 
 static int reblend(struct slot *s)
 {
@@ -1580,14 +1980,19 @@ static int reblend(struct slot *s)
         int j = batch_match[i];
         if (u->ortho)
             memcpy(u->sub, u->mv, sizeof(u->sub));
-        else if (u->stat)
+        else if (fw_carry[i] >= 0) {
+            double m[16];
+            if (!carry_pose(u, &fw_lead[fw_carry[i]], ow_cur[i].h ? ow_cur[i].c : NULL, g_t, m))
+                return 0;
+            mmul(m, camera, u->sub);
+        } else if (u->stat)
             memcpy(u->sub, camera, sizeof(u->sub));
         else if (j < 0)
             mmul(u->model, camera, u->sub);
         else {
             double m[16];
             if ((unsigned)j >= w_prev_n) return 0;
-            blend(w_prev[j].model, u->model, g_t, m);
+            pose_between(&w_prev[j], u, g_t, m);
             mmul(m, camera, u->sub);
         }
     }
@@ -1851,17 +2256,48 @@ static int plan(struct slot *s)
     for (i = 0; i < pn; i++)
         p[i].key = unit_key(&p[i], vsrc_in(c, n, p[i].vsrc), p[i].cimg);
     for (i = 0; i < n; i++) {
+        batch_match[i] = -1;
+        posed[i] = 0;
+        fw_carry[i] = -1;
+    }
+    fw_leads = 0;
+    if (follow_on()) {
+        hash_mv(c, n);
+        own_take(s, c, n, ow_cur);
+        follow_match(p, pn, c, n);
+        if (fw_leads)
+            own_follow(c, n, pn);
+        same_thing(c, n);
+    }
+    for (i = 0; i < n; i++) {
         struct unit *u = &c[i];
         double cost[2] = { 1e30, 1e30 };
         int best = -1, cands = 0;
-        batch_match[i] = -1;
         if (u->ortho) {
             memcpy(u->sub, u->mv, sizeof(u->sub));
             continue;
         }
+        if (fw_carry[i] >= 0) {
+            double m[16];
+            if (carry_pose(u, &fw_lead[fw_carry[i]], ow_cur[i].h ? ow_cur[i].c : NULL, g_t, m)) {
+                mmul(m, view_t, u->sub);
+                posed[i] = 1;
+                atomic_fetch_add(&s_follow, 1);
+                continue;
+            }
+            fw_carry[i] = -1;
+        }
         if (u->stat) {
             memcpy(u->sub, view_t, sizeof(u->sub));
             atomic_fetch_add(&s_static, 1);
+            continue;
+        }
+        if (batch_match[i] >= 0) {
+            double m[16];
+            pose_between(&p[batch_match[i]], u, g_t, m);
+            mmul(m, view_t, u->sub);
+            posed[i] = 1;
+            atomic_fetch_add(&s_follow, 1);
             continue;
         }
         /* the cheapest unused candidate of the same key, and the second (ambiguity) */
@@ -1887,16 +2323,28 @@ static int plan(struct slot *s)
                 double m[16];
                 p[best].used = 1;
                 batch_match[i] = best;
+                posed[i] = 1;
                 blend(p[best].model, u->model, g_t, m);
                 mmul(m, view_t, u->sub);
                 atomic_fetch_add(&s_matched, 1);
                 continue;
             }
             atomic_fetch_add(&s_snapped, 1);
+            posed[i] = 2;
         } else
             atomic_fetch_add(&s_unmatched, 1);
         mmul(u->model, view_t, u->sub);         /* unmatched or snapped: its own pose under the blended camera */
     }
+    if (follow_on() && same_thing(c, n))
+        for (i = 0; i < n; i++)
+            if (batch_match[i] >= 0 && posed[i] != 1) {
+                double m[16];
+                pose_between(&p[batch_match[i]], &c[i], g_t, m);
+                mmul(m, view_t, c[i].sub);
+                atomic_fetch_add(&s_follow, 1);
+                if (!posed[i])
+                    atomic_fetch_sub(&s_unmatched, 1);
+            }
     /* second pass, over what the first left: sprites with another texture than in the previous frame */
     for (i = 0; loose_on() && i < pn; i++)
         p[i].loose = p[i].ortho || p[i].used ? 0 : loose_key(&p[i], vsrc_in(c, n, p[i].vsrc), p[i].cimg);
@@ -1904,7 +2352,7 @@ static int plan(struct slot *s)
         struct unit *u = &c[i];
         double cost[2] = { 1e30, 1e30 }, m[16];
         int best = -1;
-        if (u->ortho || u->stat || batch_match[i] >= 0 ||
+        if (u->ortho || u->stat || batch_match[i] >= 0 || fw_carry[i] >= 0 ||
             !(u->loose = loose_key(u, vsrc_in(p, pn, u->vsrc), cimg_ord(&s->r, u->cimg))))
             continue;
         for (j = 0; j < pn; j++) {
@@ -1942,6 +2390,8 @@ static void keep_prev(struct slot *s)
     double view[16];
     uint64_t cam;
     memcpy(w_prev, s->r.u, s->r.n * sizeof(struct unit));
+    if (follow_on() && !g_ident)
+        own_take(s, s->r.u, s->r.n, ow_prev);
     w_prev_n = s->r.n;
     memcpy(w_prev_clip, s->r.clip, sizeof(w_prev_clip));
     w_prev_nclip = s->r.nclip;
@@ -2172,13 +2622,13 @@ static void log_stats(void)
     uint64_t jobs = atomic_load(&s_jobs);
     snprintf(line, sizeof(line),
              "interp: %llu tasks, %llu jobs: %llu drawn, no history %llu, cut %llu, no camera %llu, diverged %llu, declined %llu, GPU busy/failed %llu, "
-             "worker behind %llu, no slot %llu, resets %llu; draws matched %llu, unmatched %llu, of them sprites by place %llu, snapped %llu, level %llu of %llu; "
+             "worker behind %llu, no slot %llu, resets %llu; draws matched %llu, with what they are part of %llu (shadows and the like %llu), unmatched %llu, of them sprites by place %llu, snapped %llu, level %llu of %llu; "
              "%s%.1f KB copied a task, job %.3f ms avg (max %.3f), front-end lock wait %.3f ms avg",
              (unsigned long long)atomic_load(&s_tasks), (unsigned long long)jobs, (unsigned long long)atomic_load(&s_submitted),
              (unsigned long long)atomic_load(&s_no_prev), (unsigned long long)atomic_load(&s_cut), (unsigned long long)atomic_load(&s_no_cam),
              (unsigned long long)atomic_load(&s_diverged), (unsigned long long)atomic_load(&s_declined), (unsigned long long)atomic_load(&s_gpu_fail),
              (unsigned long long)atomic_load(&s_dropped_busy), (unsigned long long)atomic_load(&s_no_slot), (unsigned long long)atomic_load(&s_resets),
-             (unsigned long long)atomic_load(&s_matched), (unsigned long long)atomic_load(&s_unmatched), (unsigned long long)atomic_load(&s_loose), (unsigned long long)atomic_load(&s_snapped),
+             (unsigned long long)atomic_load(&s_matched), (unsigned long long)atomic_load(&s_follow), (unsigned long long)st_own, (unsigned long long)atomic_load(&s_unmatched), (unsigned long long)atomic_load(&s_loose), (unsigned long long)atomic_load(&s_snapped),
              (unsigned long long)atomic_load(&s_static), (unsigned long long)atomic_load(&s_units),
              "", atomic_load(&s_copy_bytes) / 1024.0 / (double)(atomic_load(&s_tasks) ? atomic_load(&s_tasks) : 1),
              atomic_load(&s_job_ns) / 1e6 / (double)(jobs ? jobs : 1), atomic_load(&s_job_max_ns) / 1e6,
