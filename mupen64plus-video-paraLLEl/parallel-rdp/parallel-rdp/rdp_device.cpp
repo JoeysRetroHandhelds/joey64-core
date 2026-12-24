@@ -84,9 +84,7 @@ CommandProcessor::CommandProcessor(Vulkan::Device &device_, void *rdram_ptr,
 
 	if (rdram_ptr)
 	{
-		bool allow_memory_host = true;
-		if (const char *env = getenv("PARALLEL_RDP_ALLOW_EXTERNAL_HOST"))
-			allow_memory_host = strtol(env, nullptr, 0) > 0;
+		bool allow_memory_host = (flags & COMMAND_PROCESSOR_FLAG_NO_HOST_IMPORT_BIT) == 0;
 
 		if (allow_memory_host && device.get_device_features().supports_external_memory_host)
 		{
