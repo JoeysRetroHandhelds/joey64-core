@@ -229,16 +229,18 @@ static unsigned int joey64_armlet_do_rsp_cycles_(unsigned int cycles)
             itr_ident_begin(gfx && !cont, *c->rsp.SP_PC_REG);
         }
         /* (developer only, interpolation P2) the real task recorded for the generated frame (interp_gen.c) */
+        itr_offered = 0;
+        itr_offer_id = 0;
         itp_task_begin(gfx && !cont, *c->rsp.SP_PC_REG);
         if (armlet_gfx_try_native(c)) {
-            itp_task_end(!cont);
+            itp_task_end(!cont, NULL);
             if (itr_on) {
                 itr_task_end(cont ? ITR_OUT_CONTINUED : ITR_OUT_NATIVE, NULL);
                 itr_ident_end(!cont);
             }
             return cycles;
         }
-        itp_task_end(0);
+        itp_task_end(0, itr_offered ? armlet_hle_last_why() : NULL);
         if (itr_on) {
             itr_ident_end(0);
             itr_task_end(!gfx ? ITR_OUT_NOT_GFX : cont ? ITR_OUT_CONTINUED : itr_offered ? ITR_OUT_DECLINED : ITR_OUT_NO_NATIVE,

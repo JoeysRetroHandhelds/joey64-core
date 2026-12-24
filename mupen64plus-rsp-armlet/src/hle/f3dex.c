@@ -1084,7 +1084,7 @@ static void itp_f3dex_rec(struct f3dex_task *f, unsigned op, uint32_t w0, uint32
             itp_rec_cmd(ITP_K_CIMG, seg(f, w1), w0 & 0xffffff, 0);
         return;
     }
-    if (op >= 0x40 && op < 0x80)
+    if (f->s2 || (op >= 0x40 && op < 0x80))             /* (S2DEX 1.x: no matrices or vertices to record; its objects are read by hle_dma_read, which marks them) */
         return;
     kd = f->kind[op];
     if (op < 0x40)
@@ -1216,10 +1216,10 @@ static int f3dex_run(struct hle_task *t, const struct hle_ucode *u)
         if (hle_cmd(t, op))                             /* (the latch policy's command-kind gate; the count of a replay under validation) */
             return HLE_DECLINE;
 #ifdef JOEY64_INTERP_TRACE
-        if (!f.s2 && !f.b->rej) {
+        if (f.s2 || !f.b->rej) {                        /* (S2DEX 1.x too: a task that starts in it sets the colour image there, Yoshi's Story) */
             if (itp_live && !t->dx)
                 itp_f3dex_rec(&f, op, w0, w1);
-            else if (itp_shadow_dx && (void *)t->dx == itp_shadow_dx && op < 0x40 && f.kind[op] == K1_VTX)
+            else if (!f.s2 && itp_shadow_dx && (void *)t->dx == itp_shadow_dx && op < 0x40 && f.kind[op] == K1_VTX)
                 itp_f3dex_shadow(&f);
         }
 #endif

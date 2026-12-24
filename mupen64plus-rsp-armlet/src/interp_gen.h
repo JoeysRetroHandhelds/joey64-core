@@ -22,7 +22,7 @@ extern void *itp_shadow_dx;             /* the detached context the worker is re
 /* joey64_armlet.c: around every graphics task offered to the native front-end */
 void itp_init(void);
 void itp_task_begin(int fresh_gfx, uint32_t sp_pc);
-void itp_task_end(int native);
+void itp_task_end(int native, const char *why);    /* why: the front-end's reason for giving the task to the JIT, or NULL */
 /* libretro.c: a save-state load, a reset, a cheat change: the next frame has no history */
 void itp_reset(const char *why);
 

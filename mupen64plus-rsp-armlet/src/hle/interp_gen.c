@@ -772,7 +772,23 @@ uint64_t itp_real_at(uint32_t origin, uint32_t *addr)
     return atomic_load(&g_real_seq[best]);
 }
 
-void itp_task_end(int native)
+/* the tasks a front-end gave up, counted by its reason */
+static void note_declined(const char *why)
+{
+    static struct { char why[72]; unsigned n; } r[8];
+    unsigned i;
+    for (i = 0; i < 8 && r[i].n && strncmp(r[i].why, why, sizeof(r[i].why) - 1); i++)
+        ;
+    if (i == 8)
+        return;
+    if (!r[i].n)
+        snprintf(r[i].why, sizeof(r[i].why), "%s", why);
+    if (++r[i].n == 1 || r[i].n % 200 == 0)
+        armlet_log(ITP_INFO, "interp: declined by the front-end: %u x \"%s\" (ucode %08x%08x)", r[i].n, r[i].why,
+                   (unsigned)(itr_offer_id >> 32), (unsigned)itr_offer_id);
+}
+
+void itp_task_end(int native, const char *why)
 {
     struct slot *s = g_fill;
     g_fill = NULL;
@@ -792,6 +808,8 @@ void itp_task_end(int native)
         if (n <= 2 || n % 200 == 0)
             armlet_log(ITP_INFO, "interp: not recorded, %s: %u (ucode %08x%08x)", native ? "overflow" : "task on the JIT", n,
                        (unsigned)(itr_offer_id >> 32), (unsigned)itr_offer_id);
+        if (!native && why)
+            note_declined(why);
         return;
     }
     s->seq = ++g_seq;
@@ -1520,6 +1538,50 @@ static void trace_matrices(const struct unit *c, unsigned n, const double *view,
     }
 }
 
+/* Developer only, N64_P2_CAM_TRACE=1: why a picture has no camera. Shapes moved by the CPU have new vertices under the same matrices,
+ * matrices multiplied by the game beforehand change with the vertices left alone. */
+static void trace_no_camera(const struct slot *s)
+{
+    static uint64_t vh[256];
+    static double pm[256][16];
+    static unsigned pictures, pn;
+    const struct unit *u = s->r.u;
+    unsigned i, j, n = s->r.n, m = n < 256 ? n : 256, ortho = 0, loaded = 0, mvs = 0, pjs = 0, vsame = 0, msame = 0, comp = 0, w1 = 0;
+    const int log = pictures++ % 100 < 2;
+    for (i = 0; i < m; i++) {
+        uint64_t h = fnv(0xcbf29ce484222325ull, u[i].vsrc);
+        const uint32_t a = u[i].vsrc & 0x7ffffc;
+        for (j = 0; j < u[i].nv * 4 && a + 4 * j + 4 <= RD_SIZE; j++)
+            h = fnv(h, *(const uint32_t *)(s->rdram + a + 4 * j));
+        comp += i < pn;
+        vsame += i < pn && h == vh[i];
+        msame += i < pn && !memcmp(pm[i], u[i].mv, sizeof(pm[i]));
+        vh[i] = h;
+        memcpy(pm[i], u[i].mv, sizeof(pm[i]));
+        ortho += u[i].ortho != 0;
+        loaded += u[i].mvw != 0;
+        w1 += fabs(u[i].mv[3]) + fabs(u[i].mv[7]) + fabs(u[i].mv[11]) < 1e-6;
+        for (j = 0; j < i && memcmp(u[j].mv, u[i].mv, sizeof(u[i].mv)); j++)
+            ;
+        mvs += j == i;
+        for (j = 0; j < i && memcmp(u[j].pj, u[i].pj, sizeof(u[i].pj)); j++)
+            ;
+        pjs += j == i;
+    }
+    pn = m;
+    if (!log)
+        return;
+    armlet_log(ITP_INFO, "interp: no camera: draws %u (first %u looked at) flat %u, exactly loaded %u, affine %u, modelviews %u, projections %u; against the picture before: %u of %u the same vertices, %u the same modelview",
+               n, m, ortho, loaded, w1, mvs, pjs, vsame, comp, msame);
+    for (i = j = 0; i < m && j < 5; i++) {
+        if (i && !memcmp(u[i].mv, u[i - 1].mv, sizeof(u[i].mv)))
+            continue;
+        j++;
+        trace_mtx("draw", i, u[i].mv);
+        trace_mtx("lens", i, u[i].pj);
+    }
+}
+
 /* matches prev -> cur and fills each cur unit's substitution; 0 when no frame can be generated */
 static int plan(struct slot *s)
 {
@@ -1541,6 +1603,11 @@ static int plan(struct slot *s)
         derive(&c[i], have_cam ? vinv : NULL);
     if (!have_cam) {
         uint64_t missed = atomic_fetch_add(&s_no_cam, 1);
+        static int cam_trace = -1;
+        if (cam_trace < 0)
+            cam_trace = getenv("N64_P2_CAM_TRACE") != NULL;
+        if (cam_trace)
+            trace_no_camera(s);
         if (g_ident && (missed < 4 || missed % 60 == 59)) {
             unsigned perspective = 0, loaded = 0, best = 0, ties = 0;
             unsigned win = 0;
