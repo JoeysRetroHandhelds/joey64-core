@@ -2074,6 +2074,14 @@ static vector<uint64_t> aux_last, aux_stamp;
 static const uint64_t AUX_SHARED = ~0ull;
 static vector<uint8_t> aux_beside; // per host page: accesses done beside the drawn blocks since it was shut
 static const uint8_t AUX_BESIDE = 64;
+// Without a wait (the default; N64_AGUARD_AUX=1 = always wait). A game that reads a picture back before it has landed is handed the last one that did
+// (CommandProcessor::keep_serve), as whole pictures, and the late one is only kept for the next time. The CPU then works
+// on the picture of a frame or two before, and its result can't be drawn over by the late copy-back. 1x without
+// host-imported RDRAM only (as forwarding), and only for the recompiled code's accesses on the emulation thread;
+// anything else waits as in mode 1.
+static bool aux_keep;
+static vector<uint32_t> aux_pages; // pages the last stamps cover that hold a small picture
+static std::atomic<unsigned> aux_served{0}, aux_served_age{0};
 static inline bool aux_by_draw(uint32_t p) { return active_upscaling == 1 && aux_stamp[p] && aux_stamp[p] != AUX_SHARED; }
 // Stats (N64_AGUARD_STATS=1): the first images drawn into, and the CPU's loads and other accesses that found their page
 // shut and hit a drawn block, still to land or not.
@@ -2338,6 +2346,58 @@ static void read_guard(uint32_t addr, uint32_t len)
 // page_opens counts every guard page opened: a retry is refused only when nothing opened since the thread's last
 // retry on that page (a real fault), so a marker left by a retry that worked never refuses a later race (rc3 audit).
 static std::atomic<uint64_t> fault_retry[64];
+// aux_keep: every small picture still to land gets its last landed copy, and its pages open. False: not possible (no
+// copy yet), nothing changed. Emulation thread, inside recompiled code.
+static bool serve_kept()
+{
+	uint8_t *const base = static_cast<uint8_t *>(g_rdram_alias);
+	bool any = false;
+	for (uint32_t p : aux_pages)
+		if (page_need(p))
+		{
+			if (!frontend->keep_ready(p))
+				return false;
+			any = true;
+		}
+	if (!any)
+		return false;
+	ShutHold hold;
+	uint64_t age = 0;
+	for (uint32_t p : aux_pages)
+	{
+		if (!page_need(p))
+			continue;
+		const uint64_t bits = aux_[p], v = stamp[p];
+		for (uint32_t b = 0; b < 64;)
+		{
+			if (!(bits >> b & 1)) { b++; continue; }
+			uint32_t e = b;
+			while (e < 64 && (bits >> e & 1)) e++;
+			const uint32_t at = (p << 12) + b * 64, len = (e - b) * 64;
+			const uint64_t kept = frontend->keep_serve(base, at, len, v);
+			if (kept)
+			{
+				fwd_pending.push_back({ at, len });
+				age = std::max(age, v - kept);
+			}
+			b = e;
+		}
+		aux_[p] = 0;
+	}
+	for (uint32_t p : aux_pages)
+	{
+		const uint32_t hp = (p << 12) >> host_shift;
+		if (hp < shut.size() && shut[hp] && !host_need(hp))
+		{
+			set_prot(hp, PROT_READ | PROT_WRITE);
+			shut[hp] = 0;
+			page_opens.fetch_add(1, std::memory_order_release);
+		}
+	}
+	aux_served.fetch_add(1, std::memory_order_relaxed);
+	aux_served_age.fetch_add(unsigned(age), std::memory_order_relaxed);
+	return true;
+}
 static bool cpu_fault(uint8_t *addr, void *uc)
 {
 	if (!read_cpu || !Smart::rdram || addr < Smart::rdram || addr >= Smart::rdram + 0x800000)
@@ -2391,6 +2451,8 @@ static bool cpu_fault(uint8_t *addr, void *uc)
 				(dyn_load ? best->loads : best->others)++;
 		}
 	}
+	if (need && aux_keep && uint32_t(tid) == emu_tid.load(std::memory_order_relaxed) && Smart::from_dynarec(uc) && serve_kept())
+		return true; // the access runs again, on the kept picture
 	// N64_PD_ZOLD: a dynarec load of depth still to land reads the newest snapshot from before the page's stamp.
 	if (need && zold && dyn_load)
 	{
@@ -2497,6 +2559,7 @@ static void init()
 		const char *ax = getenv("N64_AGUARD_AUX");
 		aux_mode = !narrow || read_mode || rd || (ax && ax[0] == '0') ? 0 : ax && ax[0] == '2' ? 2 : 1;
 		aux_seen = aux_target = false;
+		aux_pages.clear();
 		aux_image_count = aux_draws = 0;
 		aux_loads = 0; aux_others = 0;
 		if (aux_mode)
@@ -2533,8 +2596,11 @@ static void init()
 			       : "off (needs CPU traps, 1x and the RDRAM alias)");
 		if (aux_mode && !read_cpu)
 			aux_mode = read_mode = 0; // the reads that matter are the CPU's
+		aux_keep = aux_mode && !(ax && (ax[0] == '1' || ax[0] == '2')) && g_rdram_alias && frontend && frontend->forwarding_possible() && active_upscaling == 1;
+		aux_served = 0; aux_served_age = 0;
 		if (aux_mode && log_cb)
-			log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: async guard: reads of small %s pictures wait for their drawing.\n", aux_mode == 2 ? "off-screen" : "8-bit");
+			log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: async guard: reads of small %s pictures %s.\n", aux_mode == 2 ? "off-screen" : "8-bit",
+			       aux_keep ? "get the last one that landed" : "wait for their drawing");
 		if (rd && log_cb)
 			log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: async guard: read guard %s%s%s.\n",
 			       !read_mode ? "off (needs N64_AGUARD_BOX=1)" : read_cpu ? "on (RSP/DMA reads, CPU traps)" : "on (RSP/DMA reads)",
@@ -2543,10 +2609,11 @@ static void init()
 	}
 	if (frontend)
 	{
-		if (forward)
+		if (forward || aux_keep)
 			frontend->enable_forwarding();
 		else
 			frontend->disable_forwarding();
+		frontend->keep_reset(aux_keep);
 	}
 	fwd_pending.clear();
 	const char *st = getenv("N64_AGUARD_STATS");
@@ -2571,6 +2638,7 @@ static void reset_after_drain()
 	std::fill(aux_.begin(), aux_.end(), 0);
 	std::fill(aux_last.begin(), aux_last.end(), 0);
 	std::fill(aux_stamp.begin(), aux_stamp.end(), 0);
+	aux_pages.clear();
 	open_list.clear();
     prefix_limit[0] = prefix_limit[1] = 0;
 	fwd_pending.clear();
@@ -2591,10 +2659,13 @@ static void reset_after_drain()
 	{
 		const char *fw = getenv("N64_AGUARD_FORWARD");
 		forward = box && fw && fw[0] == '1' && frontend->forwarding_possible() && active_upscaling == 1;
-		if (forward)
+		const char *ax = getenv("N64_AGUARD_AUX");
+		aux_keep = aux_mode && !(ax && (ax[0] == '1' || ax[0] == '2')) && g_rdram_alias && frontend->forwarding_possible() && active_upscaling == 1;
+		if (forward || aux_keep)
 			frontend->enable_forwarding();
 		else
 			frontend->disable_forwarding();
+		frontend->keep_reset(aux_keep);
 		st_masked_base = frontend->forward_masked_bytes();
 	}
 }
@@ -2681,6 +2752,8 @@ static void draw_aux(int32_t yh_sub, int32_t yl_sub)
 	{
 		const uint32_t base = p << 12;
 		aux_[p] |= block_mask(std::max(start, base) - base, std::min(end, base + 0x1000) - base);
+		if (aux_keep)
+			frontend->keep_picture(p);
 	}
 	if (!aux_seen && log_cb)
 		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: async guard: first small off-screen picture: %06x, %u wide, size %u\n", color_addr, color_width, color_size);
@@ -2777,6 +2850,13 @@ static void stamp_pages(uint64_t v)
     prefix_limit[0] = prefix_limit[1] = 0;
 	if (aux_mode)
 		for (uint32_t p : open_list) { aux_stamp[p] = aux_last[p]; aux_last[p] = 0; }
+	if (aux_keep)
+	{
+		aux_pages.erase(std::remove_if(aux_pages.begin(), aux_pages.end(), [](uint32_t p) { return !page_need(p) || open_[p]; }), aux_pages.end());
+		for (uint32_t p : open_list)
+			if (aux_[p])
+				aux_pages.push_back(p);
+	}
 	for (uint32_t p : open_list) { stamp[p] = v; open_[p] = 0; }
 	if (aux_mode && aux_seen && stats && frontend)
 		stamp_ring[stamp_ring_n++ & 15] = { v, frontend->draws_enqueued() };
@@ -2957,7 +3037,10 @@ static void on_frame()
 					       aux_images[i].addr, aux_images[i].width, aux_images[i].size, aux_images[i].loads, aux_images[i].others);
 					aux_images[i].loads = aux_images[i].others = 0;
 				}
-			aux_draws = 0; aux_loads = 0; aux_others = 0;
+			if (aux_keep)
+				log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: async guard: last landed pictures handed out %.3f times a frame, on average %.1f signals behind\n",
+				       aux_served.load() / 600.0, aux_served.load() ? double(aux_served_age.load()) / aux_served.load() : 0.0);
+			aux_draws = 0; aux_loads = 0; aux_others = 0; aux_served = 0; aux_served_age = 0;
 		}
 		// Wait time per read wait (round 3), by reader, and READ=3's draw-number figures.
 		{
@@ -3062,6 +3145,8 @@ void state_settle()
 		return;
 	frontend->wait_for_timeline(frontend->signal_timeline());
 	AGuard::release_all(); // landed: nothing left to guard
+	if (AGuard::aux_keep)
+		frontend->keep_reset(true); // a loaded state's first picture isn't the one before it
 	if (Smart::enabled && synchronous)
 		smart_settle();
 }

@@ -164,6 +164,17 @@ public:
 	bool forward_register(uint32_t addr, uint32_t len, uint64_t value); // false: already landed (or off), skip the upload
 	void forward_upload(uint32_t addr, uint32_t len);
 	uint64_t forward_masked_bytes() const;
+	// Joey64 kept pictures (the async guard's small pictures), with forwarding on: the last landed copy of small pictures the game's
+	// CPU reads back, so a read that comes before the newest one's copy-back can have the one before instead of a
+	// wait. keep_reset(on): before any command, or to forget them. keep_picture(page): keep what the GPU draws into
+	// this 4 KB page from now on. keep_ready: a whole picture of the page is there. keep_serve: puts the kept bytes
+	// the GPU drew in [addr, addr + len) (one page) into rdram_base, and every copy-back up to timeline value [value]
+	// leaves that range alone (forward_upload it before the next command, as a forwarded write); returns the kept
+	// picture's timeline value, or 0 when [value] has landed and nothing was done.
+	void keep_reset(bool on);
+	void keep_picture(uint32_t page);
+	bool keep_ready(uint32_t page) const;
+	uint64_t keep_serve(uint8_t *rdram_base, uint32_t addr, uint32_t len, uint64_t value);
 	// Joey64 depth snapshots (N64_PD_ZOLD, 2026-12-11), so a CPU load of depth the GPU is still drawing can read the
 	// previous frame's depth instead of waiting. signal_timeline_snapshot (emulation thread): signal_timeline, and when
 	// the fence worker reaches that value (every copy-back queued before it has landed, so RDRAM holds the frame as
