@@ -2995,6 +2995,7 @@ void *drc_interp_block(void)
  * thread waits, as it did on its own. */
 #include <pthread.h>
 #include <time.h>
+#include <sys/resource.h>
 enum { DRC_T_IDLE, DRC_T_JOB, DRC_T_FRONT_DONE, DRC_T_GRANT };
 #define DRC_DROPPED 0x7777
 static int drc_thread = -1;
@@ -3028,6 +3029,16 @@ static void *drc_worker(void *arg)
 {
   (void)arg;
   { const char *joey_tn = getenv("N64_THREAD_NAMES"); if (joey_tn && *joey_tn == '1') pthread_setname_np(pthread_self(), "j64-drc"); }
+  /* Dev N64_DRC_NICE=<n>: the worker's own priority. It is started by the emulation thread and inherits its nice (-19
+   * in Joey64), so on a core they share (the fastest one parked, no split) neither gives way to the other. */
+  {
+    const char *e = getenv("N64_DRC_NICE");
+    if (e && *e) {
+      int n = atoi(e);
+      int r = setpriority(PRIO_PROCESS, 0, n);
+      DebugMessage(M64MSG_INFO, "dynarec: compile thread priority %d (%s)", n, r == 0 ? "ok" : "refused");
+    }
+  }
   drc_on_worker = 1;
   pthread_mutex_lock(&drc_mx);
   for (;;) {
