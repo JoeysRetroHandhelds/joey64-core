@@ -96,4 +96,11 @@ const uint32_t *any_hide_binning(bool subgroup, bool no_small_storage, size_t &s
 	size = m.size;
 	return any_code() + m.word;
 }
+
+const uint32_t *any_vi_scale_one(size_t &size)
+{
+	const auto &m = any_extra[int(AnyExtra::ViScaleOne)];
+	size = m.size;
+	return any_code() + m.word;
+}
 }

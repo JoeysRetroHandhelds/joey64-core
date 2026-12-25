@@ -19,6 +19,7 @@ args = [a for a in sys.argv[1:] if a != '--exact']
 TOOLS = args[0] if args else sorted(glob.glob(os.path.join(sdk, 'ndk', '*', 'shader-tools', '*')))[-1]
 STAGES = {'.comp': 'compute', '.vert': 'vertex', '.frag': 'fragment'}
 paths = {s['name']: s['path'] for s in json.load(open(os.path.join(SHADERS, 'slangmosh.json')))['shaders']}
+paths['vi_scale_one'] = os.path.join(HERE, 'vi_scale_one.frag')
 TOKEN = re.compile(r'if \(((?:resolver\("\w+", "\w+"\) == \d(?:\s*&&\s*)?)+)\)|\belse\b|\{|\}|'
                    r'this->(\w+)(?:\[(\d+)\])? = device\.request_(?:program|shader)\((?:texpack_)?spirv_bank \+ (\d+), (\d+)')
 
@@ -59,7 +60,7 @@ def compile_module(job):
     path = paths[name]
     subprocess.check_call([os.path.join(TOOLS, 'glslc'), '--target-env=vulkan1.1', '-O',
                            '-fshader-stage=' + STAGES[os.path.splitext(path)[1]]] +
-                          ['-D%s=%d' % kv for kv in sorted(d.items())] + [os.path.join(SHADERS, path), '-o', out])
+                          ['-D%s=%d' % kv for kv in sorted(d.items())] + ['-I', SHADERS, os.path.join(SHADERS, path), '-o', out])
     subprocess.check_call([os.path.join(TOOLS, 'spirv-val'), '--target-env', 'vulkan1.1', out])
     return open(out, 'rb').read()
 
@@ -81,6 +82,9 @@ EXTRA += [('GroupRasterizer%d' % i, 'rasterizer', dict(d, GROUP_NATIVE=1))
                                  dict(NO_STORAGE_8BIT=1, NO_STORAGE_16BIT=0), dict(NO_STORAGE_8BIT=1, NO_STORAGE_16BIT=1),
                                  dict(NS, SMALL_TYPES=1), dict(NS, TB=1, TB_TMEM=1, SMALL_TYPES=0),
                                  dict(NS, TB=1, TB_TMEM=1, SMALL_TYPES=1)))]
+
+# The scale pass with the weave and the dither filter (vi_scale_one_shaders.py).
+EXTRA += [('ViScaleOne', 'vi_scale_one', {})]
 
 entries, blobs = [], []
 with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(os.cpu_count()) as pool:
