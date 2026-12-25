@@ -5981,6 +5981,10 @@ static void do_readstub(int n)
       if(rth>=0) emit_readword((intptr_t)&g_dev.r4300.new_dynarec_hot_state.rdword+4,rth);
     }
   }
+  // The read may have added an interrupt event (64DD status), which moves the cycle count: load it back, as after a write
+  if(cc>=0) {
+    emit_loadreg(CCREG,cc);
+  }
   emit_jmp(stubs[n][2]); // return address
 }
 
@@ -6092,6 +6096,9 @@ static void inline_readstub(int type, int i, u_int addr_const, char addr, struct
       emit_readword((intptr_t)&g_dev.r4300.new_dynarec_hot_state.rdword,rt);
       if(rth>=0) emit_readword((intptr_t)&g_dev.r4300.new_dynarec_hot_state.rdword+4,rth);
     }
+  }
+  if(cc>=0) {
+    emit_loadreg(CCREG,cc); // as in do_readstub
   }
 }
 
