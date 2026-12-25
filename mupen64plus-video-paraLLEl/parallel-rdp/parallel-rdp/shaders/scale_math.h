@@ -31,12 +31,14 @@ ivec4 scale_small(ivec4 v, int f) { return f == 1 ? v : ivec4(floor(vec4(v) * (1
 #if SCALE_EXACT
 #define SDX(v) scale_floor(v, SCALE_X)
 #define SDY(v) scale_floor(v, SCALE_Y)
+#define SLX(v) scale_floor(v, SCALE_X)
+#define SLY(v) scale_floor(v, SCALE_Y)
 #else
 #define SDX(v) scale_small(v, SCALE_X)
 #define SDY(v) scale_small(v, SCALE_Y)
-#endif
 #define SLX(v) scale_small(v, SCALE_X)
 #define SLY(v) scale_small(v, SCALE_Y)
+#endif
 #define SZX(v) scale_floor(v, SCALE_X)
 #define SMX(v) ((v) - SDX(v) * SCALE_X)
 #define SMY(v) ((v) - SDY(v) * SCALE_Y)

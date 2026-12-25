@@ -4,7 +4,9 @@
 # banks are made, so 1x, 2x, 4x and 8x keep the banks' own modules. The bindings are the replaced module's; only the
 # specialization constants' meaning differs (Renderer's scale code).
 #
-# Run it after either bank is regenerated. Usage: python any_scale.py [ndk shader-tools dir]
+# Run it after either bank is regenerated. Usage: python any_scale.py [--exact] [ndk shader-tools dir]
+#   --exact  integer division everywhere, for a check build: with N64_SCALE_ANY=1 its 2x, 4x and 8x are the banks' own
+#            to the bit, so a difference is a mistake here and not float rounding. Not for release.
 # Joey64 is GPL-3.0-or-later.
 import glob, json, os, re, struct, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
@@ -12,7 +14,9 @@ from concurrent.futures import ThreadPoolExecutor
 HERE = os.path.dirname(os.path.abspath(__file__))
 SHADERS = os.path.join(HERE, '..', 'parallel-rdp', 'parallel-rdp', 'shaders')
 sdk = os.environ.get('ANDROID_HOME') or os.path.expanduser('~/AppData/Local/Android/Sdk')
-TOOLS = sys.argv[1] if len(sys.argv) > 1 else sorted(glob.glob(os.path.join(sdk, 'ndk', '*', 'shader-tools', '*')))[-1]
+EXACT = '--exact' in sys.argv
+args = [a for a in sys.argv[1:] if a != '--exact']
+TOOLS = args[0] if args else sorted(glob.glob(os.path.join(sdk, 'ndk', '*', 'shader-tools', '*')))[-1]
 STAGES = {'.comp': 'compute', '.vert': 'vertex', '.frag': 'fragment'}
 paths = {s['name']: s['path'] for s in json.load(open(os.path.join(SHADERS, 'slangmosh.json')))['shaders']}
 TOKEN = re.compile(r'if \(((?:resolver\("\w+", "\w+"\) == \d(?:\s*&&\s*)?)+)\)|\belse\b|\{|\}|'
@@ -50,6 +54,8 @@ def compile_module(job):
         d.setdefault('SMALL_TYPES', 0)
     if any_scale:
         d['SCALE_ANY'] = 1
+        if EXACT:
+            d['SCALE_EXACT'] = 1
     path = paths[name]
     subprocess.check_call([os.path.join(TOOLS, 'glslc'), '--target-env=vulkan1.1', '-O',
                            '-fshader-stage=' + STAGES[os.path.splitext(path)[1]]] +

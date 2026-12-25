@@ -31,6 +31,7 @@ const int SCALE_Y = (SCALING_LOG2 >> 4) & 15;
 #else
 const int SCALING_FACTOR = 1 << SCALING_LOG2;
 #endif
+#undef SCALE_EXACT
 #define SCALE_EXACT 1 // slopes and coordinates alike
 #include "scale_math.h"
 #include "data_structures.h"
