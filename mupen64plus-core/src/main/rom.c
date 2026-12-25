@@ -69,6 +69,21 @@ int g_rom_size = 0;
 m64p_rom_header   ROM_HEADER;
 rom_params        ROM_PARAMS;
 m64p_rom_settings ROM_SETTINGS;
+int               ROM_LIBDRAGON = 0;
+
+/* libdragon's open source IPL3 names itself in the boot code (the first 4 KB, here in the N64's byte order) */
+static int rom_has_libdragon_boot(const uint8_t* rom, size_t size)
+{
+    static const char mark[] = "Libdragon IPL3";
+    const size_t n = sizeof(mark) - 1;
+    size_t i;
+    if (size < 0x1000)
+        return 0;
+    for (i = 0x40; i + n <= 0x1000; ++i)
+        if (memcmp(rom + i, mark, n) == 0)
+            return 1;
+    return 0;
+}
 
 static m64p_system_type rom_country_code_to_system_type(uint16_t country_code);
 
@@ -292,6 +307,7 @@ m64p_error open_rom(const unsigned char* romimage, unsigned int size)
     /* ROM is now in N64 native (big endian) byte order */
 
     memcpy(&ROM_HEADER, (uint8_t*)mem_base_u32(g_mem_base, MM_CART_ROM), sizeof(m64p_rom_header));
+    ROM_LIBDRAGON = rom_has_libdragon_boot((uint8_t*)mem_base_u32(g_mem_base, MM_CART_ROM), size);
 
     /* Calculate MD5 hash  */
     md5_init(&state);
@@ -518,6 +534,7 @@ m64p_error open_disk(void)
 
     /* clear rom header & size */
     memset(&ROM_HEADER, 0, sizeof(m64p_rom_header));
+    ROM_LIBDRAGON = 0;
     memset(ROM_PARAMS.headername, 0, 20);
     g_rom_size = 0;
 
