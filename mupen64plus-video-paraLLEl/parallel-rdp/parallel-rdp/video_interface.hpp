@@ -152,6 +152,9 @@ private:
 	const ShaderBank *shader_bank = nullptr;
 	bool joey_make_extract_dither() const;
 	mutable Vulkan::Program *joey_extract_dither = nullptr; // N64_VI_SKIP_COPY=2
+	bool joey_make_scale_one() const;
+	mutable Vulkan::Program *joey_scale_one = nullptr; // N64_VI_ONE_PASS
+	mutable Vulkan::ImageHandle joey_no_previous;
 
 	void init_gamma_table();
 	bool previous_frame_blank = false;
@@ -227,7 +230,7 @@ private:
 	void clear_per_scanline_state();
 
 	Vulkan::ImageHandle vram_fetch_stage(const Registers &registers,
-	                                     unsigned scaling_factor, bool direct, bool dither) const;
+	                                     unsigned scaling_factor, bool direct, bool dither, bool layered) const;
 	Vulkan::ImageHandle aa_fetch_stage(Vulkan::CommandBuffer &cmd,
 	                                   Vulkan::Image &vram_image,
 	                                   const Registers &registers,
@@ -243,7 +246,8 @@ private:
 	                                unsigned scaling_factor,
 	                                bool degenerate,
 	                                const ScanoutOptions &options,
-	                                bool final_pass, bool direct) const;
+	                                bool final_pass, bool direct,
+	                                bool dither_here, bool uniform) const;
 	Vulkan::ImageHandle downscale_stage(Vulkan::CommandBuffer &cmd,
 	                                    Vulkan::Image &scale_image,
 	                                    unsigned scaling_factor,
