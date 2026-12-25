@@ -124,6 +124,22 @@ static int env_on(const char *name)
     return e && *e == '1';
 }
 
+extern m64p_rom_header ROM_HEADER;     /* mupen64plus-core, main/rom.h */
+/* Resident Evil 2 by the ROM's game code: NREE (USA, both revisions), NREP (Europe), NB5J (Biohazard 2, Japan) */
+static int rom_is_re2(void)
+{
+    const unsigned char *h = (const unsigned char *)&ROM_HEADER;
+    return !memcmp(h + 0x3b, "NREE", 4) || !memcmp(h + 0x3b, "NREP", 4) || !memcmp(h + 0x3b, "NB5J", 4);
+}
+
+/* F3DEX.Rej 2.06's lit vertices on the native path (hle/rej_dmem.h, rej206_lit_on) */
+int armlet_rej206_lit, armlet_rej206_noted;
+void armlet_rej206_note(void)
+{
+    armlet_rej206_noted = 1;
+    armlet_log(M64MSG_INFO, "hle: F3DEX.Rej 2.06 lighting runs natively (%s)", rom_is_re2() ? "Resident Evil 2" : armlet_rej206_lit == 2 ? "interpolation" : "ARMLET_REJ206_LIT=1");
+}
+
 /* parallelRSPInitiateRSP, before it stores the RSP_INFO: reads the switches and the settings; may put the coalescing callback in info->ProcessRdpList */
 int joey64_armlet_pre_init(RSP_INFO *info)
 {
@@ -198,6 +214,11 @@ void joey64_armlet_post_init(void)
     armlet_host_dma_guard_end = host_dma_guard_end;
     armlet_host_rdram_alias = rdp_smart_alias_base;
     armlet_hle_init(c);
+    {   /* ARMLET_REJ206_LIT (tests): 0 never, 1 in every game */
+        const char *e = getenv("ARMLET_REJ206_LIT");
+        armlet_rej206_lit = e && *e ? *e != '0' : rom_is_re2() ? 1 : 2;
+        armlet_rej206_noted = 0;
+    }
 #ifdef JOEY64_INTERP_TRACE
     itr_init();
     itp_init();

@@ -129,17 +129,23 @@ static inline void rej_ld_flx(const struct hle_task *t, struct rej_flx_lit *fl)
     }
 }
 
-#include <stdlib.h>
+/* F3DEX.Rej 2.06's lighting (F3DEX2's, the scale at 0x1ce) runs here in Resident Evil 2, and in any game while interpolation records the tasks (the JIT's
+ * leave nothing to record). armlet_rej206_lit (joey64_armlet.c, from the ROM's code and ARMLET_REJ206_LIT): 0 never, 1 always, 2 with interpolation only.
+ * Hercules, Taz Express and the European V-Rally 99 hold the same text. */
+extern int armlet_rej206_lit, armlet_rej206_noted;
+void armlet_rej206_note(void);
+#ifdef JOEY64_INTERP_TRACE
 extern int itp_on;
-/* F3DEX.Rej 2.06's lighting (F3DEX2's, the scale at 0x1ce) runs here while interpolation records the tasks: the JIT's leave nothing to record. ARMLET_REJ206_LIT=1 always, 0 never. */
+#else
+enum { itp_on = 0 };
+#endif
 static inline int rej206_lit_on(void)
 {
-    static int on = -1;
-    if (on < 0) {
-        const char *e = getenv("ARMLET_REJ206_LIT");
-        on = e && *e ? e[0] != '0' : 2;
-    }
-    return f2L == &l_lay_rej_fifo206 && (on == 2 ? itp_on : on);
+    if (f2L != &l_lay_rej_fifo206 || !(armlet_rej206_lit == 2 ? itp_on : armlet_rej206_lit))
+        return 0;
+    if (!armlet_rej206_noted)
+        armlet_rej206_note();
+    return 1;
 }
 
 /* G_VTX, the part before the vertices: the lights set up when they changed (lit vertices), the MVP matrix when it is stale. Returns NULL, or the reason the task declines. */
