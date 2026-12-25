@@ -407,6 +407,14 @@ void main()
     int count = drawn ? int(shaded.coverage_count) : -1;
     bool blended = drawn && count <= 8;
     bool copied = drawn && !blended && (count & COVERAGE_COPY_BIT) != 0;
+    int dither = DITHER, flags = STATIC_STATE_FLAGS;
+    if ((flags & RASTERIZATION_USE_SPECIALIZATION_CONSTANT_BIT) == 0)
+    {
+        StaticRasterizationState state = load_static_rasterization_state(uint(instance_static_depth_tmem(work.w).x));
+        dither = state.dither;
+        flags = int(state.flags);
+    }
+    int interlace = int((flags & RASTERIZATION_INTERLACE_FIELD_BIT) != 0);
     for (int y = first.y; y < last.y; y++)
     {
         for (int x = first.x; x < last.x; x++)
@@ -421,7 +429,8 @@ void main()
                 color.elems[index] = mem_u8x4(uvec4(shaded.combined));
                 shade_alpha.elems[index] = mem_u8(shaded.shade_alpha);
 #endif
-                depth.elems[index] = shaded.z_dith;
+                depth.elems[index] = (shaded.z_dith & ~511) |
+                    dither_sample(origin.x + x, (origin.y + y) >> interlace, (dither >> 2) & 3, shaded.z_dith & 511);
             }
             else if (copied)
                 raw_color.elems[index] = shaded.z_dith;
