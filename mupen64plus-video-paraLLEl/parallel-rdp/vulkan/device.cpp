@@ -1504,6 +1504,15 @@ void Device::submit_nolock(CommandBufferHandle cmd, Fence *fence, unsigned semap
 		             semaphore_count, semaphores,
 		             profiled_submit ? 0 : -1);
 	}
+	else if (!profiled_submit)
+	{
+		// Joey64: work without a fence waits for the next submit with one. No path should let much pile up, but one did
+		// (run-ahead's copies while a game drew nothing: 2446 in one submit, a lost GPU), so 64 go to the GPU as they
+		// are. A frame has a handful. Dev: N64_SUBMIT_CAP=<n>, 0 = no cap.
+		static const size_t cap = getenv("N64_SUBMIT_CAP") ? size_t(atoi(getenv("N64_SUBMIT_CAP"))) : 64;
+		if (cap && submissions.size() >= cap)
+			submit_queue(physical_type, nullptr);
+	}
 
 	if (fence)
 	{
