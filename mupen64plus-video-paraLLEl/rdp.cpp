@@ -2036,7 +2036,7 @@ static inline uint64_t rd_now_ns()
 	return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 // The first 8 read waits (reader 'R' RSP, 'D' other DMA, 'C' CPU; RDRAM address; CPU PC), logged with the stats line.
-struct ReadNote { char who; uint32_t addr; uintptr_t pc; };
+struct ReadNote { char who; uint32_t addr; uintptr_t pc; uint32_t insn; };
 static ReadNote rd_notes[8];
 static std::atomic<unsigned> rd_note_count{0};
 static unsigned rd_notes_logged;
@@ -2044,8 +2044,46 @@ static void read_note(char who, uint32_t addr, uintptr_t pc)
 {
 	unsigned i = rd_note_count.fetch_add(1, std::memory_order_relaxed);
 	if (i < 8)
-		rd_notes[i] = { who, addr, pc };
+	{
+		uint32_t insn = 0;
+		if (pc)
+			memcpy(&insn, reinterpret_cast<const void *>(pc), 4);
+		rd_notes[i] = { who, addr, pc, insn };
+	}
 }
+
+// Small pictures drawn off-screen for the CPU (2026-12-25; on by default, N64_AGUARD_AUX=0 turns it off): Jet Force
+// Gemini draws each character's outline into a small 8-bit colour image and softens it on the CPU. Async parallel-RDP
+// on a Mali-G52 hadn't copied the outline back yet, so the CPU softened old bytes and the outline landed on top:
+// hard-edged shadows. The read guard above, for the bytes drawn into such an image only: an 8-bit colour image at most
+// AUX_WIDTH wide. Its marks (aux_) are apart from mask_, so DMA writes are guarded as before, and only the pages that
+// hold them are shut, so a game that draws none pays for one test a draw.
+// - At 1x an access waits for the picture's own draws (draws_landed, as READ=3), not for the whole frame up to the
+//   SyncFull: aux_last is the newest draw whose copy-back covers the page, aux_stamp the newest one before its stamp.
+//   Once it has landed nothing up to the stamp writes the page again, so stores are safe too and the page opens. A page
+//   that any other image's copy-back covers as well (AUX_SHARED) waits for its stamp.
+// - An access beside the drawn blocks (the page's other data: JFG's vertices, read by the native RSP code) is done
+//   through the alias, C code's too, up to AUX_BESIDE times before the page is waited for.
+// N64_AGUARD_AUX=2 (dev, a survey) takes every colour image at most AUX_WIDTH wide.
+static int aux_mode;             // 0 off, 1 8-bit images, 2 every narrow image
+static bool aux_seen;            // one has been drawn into since init
+static bool aux_target;          // the colour image in use is one
+static vector<uint64_t> aux_;    // per page: 64-byte blocks drawn through such an image
+static const uint32_t AUX_WIDTH = 256;
+static vector<uint64_t> aux_last, aux_stamp;
+static const uint64_t AUX_SHARED = ~0ull;
+static vector<uint8_t> aux_beside; // per host page: accesses done beside the drawn blocks since it was shut
+static const uint8_t AUX_BESIDE = 64;
+static inline bool aux_by_draw(uint32_t p) { return active_upscaling == 1 && aux_stamp[p] && aux_stamp[p] != AUX_SHARED; }
+// Stats (N64_AGUARD_STATS=1): the first images drawn into, and the CPU's loads and other accesses that found their page
+// shut and hit a drawn block, still to land or not.
+struct AuxImage { uint32_t addr, width, size; unsigned loads, others; };
+static AuxImage aux_images[16];
+static unsigned aux_image_count;
+static std::atomic<unsigned> aux_loads{0}, aux_others{0};
+static unsigned aux_draws;
+// The blocks the read guard looks at.
+static inline uint64_t read_mask(uint32_t p) { return aux_mode ? aux_[p] : mask_[p]; }
 
 // Bits for the 64-byte blocks bytes [a, b) of a page touch (0 <= a < b <= 0x1000).
 static inline uint64_t block_mask(uint32_t a, uint32_t b)
@@ -2064,7 +2102,9 @@ static inline void set_prot(uint32_t hp, int prot)
 static inline uint64_t page_need(uint32_t p)
 {
 	uint64_t s = stamp[p];
-	return s && mask_[p] && frontend && !frontend->timeline_reached(s) ? s : 0;
+	if (s && aux_mode && aux_by_draw(p) && frontend && frontend->draws_landed(aux_stamp[p]))
+		return 0;
+	return s && read_mask(p) && frontend && !frontend->timeline_reached(s) ? s : 0;
 }
 
 // What a read of page p's marked blocks waits for: the stamp, and with READ=3 the draw number (0: none). Nothing when
@@ -2085,6 +2125,11 @@ static inline Need page_read_need(uint32_t p, bool by_draw)
 {
 	Need n;
 	n.stamp = page_need(p);
+	if (n.stamp && aux_mode)
+	{
+		n.draw = aux_by_draw(p) ? aux_stamp[p] : 0;
+		return n;
+	}
 	if (!n.stamp || !seq_mode || !by_draw)
 		return n;
 	const uint64_t d = stamp_draw[p];
@@ -2121,7 +2166,7 @@ static void note_position(uint64_t v, uint64_t d)
 static uint64_t read_wait(const Need &n)
 {
 	const uint64_t t0 = rd_now_ns();
-	if (seq_mode && n.draw && !n.by_stamp)
+	if ((seq_mode || aux_mode) && n.draw && !n.by_stamp)
 	{
 		note_position(n.stamp, n.draw);
 		frontend->wait_for_draws(n.draw, n.stamp);
@@ -2146,7 +2191,7 @@ static uint64_t fault_wait(const Need &n, uint32_t tid)
 	if (!emu || tid == emu)
 		return read_wait(n);
 	const uint64_t t0 = rd_now_ns();
-	while (!frontend->timeline_reached(n.stamp))
+	while (!frontend->timeline_reached(n.stamp) && !(aux_mode && n.draw && !n.by_stamp && frontend->draws_landed(n.draw)))
 	{
 		if (rd_now_ns() - t0 > 100000000ull)
 		{
@@ -2167,23 +2212,36 @@ static uint64_t host_need(uint32_t hp)
 		need = std::max(need, page_need(p));
 	return need;
 }
+// As a wait: for the small pictures' draws where it can be (aux_mode).
+static Need host_wait(uint32_t hp, uint64_t rest)
+{
+	Need n;
+	if (aux_mode)
+		for (uint32_t p = uint32_t((size_t(hp) << host_shift) >> 12); p < uint32_t((size_t(hp + 1) << host_shift) >> 12) && p < pages; p++)
+			n.add(page_read_need(p, true));
+	if (!n)
+		n.stamp = rest;
+	return n;
+}
 
 // Shuts the host pages of [list]'s pages that hold marked blocks (emulation thread, as they get a stamp).
 static void shut_pages(const vector<uint32_t> &list)
 {
-	if (!read_cpu)
+	if (!read_cpu || (aux_mode && !aux_seen))
 		return;
 	emu_tid.store(uint32_t(gettid()), std::memory_order_relaxed);
 	ShutHold hold;
 	for (uint32_t p : list)
 	{
-		if (!mask_[p])
+		if (!read_mask(p))
 			continue;
 		uint32_t hp = (p << 12) >> host_shift;
 		if (shut[hp])
 			continue;
 		set_prot(hp, PROT_NONE);
 		shut[hp] = 1;
+		if (aux_mode)
+			aux_beside[hp] = 0;
 		any_shut = true;
 		rd_shuts++;
 	}
@@ -2241,7 +2299,7 @@ static void dma_end()
 // reached waits for that stamp only.
 static void read_guard(uint32_t addr, uint32_t len)
 {
-	if (!read_mode || !frontend || !len)
+	if (!read_mode || !frontend || !len || (aux_mode && !aux_seen))
 		return;
 	addr &= 0x7fffff;
 	uint32_t end = addr + len > 0x800000 ? 0x800000 : addr + len;
@@ -2251,12 +2309,12 @@ static void read_guard(uint32_t addr, uint32_t len)
 	uint32_t hit_addr = addr;
 	for (uint32_t p = addr >> 12; p <= ((end - 1) >> 12); p++)
 	{
-		if (!mask_[p])
+		if (!read_mask(p))
 			continue;
 		uint32_t base = p << 12;
 		uint32_t a = addr > base ? addr - base : 0;
 		uint32_t b = end < base + 0x1000 ? end - base : 0x1000;
-		if (!(mask_[p] & block_mask(a, b)))
+		if (!(read_mask(p) & block_mask(a, b)))
 			continue;
 		Need n = page_read_need(p, true); // a DMA read only reads
 		if (n.stamp > need.stamp)
@@ -2318,8 +2376,21 @@ static bool cpu_fault(uint8_t *addr, void *uc)
 	// READ=3: a dynarec load waits by draw number; a store or C code (which may store) waits for the stamp.
 	Need need;
 	const bool dyn_load = Smart::dynarec_load(uc);
-	if (mask_[p] & block_mask(a, b))
+	if (read_mask(p) & block_mask(a, b))
+	{
 		need = page_read_need(p, seq_mode && dyn_load);
+		if (aux_mode)
+		{
+			(dyn_load ? aux_loads : aux_others).fetch_add(1, std::memory_order_relaxed);
+			// The nearest image at or below the address (a dev count: another thread may add one meanwhile).
+			AuxImage *best = nullptr;
+			for (unsigned i = 0; i < std::min(aux_image_count, 16u); i++)
+				if (aux_images[i].addr <= offset && (!best || aux_images[i].addr > best->addr))
+					best = &aux_images[i];
+			if (best)
+				(dyn_load ? best->loads : best->others)++;
+		}
+	}
 	// N64_PD_ZOLD: a dynarec load of depth still to land reads the newest snapshot from before the page's stamp.
 	if (need && zold && dyn_load)
 	{
@@ -2366,18 +2437,21 @@ static bool cpu_fault(uint8_t *addr, void *uc)
 		}
 	}
 	// Other marked blocks on this host page are still to land: one dynarec access through the alias, page kept shut.
-	if (Smart::from_dynarec(uc) && Smart::emulate_access(uc, offset))
+	const bool beside = aux_mode && !(read_mask(p) & block_mask(a, b)) && aux_beside[hp] < AUX_BESIDE;
+	if ((Smart::from_dynarec(uc) || beside) && Smart::emulate_access(uc, offset))
 	{
+		if (beside)
+			aux_beside[hp]++;
 		rd_cpu_emulated.fetch_add(1, std::memory_order_relaxed);
 		return true;
 	}
 	// C code or a copy may run on over the page: wait for all of it, then open it.
 	{
-		Need all;
-		all.stamp = rest;
+		const Need all = host_wait(hp, rest);
 		rd_ns_page.fetch_add(fault_wait(all, uint32_t(tid)), std::memory_order_relaxed);
 	}
 	rd_cpu_page_waits.fetch_add(1, std::memory_order_relaxed);
+	read_note(Smart::from_dynarec(uc) ? 'Q' : 'P', offset, pc);
 	ShutHold hold;
 	if (shut[hp])
 	{
@@ -2419,6 +2493,18 @@ static void init()
 		read_mode = box && rd && (rd[0] == '1' || rd[0] == '2' || rd[0] == '3') ? rd[0] - '0' : 0;
 		if (pdz && read_mode != 1 && read_mode != 3)
 			read_mode = 3; // N64_PD_ZOLD needs the CPU traps
+		// Without the full read guard, the one for small off-screen pictures (aux_mode's comment).
+		const char *ax = getenv("N64_AGUARD_AUX");
+		aux_mode = !narrow || read_mode || rd || (ax && ax[0] == '0') ? 0 : ax && ax[0] == '2' ? 2 : 1;
+		aux_seen = aux_target = false;
+		aux_image_count = aux_draws = 0;
+		aux_loads = 0; aux_others = 0;
+		if (aux_mode)
+			read_mode = 1;
+		aux_.assign(aux_mode ? pages : 0, 0);
+		aux_last.assign(aux_mode ? pages : 0, 0);
+		aux_stamp.assign(aux_mode ? pages : 0, 0);
+		aux_beside.assign(aux_mode ? (0x800000u >> host_shift) : 0, 0);
 		// CPU traps: smart sync's handler is installed and parallel-RDP writes RDRAM through the alias (or the GPU
 		// writes the imported pages itself), so shut pages of the main mapping only stop the emulation's own accesses.
 		read_cpu = (read_mode == 1 || read_mode == 3) && Smart::enabled && Smart::handler_installed && Smart::rdram && Smart::page_shift >= 12;
@@ -2445,6 +2531,10 @@ static void init()
 			       zold ? "on (CPU loads of depth still to land read the previous SyncFull's depth)"
 			       : !rom_is_pd() ? "off (not Perfect Dark)" : !narrow ? "off (needs the narrow async guard)"
 			       : "off (needs CPU traps, 1x and the RDRAM alias)");
+		if (aux_mode && !read_cpu)
+			aux_mode = read_mode = 0; // the reads that matter are the CPU's
+		if (aux_mode && log_cb)
+			log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: async guard: reads of small %s pictures wait for their drawing.\n", aux_mode == 2 ? "off-screen" : "8-bit");
 		if (rd && log_cb)
 			log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: async guard: read guard %s%s%s.\n",
 			       !read_mode ? "off (needs N64_AGUARD_BOX=1)" : read_cpu ? "on (RSP/DMA reads, CPU traps)" : "on (RSP/DMA reads)",
@@ -2478,6 +2568,9 @@ static void reset_after_drain()
 	std::fill(stamp.begin(), stamp.end(), 0);
 	std::fill(open_.begin(), open_.end(), 0);
 	std::fill(mask_.begin(), mask_.end(), 0);
+	std::fill(aux_.begin(), aux_.end(), 0);
+	std::fill(aux_last.begin(), aux_last.end(), 0);
+	std::fill(aux_stamp.begin(), aux_stamp.end(), 0);
 	open_list.clear();
     prefix_limit[0] = prefix_limit[1] = 0;
 	fwd_pending.clear();
@@ -2539,6 +2632,8 @@ static void mark(uint32_t start, uint32_t end, uint32_t mstart, uint32_t mend)
 			{
 				stamp[p] = 0;
 				mask_[p] = 0;
+				if (aux_mode)
+					aux_[p] = 0;
 			}
 			uint32_t base = p << 12;
 			uint32_t a = std::max(mstart, base);
@@ -2550,6 +2645,13 @@ static void mark(uint32_t start, uint32_t end, uint32_t mstart, uint32_t mend)
 					last_draw[p] = cur_draw;
 			}
 		}
+		if (aux_mode)
+		{
+			// The first of an image's draws comes here (the ones after it may skip, prefix_limit), which is enough for
+			// AUX_SHARED; draw_aux keeps the number for a small picture's own rows. Cleared when stamped.
+			if (!aux_target || start == depth_addr)
+				aux_last[p] = AUX_SHARED;
+		}
 		if (!open_[p]) { open_[p] = 1; open_list.push_back(p); }
 	}
 }
@@ -2557,6 +2659,44 @@ static void mark(uint32_t start, uint32_t end, uint32_t mstart, uint32_t mend)
 static void mark(uint32_t start, uint32_t end)
 {
 	mark(start, end, start, end);
+}
+
+// A draw into a small off-screen picture (aux_mode): marks the rows it spans, after draw() opened their pages.
+static void draw_aux(int32_t yh_sub, int32_t yl_sub)
+{
+	const uint32_t stride = color_size ? (color_width << (color_size - 1)) : (color_width >> 1);
+	const int32_t last = std::min<int32_t>(yl_sub - 1, int32_t(scissor_yl_sub) - 1) >> 2;
+	const int32_t top = std::max<int32_t>(yh_sub >> 2, int32_t(scissor_yh));
+	if (!stride || last < top || last < 0)
+		return;
+	const uint32_t start = color_addr + uint32_t(std::max<int32_t>(top, 0)) * stride;
+	const uint32_t end = std::min<uint32_t>(color_addr + uint32_t(last + 1) * stride, 0x800000);
+	if (start >= end)
+		return;
+	const uint64_t n = frontend ? frontend->draws_enqueued() : 0; // this draw's number (track runs after it was queued)
+	for (uint32_t p = color_addr >> 12; p <= ((end - 1) >> 12); p++) // its copy-back: from the image's first row
+		if (aux_last[p] != AUX_SHARED)
+			aux_last[p] = n;
+	for (uint32_t p = start >> 12; p <= ((end - 1) >> 12); p++)
+	{
+		const uint32_t base = p << 12;
+		aux_[p] |= block_mask(std::max(start, base) - base, std::min(end, base + 0x1000) - base);
+	}
+	if (!aux_seen && log_cb)
+		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: async guard: first small off-screen picture: %06x, %u wide, size %u\n", color_addr, color_width, color_size);
+	aux_seen = true;
+	if (stats)
+	{
+		aux_draws++;
+		unsigned i = 0;
+		while (i < aux_image_count && aux_images[i].addr != color_addr)
+			i++;
+		if (i == aux_image_count && i < 16)
+		{
+			aux_images[i] = { color_addr, color_width, color_size, 0, 0 };
+			aux_image_count++;
+		}
+	}
 }
 
 static void draw(bool zbuffered)
@@ -2601,7 +2741,8 @@ static void track(RDP::Op op, uint32_t w1, uint32_t w2)
 	switch (op)
 	{
 	case RDP::Op::SetColorImage:
-		color_addr = w2 & 0x00FFFFFF; color_size = (w1 >> 19) & 3; color_width = (w1 & 0x3FF) + 1; break;
+		color_addr = w2 & 0x00FFFFFF; color_size = (w1 >> 19) & 3; color_width = (w1 & 0x3FF) + 1;
+		aux_target = aux_mode && color_width <= AUX_WIDTH && (aux_mode == 2 || color_size == 1); break;
 	case RDP::Op::SetMaskImage:
 		depth_addr = w2 & 0x00FFFFFF; break;
 	case RDP::Op::SetScissor:
@@ -2612,16 +2753,19 @@ static void track(RDP::Op op, uint32_t w1, uint32_t w2)
 		// Triangle: YL in the first word's low 14 bits, YH in the second's (both s11.2).
 		if (box) draw_box(false, int32_t(w2 << 18) >> 18, int32_t(w1 << 18) >> 18);
 		else draw(false);
+		if (aux_target) draw_aux(int32_t(w2 << 18) >> 18, int32_t(w1 << 18) >> 18);
 		break;
 	case RDP::Op::TextureRectangle: case RDP::Op::TextureRectangleFlip: case RDP::Op::FillRectangle:
 		// Rectangle: YL in w1 bits 0-11, YH in w2 bits 0-11 (u10.2); fill/copy mode takes the whole last row.
 		if (box) draw_box(false, int32_t(w2 & 0xFFF), int32_t((w1 & 0xFFF) | (fill_copy ? 3u : 0u)));
 		else draw(false);
+		if (aux_target) draw_aux(int32_t(w2 & 0xFFF), int32_t((w1 & 0xFFF) | (fill_copy ? 3u : 0u)));
 		break;
 	case RDP::Op::FillZBufferTriangle: case RDP::Op::TextureZBufferTriangle: case RDP::Op::ShadeZBufferTriangle:
 	case RDP::Op::ShadeTextureZBufferTriangle:
 		if (box) draw_box(true, int32_t(w2 << 18) >> 18, int32_t(w1 << 18) >> 18);
 		else draw(true);
+		if (aux_target) draw_aux(int32_t(w2 << 18) >> 18, int32_t(w1 << 18) >> 18);
 		break;
 	default: break;
 	}
@@ -2631,7 +2775,11 @@ static void track(RDP::Op op, uint32_t w1, uint32_t w2)
 static void stamp_pages(uint64_t v)
 {
     prefix_limit[0] = prefix_limit[1] = 0;
+	if (aux_mode)
+		for (uint32_t p : open_list) { aux_stamp[p] = aux_last[p]; aux_last[p] = 0; }
 	for (uint32_t p : open_list) { stamp[p] = v; open_[p] = 0; }
+	if (aux_mode && aux_seen && stats && frontend)
+		stamp_ring[stamp_ring_n++ & 15] = { v, frontend->draws_enqueued() };
 	if (!last_draw.empty())
 	{
 		for (uint32_t p : open_list)
@@ -2798,6 +2946,19 @@ static void on_frame()
 		       rd_rsp_checks / 600.0, rd_rsp_waits / 600.0, rd_dma_checks / 600.0, rd_dma_waits / 600.0,
 		       rd_cpu_faults.load() / 600.0, rd_cpu_waits.load() / 600.0, rd_cpu_emulated.load() / 600.0, rd_cpu_page_waits.load() / 600.0,
 		       rd_cpu_gaveup.load(), rd_shuts / 600.0, rd_dma_opens / 600.0, read_cpu ? "" : " (CPU traps off)");
+		if (aux_mode)
+		{
+			log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: async guard: small pictures per frame over 600 frames: %.2f draws, CPU %.3f loads and %.3f other accesses on shut pages\n",
+			       aux_draws / 600.0, aux_loads.load() / 600.0, aux_others.load() / 600.0);
+			for (unsigned i = 0; i < aux_image_count; i++)
+				if (aux_images[i].loads || aux_images[i].others)
+				{
+					log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: async guard: small picture %06x, %u wide, size %u: CPU %u loads, %u others\n",
+					       aux_images[i].addr, aux_images[i].width, aux_images[i].size, aux_images[i].loads, aux_images[i].others);
+					aux_images[i].loads = aux_images[i].others = 0;
+				}
+			aux_draws = 0; aux_loads = 0; aux_others = 0;
+		}
 		// Wait time per read wait (round 3), by reader, and READ=3's draw-number figures.
 		{
 			auto avg_us = [](uint64_t ns, unsigned n) { return n ? double(ns) / n / 1000.0 : 0.0; };
@@ -2808,7 +2969,7 @@ static void on_frame()
 			       "last writer at %.0f%% of its SyncFull's draws (%u waits)\n",
 			       all_ns / 600.0 / 1e6, avg_us(rd_ns_rsp.load(), rd_rsp_waits), avg_us(rd_ns_dma.load(), rd_dma_waits),
 			       avg_us(rd_ns_cpu.load(), cw), avg_us(rd_ns_page.load(), pw), rd_ns_max.load() / 1000.0,
-			       seq_mode ? "by draw number:" : read_mode == 3 ? "by timeline value (not 1x):" : "by timeline value:",
+			       seq_mode || (aux_mode && active_upscaling == 1) ? "by draw number:" : read_mode == 3 ? "by timeline value (not 1x):" : "by timeline value:",
 			       rd_seq_skips.load() / 600.0, pn ? rd_pos_sum.load() / 10.0 / pn : 0.0, pn);
 		}
 		if (zold)
@@ -2823,11 +2984,11 @@ static void on_frame()
 		for (; rd_notes_logged < n; rd_notes_logged++)
 		{
 			const ReadNote &r = rd_notes[rd_notes_logged];
-			char pcs[32] = "";
+			char pcs[48] = "";
 			if (r.pc)
-				snprintf(pcs, sizeof(pcs), ", host pc %llx", (unsigned long long)r.pc);
+				snprintf(pcs, sizeof(pcs), ", host pc %llx insn %08x", (unsigned long long)r.pc, r.insn);
 			log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: async guard: read wait %u: %s at %06x%s; colour image now %06x w %u, depth %06x\n",
-			       rd_notes_logged + 1, r.who == 'R' ? "RSP DMA" : r.who == 'D' ? "other DMA" : "CPU", r.addr, pcs,
+			       rd_notes_logged + 1, r.who == 'R' ? "RSP DMA" : r.who == 'D' ? "other DMA" : r.who == 'P' ? "C code, whole page" : r.who == 'Q' ? "CPU, whole page" : "CPU", r.addr, pcs,
 			       color_addr, color_width, depth_addr);
 		}
 		rd_rsp_checks = rd_rsp_waits = rd_dma_checks = rd_dma_waits = rd_shuts = rd_dma_opens = 0;
@@ -2885,7 +3046,10 @@ void ra_settle()
 	if (Smart::enabled && synchronous)
 		smart_settle();
 	else if (frontend)
+	{
 		frontend->wait_for_timeline(frontend->signal_timeline());
+		AGuard::release_all(); // landed: nothing left to guard
+	}
 }
 
 // Before a savestate, a load of one and a hard reset (savestates.c, savestates_load_settle): everything queued so far
@@ -2897,6 +3061,7 @@ void state_settle()
 	if (!frontend)
 		return;
 	frontend->wait_for_timeline(frontend->signal_timeline());
+	AGuard::release_all(); // landed: nothing left to guard
 	if (Smart::enabled && synchronous)
 		smart_settle();
 }
