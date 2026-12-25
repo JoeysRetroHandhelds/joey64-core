@@ -1926,8 +1926,8 @@ static bool read_cpu;
 // stamp can write the page's drawn bytes again (the GPU write mask is sticky), and shut pages stay shut until their
 // stamp (the loads in between go through the alias). 1x only (upscaled passes can copy back later); else as 1.
 static bool seq_mode;
-// N64_PD_ZOLD=1 (dev, 2026-12-11; Perfect Dark only, by ROM id NPD*, every region and revision; Joey picked "Try
-// one-frame-old depth"): PD's CPU reads its Z buffer for the glare check about 0.5 times a frame, after the frame's
+// N64_PD_ZOLD=1 (dev, 2026-12-11; Perfect Dark only, by ROM id NPD*, every region and revision; the
+// one-frame-old depth): PD's CPU reads its Z buffer for the glare check about 0.5 times a frame, after the frame's
 // SyncFull and before the GPU has drawn it (its last depth draw sits at ~90% of the frame), so READ=1/3's exact wait
 // costs ~19 ms each (queue line "Perfect Dark Z read"). With this switch such a read takes the previous SyncFull's
 // depth instead. At each SyncFull the depth rows this frame's draws marked are copied by the fence worker when it
@@ -8104,7 +8104,7 @@ static void joey_warm_log(enum retro_log_level level, const char *fmt, ...)
 }
 #endif
 
-// Joey64 (2026-12-17, pipeline warm-up at library import; Joey: "do it part of the rom import"): with no game loaded,
+// Joey64 (2026-12-17, pipeline warm-up, a part of the ROM import): with no game loaded,
 // makes the Vulkan instance and device the way a game start does (the host's instance extensions, the core's
 // application info and create_device, so the driver keys its cache entries the same), builds parallel-RDP's known
 // pipelines and the records in [list_path] (a PRDPPIPE list, as parallel-rdp-pipelines-*.bin) at [scale] into the

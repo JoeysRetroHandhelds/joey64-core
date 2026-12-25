@@ -165,7 +165,7 @@ extern "C" int joey64_rdp_pack(void)
 	return inited;
 }
 
-// The app's background conversion (2026-11-15, approved mockup texpacks4: PNG packs are made into a .hts outside
+// The app's background conversion (2026-11-15, mockup texpacks4: PNG packs are made into a .hts outside
 // play). GLideN64 calls its info callback once per texture it adds ("[%d] total mem..."), with the count so far; that
 // count goes to the app's progress callback, which may also hold this thread (the app waits there while a game runs).
 namespace
