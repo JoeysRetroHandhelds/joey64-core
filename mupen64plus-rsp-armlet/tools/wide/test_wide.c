@@ -1124,6 +1124,29 @@ static void jit_tests(void)
     jit_tri(t, 200, 100, 240, 120, 1); for (int i = 0; i < 12; i++) wj_add(t[2 * i], t[2 * i + 1]);
     wj_flush();
     CHECK(nfd == 13 && !memcmp(fd[1], t, sizeof(t)) && g_wj.tris == 2, "a perspective triangle stays (%u out)", nfd);
+    /* on a rectangle that was squeezed: a needle follows it, but not what a camera drew (NBA Live 99's team badges): W changes over it, along x or y */
+    for (int deep = 0; deep < 5; deep++) {
+        nfd = 0;
+        wj_add(0x24000000u | 200u << 14 | 60u << 2, 160u << 14 | 40u << 2); wj_add(0, 1024u << 16 | 1024u);
+        jit_tri(t, 170, 44, 190, 56, 1); t[8 + 1] = 0x7fff0000u;
+        t[8 + 3] = deep == 1 ? 7u << 16 : deep == 2 ? 0xfff90000u : 0;
+        t[8 + 11] = deep == 3 ? 7u << 16 : 0; t[8 + 7] = deep == 4 ? 16u << 16 : 0;         /* (4: a rounding's trace) */
+        for (int i = 0; i < 12; i++) wj_add(t[2 * i], t[2 * i + 1]);
+        wj_add(0x29000000u, 0);
+        for (at = 0; at < nfd && (fd[at][0] >> 24 & 63) != 0x0a; at++) { }
+        CHECK(at < nfd && !memcmp(fd[at], t, sizeof(t)) == (deep > 0 && deep < 4), "a triangle on a squeezed rectangle, W %d", deep);
+    }
+    /* the same with the perspective off: a flat picture is squeezed, bubbles a camera drew are not (Indiana Jones) */
+    for (int deep = 0; deep < 2; deep++) {
+        nfd = 0;
+        wj_add(0xef000cf0, 0x00504240);
+        jit_tri(t, 170, 44, 190, 56, 1); t[8 + 1] = 0x7fff0000u; t[8 + 3] = deep ? 7u << 16 : 0;
+        for (int i = 0; i < 12; i++) wj_add(t[2 * i], t[2 * i + 1]);
+        wj_add(0x29000000u, 0);
+        for (at = 0; at < nfd && (fd[at][0] >> 24 & 63) != 0x0a; at++) { }
+        CHECK(at < nfd && !memcmp(fd[at], t, sizeof(t)) == deep, "a flat triangle, W %d", deep);
+    }
+    wj_add(0xef080cf0, 0x00504240); wj_flush();
     /* a task that ends inside a command: its start goes out, the rest straight on */
     nfd = 0;
     for (int i = 0; i < 5; i++) wj_add(t[2 * i], t[2 * i + 1]);
