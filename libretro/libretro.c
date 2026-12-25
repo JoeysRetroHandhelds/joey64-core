@@ -2359,6 +2359,7 @@ void retro_reset (void)
     const char *soft = getenv("N64_SOFT_RESET");
     if (armlet_wide_start)
         armlet_wide_start();
+    cheat_originals_forget();
     CoreDoCommand(M64CMD_RESET, soft && *soft == '1' ? 0 : 1, (void*)0);
 }
 

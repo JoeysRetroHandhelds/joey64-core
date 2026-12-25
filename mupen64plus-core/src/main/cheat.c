@@ -141,6 +141,8 @@ __attribute__((visibility("default"))) void joey64_code_changed(uint32_t address
  * A big code jumps to new code it put in free memory. The game may be inside that when the cheat goes (stopped there by
  * the frame's end, or waiting in a function it called), so the jumps go back at once and that code later
  * (CHEAT_LATER_RUNS), when nothing leads there any more.
+ * A state load changes memory behind this table's back, so the frontend keeps the table with each state
+ * (joey64_cheat_originals) and gives it back at the load; a state without one empties it.
  * N64_CHEAT_UNDO=0 = as before (memory stays as the cheat left it). */
 typedef struct cheat_word {
     uint32_t index; /* word index in RDRAM */
@@ -156,7 +158,7 @@ typedef struct cheat_word {
 static cheat_word_t* cheat_words;
 static size_t cheat_words_count, cheat_words_cap;
 static uint32_t* cheat_word_slots; /* open addressing: entry + 1, 0 = free; twice cheat_words_cap */
-static int cheat_undo_pending, cheat_later_runs;
+static int cheat_undo_pending, cheat_later_runs; /* pending: 1 = a new cheat list, 2 = a state load, 3 = rewind */
 
 static int cheat_undo_on(void)
 {
@@ -596,6 +598,7 @@ void cheat_undo_removed(struct cheat_ctx* ctx, struct r4300_core* r4300)
     uint32_t index, mask, first, last;
     size_t i, n = 0;
     unsigned back = 0, left = 0, later = 0;
+    int why;
 
     if (cheat_later_runs > 0 && --cheat_later_runs < CHEAT_LATER_TRIES) {
         for (i = 0; i < cheat_words_count; ++i) {
@@ -612,6 +615,7 @@ void cheat_undo_removed(struct cheat_ctx* ctx, struct r4300_core* r4300)
 
     if (!cheat_undo_pending)
         return;
+    why = cheat_undo_pending;
     cheat_undo_pending = 0;
     if (cheat_words_count == 0 || (keep = calloc(cheat_words_count, sizeof(*keep))) == NULL)
         return;
@@ -675,8 +679,126 @@ void cheat_undo_removed(struct cheat_ctx* ctx, struct r4300_core* r4300)
     cheat_words_rehash();
     if (later != 0)
         cheat_later_runs = CHEAT_LATER_RUNS;
-    DebugMessage(M64MSG_INFO, "cheats: list changed: %u words put back, %u more in a second, %u left (the game changed them), %u still in use",
-                 back, later, left, (unsigned)(n - later));
+    if (why == 1 || (why == 2 && back + later + left != 0))
+        DebugMessage(M64MSG_INFO, "cheats: %s: %u words put back, %u more in a second, %u left (the game changed them), %u still in use",
+                     why == 1 ? "list changed" : "state loaded", back, later, left, (unsigned)(n - later));
+}
+
+/* Joey64: the console was reset: its memory is no longer what the table was made from */
+void cheat_originals_forget(void)
+{
+    cheat_words_clear();
+}
+
+/* The table as the frontend keeps it with a state: little-endian words, a head (magic, version, entries, runs until
+ * the cheat code still in memory goes back, a sum over those two and the entries) and four for each entry. */
+#define CHEAT_KEPT_MAGIC UINT32_C(0x4F48434A) /* JCHO */
+#define CHEAT_KEPT_VERSION 1
+#define CHEAT_KEPT_HEAD 5
+#define CHEAT_KEPT_LATER UINT32_C(0x80000000) /* in an entry's index */
+#define CHEAT_KEPT_MAX 0x40000
+
+static uint32_t cheat_kept_sum(uint32_t sum, uint32_t v)
+{
+    return ((sum << 5 | sum >> 27) ^ v) * UINT32_C(2654435761);
+}
+
+static uint32_t cheat_kept_get(const uint8_t* p, size_t word)
+{
+    p += 4 * word;
+    return p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+static void cheat_kept_put(uint8_t* p, size_t word, uint32_t v)
+{
+    p += 4 * word;
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+
+/* for the app, between frames, right after it took a state: the table's size in bytes (0: no cheat changed anything),
+ * written to [out] when it fits in [cap] */
+__attribute__((visibility("default"))) size_t joey64_cheat_originals(void* out, size_t cap)
+{
+    const size_t size = 4 * (CHEAT_KEPT_HEAD + 4 * cheat_words_count);
+    uint32_t sum = cheat_kept_sum((uint32_t)cheat_words_count, (uint32_t)cheat_later_runs);
+    size_t i, at = CHEAT_KEPT_HEAD;
+    if (cheat_words_count == 0 || cheat_words_count > CHEAT_KEPT_MAX)
+        return 0;
+    if (out == NULL || cap < size)
+        return size;
+    for (i = 0; i < cheat_words_count; ++i) {
+        const cheat_word_t* e = &cheat_words[i];
+        const uint32_t v[4] = { e->index | (e->later ? CHEAT_KEPT_LATER : 0), e->mask, e->orig, e->last };
+        int k;
+        for (k = 0; k < 4; ++k, ++at) {
+            cheat_kept_put(out, at, v[k]);
+            sum = cheat_kept_sum(sum, v[k]);
+        }
+    }
+    cheat_kept_put(out, 0, CHEAT_KEPT_MAGIC);
+    cheat_kept_put(out, 1, CHEAT_KEPT_VERSION);
+    cheat_kept_put(out, 2, (uint32_t)cheat_words_count);
+    cheat_kept_put(out, 3, (uint32_t)cheat_later_runs);
+    cheat_kept_put(out, 4, sum);
+    return size;
+}
+
+/* its entries into the empty table; 0 when it isn't one this can read */
+static int cheat_originals_read(struct r4300_core* r4300, const uint8_t* p, size_t size, int loaded)
+{
+    const uint32_t words = (uint32_t)(r4300->rdram->dram_size >> 2);
+    uint32_t sum;
+    size_t i, n;
+    if (size < 4 * CHEAT_KEPT_HEAD || cheat_kept_get(p, 0) != CHEAT_KEPT_MAGIC || cheat_kept_get(p, 1) != CHEAT_KEPT_VERSION)
+        return 0;
+    n = cheat_kept_get(p, 2);
+    if (n == 0 || n > CHEAT_KEPT_MAX || size != 4 * (CHEAT_KEPT_HEAD + 4 * n) || cheat_kept_get(p, 3) > CHEAT_LATER_RUNS)
+        return 0;
+    sum = cheat_kept_sum((uint32_t)n, cheat_kept_get(p, 3));
+    for (i = CHEAT_KEPT_HEAD; i < CHEAT_KEPT_HEAD + 4 * n; ++i)
+        sum = cheat_kept_sum(sum, cheat_kept_get(p, i));
+    if (sum != cheat_kept_get(p, 4))
+        return 0;
+    for (i = 0; i < n; ++i) {
+        const size_t at = CHEAT_KEPT_HEAD + 4 * i;
+        const uint32_t index = cheat_kept_get(p, at) & ~CHEAT_KEPT_LATER, mask = cheat_kept_get(p, at + 1), last = cheat_kept_get(p, at + 3);
+        cheat_word_t* e;
+        if (index >= words || mask == 0)
+            return 0;
+        if (loaded && ((r4300->rdram->dram[index] ^ last) & mask))
+            continue; /* not the cheat's value here: the next VI finds what the game has */
+        e = cheat_word_get(index, 0);
+        if (e == NULL || e->mask != 0)
+            return 0;
+        e->mask = mask;
+        e->orig = cheat_kept_get(p, at + 2);
+        e->last = last;
+        e->later = (cheat_kept_get(p, at) & CHEAT_KEPT_LATER) != 0;
+    }
+    cheat_later_runs = (int)cheat_kept_get(p, 3);
+    return 1;
+}
+
+/* for the app, between frames, right after it loaded a state: the table kept with it, or none (size 0). [loaded] 1: a
+ * state the player went to; what cheats that are off now had changed goes back at the next frame. 2: the same for
+ * rewind, not logged. 0: back from a run-ahead frame, everything exactly as it was. */
+__attribute__((visibility("default"))) void joey64_cheat_originals_set(const void* data, size_t size, int loaded)
+{
+    if (!cheat_undo_on() || (size == 0 && cheat_words_count == 0))
+        return;
+    cheat_words_count = 0;
+    cheat_later_runs = 0;
+    if (cheat_words_cap)
+        cheat_words_rehash();
+    if (size != 0 && !cheat_originals_read(&g_dev.r4300, data, size, loaded)) {
+        DebugMessage(M64MSG_WARNING, "cheats: the list of originals with this state can't be read, not used");
+        cheat_words_count = 0;
+        cheat_later_runs = 0;
+        if (cheat_words_cap)
+            cheat_words_rehash();
+    }
+    if (loaded)
+        cheat_undo_pending = 1 + loaded;
 }
 
 void cheat_delete_all(struct cheat_ctx* ctx)
