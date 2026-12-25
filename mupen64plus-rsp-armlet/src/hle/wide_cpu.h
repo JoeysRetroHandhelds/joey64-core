@@ -1,5 +1,6 @@
 /* Runs one of the game's own routines (plain integer MIPS) on RDRAM without changing it: what the routine writes goes to private pages.
- * rdram: words in host order (byte at a ^ 3), size bytes a power of two. Returns 0, or -1 when it met something it doesn't know or ran too long. */
+ * rdram: words in host order (byte at a ^ 3), size bytes a power of two. wcpu_start sets a call up; wcpu_run goes on with it for up to `most` instructions:
+ * 1 there is more to run, 0 done, -1 it met something it doesn't know. */
 #ifndef WIDE_CPU_H
 #define WIDE_CPU_H
 #include <stdint.h>
@@ -10,7 +11,7 @@ struct wide_cpu {
     const uint8_t *rdram; uint32_t mask;
     uint8_t *own[2048];                 /* a private copy of a 4 KB page, made at its first write */
     uint8_t pool[WCPU_PAGES][4096]; int used, bad;
-    uint32_t r[32], hi, lo, steps;
+    uint32_t r[32], hi, lo, pc, npc, steps;
 };
 static inline void wcpu_reset(struct wide_cpu *c, const uint8_t *rdram, uint32_t size)
 {
@@ -42,14 +43,17 @@ static inline void wcpu_s32(struct wide_cpu *c, uint32_t a, uint32_t v) { if (a 
 static inline void wcpu_s16(struct wide_cpu *c, uint32_t a, uint32_t v) { if (a & 1) c->bad = 1; *(uint16_t *)wcpu_wr(c, (a & ~1u) ^ 2) = (uint16_t)v; }
 static inline void wcpu_s8(struct wide_cpu *c, uint32_t a, uint32_t v) { *wcpu_wr(c, a ^ 3) = (uint8_t)v; }
 
-static int wcpu_call(struct wide_cpu *c, uint32_t pc, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t sp, uint32_t most)
+#define WCPU_STOP 0x80000004u
+static inline void wcpu_start(struct wide_cpu *c, uint32_t pc, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t sp)
 {
-    enum { STOP = 0x80000004u };
-    uint32_t *r = c->r, npc = pc + 4;
-    r[4] = a0; r[5] = a1; r[6] = a2; r[7] = a3; r[29] = sp; r[31] = STOP;
+    c->pc = pc; c->npc = pc + 4;
+    c->r[4] = a0; c->r[5] = a1; c->r[6] = a2; c->r[7] = a3; c->r[29] = sp; c->r[31] = WCPU_STOP;
+}
+static int wcpu_run(struct wide_cpu *c, uint32_t most)
+{
+    uint32_t *r = c->r, pc = c->pc, npc = c->npc;
     for (uint32_t n = 0; !c->bad; n++) {
-        if (pc == STOP) { c->steps += n; return 0; }
-        if (n >= most) return -1;
+        if (pc == WCPU_STOP || n >= most) { c->pc = pc; c->npc = npc; c->steps += n; return pc != WCPU_STOP; }
         uint32_t w = wcpu_l32(c, pc), op = w >> 26, rs = r[w >> 21 & 31], rt = r[w >> 16 & 31], *d = &r[w >> 16 & 31];
         uint32_t im = (uint32_t)(int32_t)(int16_t)w, to = npc + (im << 2), next = npc + 4;
         pc = npc; npc = next;

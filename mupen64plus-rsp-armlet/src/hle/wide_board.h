@@ -16,7 +16,10 @@ extern const uint8_t *joey64_cart_rom(uint32_t *size, uint32_t *ram) __attribute
 #define WB_STEP 0x1810u
 #define WB_MAGIC 0x57424f31u
 static struct { uint32_t fn, sets; int asked; } g_wb;
-static struct { uint32_t tasks, use[WB_OWN]; } g_wbs;
+#define WB_NOTE (WB_MEM - 16)                    /* what the tile being unpacked had come to */
+#define WB_AHEAD 600000                         /* instructions a picture for the tiles beside it: about two tiles */
+static struct { uint32_t tasks, all, use[WB_OWN]; } g_wbs;      /* pictures with a board, graphics tasks */
+static struct { struct wide_cpu *c; uint32_t idx, base, at, note; } g_wbj;      /* the tile being unpacked a bit at a time (idx 0: none) */
 static struct wb_set { uint32_t basep, slots, n;        /* a painting's place in the game */
     uint32_t base, cols, rows, tables, first; int have_first; } g_wbset[2], *g_b = g_wbset;     /* the one in it; g_b: the set looked at */
 static uint32_t wb_ram32(const void *ram, uint32_t a) { return *(const uint32_t *)((const uint8_t *)ram + (a & 0x7ffffc)); }
@@ -91,6 +94,7 @@ void wide_board_start(void)
 {
     memset(&g_wb, 0, sizeof(g_wb));
     memset(&g_wbs, 0, sizeof(g_wbs));
+    g_wbj.idx = 0;
     memset(g_wbset, 0, sizeof(g_wbset));
     memset(&g_wbn, 0, sizeof(g_wbn));
     g_b = g_wbset;
@@ -125,11 +129,19 @@ static int wb_plain(uint32_t *px, const uint8_t *rom, uint32_t o, uint32_t len)
     #undef WB_NEXT
     return 1;
 }
-/* the unpacked tile's address, 0 when it can't be had */
-static uint32_t wb_tile(struct hle_task *t, const uint8_t *rom, uint32_t size, uint32_t idx, int peek)
+/* where the call has come to: kept in the game's memory too, so another state loaded in between is seen */
+static uint32_t wb_note(const struct wide_cpu *c, uint32_t idx)
 {
-    static struct wide_cpu *c;
+    uint32_t h = c->pc ^ idx * 0x9e3779b1u ^ c->steps;
+    for (int i = 1; i < 32; i++) h = (h ^ c->r[i]) * 0x01000193u;
+    return h | 1;
+}
+/* the unpacked tile's address, 0 when it can't be had. left: 0 the picture needs it, all of it is unpacked now; else what may still be spent on tiles beside the picture
+ * (*left < 1: only a tile that is there) */
+static uint32_t wb_tile(struct hle_task *t, const uint8_t *rom, uint32_t size, uint32_t idx, int *left)
+{
     static uint32_t px[4 + 0x600];
+    struct wide_cpu *c = g_wbj.c;
     uint32_t best = 0, a, o, len, src = 0x80700000u;
     int plain;
     for (uint32_t i = 0; i < g_b->n; i++) {
@@ -145,33 +157,64 @@ static uint32_t wb_tile(struct hle_task *t, const uint8_t *rom, uint32_t size, u
         }
         if (g_wbs.use[i] < g_wbs.use[best]) best = i;
     }
-    if (peek)
+    if (left && (*left < 1 || (g_wbs.use[best] && g_wbs.use[best] + 2 > g_wbs.tasks)))      /* (no tile of this picture or the last goes for one beside it) */
         return 0;
     o = wb_rom32(rom, size, g_b->base + 4 + 4 * (idx + g_b->tables));
     len = wb_rom32(rom, size, g_b->base + 8 + 4 * (idx + g_b->tables)) - o;
     o += g_b->base;
-    if (len < 0x20 || len > 0x4000 || o + len > size || (!c && !(c = (struct wide_cpu *)malloc(sizeof(*c)))))
+    if (len < 0x20 || len > 0x4000 || o + len > size || (!c && !(c = g_wbj.c = (struct wide_cpu *)malloc(sizeof(*c)))))
         return 0;
     plain = g_b->tables && wb_rom32(rom, size, o) == 3;
-    if (!plain) wcpu_reset(c, t->rdram, 0x800000);
-    for (uint32_t i = 0; i < len && !plain; i++)
-        wcpu_s8(c, src + i, rom[(o + i) ^ 3]);
-    if (plain ? !wb_plain(px + 4, rom, o + 8, len - 8) : wcpu_call(c, g_wb.fn, src + 4 * g_b->tables, 0x80710000u, 64, 0x80720000u, 0x807f0000u, 4000000)) {
+    if (!plain) {
+        const int on = g_wbj.idx == idx && g_wbj.base == g_b->base && g_wbs.all - g_wbj.at <= 3 && hle_rd32(t, WB_NOTE) == g_wbj.note;
+        const uint32_t from = on ? c->steps : 0;
+        int r;
+        if (!on) {
+            wcpu_reset(c, t->rdram, 0x800000);
+            for (uint32_t i = 0; i < len; i++)
+                wcpu_s8(c, src + i, rom[(o + i) ^ 3]);
+            wcpu_start(c, g_wb.fn, src + 4 * g_b->tables, 0x80710000u, 64, 0x80720000u, 0x807f0000u);
+        }
+        g_wbj.idx = 0;
+        r = wcpu_run(c, left ? (uint32_t)*left : 4000000);
+        if (left) *left -= (int)(c->steps - from);
+        if (r > 0 && left && c->steps < 4000000) {
+            g_wbj.idx = idx; g_wbj.base = g_b->base; g_wbj.at = g_wbs.all;
+            g_wbj.note = wb_note(c, idx);
+            hle_rdram_write(t, WB_NOTE, &g_wbj.note, 4);
+            return 0;
+        }
+        for (uint32_t i = 0; i < 0x600 && !r; i++) px[4 + i] = wcpu_l32(c, 0x80710000u + 4 * i);
+        plain = -!r;
+    } else {
+        plain = wb_plain(px + 4, rom, o + 8, len - 8);
+        if (left) *left -= WB_AHEAD / 8;
+    }
+    if (!plain) {
         static int said;
         if (!said++) armlet_log(M64MSG_WARNING, "wide: N64_WIDE_BOARD: tile %u of the painting at %x can't be unpacked", idx, g_b->base);
         return 0;
     }
     px[0] = WB_MAGIC; px[1] = g_b->base; px[2] = idx; px[3] = 0;
-    for (uint32_t i = 0; i < 0x600 && !plain; i++) px[4 + i] = wcpu_l32(c, 0x80710000u + 4 * i);
     g_wbs.use[best] = g_wbs.tasks;
     hle_rdram_write(t, WB_MEM + best * WB_STEP, px, sizeof(px));
     return WB_MEM + best * WB_STEP + 16;
+}
+/* tiles up to two beside the picture (its tiles: columns c0..c1, rows r0..r1) are made ready before the view gets there, a bit a picture, the nearest first */
+static void wb_ahead(struct hle_task *t, const uint8_t *rom, uint32_t size, int c0, int c1, int r0, int r1)
+{
+    int left = WB_AHEAD;
+    for (int d = 1; d <= 2; d++)
+        for (int ro = r0 - d; ro <= r1 + d; ro++)
+            for (int co = c0 - d; co <= c1 + d; co += ro == r0 - d || ro == r1 + d ? 1 : c1 - c0 + 2 * d)
+                if (ro >= 0 && ro < (int)g_b->rows && co >= 0 && co < (int)g_b->cols)
+                    wb_tile(t, rom, size, (g_b->rows - 1 - (uint32_t)ro) * g_b->cols + (uint32_t)co + 1, &left);
 }
 /* the same tile the other way round */
 static uint32_t wb_mirror(struct hle_task *t, const uint8_t *rom, uint32_t size, uint32_t idx)
 {
     static uint32_t px[4 + 0x600];
-    const uint32_t from = wb_tile(t, rom, size, idx, 0), id = idx | 0x10000;
+    const uint32_t from = wb_tile(t, rom, size, idx, NULL), id = idx | 0x10000;
     uint32_t best = 0, a;
     if (!from)
         return 0;
@@ -250,7 +293,7 @@ static int wb_rect(struct hle_task *t, void *ctx, wide_emit_fn emit, uint32_t w0
         const int col = (int)((idx - 1) % g_b->cols), row = (int)(g_b->rows - 1 - (idx - 1) / g_b->cols);
         const int l = (int)(w.c - ((int64_t)(w.c - w.l) << 16) / g_wide_k) - 4, r = (int)(w.c + ((int64_t)(w.r - w.c) << 16) / g_wide_k) + 4;
         const int soft = wide_soften() && (g_omh >> 12 & 3) != 2;
-        int ahead = 0;
+        int c0 = 99, c1 = -1, r0 = 99, r1 = -1;         /* the painting's tiles shown */
         c = w.c;
         wide2d_commit();
         if (soft && (emit(ctx, 0xe7000000u, 0) || emit(ctx, (g_omh & ~(3u << 12)) | 2u << 12, g_oml)))
@@ -262,15 +305,17 @@ static int wb_rect(struct hle_task *t, void *ctx, wide_emit_fn emit, uint32_t w0
                 continue;
             for (int co = -1; co <= (int)g_b->cols && !err; co++) {
                 const int64_t xe = ((int64_t)x << 8) + (co - col) * tw;
-                const int x0 = (int)((xe - tw + 128) >> 8), x1 = (int)((xe + 128) >> 8), side = (int)(tw >> 8);
+                const int x0 = (int)((xe - tw + 128) >> 8), x1 = (int)((xe + 128) >> 8);
                 const uint32_t n = (g_b->rows - 1 - (uint32_t)ro) * g_b->cols + (uint32_t)(co < 0 ? 0 : co < (int)g_b->cols ? co : co - 1) + 1;
                 const int past = co < 0 || co >= (int)g_b->cols;
                 uint32_t a;
-                if (x1 <= l || x0 >= r) {          /* (one tile a picture is made ready beside it, before the view gets there) */
-                    if (!past && !ahead && x1 + side > l && x0 - side < r && !wb_tile(t, rom, size, n, 1)) { wb_tile(t, rom, size, n, 0); ahead = 1; }
+                if (x1 <= l || x0 >= r)
                     continue;
-                }
-                a = past ? wb_mirror(t, rom, size, n) : wb_tile(t, rom, size, n, 0);
+                if (co < c0) c0 = co;
+                if (co > c1) c1 = co;
+                if (ro < r0) r0 = ro;
+                if (ro > r1) r1 = ro;
+                a = past ? wb_mirror(t, rom, size, n) : wb_tile(t, rom, size, n, NULL);
                 if (a) err = wb_piece(ctx, emit, a, x0, x1, y0, y1, top, step, c)
                     || wb_piece(ctx, emit, a + 128 * (uint32_t)top, x0, x1, y1, y2, 48 - top, step, c);
             }
@@ -278,6 +323,7 @@ static int wb_rect(struct hle_task *t, void *ctx, wide_emit_fn emit, uint32_t w0
         if (!err && soft)
             err = emit(ctx, 0xe7000000u, 0) || emit(ctx, om_h_eff(), g_oml);
         g_w2.rect_sq++;
+        if (!err && c1 >= c0) wb_ahead(t, rom, size, c0, c1, r0, r1);
     }
     return err;
 }
@@ -291,5 +337,5 @@ static int wide_board_rect(struct hle_task *t, void *ctx, wide_emit_fn emit, uin
         r = wb_rect(t, ctx, emit, w0, dd);
     return r;
 }
-static void wide_board_task(void) { g_wbset[0].have_first = g_wbset[1].have_first = 0; }
+static void wide_board_task(void) { g_wbs.all++; g_wbset[0].have_first = g_wbset[1].have_first = 0; }
 #endif
