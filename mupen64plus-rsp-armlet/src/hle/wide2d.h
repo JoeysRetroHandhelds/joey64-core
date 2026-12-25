@@ -143,6 +143,7 @@ struct wide2d_state {
     uint32_t td[8][2], tz[8], ld[5];    /* tiles (G_SETTILE), their upper left corners, and the last load: G_LOADBLOCK / TILE, its G_SETTIMG, its tile (N64_WIDE_INK) */
     int vp_sy, vp_ty;
     int psq;                            /* the last product was a camera's, and squeezed */
+    uint32_t cov;                       /* of the batch that comes: the 4 vertices of a sky that go back to the picture's sides (wide2d_cover4) */
     int32_t bk;                         /* what the first batch's matrix is to be multiplied by (wide2d_batch) */
     int mask;                           /* the current orthographic matrix's triangles are a mask over the whole picture with a hole in it (wide2d_is_mask) */
     int eb[4], edx;                     /* N64_WIDE_EDGE: the item at the picture's side, and how far it moves (0: none yet) */
@@ -1129,6 +1130,78 @@ static inline int wide2d_used4(const struct f3d_mtx *mp, const double (*v)[3], u
     return m == 4;
 }
 
+/* Many vertices loaded at once, and the first piece drawn with them is a quad that fills the 4:3 picture, without depth, with others after it (F-Zero
+ * X with two players: the sky, then the haze above and below the track): that quad's 4 vertices, one bit each, or 0. */
+static inline uint32_t wide2d_cover4(const struct f3d_mtx *mp, const double (*v)[3], unsigned n, const struct wide2d_src *s)
+{
+    uint32_t pc, st[4], a, b, use = 0;
+    double q[4][3];
+    int sp = 0, v0, m = 0;
+    if (!s || s->no_dl || s->gbi != 2 || n <= 4 || n > 32 || !g_om_seen || (g_oml & 0x30))
+        return 0;
+    pc = s->pc;
+    a = s->rd(s->t, pc);
+    if (a >> 24 != 0x01u)
+        return 0;
+    v0 = (int)(a & 0xff) / 2 - (int)n;
+    for (int i = 0; i < 32; i++) {
+        pc += 8;
+        a = s->rd(s->t, pc); b = s->rd(s->t, pc + 4);
+        const unsigned op = a >> 24;
+        if (op == 0x06 || op == 0x07) {
+            for (int c = 0; c < 6; c++) {
+                const int x = (int)((c < 3 ? a : b) >> (16 - 8 * (c % 3)) & 0xff) / 2 - v0;
+                if (x < 0 || x >= (int)n) return 0;
+                use |= 1u << x;
+            }
+            break;
+        }
+        if (op == 0xde) {
+            if (!(a >> 16 & 0xff)) {
+                if (sp == 4) return 0;
+                st[sp++] = pc;
+            }
+            pc = s->seg(s->t, b) - 8;
+        } else if (op == 0xdf) {
+            if (!sp) return 0;
+            pc = st[--sp];
+        } else if (op <= 0x05 || op == 0xda || op == 0xd8 || op == 0xe4 || op == 0xe5)
+            return 0;
+    }
+    for (unsigned i = 0; i < n; i++)
+        if (use >> i & 1) {
+            if (m == 4) return 0;
+            memcpy(q[m++], v[i], sizeof(q[0]));
+        }
+    return m == 4 && wide2d_cover3d(mp, (const double (*)[3])q, 4) ? use : 0;
+}
+/* a vertex moved along the picture's width alone, so that the squeezed mp puts it where the game had it: clip Y and W stay as they are */
+static inline void wide2d_unsqueeze(const struct f3d_mtx *mp, int16_t *x, int16_t *y, int16_t *z)
+{
+    double c[3][3], o = wide_mtx_get(mp, 3, 0) / 65536.0, d[3], det;    /* (rows: clip x, y, w) */
+    const double p[3] = { *x, *y, *z };
+    for (int r = 0; r < 3; r++) {
+        c[0][r] = wide_mtx_get(mp, r, 0) / 65536.0; c[1][r] = wide_mtx_get(mp, r, 1) / 65536.0; c[2][r] = wide_mtx_get(mp, r, 3) / 65536.0;
+        o += p[r] * c[0][r];
+    }
+    d[0] = c[1][1] * c[2][2] - c[1][2] * c[2][1];
+    d[1] = c[1][2] * c[2][0] - c[1][0] * c[2][2];
+    d[2] = c[1][0] * c[2][1] - c[1][1] * c[2][0];
+    det = c[0][0] * d[0] + c[0][1] * d[1] + c[0][2] * d[2];
+    if (fabs(det) < 1e-9)
+        return;
+    o *= (65536.0 / g_wide_k - 1) / det;
+    for (int r = 0; r < 3; r++) {
+        d[r] = p[r] + o * d[r];
+        if (d[r] < -32768 || d[r] > 32767)
+            return;
+    }
+    *x = (int16_t)lrint(d[0]); *y = (int16_t)lrint(d[1]); *z = (int16_t)lrint(d[2]);
+}
+#define wide2d_cover_in(mp, in, n) do { for (unsigned i_ = 0; i_ < (n) && i_ < 32; i_++) { if (g_w2s.cov >> i_ & 1) \
+    wide2d_unsqueeze((const struct f3d_mtx *)(const void *)(mp), &(in)[i_].x, &(in)[i_].y, &(in)[i_].z); } \
+    g_w2s.cov = 0; } while (0)
+
 /* A sky of one flat panel drawn twice, edge to edge, and moved along as the view turns (Vigilante 8): the two just cover the 4:3 picture, so
  * they stay as wide as it. The same vertices at the same distance, without depth, 1.2 to 2.5 half pictures wide; known from the second of
  * them on, and in the next pictures from the first. */
@@ -1173,6 +1246,7 @@ static inline int wide2d_batch0(const struct f3d_mtx *mp, const double (*v)[3], 
     double mn = 1e30, mx = -1e30;
     int past = 0, in, big, d = 0;
     unsigned i;
+    g_w2s.cov = 0;
     if (!g_ortho_pending)
         return 0;
     g_w2s.bk = g_wide_k;
@@ -1180,6 +1254,8 @@ static inline int wide2d_batch0(const struct f3d_mtx *mp, const double (*v)[3], 
         double q[4][3];
         if (!g_wide_vt && wide2d_used4(mp, v, n, src, q)) { v = (const double (*)[3])q; n = 4; }
         const int band = g_wide_vt ? -1 : wide2d_band3d(mp, v, n), full = band >= 0 && (band || wide2d_cover3d(mp, v, n) || wide2d_panel(mp, v, n, src)), was = g_ortho_pending;
+        if (!full && !g_wide_vt && (g_w2s.cov = wide2d_cover4(mp, v, n, src)) != 0)
+            g_w2.cover3d++;
         g_ortho_pending = full ? 4 : band < 0 ? 0 : 3;
         if (full == (was == 4))
             return 0;

@@ -197,6 +197,47 @@ static int used4(int b)
     g_ortho_pending = 2; g_om_seen = 1; g_oml = 0;
     return wide2d_used4(&mp, (const double (*)[3])v, 28, &src, q);
 }
+/* the same sky under a turned camera, with a haze drawn from the same points: how far (thousandths of half a picture) its corners end from where the
+ * game had them, across and up; the haze's points must stay. what: 1 the sky reaches in to 0.9 only, 2 with depth; -1 when nothing is moved */
+static int cover4(int what)
+{
+    struct f3d_mtx mp;
+    double v[28][3], worst = 0;
+    int16_t in[28][3];
+    struct { int16_t x, y, z; } p[28];
+    const struct wide2d_src src = { 0, 0, 2, 0, dl_rd, dl_seg, 0, 0, 0, 0, { 0 } };
+    /* the camera turned by a, tilted by b, its picture 1.1 and 1.4 by the distance */
+    const double a = 0.7, b = 0.3, X[3] = { cos(a), 0, -sin(a) }, Y[3] = { sin(a) * sin(b), cos(b), cos(a) * sin(b) }, Z[3] = { sin(a) * cos(b), -sin(b), cos(a) * cos(b) };
+    double m[4][4] = { { 0 } }, half = what == 1 ? 0.9 : 0.996;
+    for (int r = 0; r < 3; r++) { m[r][0] = 0.75 * 1.1 * X[r]; m[r][1] = 1.4 * Y[r]; m[r][3] = Z[r]; }
+    m[3][3] = 100;
+    memset(&mp, 0, sizeof(mp));
+    for (int r = 0; r < 4; r++) for (int c = 0; c < 4; c++) { const int32_t q = (int32_t)lrint(m[r][c] * 65536); mp.i[r][c] = (int16_t)(q >> 16); mp.f[r][c] = (uint16_t)q; }
+    for (int i = 0; i < 28; i++) {
+        const int sky = i >= 8 && i < 12;
+        const double w = sky ? 5300 : 3000 + 40 * i, x = (i & 1 ? 1 : -1) * (sky ? half : 1.3) * w / 1.1, y = (i & 2 ? -1 : 1) * (sky ? 0.996 : 0.6) * w / 1.4, z = w - 100;
+        for (int r = 0; r < 3; r++) { in[i][r] = (int16_t)lrint(x * X[r] + y * Y[r] + z * Z[r]); v[i][r] = in[i][r]; }
+        p[i].x = in[i][0]; p[i].y = in[i][1]; p[i].z = in[i][2];
+    }
+    ndl = 0;
+    put(0x0101c038u, 0x5000);
+    put(0x06101612u, 0x00101416u);
+    put(0x06000602u, 0x00000406u);
+    put(0xdf000000u, 0);
+    memset(&g_w2s, 0, sizeof(g_w2s)); g_w2s.vp_sx = 640; g_w2s.vp_tx = 640; g_w2s.vp_sy = 480; g_w2s.vp_ty = 480;
+    g_ortho_pending = 2; g_om_seen = 1; g_oml = what == 2 ? 0x30 : 0;
+    if (wide2d_batch(&mp, (const double (*)[3])v, 28, &src) || !g_w2s.cov)
+        return -1;
+    wide2d_cover_in(&mp, p, 28);
+    for (int i = 0; i < 28; i++) {
+        const double q[3] = { p[i].x, p[i].y, p[i].z };
+        double o[4], g[4];
+        for (int c = 0; c < 4; c++) { o[c] = m[3][c]; g[c] = m[3][c]; for (int r = 0; r < 3; r++) { o[c] += q[r] * m[r][c]; g[c] += v[i][r] * m[r][c]; } }
+        const double k = i >= 8 && i < 12 ? 0.75 : 1;
+        worst = fmax(worst, fmax(fabs(o[0] / o[3] - g[0] / g[3] / k), fabs(o[1] / o[3] - g[1] / g[3])));
+    }
+    return g_w2s.cov ? -2 : (int)ceil(worst * 1000);
+}
 /* the first column (n corners at x, h high) of a grid through an orthographic projection whose list can't be read: whether it stays as it is */
 static int column(double x, double h, int n)
 {
@@ -252,6 +293,11 @@ static void layout(void)
         CHECK(!a0 && a1 && b0 && b1 && !c0 && !c1 && !c2, "Vigilante 8's sky: %d %d, then %d %d; panels apart %d %d %d", a0, a1, b0, b1, c0, c1, c2);
     }
     CHECK(used4(0) == 1 && used4(1) == 0, "F-Zero X's sky: %d %d", used4(0), used4(1)); g_ortho_pending = g_om_seen = 0;
+    {
+        const int c0 = cover4(0), c1 = cover4(1), c2 = cover4(2);
+        CHECK(c0 >= 0 && c0 <= 1 && c1 == -1 && c2 == -1, "a sky drawn from the same points as a haze: %d %d %d", c0, c1, c2);
+        g_ortho_pending = g_om_seen = 0; g_oml = 0;
+    }
     game(384, 0, 8, 304, 232); CHECK(wide2d_window().c == 608, "Mario Tennis: centre %d (want 152 px)", wide2d_window().c);
     game(320, 0, 12, 308, 228); CHECK(wide2d_window().c == 616 || wide2d_window().c == 640, "Paper Mario: centre %d", wide2d_window().c);
     game(320, 12, 8, 308, 232); CHECK(wide2d_window().c == 640, "Tsumi: centre %d", wide2d_window().c);

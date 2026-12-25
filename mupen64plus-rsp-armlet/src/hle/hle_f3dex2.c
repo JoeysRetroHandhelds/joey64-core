@@ -249,7 +249,9 @@ int f3_wide_vtx(struct f3 *f, const struct fx2_vin *in, unsigned n)
 {
     if (!hle_dm8(f->t, F2_MVP_VALID))
         do_mtx_mul_mvp(f, f->w0);
-    return g_ortho_pending && wide2d_pending(n) && wide_ortho_batch(f, in, n) < 0 ? HLE_DECLINE : HLE_OK;
+    const int r = g_ortho_pending && wide2d_pending(n) ? wide_ortho_batch(f, in, n) : 0;
+    g_w2s.cov = 0;                                      /* (the points are not changed here) */
+    return r < 0 ? HLE_DECLINE : HLE_OK;
 }
 
 static inline unsigned first_slot(unsigned first, unsigned i) { return (first + F2_VSTRIDE * i - 0x420) / F2_VSTRIDE; }
@@ -400,6 +402,11 @@ static int cmd_vtx(struct f3 *f)
         struct fx2_mtx mp;
         f2_ld_mtx(t, F2_MVP, &mp);
         wide2d_mask_in(&mp, in, n);
+    }
+    if (g_w2s.cov) {
+        struct fx2_mtx mp;
+        f2_ld_mtx(t, F2_MVP, &mp);
+        wide2d_cover_in(&mp, in, n);
     }
     fx2_vtx_xform(&c, in, n, out);
     if (t->gate || t->cmds) {                           /* (the latch policy's data situations) */
