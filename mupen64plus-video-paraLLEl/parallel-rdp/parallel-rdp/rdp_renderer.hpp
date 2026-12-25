@@ -545,7 +545,9 @@ private:
 		bool valid = false;
 		uint32_t primitive_index = 0;
 		Vulkan::BufferHandle hidden_rdram, tmem;
+		uint64_t work = 0; // stream_work when the copies and the RDP's own buffers were last the same
 	} ra_saved;
+	uint64_t stream_work = 1; // command buffers begun for the RDP's work: unchanged = nothing drawn, loaded or uploaded since
 	void ra_copy(Vulkan::Buffer &dst, Vulkan::Buffer &src);
 	unsigned pending_render_passes = 0;
 	// Joey64 draw numbers (N64_AGUARD_READ=3): draws in the passes recorded so far (taken at each flush_queues), and
