@@ -1004,7 +1004,7 @@ static int run_loop(struct f3 *f, int *handover)
         case K_HALF2:
             if (g_wide_k > 0 && wide2d_on()) {          /* (N64_WIDE 2D: the rectangle squeezed, wide2d.h) */
                 struct wide2d_src src = w2_src2(f);
-                const int bd = wide_board_rect(t, f, w2e2, hle_dm32(t, 0xd0), hle_dm32(t, 0xd4));     /* (N64_WIDE_BOARD) */
+                const int bd = wide_board_rect(t, f, w2e2, hle_dm32(t, 0xd0), w1);     /* (N64_WIDE_BOARD) */
                 if (bd >= 0) {
                     rc = bd ? HLE_DECLINE : HLE_OK;
                     break;

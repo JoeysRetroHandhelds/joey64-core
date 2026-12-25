@@ -1,6 +1,7 @@
 /* N64_WIDE_BOARD=<unpack>/<base>/<slots>/<n>[/<base>/<slots>/<n>] (hex, set for a game): Mario Party's painted boards. A board is a painting of 64x48 tiles, each packed by itself
  * on the cartridge; the game unpacks and draws those the 4:3 picture shows. Here the tiles the wide picture shows are drawn instead, unstretched: the game's own
  * where it has them, the others unpacked by the game's own routine (wide_cpu.h, on private pages) into memory above 4 MB, which the game never uses.
+ * The game shows a board nearer or farther (its rectangles' step says how much): these tiles too.
  * Where the painting ends its last column of tiles goes on mirrored. Mario Party 3 keeps two paintings, each with its own slots.
  *   unpack: the routine (source, 64x48 16-bit destination, 64, work memory); base: where the game keeps the painting's cartridge address (a table of offsets:
  *   the header, then the tiles from the bottom row up); slots: the game's unpacked tiles, n of 20 bytes: in use, number (16 bits each), pixels, packed data still waiting, ..
@@ -10,7 +11,7 @@
 #define WIDE_BOARD_H
 #include "wide_cpu.h"
 extern const uint8_t *joey64_cart_rom(uint32_t *size, uint32_t *ram) __attribute__((weak));     /* mupen64plus-core main.c: words in host order */
-#define WB_OWN 48                               /* the tiles kept here */
+#define WB_OWN 160                              /* the tiles kept here */
 #define WB_MEM 0x500000u                        /* each: 16 bytes (magic, base, number, 0), then the pixels */
 #define WB_STEP 0x1810u
 #define WB_MAGIC 0x57424f31u
@@ -165,15 +166,16 @@ static uint32_t wb_mirror(struct hle_task *t, const uint8_t *rom, uint32_t size,
     hle_rdram_write(t, WB_MEM + best * WB_STEP, px, sizeof(px));
     return WB_MEM + best * WB_STEP + 16;
 }
-/* one half tile (64x24) at sx, sy in the 4:3 picture's pixels */
-static int wb_half(void *ctx, wide_emit_fn emit, uint32_t img, int sx, int sy, int c)
+/* a tile's side of n texels at the game's step (5.10 texels a pixel), in 1/256 of a quarter pixel; the step the game sends is cut short */
+static int64_t wb_side(int n, int step) { return ((int64_t)n * 4 * 1024 * 512) / (2 * step + (step != 1024)); }
+/* one piece of a tile, 64 texels by rows, at xl..xh, yl..yh in the 4:3 picture (quarter pixels) */
+static int wb_piece(void *ctx, wide_emit_fn emit, uint32_t img, int xl, int xh, int yl, int yh, int rows, int step, int c)
 {
     const int soft = wide_soften();
-    int64_t nxl = c + ((int64_t)(sx * 4 - c) * g_wide_k >> 16), nxh = c + ((int64_t)(sx * 4 + 256 - c) * g_wide_k >> 16), nd = (1024ll << 16) / g_wide_k;
+    int64_t nxl = c + ((int64_t)(xl - c) * g_wide_k >> 16), nxh = c + ((int64_t)(xh - c) * g_wide_k >> 16), nd = ((int64_t)step << 16) / g_wide_k;
     int32_t tt = 0;
-    int yl = sy * 4, yh = yl + 96;
     uint32_t h1;
-    if (yl < 0) { tt = -yl * 8; yl = 0; }
+    if (yl < 0) { tt = -yl * step / 128; yl = 0; }
     if (nxh <= nxl || yh <= yl)
         return 0;
     h1 = (uint16_t)tt;
@@ -188,15 +190,17 @@ static int wb_half(void *ctx, wide_emit_fn emit, uint32_t img, int sx, int sy, i
         return 0;
     { const int64_t q = soft ? 4 : joey64_rdp_upscaling() < 4 ? 2 : 1; nxh = (nxh + q - 1) & ~(q - 1); }
     return wide2d_pass(ctx, emit, 0xfd100000u, img) || wide2d_pass(ctx, emit, 0xf5100000u, 0x07080200u) || emit(ctx, 0xe6000000u, 0)
-        || wide2d_pass(ctx, emit, 0xf3000000u, 0x075ff080u) || emit(ctx, 0xe7000000u, 0) || wide2d_pass(ctx, emit, 0xf5102000u, 0x00080200u)
-        || wide2d_pass(ctx, emit, 0xf2000000u, 0x000fc05cu)
-        || emit(ctx, 0xe4000000u | (uint32_t)nxh << 12 | (uint32_t)yh, (uint32_t)nxl << 12 | (uint32_t)yl | (soft ? 0 : WIDE2D_FINE)) || emit(ctx, h1, (uint32_t)nd << 16 | 0x400);
+        || wide2d_pass(ctx, emit, 0xf3000000u, 0x07000080u | (uint32_t)(rows * 64 - 1) << 12) || emit(ctx, 0xe7000000u, 0) || wide2d_pass(ctx, emit, 0xf5102000u, 0x00080200u)
+        || wide2d_pass(ctx, emit, 0xf2000000u, 0x000fc000u | (uint32_t)(rows - 1) << 2)
+        || emit(ctx, 0xe4000000u | (uint32_t)nxh << 12 | (uint32_t)yh, (uint32_t)nxl << 12 | (uint32_t)yl | (soft ? 0 : WIDE2D_FINE)) || emit(ctx, h1, (uint32_t)nd << 16 | (uint32_t)step);
 }
-static int wb_rect(struct hle_task *t, void *ctx, wide_emit_fn emit, uint32_t w0, uint32_t w1)
+static int wb_rect(struct hle_task *t, void *ctx, wide_emit_fn emit, uint32_t w0, uint32_t dd)
 {
     const uint8_t *rom;
     const uint32_t img = g_w2s.ti_w1 & 0xffffff;
     uint32_t size = 0, ram = 0, idx = 0, half = 0;
+    const int step = (int)(dd & 0xffff);
+    int64_t tw, th;                                     /* a tile as shown */
     int x, y, c, err = 0;
     int top;                                            /* the game draws a tile in two pieces: 24 and 24 lines, or in Mario Party 2 and 3 32 and 16 */
     if (wide2d_offscreen() || !(rom = joey64_cart_rom(&size, &ram)) || ram < 0x800000 || !wb_painting(t->rdram, rom, size))
@@ -206,19 +210,19 @@ static int wb_rect(struct hle_task *t, void *ctx, wide_emit_fn emit, uint32_t w0
         const uint32_t e = g_b->slots + 20 * i, p = hle_rd32(t, e + 4) & 0xffffff;
         if (p && (img == p || img == p + 128 * (uint32_t)top) && (hle_rd32(t, e) & 0xffff) != 0xffff) { idx = hle_rd32(t, e) & 0xffff; half = img != p; }
     }
-    if (!idx || idx > g_b->cols * g_b->rows)
+    if (!idx || idx > g_b->cols * g_b->rows || step != (int)(dd >> 16) || step < 256 || step > 4096)
         return -1;
     if (!(w0 >> 14 & 0x3ff) || !(w0 >> 2 & 0x3ff))
         return 0;                                       /* wholly off the picture: its corner is not where the tile lies */
     if (g_b->have_first && g_b->first != (idx << 1 | half))
         return 0;                                       /* drawn with the first one */
     g_b->have_first = 1; g_b->first = idx << 1 | half; g_wbs.tasks++;
-    x = (int)(w0 >> 14 & 0x3ff) - 64; y = (int)(w0 >> 2 & 0x3ff) - (half ? 48 : top);
-    (void)w1;
+    tw = wb_side(64, step); th = wb_side(48, step);
+    x = (int)(w0 >> 12 & 0xfff); y = (int)(w0 & 0xfff);  /* where this tile ends: its other end may be cut at the picture's edge */
     {
         const struct wide2d_win w = wide2d_window();
         const int col = (int)((idx - 1) % g_b->cols), row = (int)(g_b->rows - 1 - (idx - 1) / g_b->cols);
-        const int l = (int)(w.c - ((int64_t)(w.c - w.l) << 16) / g_wide_k) / 4 - 1, r = (int)(w.c + ((int64_t)(w.r - w.c) << 16) / g_wide_k) / 4 + 1;
+        const int l = (int)(w.c - ((int64_t)(w.c - w.l) << 16) / g_wide_k) - 4, r = (int)(w.c + ((int64_t)(w.r - w.c) << 16) / g_wide_k) + 4;
         const int soft = wide_soften() && (g_omh >> 12 & 3) != 2;
         int ahead = 0;
         c = w.c;
@@ -226,20 +230,23 @@ static int wb_rect(struct hle_task *t, void *ctx, wide_emit_fn emit, uint32_t w0
         if (soft && (emit(ctx, 0xe7000000u, 0) || emit(ctx, (g_omh & ~(3u << 12)) | 2u << 12, g_oml)))
             return 1;
         for (int ro = 0; ro < (int)g_b->rows && !err; ro++) {
-            const int sy = y + (ro - row) * 48;
-            if (sy <= -48 || sy * 4 >= w.b)
+            const int64_t ye = ((int64_t)y << 8) + (ro - row) * th + (half ? 0 : wb_side(48 - top, step));
+            const int y0 = (int)((ye - th + 128) >> 8), y1 = (int)((ye - wb_side(48 - top, step) + 128) >> 8), y2 = (int)((ye + 128) >> 8);
+            if (y2 <= 0 || y0 >= w.b)
                 continue;
             for (int co = -1; co <= (int)g_b->cols && !err; co++) {
-                const int sx = x + (co - col) * 64;
+                const int64_t xe = ((int64_t)x << 8) + (co - col) * tw;
+                const int x0 = (int)((xe - tw + 128) >> 8), x1 = (int)((xe + 128) >> 8), side = (int)(tw >> 8);
                 const uint32_t n = (g_b->rows - 1 - (uint32_t)ro) * g_b->cols + (uint32_t)(co < 0 ? 0 : co < (int)g_b->cols ? co : co - 1) + 1;
                 const int past = co < 0 || co >= (int)g_b->cols;
                 uint32_t a;
-                if (sx + 64 <= l || sx >= r) {          /* (one tile a picture is made ready beside it, before the view gets there) */
-                    if (!past && !ahead && sx + 128 > l && sx - 64 < r && !wb_tile(t, rom, size, n, 1)) { wb_tile(t, rom, size, n, 0); ahead = 1; }
+                if (x1 <= l || x0 >= r) {          /* (one tile a picture is made ready beside it, before the view gets there) */
+                    if (!past && !ahead && x1 + side > l && x0 - side < r && !wb_tile(t, rom, size, n, 1)) { wb_tile(t, rom, size, n, 0); ahead = 1; }
                     continue;
                 }
                 a = past ? wb_mirror(t, rom, size, n) : wb_tile(t, rom, size, n, 0);
-                if (a) err = wb_half(ctx, emit, a, sx, sy, c) || wb_half(ctx, emit, a + 0xc00, sx, sy + 24, c);
+                if (a) err = wb_piece(ctx, emit, a, x0, x1, y0, y1, top, step, c)
+                    || wb_piece(ctx, emit, a + 128 * (uint32_t)top, x0, x1, y1, y2, 48 - top, step, c);
             }
         }
         if (!err && soft)
@@ -248,14 +255,14 @@ static int wb_rect(struct hle_task *t, void *ctx, wide_emit_fn emit, uint32_t w0
     }
     return err;
 }
-/* a texture rectangle: -1 it is no tile of a painting; else it is dealt with (0, or 1: the emitter's error) */
-static int wide_board_rect(struct hle_task *t, void *ctx, wide_emit_fn emit, uint32_t w0, uint32_t w1)
+/* a texture rectangle (its corner, its steps): -1 it is no tile of a painting; else it is dealt with (0, or 1: the emitter's error) */
+static int wide_board_rect(struct hle_task *t, void *ctx, wide_emit_fn emit, uint32_t w0, uint32_t dd)
 {
     int r = -1;
     if (!wb_on() || !joey64_cart_rom || (g_w2s.ti_w0 >> 19 & 0x1f) != 2)     /* (16-bit colours) */
         return -1;
     for (g_b = g_wbset; r < 0 && g_b < g_wbset + g_wb.sets; g_b++)
-        r = wb_rect(t, ctx, emit, w0, w1);
+        r = wb_rect(t, ctx, emit, w0, dd);
     return r;
 }
 static void wide_board_task(void) { g_wbset[0].have_first = g_wbset[1].have_first = 0; }
