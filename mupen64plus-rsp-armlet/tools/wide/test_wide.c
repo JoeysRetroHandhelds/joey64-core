@@ -794,6 +794,11 @@ static void layout(void)
     wide2d_view(0, capture, 320, 478, 960, 484); ncap = 0; scissor(160, 8, 311, 231); CHECK(ncap == 1 && SL(0) == 160 && SR(0) == 311, "the right player's scissor: %g..%g", SL(0), SR(0));
     game(512, 0, 0, 512, 384); wide2d_view(0, capture, 512, 384, 550, 422); ncap = 0; scissor(19, 19, 255, 191); CHECK(ncap == 1 && SL(0) == 19 && SR(0) == 255, "the first of four players' scissors: %g..%g", SL(0), SR(0));
     wide2d_view(0, capture, 512, 384, 1502, 422); ncap = 0; scissor(257, 19, 493, 191); CHECK(ncap == 1 && SL(0) == 257 && SR(0) == 493, "the second: %g..%g", SL(0), SR(0));
+    /* each player's scissor set before their view: judged by the view before it, and again when the view is loaded (Ridge Racer 64, side by side) */
+    game(320, 0, 0, 320, 240); wide2d_view(0, capture, 640, 480, 640, 480); scissor(8, 6, 159, 233); ncap = 0; wide2d_view(0, capture, 304, 456, 336, 480);
+    CHECK(ncap == 1 && SL(0) == 8 && SR(0) == 159, "the left player's scissor before their view: %d commands, %g..%g", ncap, SL(0), SR(0));
+    scissor(160, 6, 311, 233); ncap = 0; wide2d_view(0, capture, 304, 456, 944, 480); CHECK(ncap == 1 && SL(0) == 160 && SR(0) == 311, "the right player's: %d commands, %g..%g", ncap, SL(0), SR(0));
+    wide2d_view(0, capture, 640, 480, 640, 480); scissor(100, 6, 200, 233); ncap = 0; wide2d_view(0, capture, 640, 480, 640, 480); CHECK(!ncap, "a door in the whole picture's view judged again");
     /* the board opens from the left, its scissor going across the picture: the view and the scissor move about the picture's centre all the way */
     for (int seen = 0; seen < 3; seen++)
         for (int r = 48; r <= 304; r += 32) {

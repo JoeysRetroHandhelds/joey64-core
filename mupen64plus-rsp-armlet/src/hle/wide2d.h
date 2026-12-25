@@ -1419,6 +1419,14 @@ static inline void wide2d_task_end(void *ctx, wide_emit_fn emit)
     g_w2s.vw[2] = 0; g_w2s.scr = 0;
 }
 
+/* the game's scissor cuts the view loaded last at that view's own sides, and the view is one player's part of the picture w */
+static inline int wide2d_own_cut(const struct wide2d_win *w)
+{
+    const int l = (int)(g_w2s.sc0 >> 12 & 0xfff), r = (int)(g_w2s.sc1 >> 12 & 0xfff), vl = g_w2s.vw[0], vr = g_w2s.vw[2], vc = (vl + vr) / 2;
+    int d;
+    return vr > 0 && r > l && l >= vl - 8 && r <= vr + 8 && (l - vl) * 10 <= vr - vl && (vr - r) * 10 <= vr - vl && abs(vc - w->c) * 100 > 3 * (w->r - w->l) && !wide2d_inset((vr - vl) / 2, vc, &d);
+}
+
 /* the scissor for the RDP: an edge inside the picture moves with the squeeze (a 3D scissor too: GoldenEye clips each room to its door),
  * one at or near the picture's side stays (a scissor too wide cuts nothing) */
 static inline void wide2d_scissor_eff(uint32_t *e0, uint32_t *e1)
@@ -1433,11 +1441,8 @@ static inline void wide2d_scissor_eff(uint32_t *e0, uint32_t *e1)
         if (abs(g_w2s.vp_tx - w.c) * 100 > 3 * (w.r - w.l) && !wide2d_inset(g_w2s.vp_sx, g_w2s.vp_tx, &d) && l >= pl - 8 && r <= pr + 8) {
             w.l = pl; w.r = pr; w.c = g_w2s.vp_tx;      /* (a player's part of the picture: its 3D is squeezed about its own centre) */
         }
-        else if (g_w2s.vw[2] > 0) {                     /* (or the view loaded since the last matrix, cut at its own sides: Tony Hawk's Pro Skater 3, Duke Nukem - Zero Hour) */
-            const int vl = g_w2s.vw[0], vr = g_w2s.vw[2], vc = (vl + vr) / 2;
-            if (l >= vl - 8 && r <= vr + 8 && (l - vl) * 10 <= vr - vl && (vr - r) * 10 <= vr - vl && abs(vc - w.c) * 100 > 3 * (w.r - w.l) && !wide2d_inset((vr - vl) / 2, vc, &d)) {
-                w.l = vl; w.r = vr; w.c = vc;
-            }
+        else if (wide2d_own_cut(&w)) {                  /* (or the view loaded since the last matrix, cut at its own sides: Tony Hawk's Pro Skater 3, Duke Nukem - Zero Hour) */
+            w.l = g_w2s.vw[0]; w.r = g_w2s.vw[2]; w.c = (w.l + w.r) / 2;
         }
         if (wide2d_inner(&w) && l <= pl + 8 && r >= pr - 8)
             return;
@@ -1583,10 +1588,11 @@ static inline void wide2d_fill(uint32_t *w0, uint32_t *w1)
 #endif
 }
 
-/* a viewport is loaded (scale and translation, 10.2): the scissor before it is judged again when the view is scratch memory, or no more */
+/* a viewport is loaded (scale and translation, 10.2): the scissor before it is judged again when the view is scratch memory, or no more, or when it is
+ * the view's own cut (Ridge Racer 64's two players side by side, each one's scissor set before their view) */
 static inline int wide2d_view(void *ctx, wide_emit_fn emit, int sx, int sy, int tx, int ty)
 {
-    int *v = g_w2s.vw, was = g_w2s.scr, inner = 0;
+    int *v = g_w2s.vw, was = g_w2s.scr, inner = 0, own = 0;
     v[0] = tx - abs(sx); v[1] = ty - abs(sy); v[2] = tx + abs(sx); v[3] = ty + abs(sy);
     wide2d_scratch();
     if (g_w2s.have_sc && !g_w2s.scr && !wide2d_offscreen()) {
@@ -1594,11 +1600,13 @@ static inline int wide2d_view(void *ctx, wide_emit_fn emit, int sx, int sy, int 
         const int o[4] = { g_w2s.vp_sx, g_w2s.vp_tx, g_w2s.vp_sy, g_w2s.vp_ty };
         g_w2s.vp_sx = sx; g_w2s.vp_tx = tx; g_w2s.vp_sy = sy; g_w2s.vp_ty = ty;
         inner = wide2d_inner(&w);
+        if (!inner)
+            own = wide2d_own_cut(&w);
         if (!inner) {                                   /* (the others as before: from the next matrix on) */
             g_w2s.vp_sx = o[0]; g_w2s.vp_tx = o[1]; g_w2s.vp_sy = o[2]; g_w2s.vp_ty = o[3];
         }
     }
-    if ((was != g_w2s.scr || inner) && g_w2s.have_sc) {
+    if ((was != g_w2s.scr || inner || own) && g_w2s.have_sc) {
         uint32_t e0, e1;
         wide2d_scissor_eff(&e0, &e1);
         if (e0 != g_w2s.se0 || e1 != g_w2s.se1) {
