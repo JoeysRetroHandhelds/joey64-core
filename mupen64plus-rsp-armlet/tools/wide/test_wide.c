@@ -642,6 +642,25 @@ static void layout(void)
         d = wide2d_pending(4) && wide2d_batch(&mp, v, 4, 0);
         CHECK(d == (i < 3), "Perfect Dark's backdrop, quad %d: %d", i, d);
     }
+    /* Mario Party's rules page, the mist in front of the players: two see-through pictures with a depth test, off the bottom (they stay full). Then: off centre, solid, not off
+     * the bottom, narrower, and as wide but off the top and the bottom (a scene's own wall) */
+    for (int i = 0; i < 7; i++) {
+        static const struct { double s, y, z, h, dx; uint32_t om; int want; } o[7] = { { 2.2, -218.138, -2130, 100, 0, 0x504a50, 1 }, { 2.1, -234.761, -1943, 49, 0, 0x504a50, 1 },
+            { 2.2, -218.138, -2130, 100, 3, 0x504a50, 0 }, { 2.2, -218.138, -2130, 100, 0, 0x552078, 0 }, { 2.2, -100, -2130, 100, 0, 0x504a50, 0 },
+            { 1.9, -218.138, -2130, 100, 0, 0x504a50, 0 }, { 2.2, -218.138, -2130, 300, 0, 0x504a50, 0 } };
+        const double A[3] = { 8.573, 11.43, -1.02 }, k = 0.75;
+        struct f3d_mtx pp = { { { 0 } } }, mm = { { { 0 } } }, mp;
+        double v[4][3];
+        #define SETM(m, r, c, x) do { const int32_t q_ = (int32_t)lrint((x) * 65536); (m).i[r][c] = (int16_t)(q_ >> 16); (m).f[r][c] = (uint16_t)q_; } while (0)
+        SETM(pp, 0, 0, A[0]); SETM(pp, 1, 1, A[1]); SETM(pp, 2, 2, A[2]); SETM(pp, 2, 3, -1); SETM(pp, 3, 2, -161.616);
+        SETM(mm, 0, 0, o[i].s); SETM(mm, 1, 1, o[i].s); SETM(mm, 2, 2, o[i].s); SETM(mm, 3, 0, o[i].dx); SETM(mm, 3, 1, o[i].y); SETM(mm, 3, 2, o[i].z); SETM(mm, 3, 3, 1);
+        f3d_mtx_mul_scalar(&mm, &pp, &mp); (void)k;
+        for (int j = 0; j < 4; j++) { v[j][0] = j < 2 ? -108 : 108; v[j][1] = j == 0 || j == 3 ? o[i].h : 0; v[j][2] = 0; }
+        game(320, 0, 0, 320, 240); wide_squeeze_x(&mp, g_wide_k); g_w2s.vp_sx = 640; g_w2s.vp_tx = 640; g_ortho_pending = 2; g_om_seen = 1; g_oml = o[i].om;
+        d = wide2d_pending(4) && wide2d_batch(&mp, v, 4, 0);
+        CHECK(d == o[i].want && g_ortho_pending == (d ? 4 : 3), "a rules page's mist %d: %d, pending %d", i, d, g_ortho_pending);
+        #undef SETM
+    }
     g_ortho_pending = 2; CHECK(!wide2d_pending(3) && g_ortho_pending == 2, "3 vertices looked at");
     g_ortho_pending = 4; CHECK(wide2d_pending(3), "3 vertices after a cover not looked at"); g_ortho_pending = 0; }
     /* each row in a list of its own, called one after the other */

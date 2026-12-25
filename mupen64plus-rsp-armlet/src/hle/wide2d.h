@@ -1209,6 +1209,34 @@ static inline void wide2d_unsqueeze(const struct f3d_mtx *mp, int16_t *x, int16_
     wide2d_unsqueeze((const struct f3d_mtx *)(const void *)(mp), &(in)[i_].x, &(in)[i_].y, &(in)[i_].z); } \
     g_w2s.cov = 0; } while (0)
 
+/* A see-through picture that faces the camera, its middle the 4:3 picture's, almost as wide as that and off its top or bottom (Mario Party's rules pages:
+ * the mist in front of the players): it lies over the picture, so it stays as wide as it, though it has a depth test. */
+static inline int wide2d_mist(const struct f3d_mtx *mp, const double (*v)[3], unsigned n)
+{
+    const double k = g_ortho_pending == 4 ? 1 : g_wide_k / 65536.0;
+    double x1 = 0, y0 = 1e9, y1 = -1e9;
+    int seen = 0;
+    if (n != 4 || !g_om_seen || (g_oml & 0x4030) != 0x4010)
+        return 0;
+    for (unsigned i = 0; i < 4; i++) {
+        double o[4];
+        for (int c = 0; c < 4; c++) {
+            o[c] = wide_mtx_get(mp, 3, c) / 65536.0;
+            for (int r = 0; r < 3; r++) o[c] += v[i][r] * wide_mtx_get(mp, r, c) / 65536.0;
+        }
+        if (o[3] <= 0)
+            return 0;
+        o[0] /= o[3] * k; o[1] /= o[3];
+        if (i && fabs(fabs(o[0]) - x1) > 0.004)
+            return 0;
+        if (!i) x1 = fabs(o[0]);
+        if (o[1] < y0) y0 = o[1];
+        if (o[1] > y1) y1 = o[1];
+        seen |= 1 << (o[0] > 0);
+    }
+    return seen == 3 && x1 >= 0.95 && x1 <= 1.05 && (y0 <= -0.97) != (y1 >= 0.97) && y1 - y0 > 0.3;
+}
+
 /* A sky of one flat panel drawn twice, edge to edge, and moved along as the view turns (Vigilante 8): the two just cover the 4:3 picture, so
  * they stay as wide as it. The same vertices at the same distance, without depth, 1.2 to 2.5 half pictures wide; known from the second of
  * them on, and in the next pictures from the first. */
@@ -1260,7 +1288,7 @@ static inline int wide2d_batch0(const struct f3d_mtx *mp, const double (*v)[3], 
     if (g_ortho_pending >= 2) {
         double q[4][3];
         if (!g_wide_vt && wide2d_used4(mp, v, n, src, q)) { v = (const double (*)[3])q; n = 4; }
-        const int band = g_wide_vt ? -1 : wide2d_band3d(mp, v, n), full = band >= 0 && (band || wide2d_cover3d(mp, v, n) || wide2d_panel(mp, v, n, src)), was = g_ortho_pending;
+        const int band = g_wide_vt ? -1 : wide2d_band3d(mp, v, n), full = band >= 0 && (band || wide2d_cover3d(mp, v, n) || wide2d_panel(mp, v, n, src) || wide2d_mist(mp, v, n)), was = g_ortho_pending;
         if (!full && !g_wide_vt && (g_w2s.cov = wide2d_cover4(mp, v, n, src)) != 0)
             g_w2.cover3d++;
         g_ortho_pending = full ? 4 : band < 0 ? 0 : 3;
