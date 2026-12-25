@@ -759,6 +759,17 @@ static void layout(void)
         CHECK(abs(e0 - 460) <= 4 && abs(e1 - 820) <= 4, "a scissor inside it %d..%d (want 460..820)", e0, e1);
         g_w2s.vp_sx = g_w2s.vp_sy = 200; { struct wide2d_win w = wide2d_window(); CHECK(!wide2d_inner(&w), "a square view in the middle taken for the whole one"); }
     }
+    /* a view three times as wide as the picture, scrolled by moving it (Mario Party's boards): the picture's scissors stay, its centre moves with the squeeze; a player's part keeps its own */
+    for (int i = 0; i < 4; i++) {
+        const int tx = (int[]){ 588, 630, 640, -196 }[i], want = (int[]){ 13, 2, 0, 209 }[i];
+        int d = 0, in;
+        game(320, 0, 0, 320, 240); g_w2s.vp_sx = 1920; g_w2s.vp_sy = 1440; g_w2s.vp_tx = tx; g_w2s.vp_ty = -296; ncap = 0;
+        scissor(0, 0, 320, 240); scissor(16, 12, 304, 228);
+        CHECK(SL(0) == 0 && SR(0) == 320 && SL(1) == 16 && SR(1) == 304, "view at %d: the scissors %.2f..%.2f, %.2f..%.2f", tx, SL(0), SR(0), SL(1), SR(1));
+        in = wide2d_inset(1920, tx, &d);
+        CHECK(in == (tx != 640) && abs((in ? d : 0) - want) <= 1, "view at %d: inset %d, moved %d (want %d)", tx, in, d, want);
+    }
+    { int d = 0; game(320, 0, 0, 320, 240); scissor(0, 0, 160, 120); CHECK(!wide2d_inset(960, 320, &d), "player 1's wider view moved by %d", d); }
     /* corners the game places on the screen itself (G_MODIFYVTX): a gauge is squeezed about the centre, tiles over the whole picture stay */
     for (int ex2 = 0; ex2 < 2; ex2++) {
         struct wide2d_src src = { 0, 0x100, ex2 ? 2 : 1, 0, dl_rd, dl_seg, 0, 0, 0, 0, { 0 } };

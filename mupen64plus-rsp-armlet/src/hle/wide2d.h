@@ -214,7 +214,14 @@ static inline int wide2d_inset(int sx, int tx, int *d)
 {
     struct wide2d_win w = wide2d_window();
     int W = w.r - w.l, vw = abs(sx) * 2, off = abs(tx - w.c), l = tx - vw / 2, r = tx + vw / 2;
-    if (!sx || off * 100 <= 3 * W || (vw * 10 >= W * 9 && off * 10 <= W))
+    if (!sx)
+        return 0;
+    /* (half as wide again as the picture, and shown across it: the game scrolls by moving the view, so it moves with the squeeze from the first pixel; Mario Party's boards) */
+    if (off && vw * 2 >= W * 3 && g_w2s.have_sc && ((int)(g_w2s.sc1 >> 12 & 0xfff) - (int)(g_w2s.sc0 >> 12 & 0xfff)) * 10 >= W * 9) {
+        *d = wide2d_x(tx, w.c) - tx;
+        return 1;
+    }
+    if (off * 100 <= 3 * W || (vw * 10 >= W * 9 && off * 10 <= W))
         return 0;
     for (int i = 0; i < 2; i++) {
         if (l >= w.l - W / 50 && r <= w.r + W / 50) {
