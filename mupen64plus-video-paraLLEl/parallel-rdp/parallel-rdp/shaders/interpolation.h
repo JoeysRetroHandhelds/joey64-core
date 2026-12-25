@@ -116,8 +116,8 @@ void interpolate_stz(ivec4 stzw, ivec4 dstzw_dx, ivec4 dstzw_dy, int dx, int cov
 	if (uses_lod)
 	{
 #if SCALE_ANY
-		// abs(flip_direction) is SCALE_X for a native-resolution LOD: a whole N64 pixel's step each way.
-		bool native_lod = abs(flip_direction) == SCALE_X;
+		// A native-resolution LOD: a whole N64 pixel's step each way.
+		bool native_lod = abs(flip_direction) == SCALE_LOD_NATIVE;
 		ivec3 step_x = dstzw_dx.xyw & ~0x1f, step_y = dstzw_dy.xyw & ~0x7fff;
 		stw_dx = stw + sign(flip_direction) * (native_lod ? step_x : SLX(step_x));
 		stw_dy = stw + (native_lod ? step_y : SLY(step_y));

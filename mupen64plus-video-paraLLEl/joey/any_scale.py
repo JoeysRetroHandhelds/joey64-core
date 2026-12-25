@@ -70,6 +70,10 @@ EXTRA = [('SmallRasterizer', 'rasterizer', dict(NS, SMALL_TYPES=1)),
          ('SmallDepthBlend1', 'depth_blend', dict(NS, SMALL_TYPES=1, SUBGROUP=1)),
          ('TexelRasterizer0', 'rasterizer', dict(NS, TB=1, TB_TMEM=1, SMALL_TYPES=0)),
          ('TexelRasterizer1', 'rasterizer', dict(NS, TB=1, TB_TMEM=1, SMALL_TYPES=1))]
+# The hidden-tile binning programs (tile_hide_shaders.py), in its order: th_binning_sg<n>_ns<n>.
+EXTRA += [('HideBinning%d%d' % (sg, ns), 'tile_binning_combined',
+           dict(TILE_HIDE=1, SUBGROUP=sg, UBERSHADER=0, SMALL_TYPES=0, DEBUG_ENABLE=0, NO_STORAGE_8BIT=ns, NO_STORAGE_16BIT=ns))
+          for sg in (0, 1) for ns in (0, 1)]
 
 entries, blobs = [], []
 with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(os.cpu_count()) as pool:

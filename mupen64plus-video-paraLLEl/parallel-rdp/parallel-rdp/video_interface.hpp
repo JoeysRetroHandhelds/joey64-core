@@ -103,11 +103,11 @@ public:
 
 	int resolve_shader_define(const char *name, const char *define) const;
 
-	Vulkan::ImageHandle scanout(VkImageLayout target_layout, const ScanoutOptions &options = {}, unsigned scale_factor = 1);
-	void joey_make_skip_programs(unsigned scaling_factor) const; // N64_VI_SKIP_COPY
+	Vulkan::ImageHandle scanout(VkImageLayout target_layout, const ScanoutOptions &options = {}, Upscale scale = Upscale());
+	void joey_make_skip_programs(Upscale scale) const; // N64_VI_SKIP_COPY
 	void scanout_memory_range(unsigned &offset, unsigned &length) const;
 	// Joey64 (shader-prep 1221, idea 2): every pipeline the scan-out can bind at this scale, for the import warm-up.
-	void known_pipelines(std::vector<Vulkan::DeferredPipelineCompile> &list, unsigned scaling_factor) const;
+	void known_pipelines(std::vector<Vulkan::DeferredPipelineCompile> &list, Upscale scale) const;
 	void set_shader_bank(const ShaderBank *bank);
 	// Called after each Device::next_frame_context().
 	void begin_frame_context();
@@ -227,33 +227,33 @@ private:
 	void clear_per_scanline_state();
 
 	Vulkan::ImageHandle vram_fetch_stage(const Registers &registers,
-	                                     unsigned scaling_factor, bool direct, bool dither) const;
+	                                     Upscale scale, bool direct, bool dither) const;
 	Vulkan::ImageHandle aa_fetch_stage(Vulkan::CommandBuffer &cmd,
 	                                   Vulkan::Image &vram_image,
 	                                   const Registers &registers,
-	                                   unsigned scaling_factor) const;
+	                                   Upscale scale) const;
 	Vulkan::ImageHandle divot_stage(Vulkan::CommandBuffer &cmd,
 	                                Vulkan::Image &aa_image,
 	                                const Registers &registers,
-	                                unsigned scaling_factor) const;
+	                                Upscale scale) const;
 	Vulkan::ImageHandle scale_stage(Vulkan::CommandBuffer &cmd,
 	                                const Vulkan::Image *divot_image,
 	                                Registers registers,
 	                                const HorizontalInfoLines &lines,
-	                                unsigned scaling_factor,
+	                                Upscale scale,
 	                                bool degenerate,
 	                                const ScanoutOptions &options,
 	                                bool final_pass, bool direct) const;
 	Vulkan::ImageHandle downscale_stage(Vulkan::CommandBuffer &cmd,
 	                                    Vulkan::Image &scale_image,
-	                                    unsigned scaling_factor,
+	                                    Upscale scale,
 	                                    unsigned downscale_factor,
 										const ScanoutOptions &options,
 										bool final_pass) const;
 	Vulkan::ImageHandle upscale_deinterlace(Vulkan::CommandBuffer &cmd,
 	                                        Vulkan::Image &scale_image,
-	                                        unsigned scaling_factor, bool field_select,
+	                                        Upscale scale, bool field_select,
 	                                        const ScanoutOptions &options) const;
-	static bool need_fetch_bug_emulation(const Registers &reg, unsigned scaling_factor);
+	static bool need_fetch_bug_emulation(const Registers &reg, Upscale scale);
 };
 }

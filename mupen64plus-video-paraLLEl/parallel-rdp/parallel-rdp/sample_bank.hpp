@@ -89,4 +89,11 @@ struct BankDevice
 	}
 };
 }
+
+const uint32_t *any_hide_binning(bool subgroup, bool no_small_storage, size_t &size)
+{
+	const auto &m = any_extra[int(AnyExtra::HideBinning00) + (subgroup ? 2 : 0) + (no_small_storage ? 1 : 0)];
+	size = m.size;
+	return any_code() + m.word;
+}
 }

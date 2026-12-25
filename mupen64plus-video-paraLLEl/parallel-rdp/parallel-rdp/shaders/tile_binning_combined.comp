@@ -44,6 +44,18 @@ layout(constant_id = 3) const int MAX_PRIMITIVES = 256;
 layout(constant_id = 4) const int MAX_WIDTH = 1024;
 layout(constant_id = 5) const int TILE_INSTANCE_STRIDE = 0x8000;
 layout(constant_id = 6) const int SCALE_FACTOR = 1;
+// Joey64: SCALE_ANY (scale_math.h) has the factor across in bits 0-3 and down in bits 4-7.
+#if SCALE_ANY
+const int SCALE_X = SCALE_FACTOR & 15;
+const int SCALE_Y = SCALE_FACTOR >> 4;
+#define SCALE ivec2(SCALE_X, SCALE_Y)
+#define SCALE_UP (SCALE_X * SCALE_Y > 1)
+#else
+#define SCALE_X SCALE_FACTOR
+#define SCALE_Y SCALE_FACTOR
+#define SCALE SCALE_FACTOR
+#define SCALE_UP (SCALE_FACTOR > 1)
+#endif
 #if TILE_HIDE
 // The depth memory: RDRAM's size, with bit 0 the flat upscaled layout and bit 1 the sample-major one.
 layout(constant_id = 7) const uint HIDE_MEMORY = 0;
@@ -155,7 +167,7 @@ layout(std430, set = 0, binding = 10) readonly buffer DepthMemory
 const bool JOEY_UP_FLAT = (HIDE_MEMORY & 1u) != 0u;
 const uint RDRAM_SIZE = HIDE_MEMORY & ~3u;
 #define JOEY_UP_WORD(i) depth_memory.data[i]
-#define JOEY_LAYOUT_SAMPLES uint(SCALE_FACTOR * SCALE_FACTOR)
+#define JOEY_LAYOUT_SAMPLES uint(SCALE_X * SCALE_Y)
 #include "joey_upscale_pages.h"
 
 // The upscaled buffer's word holding sample `slice` of half-word e's word.
@@ -176,8 +188,8 @@ uint upscaled_word(uint e, uint slice)
 // The mask is made in native tiles; an upscaled tile takes the one it lies in.
 uint hidden_mask(ivec2 upscaled_tile, int group_index)
 {
-    ivec2 size = ivec2(fb_info.resolution) / SCALE_FACTOR;
-    ivec2 tile = upscaled_tile / SCALE_FACTOR;
+    ivec2 size = ivec2(fb_info.resolution) / SCALE;
+    ivec2 tile = upscaled_tile / SCALE;
     ivec2 tiles = (size + 7) >> 3;
     if (any(greaterThanEqual(tile, tiles)))
         return 0u;
@@ -189,12 +201,12 @@ uint hidden_mask(ivec2 upscaled_tile, int group_index)
     if (mask != 0u && kind == 2u)
     {
         uint seen = 0u;
-        if (SCALE_FACTOR > 1)
+        if (SCALE_UP)
         {
             for (int i = 0; i < 64; i++)
             {
-                ivec2 p = upscaled_tile * 8 + ivec2(i & 7, i >> 3), n = p / SCALE_FACTOR, s = p % SCALE_FACTOR;
-                seen |= depth_memory.data[upscaled_word(fb_info.depth_index + uint(n.y * size.x + n.x), uint(s.y * SCALE_FACTOR + s.x))];
+                ivec2 p = upscaled_tile * 8 + ivec2(i & 7, i >> 3), n = p / SCALE, s = p % SCALE;
+                seen |= depth_memory.data[upscaled_word(fb_info.depth_index + uint(n.y * size.x + n.x), uint(s.y * SCALE_X + s.x))];
             }
         }
         else for (int y = 0; y < 8; y++)
@@ -267,7 +279,7 @@ void main()
         {
             ScissorState scissor = load_scissor_state(primitive_index);
             TriangleSetup setup = load_triangle_setup(primitive_index);
-            binned = bin_primitive(setup, base_coord_meta, end_coord_meta, SCALE_FACTOR, scissor);
+            binned = bin_primitive(setup, base_coord_meta, end_coord_meta, SCALE, scissor);
         }
     }
 
@@ -288,7 +300,7 @@ void main()
         uint primitive_index = group_index * 32 + bit;
         ScissorState scissor = load_scissor_state(primitive_index);
         TriangleSetup setup = load_triangle_setup(primitive_index);
-        if (bin_primitive(setup, base_coord, end_coord, SCALE_FACTOR, scissor))
+        if (bin_primitive(setup, base_coord, end_coord, SCALE, scissor))
             binned_mask |= 1u << bit;
     }
 

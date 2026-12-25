@@ -6049,42 +6049,37 @@ bool init()
 // option change asking for more isn't tried again.
 static unsigned upscale_fit_cap = 8;
 
+static unsigned upscale_samples(unsigned packed) { return Upscale(packed).samples(); }
+
+static std::string upscale_name(unsigned packed)
+{
+	const Upscale s(packed);
+	return std::to_string(s.x) + (s.x == s.y ? "x" : "x" + std::to_string(s.y));
+}
+
+static CommandProcessorFlags upscale_flags(unsigned packed)
+{
+	switch (packed)
+	{
+		case 0:
+		case 1: return 0;
+		case 2: return COMMAND_PROCESSOR_FLAG_UPSCALING_2X_BIT;
+		case 4: return COMMAND_PROCESSOR_FLAG_UPSCALING_4X_BIT;
+		case 8: return COMMAND_PROCESSOR_FLAG_UPSCALING_8X_BIT;
+		default: return (packed << COMMAND_PROCESSOR_UPSCALING_FACTOR_SHIFT) & COMMAND_PROCESSOR_UPSCALING_FACTOR_MASK;
+	}
+}
+
 static bool create_frontend()
 {
-	if (upscaling > upscale_fit_cap)
+	if (upscale_samples(upscaling) > upscale_samples(upscale_fit_cap))
 	{
-		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: %ux upscaling didn't fit earlier, using %ux.\n", upscaling, upscale_fit_cap);
+		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: %s upscaling didn't fit earlier, using %ux.\n", upscale_name(upscaling).c_str(), upscale_fit_cap);
 		upscaling = upscale_fit_cap;
 	}
-	CommandProcessorFlags flags = 0;
-	switch (upscaling)
-	{
-		case 2:
-			flags |= COMMAND_PROCESSOR_FLAG_UPSCALING_2X_BIT;
-			log_cb(RETRO_LOG_INFO, "Using 2x upscaling!\n");
-			break;
-
-		case 4:
-			flags |= COMMAND_PROCESSOR_FLAG_UPSCALING_4X_BIT;
-			log_cb(RETRO_LOG_INFO, "Using 4x upscaling!\n");
-			break;
-
-		case 8:
-			flags |= COMMAND_PROCESSOR_FLAG_UPSCALING_8X_BIT;
-			log_cb(RETRO_LOG_INFO, "Using 8x upscaling!\n");
-			break;
-
-		case 3:
-		case 5:
-		case 6:
-		case 7:
-			flags |= upscaling << COMMAND_PROCESSOR_UPSCALING_FACTOR_SHIFT;
-			log_cb(RETRO_LOG_INFO, "Using %ux upscaling!\n", upscaling);
-			break;
-
-		default:
-			break;
-	}
+	CommandProcessorFlags flags = upscale_flags(upscaling);
+	if (upscaling > 1)
+		log_cb(RETRO_LOG_INFO, "Using %s upscaling!\n", upscale_name(upscaling).c_str());
 
 	if (upscaling > 1 && super_sampled_read_back)
 		flags |= COMMAND_PROCESSOR_FLAG_SUPER_SAMPLED_READ_BACK_BIT;
@@ -6110,8 +6105,8 @@ static bool create_frontend()
 			// The failed renderer's buffers go back to the driver only once the device is idle: before that a
 			// borderline smaller upscale could fail too (rc4 audit).
 			device->wait_idle();
-			const unsigned smaller = upscaling > 4 ? 4 : upscaling > 2 ? 2 : 1;
-			log_cb(RETRO_LOG_WARN, "paraLLEl-RDP: %ux upscaling didn't fit in GPU memory, trying %ux.\n", upscaling, smaller);
+			const unsigned smaller = upscale_samples(upscaling) > 16 ? 4 : upscale_samples(upscaling) > 4 ? 2 : 1;
+			log_cb(RETRO_LOG_WARN, "paraLLEl-RDP: %s upscaling didn't fit in GPU memory, trying %ux.\n", upscale_name(upscaling).c_str(), smaller);
 			upscaling = smaller;
 			upscale_fit_cap = upscaling;
 			return create_frontend();
@@ -6139,7 +6134,7 @@ static bool create_frontend()
 // may show the previous picture until the game draws again.
 static void apply_upscaling_change()
 {
-	if (upscaling > upscale_fit_cap)
+	if (upscale_samples(upscaling) > upscale_samples(upscale_fit_cap))
 		upscaling = upscale_fit_cap;
 	if (!frontend || upscaling == active_upscaling)
 		return;
@@ -6153,13 +6148,13 @@ static void apply_upscaling_change()
 	frontend.reset();
 	if (!create_frontend())
 	{
-		log_cb(RETRO_LOG_ERROR, "paraLLEl-RDP: switching upscaling %ux -> %ux failed.\n", from, upscaling);
+		log_cb(RETRO_LOG_ERROR, "paraLLEl-RDP: switching upscaling %s -> %s failed.\n", upscale_name(from).c_str(), upscale_name(upscaling).c_str());
 		return;
 	}
 	AGuard::reset_after_drain();
 	timeline_value = 0;
 	pending_timeline_value = 0;
-	log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: upscaling %ux -> %ux while running.\n", from, upscaling);
+	log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: upscaling %s -> %s while running.\n", upscale_name(from).c_str(), upscale_name(upscaling).c_str());
 }
 
 void deinit()
@@ -6934,15 +6929,7 @@ extern "C" __attribute__((visibility("default"))) int joey64_rdp_warmup(PFN_vkGe
 			if (rdram)
 			{
 				memset(rdram, 0, rdram_size);
-				CommandProcessorFlags flags = 0;
-				if (scale == 2)
-					flags |= COMMAND_PROCESSOR_FLAG_UPSCALING_2X_BIT;
-				else if (scale == 4)
-					flags |= COMMAND_PROCESSOR_FLAG_UPSCALING_4X_BIT;
-				else if (scale == 8)
-					flags |= COMMAND_PROCESSOR_FLAG_UPSCALING_8X_BIT;
-				else if (scale > 2 && scale < 8)
-					flags |= scale << COMMAND_PROCESSOR_UPSCALING_FACTOR_SHIFT;
+				CommandProcessorFlags flags = upscale_flags(scale);
 				// Joey64 (rf1-1217): read back as Joey64 plays (the app sets super-sampled read back on for every game; this
 				// process never gets the core options), and the read-back passes in the known set. N64_WARM_SSRB=0: as before.
 				static const bool ssrb_as_app = !(getenv("N64_WARM_SSRB") && getenv("N64_WARM_SSRB")[0] == '0');

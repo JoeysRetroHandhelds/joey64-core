@@ -1758,7 +1758,14 @@ static void update_variables(bool startup)
             var.key = CORE_NAME "-parallel-rdp-upscaling";
             var.value = NULL;
             if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
-                upscaling = strtol(var.value, NULL, 0);
+            {
+                // "3x": 3 across and down. "3x2": 3 across, 2 down, passed as 3 | 2 << 4 (RDP::Upscale).
+                char *end;
+                upscaling = strtoul(var.value, &end, 0);
+                if (end[0] == 'x' && end[1] >= '1' && end[1] <= '8' && upscaling >= 1 && upscaling <= 8 &&
+                    upscaling != (unsigned)(end[1] - '0'))
+                    upscaling |= (unsigned)(end[1] - '0') << 4;
+            }
             else
                 upscaling = 1;
 

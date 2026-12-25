@@ -93,7 +93,7 @@ bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded)
 		return false;
 
 	uint setup_flags = uint(triangle_setup_flags(primitive_index));
-	if (SCALE_X > 1)
+	if (SCALE_ABOVE_1)
 	{
 		if ((setup_flags & TRIANGLE_SETUP_DISABLE_UPSCALING_BIT) != 0u)
 		{
@@ -286,7 +286,7 @@ bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded)
 
 #if QUAD_SHADE
 	// Not for what reads its own pixel's place: noise, the pipelined texel1 (the next pixel), native-res primitives.
-	bool quad_ok = SCALE_X > 1 && (setup_flags & TRIANGLE_SETUP_DISABLE_UPSCALING_BIT) == 0u &&
+	bool quad_ok = SCALE_ABOVE_1 && (setup_flags & TRIANGLE_SETUP_DISABLE_UPSCALING_BIT) == 0u &&
 	               !uses_pipelined_texel1 && (static_state_flags & RASTERIZATION_NEED_NOISE_BIT) == 0u;
 	if (quad_ok && qs.valid)
 	{
@@ -304,9 +304,9 @@ bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded)
 	                         dx, coverage);
 
 	int tex_interpolation_direction = interpolation_direction;
-	if (SCALE_X > 1 && uses_lod)
+	if (SCALE_ABOVE_1 && uses_lod)
 		if ((setup_flags & TRIANGLE_SETUP_NATIVE_LOD_BIT) != 0)
-			tex_interpolation_direction *= SCALE_X;
+			tex_interpolation_direction *= SCALE_LOD_NATIVE;
 
 	interpolate_stz(span_setup.stzw, attr.dstzw_dx, attr.dstzw_dy, dx, coverage, perspective, uses_lod,
 	                tex_interpolation_direction, st, st_dx, st_dy, z, perspective_overflow);

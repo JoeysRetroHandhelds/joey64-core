@@ -9,7 +9,8 @@
 //   SLX / SLY  the same for slopes, right to 24 bits of the result; SZX exact
 //   SMX / SMY  what SDX / SDY leave over, 0 to factor - 1
 //   SCALE_SUB / SCALE_PIXEL(T, c)  a coordinate's sample inside its N64 pixel, and that pixel
-//   SCALE_UP  drawn above 1x
+//   SCALE_UP  drawn above 1x; SCALE_ABOVE_1 the same, as an if on the factor
+//   SCALE_LOD_NATIVE  what the LOD's direction is multiplied by for steps of whole N64 pixels
 //   SCALE_STEP_X(d, n)  n samples' worth of d per N64 pixel, across
 #if SCALE_ANY
 const bool SCALE_NATIVE = SCALE_X * SCALE_Y == 1;
@@ -48,6 +49,8 @@ ivec4 scale_small(ivec4 v, int f) { return f == 1 ? v : ivec4(floor(vec4(v) * (1
 #define SCALE_SUB(T, c) T(SMX((c).x), SMY((c).y))
 #define SCALE_PIXEL(T, c) T(SDX((c).x), SDY((c).y))
 #define SCALE_UP (!SCALE_NATIVE)
+#define SCALE_ABOVE_1 (!SCALE_NATIVE)
+#define SCALE_LOD_NATIVE 16 // not a factor, so a step of 1 across isn't taken for it
 #else
 #define SCALE_X SCALING_FACTOR
 #define SCALE_Y SCALING_FACTOR
@@ -65,6 +68,8 @@ ivec4 scale_small(ivec4 v, int f) { return f == 1 ? v : ivec4(floor(vec4(v) * (1
 #define SCALE_SUB(T, c) ((c) & (SCALING_FACTOR - 1))
 #define SCALE_PIXEL(T, c) ((c) >> SCALING_LOG2)
 #define SCALE_UP (SCALING_LOG2 != 0)
+#define SCALE_ABOVE_1 (SCALING_FACTOR > 1)
+#define SCALE_LOD_NATIVE SCALING_FACTOR
 #endif
 
 #endif

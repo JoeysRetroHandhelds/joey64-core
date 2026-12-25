@@ -87,7 +87,7 @@ class CommandProcessor;
 
 struct RendererOptions
 {
-	unsigned upscaling_factor = 1;
+	Upscale upscaling;
 	bool super_sampled_readback = false;
 	bool super_sampled_readback_dither = false;
 	// The device has no storageBuffer8BitAccess: use the NO_STORAGE_8BIT
@@ -224,7 +224,8 @@ public:
 	void forward_host_write(uint32_t addr, uint32_t len);
 	void submit_update_upscaled_domain_external(Vulkan::CommandBuffer &cmd,
 	                                            unsigned addr, unsigned pixels, unsigned pixel_size_log2);
-	unsigned get_scaling_factor() const;
+	unsigned get_scaling_factor() const; // the larger of across and down
+	Upscale get_upscale() const;
 
 	// Joey64 debug (N64_RDP_SMART_MASKCHECK=1): the GPU copy's byte write mask (rdram_size bytes), when RDRAM's GPU
 	// copy can be mapped (not host-imported); else nullptr. Read only.
@@ -734,7 +735,8 @@ private:
 		bool subgroup_depth_blend = false;
 		bool super_sample_readback = false;
 		bool super_sample_readback_dither = false;
-		unsigned upscaling = 1;
+		unsigned upscaling = 1; // the larger of scale's two
+		Upscale scale;
 		unsigned max_num_tile_instances = Limits::MaxTileInstances;
 		unsigned max_tiles_x = ImplementationConstants::MaxTilesX;
 		unsigned max_tiles_y = ImplementationConstants::MaxTilesY;

@@ -41,6 +41,24 @@ static inline bool any_scale(unsigned factor)
 	return (factor & (factor - 1)) != 0 || (all && factor > 1);
 }
 
+// How many samples an N64 pixel has across and down. Packed: one factor for both as itself (1-8), or across | down << 4.
+struct Upscale
+{
+	unsigned x = 1, y = 1;
+	Upscale() = default;
+	explicit Upscale(unsigned packed) : x(packed & 15u), y(packed >> 4 ? packed >> 4 : packed & 15u) {}
+	bool up() const { return x * y > 1; }
+	unsigned samples() const { return x * y; }
+	unsigned larger() const { return x > y ? x : y; }
+	unsigned packed() const { return x == y ? x : x | y << 4; }
+	// The any-scale modules' constants: across | down << 4, for the upscaled passes and the native ones.
+	unsigned bits(bool upscaled = true) const { return upscaled ? x | y << 4 : 0x11u; }
+	bool any() const { return x != y || any_scale(x); }
+};
+
+// The any-scale version of tile_hide.inc's binning program (sample_bank.hpp).
+const uint32_t *any_hide_binning(bool subgroup, bool no_small_storage, size_t &size);
+
 template <typename Program, typename Shader> struct Shaders;
 using ShaderBank = Shaders<Vulkan::Program *, Vulkan::Shader *>;
 // Joey64 texture packs: the TEXPACK variants of the ubershader and rasterizer (shaders/slangmosh_texpack.hpp).

@@ -278,7 +278,7 @@ void parallel_set_upscaling(unsigned factor, bool super_sampled_read_back)
 // Joey64: the upscale in effect, for arMLEt's N64_WIDE 2D (point sampling stays crisp at 2x and up)
 extern "C" unsigned joey64_rdp_upscaling(void)
 {
-	return RDP::upscaling;
+	return RDP::upscaling & 15u; // across
 }
 
 void parallel_set_super_sampled_read_back_dither(bool enable)
@@ -310,8 +310,8 @@ void parallel_get_geometry(struct retro_game_geometry *geom)
 {
 	geom->base_width = 640;
 	geom->base_height = 480;
-	geom->max_width = geom->base_width * RDP::upscaling;
-	geom->max_height = geom->base_height * RDP::upscaling;
+	geom->max_width = geom->base_width * RDP::Upscale(RDP::upscaling).x;
+	geom->max_height = geom->base_height * RDP::Upscale(RDP::upscaling).y;
 	geom->aspect_ratio = 4.0f / 3.0f;
 }
 }
