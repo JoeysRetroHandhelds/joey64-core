@@ -1144,6 +1144,9 @@ void Device::set_context(const Context &context)
 	ctx = &context;
 	table = &context.get_device_table();
 
+	// Joey64: a new device answers until shown otherwise (wait_retry.hpp).
+	joey_gpu_lost().store(0);
+
 	register_thread_index(0);
 	instance = context.get_instance();
 	gpu = context.get_gpu();
@@ -1594,7 +1597,7 @@ void Device::submit_empty_inner(QueueIndices physical_type, InternalFence *fence
 	auto end_ts = write_calibrated_timestamp_nolock();
 	register_time_interval_nolock("CPU", std::move(start_ts), std::move(end_ts), "submit");
 
-	if (result != VK_SUCCESS)
+	if (result != VK_SUCCESS && joey_log_gpu_failure())
 		LOGE("vkQueueSubmit2 failed (code: %d).\n", int(result));
 
 	if (!ext.vk12_features.timelineSemaphore)
@@ -1903,7 +1906,11 @@ VkResult Device::submit_batches(Helper::BatchComposer &composer, VkQueue queue, 
 	if (queue_lock_callback)
 		queue_lock_callback();
 
-	VkResult result = queue_submit(queue, uint32_t(submits.size()), submits.data(), fence);
+	const int test = joey_test_submit();
+	VkResult result = test == 1 ? VK_ERROR_DEVICE_LOST : test == 2 ? VK_SUCCESS :
+	                  queue_submit(queue, uint32_t(submits.size()), submits.data(), fence);
+	if (result == VK_ERROR_DEVICE_LOST)
+		joey_note_gpu_lost(1, "a submit was refused", result);
 
 	if (ImplementationQuirks::get().queue_wait_on_submission)
 		table->vkQueueWaitIdle(queue);
@@ -2008,7 +2015,7 @@ void Device::submit_queue(QueueIndices physical_type, InternalFence *fence,
 	auto end_ts = write_calibrated_timestamp_nolock();
 	register_time_interval_nolock("CPU", std::move(start_ts), std::move(end_ts), "submit");
 
-	if (result != VK_SUCCESS)
+	if (result != VK_SUCCESS && joey_log_gpu_failure())
 		LOGE("vkQueueSubmit2 failed (code: %d).\n", int(result));
 	submissions.clear();
 

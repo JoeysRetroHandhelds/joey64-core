@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include "joey/texpack_ghq.h"
 #include "joey/fd_link.h"
+#include "wait_retry.hpp"
 #include "timeline_trace_file.hpp"
 #include "Gfx #1.3.h"
 #include "parallel.h"
@@ -6746,6 +6747,13 @@ extern "C" __attribute__((visibility("default"))) unsigned joey64_rdp_waits()
 extern "C" __attribute__((visibility("default"))) uint64_t joey64_rdp_wait_ns()
 {
 	return RDP::joey_wait_total_ns.load(std::memory_order_relaxed);
+}
+
+// Joey64 (2026-12-25): 0 while the GPU answers, else why the core gave up on it (vulkan/wait_retry.hpp): 1 a submit was
+// refused, 2 a wait ran out. It draws nothing from then on, so the frontend should save and end the game.
+extern "C" __attribute__((visibility("default"))) int joey64_rdp_gpu_lost()
+{
+	return Vulkan::joey_gpu_lost().load(std::memory_order_relaxed);
 }
 
 // Joey64 DEV N64_GPU_TIME=1 (2026-12-05): nanoseconds the GPU has spent on the RDP's render passes since start, read
