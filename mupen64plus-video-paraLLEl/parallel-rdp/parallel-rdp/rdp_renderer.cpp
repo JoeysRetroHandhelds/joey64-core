@@ -3454,6 +3454,11 @@ void Renderer::init_group(Vulkan::Program *program)
 	if (!program || (e && e[0] == '0') || caps.ubershader || debug_channel || ImplementationConstants::TileWidth != 8 ||
 	    ImplementationConstants::TileHeight != 8)
 		return;
+	// With two samples a pixel there is too little to share: Perfect Dark at 1x2 on an Adreno 613 shades 17.6 ms a frame
+	// without it and 20.1 with. Dev: N64_GROUP_MIN=<samples>.
+	const char *least = getenv("N64_GROUP_MIN");
+	if (caps.scale.samples() < unsigned(least ? atoi(least) : 6))
+		return;
 	// The most N64 pixels an 8-sample tile touches in one direction (rasterizer.comp's GROUP_X / GROUP_Y).
 	auto pixels = [](unsigned f) { return 8 % f == 0 ? 8 / f : (f + 6) / f + 1; };
 	group_tiles = 64 / (pixels(caps.scale.x) * pixels(caps.scale.y));

@@ -71,16 +71,7 @@ ivec4 madd_32_64(ivec4 a, int b, int c, out ivec4 hi_bits)
 }
 
 #if SCALE_ANY
-// v / f rounded down; f is a constant, so one of these stays.
-int bin_floor(int v, int f)
-{
-	return f == 1 ? v : f == 2 ? v >> 1 : f == 4 ? v >> 2 : v >= 0 ? v / f : ~(~v / f);
-}
-
-ivec4 bin_floor(ivec4 v, int f)
-{
-	return f == 1 ? v : f == 2 ? v >> 1 : f == 4 ? v >> 2 : mix(v / f, ~(~v / f), lessThan(v, ivec4(0)));
-}
+#include "scale_floor.h"
 
 // Edge X n sub-scanlines from its base c, stepped as span_setup.comp's edge_step does, in 64 bits. What a line's steps
 // lose to rounding is less than scaling.y, so giving it back fits the 32-bit base.
@@ -89,8 +80,8 @@ ivec4 bin_edge(ivec4 n, int slope, int c, ivec2 scaling, out ivec4 hi_bits)
 	if (scaling.x == scaling.y)
 		return madd_32_64(n, slope, c, hi_bits);
 	int across = slope * scaling.x;
-	int part = bin_floor(across, scaling.y);
-	ivec4 base = c + bin_floor(n, scaling.y) * (across - part * scaling.y);
+	int part = scale_floor(across, scaling.y);
+	ivec4 base = c + scale_floor(n, scaling.y) * (across - part * scaling.y);
 	ivec4 lo, hi;
 	imulExtended(n, ivec4(part), hi, lo);
 	uvec4 carry;

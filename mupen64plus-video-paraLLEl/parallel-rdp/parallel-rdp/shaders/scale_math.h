@@ -18,28 +18,9 @@ const uint SCALE_SAMPLES = uint(SCALE_X * SCALE_Y);
 const int SCALE_X_BITS = SCALE_X <= 1 ? 0 : SCALE_X <= 2 ? 1 : SCALE_X <= 4 ? 2 : SCALE_X <= 8 ? 3 : 4;
 
 // The factors are constants, so these pick one path when the pipeline is built: a power of two shifts, as the default
-// build does (1x2's tile binning took 2.3 times as long as 2x's without that).
-int scale_log2(int f)
-{
-	return f == 1 ? 0 : f == 2 ? 1 : f == 4 ? 2 : f == 8 ? 3 : f == 16 ? 4 : f == 32 ? 5 : f == 64 ? 6 : -1;
-}
-#define SCALE_FLOOR(T) \
-	T scale_floor(T v, int f) \
-	{ \
-		if (scale_log2(f) >= 0) \
-			return v >> scale_log2(f); \
-		return mix(v / f, ~(~v / f), lessThan(v, T(0))); \
-	}
-int scale_floor(int v, int f)
-{
-	if (scale_log2(f) >= 0)
-		return v >> scale_log2(f);
-	return v >= 0 ? v / f : ~(~v / f);
-}
+// build does.
+#include "scale_floor.h"
 uint scale_floor(uint v, int f) { return v / uint(f); }
-SCALE_FLOOR(ivec2)
-SCALE_FLOOR(ivec3)
-SCALE_FLOOR(ivec4)
 // Per pixel an integer division costs several times what these do. The half keeps an exact multiple from rounding below
 // itself, so a small value's floor is exact.
 #define SCALE_SMALL(T, F) \
