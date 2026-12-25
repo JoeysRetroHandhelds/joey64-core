@@ -369,27 +369,36 @@ static int ws_still(uint8_t *ram, int cam)
     return ok;
 }
 int wide_board_now(const void *rdram);                  /* wide_board.h, in hle_f3dex2.c */
-/* N64_WIDE_KEEP=<address>/<number>[/<number>..] (the address hex, set for a game): where the game keeps the number of the part it has loaded (32 bits), and
+/* N64_WIDE_KEEP=<address>/<number>[-<number>][/..] (the address hex, set for a game): where the game keeps the number of the part it has loaded (32 bits), and
  * the parts that stay at 4:3: Mario Party's mini-games whose scene ends at the 4:3 picture's sides. */
 static int ws_keep(const void *rdram)
 {
-    static uint32_t at, part[32];
-    static int n = -1;
+    static uint32_t at, part[32][2], was = ~0u;
+    static int n = -1, said;
     if (n < 0) {
         const char *e = getenv("N64_WIDE_KEEP");
         char *p = 0;
         n = 0;
         if (e)
             at = (uint32_t)strtoul(e, &p, 16) & 0x7ffffc;
-        while (p && *p == '/' && n < 32)
-            part[n++] = (uint32_t)strtoul(p + 1, &p, 10);
+        while (p && *p == '/' && n < 32) {
+            part[n][0] = part[n][1] = (uint32_t)strtoul(p + 1, &p, 10);
+            if (*p == '-')
+                part[n][1] = (uint32_t)strtoul(p + 1, &p, 10);
+            n++;
+        }
         if (n)
-            armlet_log(M64MSG_INFO, "wide: N64_WIDE_KEEP, %d parts of the game stay at 4:3", n);
+            armlet_log(M64MSG_INFO, "wide: N64_WIDE_KEEP, %d ranges of the game's parts stay at 4:3", n);
     }
     if (n) {
         const uint32_t v = *(const uint32_t *)((const uint8_t *)rdram + at);
+        if (v != was && said < 100) {
+            said++;
+            armlet_log(M64MSG_INFO, "wide: the game is in part %u", v);
+        }
+        was = v;
         for (int i = 0; i < n; i++)
-            if (part[i] == v)
+            if (v >= part[i][0] && v <= part[i][1])
                 return 1;
     }
     return 0;
