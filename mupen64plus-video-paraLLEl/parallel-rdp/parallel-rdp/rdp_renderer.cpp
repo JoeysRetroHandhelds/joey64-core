@@ -1786,6 +1786,15 @@ static std::pair<int32_t, int32_t> interpolate_x(const TriangleSetup &setup, int
 	return { clamp_int32(xleft), clamp_int32(xright) };
 }
 
+// A native-resolution primitive's range, widened to whole N64 pixels of n samples (or sub-lines): the tiles binning.h's
+// bin_primitive gives it when a pixel can lie across two of them.
+template <typename T>
+static void joey_whole_pixels(T &lo, T &hi, int n)
+{
+	lo = std::max<T>(lo, 0) / n * n;
+	hi = std::max<T>(hi, 0) / n * n + n - 1;
+}
+
 unsigned Renderer::compute_conservative_max_num_tiles(const TriangleSetup &setup) const
 {
 	if (setup.yl <= setup.yh)
@@ -1846,6 +1855,12 @@ unsigned Renderer::compute_conservative_max_num_tiles(const TriangleSetup &setup
 	if (end_x < start_x)
 		return 0;
 
+	if (caps.scale.any() && (setup.flags & TRIANGLE_SETUP_DISABLE_UPSCALING_BIT) != 0)
+	{
+		joey_whole_pixels(start_x, end_x, sx);
+		joey_whole_pixels(start_y, end_y, sy * int(SUBPIXELS_Y));
+	}
+
 	start_x /= ImplementationConstants::TileWidth;
 	end_x /= ImplementationConstants::TileWidth;
 	start_y /= (SUBPIXELS_Y * ImplementationConstants::TileHeight);
@@ -1891,6 +1906,11 @@ unsigned Renderer::joey_binned_tiles(const TriangleSetup &setup) const
 	x1 = std::min(std::max(x1, sx0), sx1);
 	if (x1 < x0)
 		return 0;
+	if (caps.scale.any() && (setup.flags & TRIANGLE_SETUP_DISABLE_UPSCALING_BIT) != 0)
+	{
+		joey_whole_pixels(x0, x1, sx);
+		joey_whole_pixels(start_y, end_y, sy * int(SUBPIXELS_Y));
+	}
 
 	const int64_t tx0 = std::max<int64_t>(x0, 0) / ImplementationConstants::TileWidth;
 	const int64_t tx1 = std::max<int64_t>(x1, 0) / ImplementationConstants::TileWidth;

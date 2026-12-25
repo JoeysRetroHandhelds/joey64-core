@@ -144,6 +144,16 @@ ivec2 interpolate_xs(TriangleSetup setup, ivec4 ys, bool flip, BIN_SCALE scaling
 
 bool bin_primitive(TriangleSetup setup, ivec2 lo, ivec2 hi, BIN_SCALE scaling, ScissorState scissor)
 {
+#if SCALE_ANY
+	// Drawn at native resolution, a sample takes its N64 pixel's first one (shading.h): the tile's part of a pixel is drawn
+	// whenever the pixel is, so test the whole pixels it touches. With 1, 2, 4 and 8 no pixel lies across two tiles.
+	if ((setup.flags & TRIANGLE_SETUP_DISABLE_UPSCALING_BIT) != 0)
+	{
+		lo = lo / scaling * scaling;
+		hi = hi / scaling * scaling + scaling - 1;
+	}
+#endif
+
 	// First clip Y range based on scissor.
 	lo.y = max(lo.y, BIN_Y(scaling) * (scissor.ylo >> 2));
 	hi.y = min(hi.y, BIN_Y(scaling) * ((scissor.yhi + 3) >> 2) - 1);
