@@ -369,16 +369,20 @@ static int ws_still(uint8_t *ram, int cam)
     return ok;
 }
 int wide_board_now(const void *rdram);                  /* wide_board.h, in hle_f3dex2.c */
+void wide_board_start(void);
 /* N64_WIDE_KEEP=<address>/<number>[-<number>][/..] (the address hex, set for a game): where the game keeps the number of the part it has loaded (32 bits), and
  * the parts that stay at 4:3: Mario Party's mini-games whose scene ends at the 4:3 picture's sides. */
+static int g_keep_n = -1;                /* -1: N64_WIDE_KEEP not read yet for this game */
 static int ws_keep(const void *rdram)
 {
-    static uint32_t at, part[32][2], was = ~0u;
-    static int n = -1, said;
+    static uint32_t at, part[32][2], was;
+    static int said;
+    int n = g_keep_n;
     if (n < 0) {
         const char *e = getenv("N64_WIDE_KEEP");
         char *p = 0;
-        n = 0;
+        n = said = 0;
+        was = ~0u;
         if (e)
             at = (uint32_t)strtoul(e, &p, 16) & 0x7ffffc;
         while (p && *p == '/' && n < 32) {
@@ -387,6 +391,7 @@ static int ws_keep(const void *rdram)
                 part[n][1] = (uint32_t)strtoul(p + 1, &p, 10);
             n++;
         }
+        g_keep_n = n;
         if (n)
             armlet_log(M64MSG_INFO, "wide: N64_WIDE_KEEP, %d ranges of the game's parts stay at 4:3", n);
     }
@@ -530,6 +535,8 @@ void armlet_wide_start(void)
         g_wide_own = 0;
     e = getenv("N64_WIDE_INK");
     g_wide_ink = !e || !*e ? 2 : *e == '1';
+    g_keep_n = -1;
+    wide_board_start();
     g_wide_down = g_wide_recheck = g_wide_dma16 = g_wide_dma_bal = g_prod = g_wide_seen = g_wide_norm = g_wide_turns = 0;
     g_wide2d_cur = g_ortho_pending = g_sq2d = g_om_restore = g_om_seen = g_cc_seen = g_wide_vt = 0;
     memset(&g_w2s, 0, sizeof(g_w2s));

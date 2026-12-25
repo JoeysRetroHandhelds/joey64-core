@@ -70,22 +70,30 @@ static int wb_shown(const void *ram)
     return 0;
 }
 /* The game puts all tiles away on the black screen between two turns and unpacks others, in the same painting: for a few tasks it is still shown */
+static struct { int left; uint32_t base; } g_wbn;
 int wide_board_now(const void *ram)
 {
-    static int left;
-    static uint32_t base;
     if (wb_shown(ram)) {
-        left = 4; base = g_b->base;
+        g_wbn.left = 4; g_wbn.base = g_b->base;
         return 1;
     }
-    if (left > 0) {
-        left--;
+    if (g_wbn.left > 0) {
+        g_wbn.left--;
         for (g_b = g_wbset; g_b < g_wbset + g_wb.sets; g_b++)
-            if (base && wb_ram32(ram, g_b->basep) == base && wb_ram32(ram, g_b->basep + 8) >> 16 & 1)
+            if (g_wbn.base && wb_ram32(ram, g_b->basep) == g_wbn.base && wb_ram32(ram, g_b->basep + 8) >> 16 & 1)
                 return 1;
-        left = 0;
+        g_wbn.left = 0;
     }
     return 0;
+}
+/* a game starts or is reset: N64_WIDE_BOARD is read again (the process can have run another game) */
+void wide_board_start(void)
+{
+    memset(&g_wb, 0, sizeof(g_wb));
+    memset(&g_wbs, 0, sizeof(g_wbs));
+    memset(g_wbset, 0, sizeof(g_wbset));
+    memset(&g_wbn, 0, sizeof(g_wbn));
+    g_b = g_wbset;
 }
 /* a tile packed the plain way, len bytes at rom + o: 32 flags at a time, the highest first; 1 a byte as it is, 0 a piece from before: 4 bits its length - 2
  * (0: the next byte + 18), 12 bits how far back - 1. 1: done */
