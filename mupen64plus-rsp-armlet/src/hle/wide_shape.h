@@ -547,18 +547,21 @@ static inline struct ws_buf *ws_find(struct ws_state *w, uint32_t a)
     o->a = a;
     return o;
 }
-/* Two players' views one above the other, each against one side of the picture and well short of the other, where the player's panel is (Quake): what widens
- * them has nothing to show beside the panels, so such a picture stays at 4:3. */
+/* Two players' views one above the other, each against one side of the picture and well short of the other, where the player's panel is (Quake; Buck
+ * Bumble's are a border further in, with a view of the whole picture after them): what widens them has nothing to show beside the panels, so such a
+ * picture stays at 4:3. */
 static inline int ws_aside(const struct ws_scan *s)
 {
-    const int l = s->box[0], r = s->box[2], W = r - l;
+    const int l = s->box[0], r = s->box[2], W = r - l, in = W / 24;
     int seen = 0;
     for (int i = 0; i < s->ncam && i < WS_CAMS; i++) {
         const int *c = s->cams[i], w = c[2] - c[0], up = c[3] <= (s->box[1] + s->box[3]) / 2 + 4, low = c[1] >= (s->box[1] + s->box[3]) / 2 - 4;
+        if (w * 100 >= W * 95 && (c[3] - c[1]) * 100 >= (s->box[3] - s->box[1]) * 95)
+            continue;
         if (w * 100 < W * 60 || w * 100 > W * 88 || up == low)
             return 0;
-        if (c[0] <= l + 4 && c[2] < r - 4) seen |= up ? 1 : 2;
-        else if (c[2] >= r - 4 && c[0] > l + 4) seen |= up ? 4 : 8;
+        if (c[0] <= l + in && c[2] < r - in) seen |= up ? 1 : 2;
+        else if (c[2] >= r - in && c[0] > l + in) seen |= up ? 4 : 8;
         else return 0;
     }
     return seen == (1 | 8) || seen == (4 | 2);

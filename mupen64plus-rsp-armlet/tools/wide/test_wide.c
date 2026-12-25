@@ -789,6 +789,11 @@ static void layout(void)
         in = wide2d_inset(1920, tx, &d);
         CHECK(in == (tx != 640) && abs((in ? d : 0) - want) <= 1, "view at %d: inset %d, moved %d (want %d)", tx, in, d, want);
     }
+    /* two and four players' views, each scissor after its viewport and before the matrix: the sides of its own view stay (Tony Hawk's Pro Skater 3, Duke Nukem - Zero Hour) */
+    game(320, 0, 0, 320, 240); wide2d_view(0, capture, 320, 478, 320, 484); ncap = 0; scissor(8, 8, 160, 231); CHECK(ncap == 1 && SL(0) == 8 && SR(0) == 160, "the left player's scissor: %g..%g", SL(0), SR(0));
+    wide2d_view(0, capture, 320, 478, 960, 484); ncap = 0; scissor(160, 8, 311, 231); CHECK(ncap == 1 && SL(0) == 160 && SR(0) == 311, "the right player's scissor: %g..%g", SL(0), SR(0));
+    game(512, 0, 0, 512, 384); wide2d_view(0, capture, 512, 384, 550, 422); ncap = 0; scissor(19, 19, 255, 191); CHECK(ncap == 1 && SL(0) == 19 && SR(0) == 255, "the first of four players' scissors: %g..%g", SL(0), SR(0));
+    wide2d_view(0, capture, 512, 384, 1502, 422); ncap = 0; scissor(257, 19, 493, 191); CHECK(ncap == 1 && SL(0) == 257 && SR(0) == 493, "the second: %g..%g", SL(0), SR(0));
     /* the board opens from the left, its scissor going across the picture: the view and the scissor move about the picture's centre all the way */
     for (int seen = 0; seen < 3; seen++)
         for (int r = 48; r <= 304; r += 32) {
@@ -1031,6 +1036,9 @@ static void shapes(void)
     begin(B); camera(0, 0, 240, 120); CHECK(task() == 0, "the first view of the next picture is wide"); camera(80, 120, 240, 120); CHECK(task() == 0 && ws_shown(&ws, B) == 0, "the next picture is wide");
     for (int i = 0; i < 4; i++) { begin(i & 1 ? B : A); camera(0, 0, 320, 120); (void)task(); camera(0, 120, 320, 120); (void)task(); (void)ws_shown(&ws, i & 1 ? B : A); }
     CHECK(ws.last == 1, "views as wide as the picture are not wide");
+    memset(&ws, 0, sizeof(ws));                         /* (Buck Bumble's, set in by a border, and a view of the whole picture after them) */
+    begin(A); camera(10, 7, 200, 102); (void)task(); camera(110, 121, 200, 102); (void)task(); camera(0, 0, 320, 240); CHECK(task() == 0 && ws_shown(&ws, A) == 0, "views beside panels, a border further in, are wide");
+    memset(&ws, 0, sizeof(ws)); begin(A); camera(0, 0, 320, 240); CHECK(task() == 1 && ws_shown(&ws, A) == 1, "a view of the whole picture alone is not wide");
     /* a part of the game that stays at 4:3 (N64_WIDE_KEEP), and the next one */
     ws.keep = 1; begin(A); camera(0, 0, 320, 240); CHECK(task() == 0 && ws_shown(&ws, A) == 0, "a part that stays at 4:3 is wide");
     begin(B); camera(0, 0, 320, 240); CHECK(task() == 0 && ws_shown(&ws, B) == 0, "its second picture is wide");

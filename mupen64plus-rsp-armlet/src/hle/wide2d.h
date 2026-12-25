@@ -1433,6 +1433,12 @@ static inline void wide2d_scissor_eff(uint32_t *e0, uint32_t *e1)
         if (abs(g_w2s.vp_tx - w.c) * 100 > 3 * (w.r - w.l) && !wide2d_inset(g_w2s.vp_sx, g_w2s.vp_tx, &d) && l >= pl - 8 && r <= pr + 8) {
             w.l = pl; w.r = pr; w.c = g_w2s.vp_tx;      /* (a player's part of the picture: its 3D is squeezed about its own centre) */
         }
+        else if (g_w2s.vw[2] > 0) {                     /* (or the view loaded since the last matrix, cut at its own sides: Tony Hawk's Pro Skater 3, Duke Nukem - Zero Hour) */
+            const int vl = g_w2s.vw[0], vr = g_w2s.vw[2], vc = (vl + vr) / 2;
+            if (l >= vl - 8 && r <= vr + 8 && (l - vl) * 10 <= vr - vl && (vr - r) * 10 <= vr - vl && abs(vc - w.c) * 100 > 3 * (w.r - w.l) && !wide2d_inset((vr - vl) / 2, vc, &d)) {
+                w.l = vl; w.r = vr; w.c = vc;
+            }
+        }
         if (wide2d_inner(&w) && l <= pl + 8 && r >= pr - 8)
             return;
         W = w.r - w.l;
