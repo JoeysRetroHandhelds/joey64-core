@@ -439,11 +439,25 @@ bool VideoInterface::joey_make_extract_dither() const
 // pass has already covered every pixel (all but interlaced pictures); 2 draws an interlaced picture's other field in the
 // scale pass (joey/vi_scale_one.frag) instead of blending it in with a second full-size draw; 4 runs the dither filter
 // in the scale pass, for the pixels it shows, instead of over the whole upscaled frame buffer (2x and up, VI AA and
-// bilinear off).
-static int joey_vi_one_pass()
+// bilinear off). Unset: 0 at 1x (the Mali-G615 was 1.6% slower with it in an interlaced game, no GPU gained more than 1.3%)
+// and 7 at 2x and up, where Bifrost Malis keep 4 to interlaced pictures (joey_dither_apart). A value set is used as it is.
+static int joey_vi_one_pass_env()
 {
-	static const int mode = [] { const char *e = getenv("N64_VI_ONE_PASS"); return e && *e ? atoi(e) : 7; }();
+	static const int mode = [] { const char *e = getenv("N64_VI_ONE_PASS"); return e && *e ? atoi(e) : -1; }();
 	return mode;
+}
+
+static int joey_vi_one_pass(unsigned samples)
+{
+	return joey_vi_one_pass_env() >= 0 ? joey_vi_one_pass_env() : samples > 1 ? 7 : 0;
+}
+
+// The dither filter costs less in its own draw for pictures that aren't interlaced on the Mali-G52 (1% of the frame at 4x),
+// and more on the Adreno 735 and the Mali-G615. ARM's device id has the architecture in its top four bits: 6 and 7 are Bifrost.
+static bool joey_dither_apart(const Vulkan::Device &device)
+{
+	const auto &props = device.get_gpu_properties();
+	return joey_vi_one_pass_env() < 0 && props.vendorID == Vulkan::VENDOR_ID_ARM && (props.deviceID >> 28) >= 6 && (props.deviceID >> 28) <= 7;
 }
 
 void VideoInterface::joey_make_skip_programs(Upscale scale) const
@@ -451,7 +465,7 @@ void VideoInterface::joey_make_skip_programs(Upscale scale) const
 #ifndef PARALLEL_RDP_SHADER_DIR
 	if (!scale.up() && joey_vi_skip() >= 2)
 		joey_make_extract_dither();
-	if (joey_vi_one_pass() & 6)
+	if (joey_vi_one_pass(scale.samples()) & 6)
 		joey_make_scale_one(scale.any());
 #else
 	(void)scale;
@@ -489,7 +503,7 @@ bool VideoInterface::joey_make_scale_one(bool any) const
 		if (!joey_no_previous)
 			joey_scale_one = nullptr;
 	}
-	LOGI("VI one pass: the scale pass can take the weave and the dither filter (%s, mode %d)\n", joey_scale_one ? "on" : "failed", joey_vi_one_pass());
+	LOGI("VI one pass: the scale pass can take the weave and the dither filter (%s)\n", joey_scale_one ? "on" : "failed");
 	return joey_scale_one != nullptr;
 }
 
@@ -1183,8 +1197,8 @@ Vulkan::ImageHandle VideoInterface::scale_stage(Vulkan::CommandBuffer &cmd, cons
 	// Every shown pixel is drawn below: this field's rows, or this one's and the other's in the same draw.
 	const bool covers = uniform && !degenerate && divot_image && regs.h_res > 0 && regs.v_res > 0;
 	const bool weave = covers && serrate && prev_blend_image && options.blend_previous_frame &&
-	                   (joey_vi_one_pass() & 2) && joey_make_scale_one(scale.any());
-	const bool no_middle = weave || (covers && !serrate && (joey_vi_one_pass() & 1));
+	                   (joey_vi_one_pass(scale.samples()) & 2) && joey_make_scale_one(scale.any());
+	const bool no_middle = weave || (covers && !serrate && (joey_vi_one_pass(scale.samples()) & 1));
 	const bool one = weave || dither_here;
 
 	cmd.set_specialization_constant_mask(one ? 0x1e : (1 << 1) | (1 << 2));
@@ -1734,16 +1748,18 @@ Vulkan::ImageHandle VideoInterface::scanout(VkImageLayout target_layout, const S
 			LOGI("VI skip copy: %u scanouts, fetch skipped %u (dither in the extract %u), divot skipped %u (status 0x%x)\n", scans, directs, dithers,
 			     divots, asked);
 	}
-	const bool dither_here = full_cover && !direct && scale.up() && (joey_vi_one_pass() & 4) &&
+	const bool dither_here = full_cover && !direct && scale.up() && (joey_vi_one_pass(scale.samples()) & 4) &&
+	                         ((regs.status & VI_CONTROL_SERRATE_BIT) != 0 || !joey_dither_apart(*device)) &&
 	                         (regs.status & VI_CONTROL_META_SCALE_BIT) == 0 && joey_make_scale_one(scale.any());
-	if (joey_vi_one_pass())
+	if (joey_vi_one_pass(scale.samples()))
 	{
 		static uint32_t scans, dithers, fields;
 		scans++;
 		dithers += dither_here;
 		fields += (regs.status & VI_CONTROL_SERRATE_BIT) != 0;
 		if (scans == 1 || scans == 600)
-			LOGI("VI one pass: %u scanouts, dither filter in the scale pass %u, interlaced %u (mode %d)\n", scans, dithers, fields, joey_vi_one_pass());
+			LOGI("VI one pass: %u scanouts, dither filter in the scale pass %u, interlaced %u (mode %d%s)\n", scans, dithers, fields,
+			     joey_vi_one_pass(scale.samples()), joey_dither_apart(*device) ? ", dither filter apart unless interlaced" : "");
 	}
 	if (!degenerate)
 		vram_image = vram_fetch_stage(regs, scale, direct, dither, dither_here);
