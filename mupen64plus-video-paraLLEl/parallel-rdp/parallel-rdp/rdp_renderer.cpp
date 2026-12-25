@@ -22,6 +22,7 @@
 
 #define NOMINMAX
 #include "rdp_renderer.hpp"
+#include "one_compile.hpp"
 #include "../../joey/rg353p_native.hpp"
 #include "rdp_device.hpp"
 #include "logging.hpp"
@@ -7566,7 +7567,7 @@ void Renderer::build_pipelines_ahead(const Vulkan::PipelineRecord *records, size
             num_background = unsigned(job->list.size());
             static const unsigned threads = [] {
                 const char *e = getenv("N64_RDP_EARLY_THREADS");
-                return e ? std::min(unsigned(strtoul(e, nullptr, 0)), 4u) : 2u;
+                return joey_one_compile::on() ? 1u : e ? std::min(unsigned(strtoul(e, nullptr, 0)), 4u) : 2u;
             }();
             static const long help_ms = [] {
                 const char *e = getenv("N64_RDP_EARLY_HELP_MS");
@@ -7819,6 +7820,8 @@ unsigned Renderer::wait_all_pipelines(unsigned helpers)
 		return 0;
 	std::atomic_bool helping{true};
 	std::vector<std::thread> threads;
+	if (joey_one_compile::on())
+		helpers = 0;
 	for (unsigned i = 0; i < helpers; i++)
 		threads.emplace_back([this, &helping]() {
 			joey_name_thread("j64-rdp-warm");
@@ -7885,6 +7888,8 @@ void Renderer::wait_pipelines_ahead()
 			// nice 5 so the window keeps a core, stop when the wait ends or Skip is pressed (after the build in hand) and
 			// are joined at teardown with the pre-build threads.
 			static const unsigned prep_threads = [] {
+				if (joey_one_compile::on())
+					return 0u;
 				if (const char *e = getenv("N64_RDP_PREPARE_THREADS"))
 					return std::min(unsigned(strtoul(e, nullptr, 0)), 7u);
 				const unsigned cores = std::thread::hardware_concurrency();
