@@ -851,6 +851,21 @@ void new_vi(void)
     main_check_inputs();
 
     netplay_check_sync(&g_dev.r4300.cp0);
+    /* Dev N64_CP0_HASH=<n>: every n-th frame a hash of the CP0 registers, the ones a netplay room compares, to check that
+     * two switches or builds stay in step without a room. */
+    {
+        static int every = -1;
+        static unsigned frame;
+        if (every < 0) { const char* e = getenv("N64_CP0_HASH"); every = e ? atoi(e) : 0; }
+        if (every > 0 && ++frame % (unsigned)every == 0)
+        {
+            const uint32_t* regs = r4300_cp0_regs(&g_dev.r4300.cp0);
+            uint64_t h = 1469598103934665603ull;
+            int i;
+            for (i = 0; i < CP0_REGS_COUNT; ++i) h = (h ^ regs[i]) * 1099511628211ull;
+            DebugMessage(M64MSG_INFO, "cp0hash %u %016llx count %08x", frame, (unsigned long long)h, regs[CP0_COUNT_REG]);
+        }
+    }
     /* Joey64: retro_run returns here, the frame's end. While the game thread waits here, retro_serialize and
      * retro_unserialize take and load the state at once, with no instruction run in between (run-ahead). */
     g_at_frame_edge = 1;
