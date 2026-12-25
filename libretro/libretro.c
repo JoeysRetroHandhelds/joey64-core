@@ -2282,6 +2282,9 @@ void retro_run (void)
     }
 #endif
 
+    /* Joey64: a cheat turned off since the last frame: put back what it changed */
+    cheat_undo_removed(&g_cheat_ctx, &g_dev.r4300);
+
     co_switch(game_thread);
 
     /* N64_RDP_ADAPT (dev switch): dento's sleepTime, game time against wall time since the last reset, once a frame. A frame
@@ -2819,6 +2822,7 @@ unsigned retro_api_version(void) { return RETRO_API_VERSION; }
 
 void retro_cheat_reset(void)
 {
+    cheat_list_changing();
     cheat_delete_all(&g_cheat_ctx);
     /* Joey64 (2026-12-06): the ROM database's own fixes (its Cheat0 lines, e.g. Star Revenge 4.9's osViBlack) stay on
      * when the frontend resets its cheats; before, any cheat change dropped them until the next start. */
