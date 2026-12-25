@@ -193,7 +193,11 @@ static inline int write(char *out, int size, const Query &query)
 
 	const uint32_t total = r.submitted.load(std::memory_order_relaxed);
 	const uint32_t oldest = total > Submits ? total - Submits : 0;
+	// a refused submit is the first cause: what went before may just not be finished yet
 	uint32_t stuck = total;
+	for (uint32_t i = oldest; i < total && stuck == total; i++)
+		if (r.submits[i % Submits].number == i + 1 && r.submits[i % Submits].result != 0)
+			stuck = i;
 	for (uint32_t i = oldest; i < total && stuck == total; i++)
 	{
 		const Submit &s = r.submits[i % Submits];
@@ -212,8 +216,17 @@ static inline int write(char *out, int size, const Query &query)
 			continue;
 		text.put("submit %u, frame %u, %.0f ms ago: ", s.number, s.frame, double(now - at) / 1e6);
 		if (s.owner == 'c')
-			text.put("%u passes (%u upscaled), %u triangles, %u tiles, %u pictures, %u texture pack copies, %u run-ahead copies, %u command buffers",
-			         s.passes + s.passes_upscaled, s.passes_upscaled, s.triangles, s.tiles, s.pictures, s.textures, s.kept, s.commands);
+		{
+			if (s.passes + s.passes_upscaled)
+				text.put("%u passes (%u upscaled), %u triangles, %u tiles, ", s.passes + s.passes_upscaled, s.passes_upscaled, s.triangles, s.tiles);
+			if (s.pictures)
+				text.put("%u pictures, ", s.pictures);
+			if (s.textures)
+				text.put("%u texture pack copies, ", s.textures);
+			if (s.kept)
+				text.put("%u run-ahead copies, ", s.kept);
+			text.put("%u command buffers", s.commands);
+		}
 		else
 			text.put("%s", s.owner == 'p' ? "picture to the screen" : s.owner == 's' ? "frame not shown" : "in-between pictures");
 		const int st = state(s, query);
