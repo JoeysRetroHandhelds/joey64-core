@@ -1026,6 +1026,11 @@ static void shapes(void)
     begin(B); camera(0, 0, 320, 240); half(0x100434, -2400); cmd(0x01004008u, 0x100400); cmd(0x05000204u, 0); CHECK(task() == 0 && ws_shown(&ws, B) == 0, "a page is wide for a corner that is loaded and not used");
     begin(A); camera(0, 0, 320, 240); cmd(0x01004008u, 0x100400); cmd(0x05000206u, 0); CHECK(task() == 1 && ws_shown(&ws, A) == 1, "the same corner in use is not 3D");
     page = 0; begin(C); camera(0, 0, 320, 240); CHECK(task() == 1 && ws_shown(&ws, C) == 1, "3D after a page is not wide");
+    /* two players' views, each against one side with a panel beside it (Quake): 4:3, also the first list of the next picture; one above the other, as wide as the picture: wide */
+    begin(A); camera(0, 0, 240, 120); (void)task(); camera(80, 120, 240, 120); CHECK(task() == 0 && ws_shown(&ws, A) == 0, "views beside panels are wide");
+    begin(B); camera(0, 0, 240, 120); CHECK(task() == 0, "the first view of the next picture is wide"); camera(80, 120, 240, 120); CHECK(task() == 0 && ws_shown(&ws, B) == 0, "the next picture is wide");
+    for (int i = 0; i < 4; i++) { begin(i & 1 ? B : A); camera(0, 0, 320, 120); (void)task(); camera(0, 120, 320, 120); (void)task(); (void)ws_shown(&ws, i & 1 ? B : A); }
+    CHECK(ws.last == 1, "views as wide as the picture are not wide");
     /* a part of the game that stays at 4:3 (N64_WIDE_KEEP), and the next one */
     ws.keep = 1; begin(A); camera(0, 0, 320, 240); CHECK(task() == 0 && ws_shown(&ws, A) == 0, "a part that stays at 4:3 is wide");
     begin(B); camera(0, 0, 320, 240); CHECK(task() == 0 && ws_shown(&ws, B) == 0, "its second picture is wide");

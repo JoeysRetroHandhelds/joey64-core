@@ -530,6 +530,7 @@ struct ws_state {
     int jgeo, jlow, jflat, jlate;       /* its % 3D; less than a page's 2D; it began as a page without a camera; and a camera came after that, here or in the one before */
     int sig_ok, hint;                   /* sig: the last wide picture looked at; hint: a loaded state was in a wide picture */
     int board;                          /* a painted board larger than the picture is shown (N64_WIDE_BOARD, wide_board.h): it is drawn on at the sides, so a wide picture */
+    int aside;                          /* two players' views, one against the left side and one below it against the right (ws_aside): pictures left at 4:3 */
     int keep;                           /* the game is in a part that stays as it has it (N64_WIDE_KEEP): 4:3 whatever is drawn */
     int16_t sig[WS_CELLS];
     struct ws_scan f;                   /* (cams of the picture so far; box) */
@@ -545,6 +546,22 @@ static inline struct ws_buf *ws_find(struct ws_state *w, uint32_t a)
     memset(o, 0, sizeof(*o));
     o->a = a;
     return o;
+}
+/* Two players' views one above the other, each against one side of the picture and well short of the other, where the player's panel is (Quake): what widens
+ * them has nothing to show beside the panels, so such a picture stays at 4:3. */
+static inline int ws_aside(const struct ws_scan *s)
+{
+    const int l = s->box[0], r = s->box[2], W = r - l;
+    int seen = 0;
+    for (int i = 0; i < s->ncam && i < WS_CAMS; i++) {
+        const int *c = s->cams[i], w = c[2] - c[0], up = c[3] <= (s->box[1] + s->box[3]) / 2 + 4, low = c[1] >= (s->box[1] + s->box[3]) / 2 - 4;
+        if (w * 100 < W * 60 || w * 100 > W * 88 || up == low)
+            return 0;
+        if (c[0] <= l + 4 && c[2] < r - 4) seen |= up ? 1 : 2;
+        else if (c[2] >= r - 4 && c[0] > l + 4) seen |= up ? 4 : 8;
+        else return 0;
+    }
+    return seen == (1 | 8) || seen == (4 | 2);
 }
 /* a camera's few triangles on a full 2D page: a title with a 3D model (Mario Kart 64's flag), a room that is one painted picture */
 static inline int ws_page(const struct ws_scan *s) { return s->sheet || s->over || (s->ok && s->ncam && !s->scene && s->bgc >= 70 && s->geo < WS_GEO_IN); }
@@ -707,6 +724,7 @@ static inline int ws_task(struct ws_state *w, ws_rd_fn rd, void *t, uint32_t dl,
         w->have = 1;
         w->fcam = w->fwide = w->ftasks = w->late = w->fnone = w->fown = 0;
         memset(&w->f, 0, offsetof(struct ws_scan, tex));
+        if (w->aside) w->aside--;
         w->age++;
         b->shown = 0;
     }
@@ -724,8 +742,9 @@ static inline int ws_task(struct ws_state *w, ws_rd_fn rd, void *t, uint32_t dl,
     for (int i = 0; i < s->ncam && !page && w->f.ncam < WS_CAMS; i++)
         memcpy(w->f.cams[w->f.ncam++], s->cams[i], sizeof(s->cams[i]));
     if (w->board) page = 0;
+    if (ws_aside(&w->f)) w->aside = 3;
     is3d = w->fcam || w->board || (!page && (s->cam >= 50 || (s->ncam && s->inner))) || ws_cover(&w->f, &in) >= 50 || (s->ncam && !page && w->p_cov >= 50);
-    if (w->keep)
+    if (w->keep || w->aside)
         w->fcam = w->fwide = w->fown = w->late = w->sig_ok = w->hint = 0;
     else if (is3d) {
         if (!w->fcam && w->ftasks) w->late = 1;
