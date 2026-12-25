@@ -3148,10 +3148,27 @@ static void drc_service(void)
   pthread_mutex_unlock(&drc_mx);
 }
 
+/* Dev N64_DRC_SETTLE_MS=<ms>: for that long after every block was thrown away (a state load) blocks are compiled at
+ * once, as without the thread. Nothing is compiled then, so the frame after a load ran almost all in the interpreter:
+ * Amped Up's first frames took 250 ms with the thread, 120 ms without it (Adreno 650 device, 2x). */
+static double drc_settle_until;
+static void drc_settle_start(void)
+{
+  static int ms = -1;
+  if (ms < 0) { const char *e = getenv("N64_DRC_SETTLE_MS"); ms = e && *e ? atoi(e) : 0; if (ms < 0) ms = 0; }
+  if (drc_thread <= 0 || !ms) return;
+  if (!drc_settle_until) DebugMessage(M64MSG_INFO, "dynarec: compiling at once for %d ms after a full invalidation", ms);
+  drc_settle_until = drc_ms() + ms;
+}
+
 /* 1: the block is queued (or already is): run it in the interpreter meanwhile. 0: compile it now. */
 static int drc_thread_cold(u_int vaddr)
 {
   if (drc_force || (vaddr & 3) || !drc_in_rdram(vaddr)) return 0;
+  if (drc_settle_until > 1) {
+    if (drc_ms() < drc_settle_until) return 0;
+    drc_settle_until = 1; /* over, and said once */
+  }
   unsigned char *q = &drc_queued[((vaddr >> 2) ^ (vaddr >> 18)) & 0xFFFF];
   if (*q == 2) return 0;          /* its queued compile bailed: compile it now */
   if (!*q) {
@@ -3810,6 +3827,7 @@ static void invalidate_all_pages(void)
 {
 #if NEW_DYNAREC == NEW_DYNAREC_ARM64
   drc_drain();
+  drc_settle_start();
 #endif
   u_int page;
   drc_stat_inv_all++;
