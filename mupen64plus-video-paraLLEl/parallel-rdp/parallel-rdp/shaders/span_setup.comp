@@ -103,7 +103,9 @@ ivec4 edge_step(int slope, ivec4 n)
 {
     if (SCALE_X == SCALE_Y)
         return n * slope;
-    return SDY(n) * (slope * SCALE_X) + SMY(n) * (SDY(slope) * SCALE_X + SDY(SMY(slope) * SCALE_X));
+    // A sub-scanline's step rounds down; each whole line gives back what its steps lost.
+    int part = SDY(slope) * SCALE_X + SDY(SMY(slope) * SCALE_X);
+    return n * part + SDY(n) * (slope * SCALE_X - part * SCALE_Y);
 }
 #else
 #define interpolate_snapped_x(dvalue, dx) interpolate_snapped(dvalue, dx)
