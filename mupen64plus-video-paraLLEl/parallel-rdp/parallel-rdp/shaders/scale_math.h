@@ -20,6 +20,7 @@ int scale_floor(int v, int f) { return v >= 0 ? v / f : ~(~v / f); }
 ivec2 scale_floor(ivec2 v, int f) { return ivec2(scale_floor(v.x, f), scale_floor(v.y, f)); }
 ivec3 scale_floor(ivec3 v, int f) { return ivec3(scale_floor(v.xy, f), scale_floor(v.z, f)); }
 ivec4 scale_floor(ivec4 v, int f) { return ivec4(scale_floor(v.xy, f), scale_floor(v.zw, f)); }
+uint scale_floor(uint v, int f) { return v / uint(f); }
 // Per pixel an integer division costs several times what these do. The half keeps an exact multiple from rounding below
 // itself, so a small value's floor is exact.
 int scale_small(int v, int f) { return f == 1 ? v : int(floor(float(v) * (1.0 / float(f)) + 0.5 / float(f))); }
