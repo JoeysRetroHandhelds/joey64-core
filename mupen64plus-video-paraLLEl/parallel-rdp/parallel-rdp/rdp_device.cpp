@@ -1811,23 +1811,25 @@ void CommandProcessor::enqueue_command_direct(unsigned, const uint32_t *words)
 
 	case Op::MetaRaState:
 	{
-		bool restore = words[1] != 0;
+		const bool restore = (words[1] & 1u) != 0;
+		const unsigned slot = std::min(words[1] >> 1, RaSlots - 1);
+		auto &saved = ra_saved[slot];
 		if (!restore)
 		{
-			ra_saved.scissor_state = scissor_state;
-			ra_saved.static_state = static_state;
-			ra_saved.depth_blend = depth_blend;
-			ra_saved.texture_image = texture_image;
-			ra_saved.valid = true;
+			saved.scissor_state = scissor_state;
+			saved.static_state = static_state;
+			saved.depth_blend = depth_blend;
+			saved.texture_image = texture_image;
+			saved.valid = true;
 		}
-		else if (ra_saved.valid)
+		else if (saved.valid)
 		{
-			scissor_state = ra_saved.scissor_state;
-			static_state = ra_saved.static_state;
-			depth_blend = ra_saved.depth_blend;
-			texture_image = ra_saved.texture_image;
+			scissor_state = saved.scissor_state;
+			static_state = saved.static_state;
+			depth_blend = saved.depth_blend;
+			texture_image = saved.texture_image;
 		}
-		renderer.ra_state(restore);
+		renderer.ra_state(restore, slot);
 		break;
 	}
 
@@ -1886,11 +1888,11 @@ void CommandProcessor::set_skip_upscaled(bool skip)
 	enqueue_command_inner(2, words);
 }
 
-void CommandProcessor::ra_state(bool restore)
+void CommandProcessor::ra_state(bool restore, unsigned slot)
 {
 	const uint32_t words[2] = {
 		uint32_t(Op::MetaRaState) << 24u,
-		restore ? 1u : 0u,
+		(restore ? 1u : 0u) | (slot << 1),
 	};
 	enqueue_command_inner(2, words);
 }

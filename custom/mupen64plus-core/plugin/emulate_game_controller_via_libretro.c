@@ -419,6 +419,20 @@ void inputGetKeys_default( int Control, BUTTONS *Keys )
 }
 
 
+/* Joey64: what the game would read from each port now (buttons and stick, after the dead zone and the rounding to the N64's
+ * steps), for the app's run-ahead: a frame is run again only when this changes. */
+__attribute__((visibility("default"))) void joey64_pad_words(uint32_t out[4])
+{
+   int i;
+   for (i = 0; i < 4; i++)
+   {
+      BUTTONS k = { 0 };
+      if (pad_present[i])
+         getKeys(i, &k);
+      out[i] = k.Value;
+   }
+}
+
 /******************************************************************
   Function: InitiateControllers
   Purpose:  This function initialises how each of the controllers

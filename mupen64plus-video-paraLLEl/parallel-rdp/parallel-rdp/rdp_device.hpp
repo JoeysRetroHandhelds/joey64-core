@@ -201,7 +201,7 @@ public:
 	// hidden RDRAM bits (coverage) and the primitive count that seeds the dither noise. The extra frames change
 	// them; a rollback that left them there gave the real frame other pixels than a run without run-ahead (Snap's
 	// RDRAM differed, Thor 2026-11-09).
-	void ra_state(bool restore);
+	void ra_state(bool restore, unsigned slot = 0);
 
 	// Joey64 texture packs. enable_texpack: call once before any command; makes a host-visible replacement texel
 	// buffer of up to max_bytes (capped at the device's storage buffer range) and switches every draw to the TEXPACK
@@ -369,7 +369,7 @@ private:
 		StaticRasterizationState static_state;
 		DepthBlendState depth_blend;
 		decltype(texture_image) texture_image;
-	} ra_saved;
+	} ra_saved[RaSlots];
 
 	uint64_t timeline_value = 0;
 	uint64_t thread_timeline_value = 0;
