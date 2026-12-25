@@ -2074,6 +2074,12 @@ static vector<uint64_t> aux_last, aux_stamp;
 static const uint64_t AUX_SHARED = ~0ull;
 static vector<uint8_t> aux_beside; // per host page: accesses done beside the drawn blocks since it was shut
 static const uint8_t AUX_BESIDE = 64;
+// A page whose drawn blocks the CPU never touches while its other data is in use (Conker's shadow picture: 213 accesses
+// a frame beside it) isn't worth shutting: after AUX_IDLE accesses beside the drawn blocks with none to them it opens and
+// stays open for its next AUX_REST stamps, then gets another look. Not in the survey (mode 2).
+static vector<uint16_t> aux_idle, aux_rest; // per host page
+static const uint16_t AUX_IDLE = 128, AUX_REST = 600;
+static std::atomic<unsigned> aux_given_up{0};
 // Without a wait (the default; N64_AGUARD_AUX=1 = always wait). A game that reads a picture back before it has landed is handed the last one that did
 // (CommandProcessor::keep_serve), as whole pictures, and the late one is only kept for the next time. The CPU then works
 // on the picture of a frame or two before, and its result can't be drawn over by the late copy-back. 1x without
@@ -2246,6 +2252,11 @@ static void shut_pages(const vector<uint32_t> &list)
 		uint32_t hp = (p << 12) >> host_shift;
 		if (shut[hp])
 			continue;
+		if (aux_mode && aux_rest[hp])
+		{
+			aux_rest[hp]--;
+			continue;
+		}
 		set_prot(hp, PROT_NONE);
 		shut[hp] = 1;
 		if (aux_mode)
@@ -2441,6 +2452,7 @@ static bool cpu_fault(uint8_t *addr, void *uc)
 		need = page_read_need(p, seq_mode && dyn_load);
 		if (aux_mode)
 		{
+			aux_idle[hp] = 0;
 			(dyn_load ? aux_loads : aux_others).fetch_add(1, std::memory_order_relaxed);
 			// The nearest image at or below the address (a dev count: another thread may add one meanwhile).
 			AuxImage *best = nullptr;
@@ -2499,7 +2511,22 @@ static bool cpu_fault(uint8_t *addr, void *uc)
 		}
 	}
 	// Other marked blocks on this host page are still to land: one dynarec access through the alias, page kept shut.
-	const bool beside = aux_mode && !(read_mask(p) & block_mask(a, b)) && aux_beside[hp] < AUX_BESIDE;
+	const bool off_drawn = aux_mode && !(read_mask(p) & block_mask(a, b));
+	if (off_drawn && aux_mode == 1 && ++aux_idle[hp] >= AUX_IDLE)
+	{
+		ShutHold hold;
+		aux_idle[hp] = 0;
+		if (shut[hp])
+		{
+			aux_rest[hp] = AUX_REST;
+			aux_given_up.fetch_add(1, std::memory_order_relaxed);
+			set_prot(hp, PROT_READ | PROT_WRITE);
+			shut[hp] = 0;
+			page_opens.fetch_add(1, std::memory_order_release);
+		}
+		return true;
+	}
+	const bool beside = off_drawn && aux_beside[hp] < AUX_BESIDE;
 	if ((Smart::from_dynarec(uc) || beside) && Smart::emulate_access(uc, offset))
 	{
 		if (beside)
@@ -2567,11 +2594,14 @@ static void init()
 		aux_.assign(aux_mode ? pages : 0, 0);
 		aux_last.assign(aux_mode ? pages : 0, 0);
 		aux_stamp.assign(aux_mode ? pages : 0, 0);
-		aux_beside.assign(aux_mode ? (0x800000u >> host_shift) : 0, 0);
 		// CPU traps: smart sync's handler is installed and parallel-RDP writes RDRAM through the alias (or the GPU
 		// writes the imported pages itself), so shut pages of the main mapping only stop the emulation's own accesses.
 		read_cpu = (read_mode == 1 || read_mode == 3) && Smart::enabled && Smart::handler_installed && Smart::rdram && Smart::page_shift >= 12;
 		host_shift = Smart::enabled ? uint32_t(Smart::page_shift) : 12;
+		aux_beside.assign(aux_mode ? (0x800000u >> host_shift) : 0, 0);
+		aux_idle.assign(aux_mode ? (0x800000u >> host_shift) : 0, 0);
+		aux_rest.assign(aux_mode ? (0x800000u >> host_shift) : 0, 0);
+		aux_given_up = 0;
 		release_all();
 		shut.assign(read_cpu ? (0x800000u >> host_shift) : 0, 0);
 		seq_mode = read_mode == 3 && active_upscaling == 1;
@@ -2854,7 +2884,7 @@ static void stamp_pages(uint64_t v)
 	{
 		aux_pages.erase(std::remove_if(aux_pages.begin(), aux_pages.end(), [](uint32_t p) { return !page_need(p) || open_[p]; }), aux_pages.end());
 		for (uint32_t p : open_list)
-			if (aux_[p])
+			if (aux_[p] && !aux_rest[(p << 12) >> host_shift])
 				aux_pages.push_back(p);
 	}
 	for (uint32_t p : open_list) { stamp[p] = v; open_[p] = 0; }
@@ -3028,8 +3058,8 @@ static void on_frame()
 		       rd_cpu_gaveup.load(), rd_shuts / 600.0, rd_dma_opens / 600.0, read_cpu ? "" : " (CPU traps off)");
 		if (aux_mode)
 		{
-			log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: async guard: small pictures per frame over 600 frames: %.2f draws, CPU %.3f loads and %.3f other accesses on shut pages\n",
-			       aux_draws / 600.0, aux_loads.load() / 600.0, aux_others.load() / 600.0);
+			log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: async guard: small pictures per frame over 600 frames: %.2f draws, CPU %.3f loads and %.3f other accesses on shut pages, %u pages given up\n",
+			       aux_draws / 600.0, aux_loads.load() / 600.0, aux_others.load() / 600.0, aux_given_up.load());
 			for (unsigned i = 0; i < aux_image_count; i++)
 				if (aux_images[i].loads || aux_images[i].others)
 				{
