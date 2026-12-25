@@ -50,7 +50,7 @@ u8x4 interpolate_rgba(ivec4 rgba, ivec4 drgba_dx, ivec4 drgba_dy, int dx, int co
 #if SCALE_ANY
 	// (4 v + xoff dx / SCALE_X + yoff dy / SCALE_Y) / 16, in one floor.
 	ivec4 first_sub = (int(xoff) * SCALE_Y) * ivec4(i16x4(drgba_dx >> 14)) + (int(yoff) * SCALE_X) * ivec4(i16x4(drgba_dy >> 14));
-	snapped_rgba += i16x4(scale_small(first_sub, 4 * SCALE_X * SCALE_Y));
+	snapped_rgba += i16x4(scale_small(first_sub, 4 * SCALE_X * SCALE_Y, SCALE_SUB_LOG2));
 	snapped_rgba >>= I16_C(2);
 #else
 	snapped_rgba <<= I16_C(2 + SCALING_LOG2);
@@ -86,7 +86,7 @@ void interpolate_st_copy(SpanSetup span, ivec4 dstzw_dx, int x, bool perspective
 #if SCALE_ANY
 int scale_centroid_z(int snapped_z, int xoff, int yoff, int dzdx, int dzdy)
 {
-	return (snapped_z + scale_floor(xoff * SCALE_Y * dzdx + yoff * SCALE_X * dzdy, 4 * SCALE_X * SCALE_Y)) >> 3;
+	return (snapped_z + scale_floor(xoff * SCALE_Y * dzdx + yoff * SCALE_X * dzdy, 4 * SCALE_X * SCALE_Y, SCALE_SUB_LOG2)) >> 3;
 }
 #endif
 

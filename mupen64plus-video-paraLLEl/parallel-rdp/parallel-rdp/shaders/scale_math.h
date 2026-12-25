@@ -18,17 +18,18 @@ const uint SCALE_SAMPLES = uint(SCALE_X * SCALE_Y);
 const int SCALE_X_BITS = SCALE_X <= 1 ? 0 : SCALE_X <= 2 ? 1 : SCALE_X <= 4 ? 2 : SCALE_X <= 8 ? 3 : 4;
 
 // The factors are constants, so these pick one path when the pipeline is built: a power of two shifts, as the default
-// build does.
+// build does. The log2 of each factor, -1 for none; SCALE_SUB_LOG2 is 4 * SCALE_X * SCALE_Y's.
+const int SCALE_X_LOG2 = SCALE_X == 1 ? 0 : SCALE_X == 2 ? 1 : SCALE_X == 4 ? 2 : SCALE_X == 8 ? 3 : -1;
+const int SCALE_Y_LOG2 = SCALE_Y == 1 ? 0 : SCALE_Y == 2 ? 1 : SCALE_Y == 4 ? 2 : SCALE_Y == 8 ? 3 : -1;
+const int SCALE_SUB_LOG2 = SCALE_X_LOG2 >= 0 && SCALE_Y_LOG2 >= 0 ? 2 + SCALE_X_LOG2 + SCALE_Y_LOG2 : -1;
 #include "scale_floor.h"
 uint scale_floor(uint v, int f) { return v / uint(f); }
 // Per pixel an integer division costs several times what these do. The half keeps an exact multiple from rounding below
 // itself, so a small value's floor is exact.
 #define SCALE_SMALL(T, F) \
-	T scale_small(T v, int f) \
+	T scale_small(T v, int f, int s) \
 	{ \
-		if (scale_log2(f) >= 0) \
-			return v >> scale_log2(f); \
-		return T(floor(F(v) * (1.0 / float(f)) + 0.5 / float(f))); \
+		return s >= 0 ? v >> max(s, 0) : T(floor(F(v) * (1.0 / float(f)) + 0.5 / float(f))); \
 	}
 SCALE_SMALL(int, float)
 SCALE_SMALL(uint, float)
@@ -37,17 +38,17 @@ SCALE_SMALL(ivec3, vec3)
 SCALE_SMALL(ivec4, vec4)
 
 #if SCALE_EXACT
-#define SDX(v) scale_floor(v, SCALE_X)
-#define SDY(v) scale_floor(v, SCALE_Y)
-#define SLX(v) scale_floor(v, SCALE_X)
-#define SLY(v) scale_floor(v, SCALE_Y)
+#define SDX(v) scale_floor(v, SCALE_X, SCALE_X_LOG2)
+#define SDY(v) scale_floor(v, SCALE_Y, SCALE_Y_LOG2)
+#define SLX(v) scale_floor(v, SCALE_X, SCALE_X_LOG2)
+#define SLY(v) scale_floor(v, SCALE_Y, SCALE_Y_LOG2)
 #else
-#define SDX(v) scale_small(v, SCALE_X)
-#define SDY(v) scale_small(v, SCALE_Y)
-#define SLX(v) scale_small(v, SCALE_X)
-#define SLY(v) scale_small(v, SCALE_Y)
+#define SDX(v) scale_small(v, SCALE_X, SCALE_X_LOG2)
+#define SDY(v) scale_small(v, SCALE_Y, SCALE_Y_LOG2)
+#define SLX(v) scale_small(v, SCALE_X, SCALE_X_LOG2)
+#define SLY(v) scale_small(v, SCALE_Y, SCALE_Y_LOG2)
 #endif
-#define SZX(v) scale_floor(v, SCALE_X)
+#define SZX(v) scale_floor(v, SCALE_X, SCALE_X_LOG2)
 #define SMX(v) ((v) - SDX(v) * SCALE_X)
 #define SMY(v) ((v) - SDY(v) * SCALE_Y)
 // Whole pixels land where they do at 1x: a truncated step times n would drift below it, a texel off in point reads.
