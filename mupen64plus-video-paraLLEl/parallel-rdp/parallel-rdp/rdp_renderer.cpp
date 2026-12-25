@@ -3447,6 +3447,39 @@ void Renderer::init_snap()
     LOGI("Snap active mode=%c scale=%u bank=%u subgroup=%u\n",*mode,unsigned(caps.upscaling),i,unsigned(caps.subgroup_depth_blend));
 }
 
+void Renderer::init_group(Vulkan::Program *program)
+{
+	group_r = nullptr;
+	const char *e = getenv("N64_SNAP");
+	if (!program || (e && e[0] == '0') || caps.ubershader || debug_channel || ImplementationConstants::TileWidth != 8 ||
+	    ImplementationConstants::TileHeight != 8)
+		return;
+	// The most N64 pixels an 8-sample tile touches in one direction (rasterizer.comp's GROUP_X / GROUP_Y).
+	auto pixels = [](unsigned f) { return 8 % f == 0 ? 8 / f : (f + 6) / f + 1; };
+	group_tiles = 64 / (pixels(caps.scale.x) * pixels(caps.scale.y));
+	Vulkan::ResourceLayout layout = {};
+	layout.sets[0].storage_buffer_mask = 3;
+	layout.sets[0].array_size[0] = layout.sets[0].array_size[1] = 1;
+	layout.push_constant_size = 12;
+	static const uint32_t code[] = {
+#include "../../joey/snap_slots.inc"
+	};
+	const VkDeviceSize align = device->get_gpu_properties().limits.minStorageBufferOffsetAlignment;
+	snap_slot = uint32_t(std::max<VkDeviceSize>(1, (align + 15) / 16));
+	snap_count = device->request_program(code, sizeof(code), &layout);
+	Vulkan::BufferCreateInfo info = {};
+	info.domain = Vulkan::BufferDomain::Device;
+	info.size = 16 * Limits::MaxStaticRasterizationStates * VkDeviceSize(2 * snap_slot);
+	info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+	snap_args = device->create_buffer(info);
+	if (!snap_count || !snap_args)
+		return;
+	group_r = program;
+	device->tag_program(group_r, "joey.group_r");
+	device->tag_program(snap_count, "joey.snap_count");
+	LOGI("grouped 2D: on at %ux%u, %u tiles a workgroup\n", caps.scale.x, caps.scale.y, group_tiles);
+}
+
 bool Renderer::quad_ready()
 {
 	// N64_RDP_QUAD=<n>: from n x upscaling up (1 means 4); unset or 0 off. Read once.
@@ -3633,6 +3666,38 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
         buf = device->create_buffer(info,zero);
         cmd.set_storage_buffer(1,1,*buf);
     }
+	// Any-scale steps: states of native-resolution primitives alone are shaded once an N64 pixel, where a pass has enough of
+	// them to pay for the dispatch that counts their workgroups. Texture packs draw such primitives in full.
+	bool group = upscaling && group_r && !texpack_bank;
+	if (group)
+	{
+		const auto *tiles = recording_deferred ? recording_deferred->state_tiles : stream.state_tiles;
+		uint64_t total = 0, native = 0;
+		for (size_t i = 0; i < num_raster_states(); i++)
+		{
+			total += tiles[i];
+			if ((classes[i] & 3) == 1)
+				native += tiles[i];
+		}
+		group = native >= 256 && native * 8 >= total;
+		static unsigned passes, used;
+		used += group;
+		if (++passes % 300 == 0)
+			LOGI("grouped 2D: %u of %u upscaled passes\n", used, passes);
+	}
+	if (group)
+	{
+		cmd.set_program(snap_count);
+		cmd.set_storage_buffer(0, 0, *indirect_dispatch_buffer);
+		cmd.set_storage_buffer(0, 1, *snap_args);
+		cmd.set_specialization_constant_mask(0);
+		const uint32_t args[] = { uint32_t(num_raster_states()), group_tiles, snap_slot };
+		cmd.push_constants(args, 0, sizeof(args));
+		cmd.dispatch(1, 1, 1);
+		cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+		            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+		            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
+	}
 	if (quad)
 	{
 		cmd.set_program(quad_count_program);
@@ -3754,7 +3819,7 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 		if (quad)
 			cmd.set_storage_buffer(1, 1, *indirect_dispatch_buffer, 4 * sizeof(uint32_t) * i, 4 * sizeof(uint32_t));
 
-		const bool grouped = use_pack && (classes[i] & 3) == 1;
+		bool grouped = use_pack && (classes[i] & 3) == 1;
         if (use_pack) {
             cmd.set_program(grouped ? snap_p : snap_r);
             if (grouped) {
@@ -3783,6 +3848,13 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 		                                   (state.texture_size << 8u) |
 		                                   (state.texture_fmt << 16u) | scale_any_bits);
 		cmd.set_specialization_constant_mask(0xff);
+		if (group && (classes[i] & 3) == 1)
+		{
+			cmd.set_storage_buffer(1, 1, *snap_args, VkDeviceSize(2 * i + 1) * snap_slot * 16, 16);
+			grouped = program_ready(cmd, group_r);
+			if (!grouped)
+				cmd.set_program(shader_bank->rasterizer);
+		}
 		bool use_native = false;
 		if (native_raster && !upscaling && !texpack_bank)
 		{
@@ -3927,7 +3999,7 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 
 		cmd.dispatch_indirect(grouped ? *snap_args : quad ? *quad_indirect : *indirect_dispatch_buffer,
 		                      4 * sizeof(uint32_t) * i * (grouped && snap_slot ? 2 * snap_slot : 1));
-        if (use_texel || use_lod || use_native) cmd.set_program(shader_bank->rasterizer);
+        if (use_texel || use_lod || use_native || (group && grouped)) cmd.set_program(shader_bank->rasterizer);
 	}
 
 	if (caps.timestamp >= 2)
@@ -7472,6 +7544,13 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 				add();
 			}
 		}
+	}
+
+	if (group_r && !native_only && !texpack_bank)
+	{
+		cmd.set_program(snap_count);
+		cmd.set_specialization_constant_mask(0);
+		add();
 	}
 
 	// Joey64 (2026-12-19, S1 checkpoint): phase 2 of the warm-up queues the snap programs alone (rdp.cpp saves the cache

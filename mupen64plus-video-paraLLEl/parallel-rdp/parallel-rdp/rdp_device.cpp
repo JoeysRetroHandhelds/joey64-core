@@ -303,6 +303,8 @@ void CommandProcessor::init_renderer()
 		else
 			return renderer.resolve_shader_define(name, define);
 	}));
+	// Which GroupRasterizer matches the rasterizer in use (joey/any_scale.py's order).
+	int group = no_storage_16bit ? 3 : no_storage_8bit ? 2 : renderer.resolve_shader_define("rasterizer", "SMALL_TYPES");
 	// Joey64 DEV N64_RDP_SMALL_ARITH=1 (2026-12-19): on a GPU without 8/16-bit
 	// storage buffers (the NO_STORAGE_16BIT fallback) that has shaderInt8 and shaderInt16, the rasterizer and
 	// depth_blend use 8/16-bit arithmetic over the same 32-bit buffers (joey/small_arith.inc), so the compiler can keep
@@ -326,6 +328,7 @@ void CommandProcessor::init_renderer()
 				             : bank_device.request_extra(AnyExtra::SmallDepthBlend0, sa_depth_blend_spirv_sg0, sizeof(sa_depth_blend_spirv_sg0), &dl);
 				if (r && d)
 				{
+					group = 4;
 					shader_bank->rasterizer = r;
 					shader_bank->depth_blend = d;
 				}
@@ -388,6 +391,7 @@ void CommandProcessor::init_renderer()
 			if (r && renderer.init_texel_data())
 			{
 				shader_bank->rasterizer = r;
+				group = small ? 6 : 5;
 				on = true;
 				if (native_d)
 				{
@@ -402,6 +406,13 @@ void CommandProcessor::init_renderer()
 			LOGI("texel data: not used (the GPU has 16-bit storage)\n");
 	}
 	renderer.set_shader_bank(shader_bank.get());
+	if (factor.any())
+	{
+		auto gl = shader_bank->rasterizer->get_shader(Vulkan::ShaderStage::Compute)->get_layout();
+		gl.sets[1].storage_buffer_mask |= 2;
+		gl.sets[1].array_size[1] = 1;
+		renderer.init_group(bank_device.request_extra(AnyExtra(int(AnyExtra::GroupRasterizer0) + group), nullptr, 0, &gl));
+	}
 	renderer.init_tile_hide();
 	vi.set_shader_bank(shader_bank.get());
 	vi.joey_make_skip_programs(factor);

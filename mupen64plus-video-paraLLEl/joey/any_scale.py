@@ -75,6 +75,13 @@ EXTRA += [('HideBinning%d%d' % (sg, ns), 'tile_binning_combined',
            dict(TILE_HIDE=1, SUBGROUP=sg, UBERSHADER=0, SMALL_TYPES=0, DEBUG_ENABLE=0, NO_STORAGE_8BIT=ns, NO_STORAGE_16BIT=ns))
           for sg in (0, 1) for ns in (0, 1)]
 
+# The rasterizer for whole states of native-resolution primitives (GROUP_NATIVE), one for each rasterizer a session can have.
+EXTRA += [('GroupRasterizer%d' % i, 'rasterizer', dict(d, GROUP_NATIVE=1))
+          for i, d in enumerate((dict(NO_STORAGE_8BIT=0, SMALL_TYPES=0), dict(NO_STORAGE_8BIT=0, SMALL_TYPES=1),
+                                 dict(NO_STORAGE_8BIT=1, NO_STORAGE_16BIT=0), dict(NO_STORAGE_8BIT=1, NO_STORAGE_16BIT=1),
+                                 dict(NS, SMALL_TYPES=1), dict(NS, TB=1, TB_TMEM=1, SMALL_TYPES=0),
+                                 dict(NS, TB=1, TB_TMEM=1, SMALL_TYPES=1)))]
+
 entries, blobs = [], []
 with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(os.cpu_count()) as pool:
     for header, bank in (('slangmosh.hpp', 'spirv_bank'), ('slangmosh_texpack.hpp', 'texpack_spirv_bank')):

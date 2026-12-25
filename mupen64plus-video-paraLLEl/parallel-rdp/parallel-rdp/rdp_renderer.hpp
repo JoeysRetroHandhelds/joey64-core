@@ -141,6 +141,7 @@ public:
 	void enable_native_blend() { native_blend = true; }
 	// N64_RDP_NATIVE_BLEND=4: the bank keeps its programs; these run only for a pass with a primitive the blend shortcuts
 	// take, and for raster states marked for the strip shortcuts.
+	void init_group(Vulkan::Program *program);
 	void set_native_programs(Vulkan::Program *raster, Vulkan::Program *depth) { native_raster = raster; native_depth = depth; }
 	void set_shader_bank(const ShaderBank *bank);
 
@@ -635,6 +636,8 @@ private:
     void rg353_bind(Vulkan::CommandBuffer &cmd, unsigned selected, bool force_write_mask);
     int rg353_pick(Vulkan::CommandBuffer &cmd);
 	Vulkan::Program *quad_program = nullptr;
+	Vulkan::Program *group_r = nullptr; // joey/any_scale.py's GroupRasterizer: native-resolution states at any-scale steps
+	uint32_t group_tiles = 0;
     Vulkan::Program *snap_r = nullptr, *snap_d = nullptr, *snap_p = nullptr, *snap_count = nullptr;
     Vulkan::BufferHandle snap_args;
     uint32_t snap_slot = 0; // vec4s from one snap_args slot to the next (0: the packed old layout, N64_SNAP_SLOTS=0)
