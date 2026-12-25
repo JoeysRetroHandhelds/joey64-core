@@ -247,6 +247,7 @@ static unsigned int joey64_armlet_do_rsp_cycles_(unsigned int cycles)
     return r;
 }
 
+void wide_board_stop(void);              /* wide_board.h, in hle_f3dex2.c: its threads end before the ROM goes */
 /* parallelRSPRomClosed: what plugin.c's RomClosed does; stops and joins the validator thread */
 void joey64_armlet_rom_closed(void)
 {
@@ -257,6 +258,7 @@ void joey64_armlet_rom_closed(void)
     armlet_rdp_defer_reset();
     ARMLET_NATIVE_RESET();
     armlet_hle_reset();
+    wide_board_stop();
     l_open = 0;
 }
 
