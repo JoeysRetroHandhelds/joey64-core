@@ -530,6 +530,7 @@ struct ws_state {
     int jgeo, jlow, jflat, jlate;       /* its % 3D; less than a page's 2D; it began as a page without a camera; and a camera came after that, here or in the one before */
     int sig_ok, hint;                   /* sig: the last wide picture looked at; hint: a loaded state was in a wide picture */
     int board;                          /* a painted board larger than the picture is shown (N64_WIDE_BOARD, wide_board.h): it is drawn on at the sides, so a wide picture */
+    int keep;                           /* the game is in a part that stays as it has it (N64_WIDE_KEEP): 4:3 whatever is drawn */
     int16_t sig[WS_CELLS];
     struct ws_scan f;                   /* (cams of the picture so far; box) */
     struct ws_scan s;
@@ -724,7 +725,9 @@ static inline int ws_task(struct ws_state *w, ws_rd_fn rd, void *t, uint32_t dl,
         memcpy(w->f.cams[w->f.ncam++], s->cams[i], sizeof(s->cams[i]));
     if (w->board) page = 0;
     is3d = w->fcam || w->board || (!page && (s->cam >= 50 || (s->ncam && s->inner))) || ws_cover(&w->f, &in) >= 50 || (s->ncam && !page && w->p_cov >= 50);
-    if (is3d) {
+    if (w->keep)
+        w->fcam = w->fwide = w->fown = w->late = w->sig_ok = w->hint = 0;
+    else if (is3d) {
         if (!w->fcam && w->ftasks) w->late = 1;
         w->fcam = w->fwide = w->play = 1;
         w->hint = w->sig_ok = 0;

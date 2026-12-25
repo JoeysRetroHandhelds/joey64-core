@@ -991,6 +991,11 @@ static void shapes(void)
     begin(B); camera(0, 0, 320, 240); half(0x100434, -2400); cmd(0x01004008u, 0x100400); cmd(0x05000204u, 0); CHECK(task() == 0 && ws_shown(&ws, B) == 0, "a page is wide for a corner that is loaded and not used");
     begin(A); camera(0, 0, 320, 240); cmd(0x01004008u, 0x100400); cmd(0x05000206u, 0); CHECK(task() == 1 && ws_shown(&ws, A) == 1, "the same corner in use is not 3D");
     page = 0; begin(C); camera(0, 0, 320, 240); CHECK(task() == 1 && ws_shown(&ws, C) == 1, "3D after a page is not wide");
+    /* a part of the game that stays at 4:3 (N64_WIDE_KEEP), and the next one */
+    ws.keep = 1; begin(A); camera(0, 0, 320, 240); CHECK(task() == 0 && ws_shown(&ws, A) == 0, "a part that stays at 4:3 is wide");
+    begin(B); camera(0, 0, 320, 240); CHECK(task() == 0 && ws_shown(&ws, B) == 0, "its second picture is wide");
+    begin(B); fill(); CHECK(task() == 0 && ws_shown(&ws, B) == 0, "a cleared picture in it is wide");
+    ws.keep = 0; begin(C); camera(0, 0, 320, 240); CHECK(task() == 1 && ws_shown(&ws, C) == 1, "the part after it is not wide");
     /* each picture of a title begins with an empty list; the picture itself is no list's (Ken Griffey Jr.'s Slugfest) */
     paint(A, 4); paint(B, 4); paint(C, 5);
     for (int k = 0; k < 4; k++) {

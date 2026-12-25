@@ -368,6 +368,31 @@ static int ws_still(uint8_t *ram, int cam)
     return ok;
 }
 int wide_board_now(const void *rdram);                  /* wide_board.h, in hle_f3dex2.c */
+/* N64_WIDE_KEEP=<address>/<number>[/<number>..] (the address hex, set for a game): where the game keeps the number of the part it has loaded (32 bits), and
+ * the parts that stay at 4:3: Mario Party's mini-games whose scene ends at the 4:3 picture's sides. */
+static int ws_keep(const void *rdram)
+{
+    static uint32_t at, part[32];
+    static int n = -1;
+    if (n < 0) {
+        const char *e = getenv("N64_WIDE_KEEP");
+        char *p = 0;
+        n = 0;
+        if (e)
+            at = (uint32_t)strtoul(e, &p, 16) & 0x7ffffc;
+        while (p && *p == '/' && n < 32)
+            part[n++] = (uint32_t)strtoul(p + 1, &p, 10);
+        if (n)
+            armlet_log(M64MSG_INFO, "wide: N64_WIDE_KEEP, %d parts of the game stay at 4:3", n);
+    }
+    if (n) {
+        const uint32_t v = *(const uint32_t *)((const uint8_t *)rdram + at);
+        for (int i = 0; i < n; i++)
+            if (part[i] == v)
+                return 1;
+    }
+    return 0;
+}
 /* before a fresh graphics task (under the front-end lock: the validator pauses N64_WIDE for its own) */
 void armlet_wide_task(const struct armlet_ctx *c, int own)
 {
@@ -380,6 +405,7 @@ void armlet_wide_task(const struct armlet_ctx *c, int own)
         g_ws_native = 4;
     g_ws_kind = own ? WS_NONE : ws_kind_at(ws_rdram, c->rsp.RDRAM, armlet_dmem32(c, ARMLET_TASK_UCODE_DATA));
     g_ws.board = wide_board_now(c->rsp.RDRAM);
+    g_ws.keep = ws_keep(c->rsp.RDRAM);
     w = ws_task(&g_ws, ws_rdram, c->rsp.RDRAM, armlet_dmem32(c, ARMLET_TASK_DATA_PTR), g_ws_kind, g_ws_kind == WS_NONE ? ws_still(c->rsp.RDRAM, g_ws_cam > 0 || g_ws_seen > 0) : -1);     /* (g_ws_seen: a task the native build declined ran on the recompiler) */
     if (g_ws_cam > 0)
         g_ws_cam--;
