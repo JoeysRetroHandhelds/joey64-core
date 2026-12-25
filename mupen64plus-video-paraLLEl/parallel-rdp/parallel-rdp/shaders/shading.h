@@ -93,11 +93,23 @@ bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded)
 		return false;
 
 	uint setup_flags = uint(triangle_setup_flags(primitive_index));
+#if SCALE_ANY && !SCALE_EXACT
+	// Joey64: a primitive drawn at native resolution takes its dither by native pixel, as at 1x. By sample, a factor of 4
+	// always hits the matrix's first column and the dither is gone (stripes with 4 across and 3 down).
+	int dither_x = x, dither_y = y;
+#else
+#define dither_x x
+#define dither_y y
+#endif
 	if (SCALE_ABOVE_1)
 	{
 		if ((setup_flags & TRIANGLE_SETUP_DISABLE_UPSCALING_BIT) != 0u)
 		{
 #if SCALE_ANY
+#if !SCALE_EXACT
+			dither_x = SDX(x);
+			dither_y = SDY(y);
+#endif
 			x -= SMX(x);
 			y -= SMY(y);
 #else
@@ -414,7 +426,7 @@ bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded)
 #endif
 
 	int rgb_dith, alpha_dith;
-	dither_coefficients(x, y >> int(interlace_en), (static_state_dither >> 2) & 3, static_state_dither & 3, rgb_dith, alpha_dith);
+	dither_coefficients(dither_x, dither_y >> int(interlace_en), (static_state_dither >> 2) & 3, static_state_dither & 3, rgb_dith, alpha_dith);
 
 	// Run combiner.
 	u8x4 combined;
