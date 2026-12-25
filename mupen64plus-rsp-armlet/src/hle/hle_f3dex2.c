@@ -1017,6 +1017,11 @@ static int run_loop(struct f3 *f, int *handover)
                 if (wide_force(&mp, (int16_t)hle_dm16(t, F2_VIEWPORT_SCALE), (int16_t)hle_dm16(t, F2_VIEWPORT_SCALE + 2), (int16_t)hle_dm16(t, F2_VIEWPORT_TRANS), (int16_t)hle_dm16(t, F2_VIEWPORT_TRANS + 2)))
                     f2_st_mtx(t, F2_MVP, (struct fx2_mtx *)(void *)&mp);
                 g_wide_new = 0;
+            } else if (g_wide_k > 0 && !g_wide_new && (addr & 0xffc) - F2_MVP < 64u && hle_dm8(t, F2_MVP_VALID)) {     /* gSPInsertMatrix */
+                struct f3d_mtx mp;
+                f2_ld_mtx(t, F2_MVP, (struct fx2_mtx *)(void *)&mp);
+                if (wide_insert(&mp, (addr & 0xffc) - F2_MVP, w1))
+                    f2_st_mtx(t, F2_MVP, (struct fx2_mtx *)(void *)&mp);
             }
             break;
         case K_MOVEMEM: {

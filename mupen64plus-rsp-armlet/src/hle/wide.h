@@ -165,6 +165,26 @@ static inline void wide_unsqueeze_x(struct f3d_mtx *mp, int32_t k_q16)
     }
 }
 
+/* Words a game writes over the combined matrix (gSPInsertMatrix: Super Smash Bros.' shield and other effects that face the camera). They come from
+ * the game's own 4:3 camera, but mp is squeezed by then: a word that holds half of a clip X entry gives that entry anew, from the product as the game
+ * made it (col, kept by wide_keep_x before the squeeze). mp has the word already. 1: mp changed. */
+static inline void wide_keep_x(const struct f3d_mtx *mp, int32_t col[4])
+{
+    for (int r = 0; r < 4; r++)
+        col[r] = wide_mtx_get(mp, r, 0);
+}
+static inline int wide_insert_x(struct f3d_mtx *mp, int32_t col[4], unsigned off, uint32_t w, int32_t k_q16)
+{
+    const unsigned r = off / 8 % 4;
+    int64_t v;
+    if (off >= 64 || off % 8 >= 4)                      /* (columns 2 and 3) */
+        return 0;
+    col[r] = (int32_t)(off < 32 ? (w & 0xffff0000u) | ((uint32_t)col[r] & 0xffff) : ((uint32_t)col[r] & 0xffff0000u) | w >> 16);
+    v = ((int64_t)col[r] * k_q16 + 32768) >> 16;
+    wide_mtx_set(mp, (int)r, 0, (int32_t)(v > INT32_MAX ? INT32_MAX : v < INT32_MIN ? INT32_MIN : v));
+    return 1;
+}
+
 /* A 64-byte block a microcode copies from RDRAM (words as the RSP's memory holds them), for the microcodes without a native build: a camera
  * matrix of about 4:3 is squeezed in place. The viewport isn't known here, so only an aspect of 1.25-1.50 counts. 1: squeezed, 2: a 16:9 camera
  * (a widescreen code's), 0: anything else (model matrices have no perspective column, vertices don't fit the shape). */
@@ -223,6 +243,7 @@ unsigned long armlet_wide_dma_hits(void);                       /* cameras squee
 void wide_mvp(const struct f3d_mtx *pj, struct f3d_mtx *mp, int sx, int sy, int tx, int ty);
 int wide_product(struct f3d_mtx *mp, int sx, int sy, int tx, int ty);   /* the same where the product is all there is */
 int wide_force(struct f3d_mtx *mp, int sx, int sy, int tx, int ty);     /* and where the game put it over the microcode's (gSPForceMatrix) */
+int wide_insert(struct f3d_mtx *mp, unsigned off, uint32_t w);          /* a word w was written at off of it (gSPInsertMatrix); 1: mp changed */
 #define wide_mvp_any(pj, mp, sx, sy, tx, ty) do { \
         _Static_assert(sizeof(*(pj)) == sizeof(struct f3d_mtx) && sizeof(*(mp)) == sizeof(struct f3d_mtx), "matrix layout"); \
         wide_mvp((const struct f3d_mtx *)(const void *)(pj), (struct f3d_mtx *)(void *)(mp), (sx), (sy), (tx), (ty)); \

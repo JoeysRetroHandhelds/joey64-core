@@ -643,6 +643,7 @@ void armlet_wide_dma(uint32_t *w)
     }
 }
 
+static int32_t g_mp_x[4];                               /* clip X of the last camera product squeezed, as the game made it (wide_insert) */
 void wide_mvp(const struct f3d_mtx *pj, struct f3d_mtx *mp, int sx, int sy, int tx, int ty)
 {
     double a;
@@ -716,6 +717,7 @@ void wide_mvp(const struct f3d_mtx *pj, struct f3d_mtx *mp, int sx, int sy, int 
             armlet_log(M64MSG_INFO, "wide: a widescreen projection (aspect %.4f in a viewport of %.4f): the picture is already wide (a code or the game's own option), N64_WIDE stands down while they come", a, sy ? fabs((double)sx / sy) : 0.0);
         return;
     } else if (kind == WIDE_NORMAL && in >= 0) {
+        wide_keep_x(mp, g_mp_x);
         wide_squeeze_x(mp, g_wide_k);
         if (in) {
             g_wide_vt = d;
@@ -772,9 +774,14 @@ int wide_product(struct f3d_mtx *mp, int sx, int sy, int tx, int ty)
         return 0;
     if (in)
         g_wide_vt = d;
+    wide_keep_x(mp, g_mp_x);
     wide_squeeze_x(mp, g_wide_k);
     g_wide2d_cur = 1;
     return g_w2s.psq = 1;
+}
+int wide_insert(struct f3d_mtx *mp, unsigned off, uint32_t w)
+{
+    return g_wide_k > 0 && g_w2s.psq && wide_insert_x(mp, g_mp_x, off, w, g_ortho_pending == 4 ? 65536 : g_wide_k);     /* (4: the squeeze is taken back, wide2d_pending) */
 }
 int wide_force(struct f3d_mtx *mp, int sx, int sy, int tx, int ty)
 {
@@ -1465,6 +1472,12 @@ static int f3d_run(struct hle_task *t, const struct hle_ucode *u)
                 unsigned a = hle_dm16(t, L->mw_tab + ii) + ((w0 >> 8) & 0xffff);
                 st32u(t, a, w1);
                 f.ctx_ok = 0;
+                if (g_wide_k > 0 && ii == 0 && wide_forced != 2) {      /* gSPInsertMatrix */
+                    struct f3d_mtx mp;
+                    f3d_load_mtx(&mp, t->dmem, L->mp, 0);
+                    if (wide_insert(&mp, (a & 0xfff) - L->mp, w1))
+                        f3d_store_mtx(&mp, t->dmem, L->mp);
+                }
                 if ((a & 0xfff) + 4 > (unsigned)L->vtx_base && (a & 0xfff) < (unsigned)(L->vtx_base + f3d_nslots(L) * F3D_VSTRIDE))
                     f.vb_ok = 0;
             }

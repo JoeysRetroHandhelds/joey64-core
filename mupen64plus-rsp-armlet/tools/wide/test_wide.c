@@ -1152,6 +1152,25 @@ static void jit_tests(void)
 
 int main(void)
 {
+    /* words written over a squeezed product (gSPInsertMatrix), in any order: as if the game's whole product had been squeezed */
+    { static const int smash[12] = { 0, 4, 8, 12, 16, 20, 32, 36, 40, 44, 48, 52 };
+    uint32_t seed = 1;
+    for (int run = 0; run < 4000; run++) {
+        struct f3d_mtx a, b, mp, want; int32_t col[4]; int ord[16], nw = run & 1 ? 12 : 16;
+        for (int m = 0; m < 2; m++) for (int r = 0; r < 4; r++) for (int c = 0; c < 4; c++) { seed = seed * 1664525u + 1013904223u; wide_mtx_set(m ? &b : &a, r, c, (int32_t)seed >> (run % 3 * 6)); }
+        for (int i = 0; i < nw; i++) ord[i] = nw == 12 ? smash[i] : i * 4;
+        if (run & 2) for (int i = nw - 1; i > 0; i--) { seed = seed * 1664525u + 1013904223u; int j = (int)(seed >> 8) % (i + 1), x = ord[i]; ord[i] = ord[j]; ord[j] = x; }
+        want = b; if (nw == 12) for (int c = 0; c < 4; c++) wide_mtx_set(&want, 3, c, wide_mtx_get(&a, 3, c));
+        mp = a; wide_keep_x(&mp, col); wide_squeeze_x(&mp, 49152);
+        for (int i = 0; i < nw; i++) {
+            int o = ord[i], r = o / 8 % 4, c = o % 8 / 2; uint32_t w;
+            if (o < 32) { w = (uint32_t)(uint16_t)b.i[r][c] << 16 | (uint16_t)b.i[r][c + 1]; mp.i[r][c] = b.i[r][c]; mp.i[r][c + 1] = b.i[r][c + 1]; }
+            else { w = (uint32_t)b.f[r][c] << 16 | b.f[r][c + 1]; mp.f[r][c] = b.f[r][c]; mp.f[r][c + 1] = b.f[r][c + 1]; }
+            CHECK(wide_insert_x(&mp, col, (unsigned)o, w, 49152) == (c == 0), "word at %d", o);
+        }
+        wide_squeeze_x(&want, 49152);
+        CHECK(!memcmp(&mp, &want, sizeof mp), "inserted words, run %d", run);
+    } }
     struct f3d_mtx p, q, id, mp, mp2, s;
     int32_t k = wide_factor_q16(4.0 / 3.0, 16.0 / 9.0);
     CHECK(k == 49152, "16:9 factor %d", k);
