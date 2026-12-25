@@ -2846,13 +2846,18 @@ static int drc_thread_on(void);
 static int drc_thread_cold(u_int vaddr);
 static void drc_service(void);
 
+/* 1: vaddr holds an LL, LLD, SC or SCD, which has no compiled code: it always runs in the interpreter. */
+static int drc_llsc_at(u_int vaddr)
+{
+  if (drc_force || (vaddr & 3) || !drc_in_rdram(vaddr)) return 0;
+  uint32_t* op = fast_mem_access(&g_dev.r4300, vaddr);
+  return op && drc_is_llsc(*op);
+}
+
 /* 1: run vaddr in the interpreter this time; 0: compile it. */
 static int drc_cold(u_int vaddr)
 {
-  if (!drc_force && !(vaddr & 3) && drc_in_rdram(vaddr)) {
-    uint32_t* op = fast_mem_access(&g_dev.r4300, vaddr);
-    if (op && drc_is_llsc(*op)) return 1;
-  }
+  if (drc_llsc_at(vaddr)) return 1;
   if (drc_thread_on() > 0) return drc_thread_cold(vaddr);
   if (drc_hot < 0) {
     const char* e = getenv("N64_DRC_HOT");
@@ -3155,6 +3160,10 @@ static void drc_service(void)
     if (len > MAXBLOCK * 4) len = MAXBLOCK * 4;
     memcpy(drc_snap, (const char *)drc_rdram_ro() + off, len);
     memset((char *)drc_snap + len, 0, sizeof(drc_snap) - len);
+    /* Never a block that starts at an LL or SC (drc_llsc_at): a block list written before those ran in the interpreter
+     * holds such blocks, and once compiled the lookups find them, so the loop around the LL never ends (the FF7 demo
+     * after New Game, 801444c0). */
+    if (drc_is_llsc(drc_snap[0])) continue;
     drc_job_addr = a;
     drc_job_async = 1;
     drc_job_using_tlb = using_tlb;
@@ -3654,6 +3663,10 @@ void *get_addr_32(u_int vaddr,u_int flags)
     return (void*)(((intptr_t)head->clean_addr-(intptr_t)base_addr)+(intptr_t)base_addr_rx);
   }
 
+#if NEW_DYNAREC == NEW_DYNAREC_ARM64
+  /* an ERET back to an LL or SC the interrupt came in front of */
+  if(drc_llsc_at(vaddr)) { r4300->new_dynarec_hot_state.pcaddr=vaddr; return (void*)drc_interp_stub; }
+#endif
   int r=new_recompile_block(vaddr);
   if(r==0) return get_addr(vaddr);
   // Execute in unmapped page, generate pagefault execption
