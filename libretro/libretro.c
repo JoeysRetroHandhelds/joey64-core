@@ -2347,6 +2347,8 @@ void retro_run (void)
     }
 }
 
+static void state_hooks(void);
+
 void retro_reset (void)
 {
     /* Joey64 (2026-11-16): a hard reset (power off and on), not the Reset button's soft one. The soft reset raises the
@@ -2360,6 +2362,7 @@ void retro_reset (void)
     if (armlet_wide_start)
         armlet_wide_start();
     cheat_originals_forget();
+    state_hooks(); /* reset_hard_handler waits for the RDP before it clears RDRAM */
     CoreDoCommand(M64CMD_RESET, soft && *soft == '1' ? 0 : 1, (void*)0);
 }
 
@@ -2499,6 +2502,9 @@ static uint32_t ra_gen_next;
 static void state_hooks(void)
 {
    savestates_rdp_scissor = current_rdp_type == RDP_PLUGIN_PARALLEL ? parallel_state_scissor : NULL;
+#if !defined(_WIN32)
+   savestates_load_settle = current_rdp_type == RDP_PLUGIN_PARALLEL ? parallel_state_settle : NULL;
+#endif
 }
 
 static int ra_cow_allowed(void)
@@ -2574,11 +2580,24 @@ static void rb_side_load(uint32_t gen)
    g_dev.ai.samples_format_changed = s->ai_format_changed;
 }
 
+/* This save is a moment of the frontend's rewind recording. Asked with a call of our own, since GET_SAVESTATE_CONTEXT has no
+ * value for it; a frontend that doesn't know the call (RetroArch) isn't asked again, and all its saves wait for the RDP. */
+#define JOEY64_ENVIRONMENT_GET_REWIND_SAVE (RETRO_ENVIRONMENT_PRIVATE | 0x64)
+static int rewind_save(void)
+{
+   static int known = 1;
+   int on = 0;
+   if (known && !environ_cb(JOEY64_ENVIRONMENT_GET_REWIND_SAVE, &on))
+      known = on = 0;
+   return on;
+}
+
 bool retro_serialize(void *data, size_t size)
 {
    if (initializing)
       return false;
    state_hooks();
+   savestates_rewind_save = rewind_save();
    /* both ways below write the whole state into data (audit 3 L3: a guard, the host always passes this size) */
    if (!data || size < retro_serialize_size())
       return false;

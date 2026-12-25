@@ -237,6 +237,53 @@ static void ss_copy_rdram(uint32_t* dst, const unsigned char* src, size_t bytes)
     }
 }
 
+static int ss_load_env(const char* name, int unset)
+{
+    const char* e = getenv(name);
+    return e && e[0] ? e[0] != '0' : unset;
+}
+
+/* A load or a save that isn't run-ahead's or rollback's: savestates_load_settle, below. */
+static double ss_settled_ms;
+static void ss_settle(const char* env)
+{
+    struct timespec t0, t1;
+    ss_settled_ms = 0;
+    if (!savestates_load_settle || !ss_load_env(env, 1))
+        return;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    savestates_load_settle();
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    ss_settled_ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
+}
+
+/* The save's wait, but not for a moment of the app's own rewind recording (savestates_rewind_save): it takes one every few
+ * frames, and waiting for the GPU each time cost a Mali-G52 4 of every 10 frames. Those moments are taken as before, at
+ * worst without the last picture's drawing; they are never written to a file, and going back to one still waits.
+ * N64_SAVE_SETTLE=2 (dev): always. */
+int savestates_rewind_save;
+static void ss_save_settle(void)
+{
+    const char* e = getenv("N64_SAVE_SETTLE");
+    if (!savestates_rewind_save || (e && e[0] == '2'))
+        ss_settle("N64_SAVE_SETTLE");
+    else
+        ss_settled_ms = 0;
+}
+
+/* Dev (N64_LOAD_CHECK=1): lets the RDP finish after a load or a save, then counts what no longer is as the state has it. */
+static void ss_load_check(const char* what, const uint8_t* dram, const uint8_t* state)
+{
+    size_t i, n = 0, first = 0, last = 0;
+    if (!savestates_load_settle || !ss_load_env("N64_LOAD_CHECK", 0))
+        return;
+    savestates_load_settle();
+    for (i = 0; i < RDRAM_MAX_SIZE; ++i)
+        if (dram[i] != state[i]) { if (!n++) first = i; last = i; }
+    DebugMessage(M64MSG_INFO, "state %s check: %u bytes of RDRAM changed after the %s%s (0x%06x to 0x%06x); waited %.2f ms before it",
+                 what, (unsigned)n, what, n ? "" : ", as it should be", (unsigned)first, (unsigned)last, ss_settled_ms);
+}
+
 /* Joey64 (run-ahead, 2026-11-09): the 8 MB of TLB tables are skipped when nothing changed them. A save writes a
  * mark into the unused bytes where flashram state used to be: J64T, this run's number, the tables' generation
  * (g_tlb_lut_gen). Only for run-ahead's own states (savestates_ra_context, set by libretro.c): a save into a buffer
@@ -269,6 +316,12 @@ static unsigned ss_tlb_saves_skipped, ss_tlb_loads_skipped;
  * copies back only those pages. The state's RDRAM is then whole only for those pages: it's run-ahead's alone, put
  * back once. N64_STATE_COW=0: the full copy. */
 void (*savestates_rdp_settle)(void);
+/* Any other load or save (a slot, the quit state, undo, rewind): the RDP must have finished what it drew before it. On async
+ * parallel-RDP a worker copies the drawing back as the GPU finishes it: what landed after a load went over the loaded RDRAM
+ * (Donkey Kong 64's state loaded over its intro stopped: a picture over its data), and a save was taken without it. NULL:
+ * no parallel-RDP. Dev: N64_LOAD_SETTLE=0 / N64_SAVE_SETTLE=0 without the wait; N64_LOAD_CHECK=1 logs how many bytes
+ * changed after each. */
+void (*savestates_load_settle)(void);
 void (*savestates_rdp_scissor)(uint32_t *words, int restore);
 #ifdef SS_COW
 static struct
@@ -1013,7 +1066,11 @@ int savestates_load_m64p(struct device* dev, const void *data)
         }
         else if (savestates_ra_context && savestates_rdp_settle)
             savestates_rdp_settle(); /* run-ahead's full copy: the RDP's drawing in RDRAM before it's compared (OoT drifted without) */
+        else if (!savestates_ra_context)
+            ss_settle("N64_LOAD_SETTLE");
         ss_copy_rdram(dev->rdram.dram, curr, RDRAM_MAX_SIZE); /* only what differs (Joey64) */
+        if (!savestates_ra_context)
+            ss_load_check("load", (const uint8_t*)dev->rdram.dram, (const uint8_t*)curr);
     }
     curr += RDRAM_MAX_SIZE;
 #else
@@ -2475,8 +2532,12 @@ int savestates_save_m64p(const struct device* dev, void *data)
         if (rbt) clock_gettime(CLOCK_MONOTONIC, &t0);
         if (savestates_ra_context && savestates_rdp_settle)
             savestates_rdp_settle(); /* run-ahead's full copy: the RDP's drawing in RDRAM first (OoT drifted without) */
+        else if (!savestates_ra_context)
+            ss_save_settle();
         if (rbt) clock_gettime(CLOCK_MONOTONIC, &t1);
         PUTARRAY(dev->rdram.dram, curr, uint32_t, RDRAM_MAX_SIZE/4); /* a macro of two statements */
+        if (!savestates_ra_context && !savestates_rewind_save) /* (the check waits: it would hide what a save after it misses) */
+            ss_load_check("save", (const uint8_t*)dev->rdram.dram, (const uint8_t*)curr - RDRAM_MAX_SIZE);
         if (rbt)
         {
             clock_gettime(CLOCK_MONOTONIC, &t2);

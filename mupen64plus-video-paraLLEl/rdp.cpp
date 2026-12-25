@@ -2886,6 +2886,19 @@ void ra_settle()
 		frontend->wait_for_timeline(frontend->signal_timeline());
 }
 
+// Before a savestate, a load of one and a hard reset (savestates.c, savestates_load_settle): everything queued so far
+// has finished and is in RDRAM, in every sync mode. smart_settle alone waits only up to the last full sync, so a display
+// list that has none yet could still be drawing. The wait is the timeline's: the fence worker's copy-back (memory
+// that isn't host coherent) comes before the signal.
+void state_settle()
+{
+	if (!frontend)
+		return;
+	frontend->wait_for_timeline(frontend->signal_timeline());
+	if (Smart::enabled && synchronous)
+		smart_settle();
+}
+
 // Joey64 run-ahead (2026-11-09): with upscaling, some frames' draws are done at native size only (RDRAM stays exact;
 // a later upscaled pass picks up what they drew, blown up from native). [av] is the frontend's GET_AUDIO_VIDEO_ENABLE.
 // N64_RA_NATIVE_HIDDEN=1: frames without video (run-ahead's real frame). Thor: visibly blockier, since most games show
