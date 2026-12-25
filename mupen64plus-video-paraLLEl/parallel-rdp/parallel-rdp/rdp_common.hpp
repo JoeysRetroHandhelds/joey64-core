@@ -32,7 +32,7 @@ class Shader;
 
 namespace RDP
 {
-// An upscale the shader banks' shifts can't do (3x, 5x, 6x, 7x): drawn with shaders/any_scale.inc's modules, whose
+// An upscale the shader banks' shifts can't do (3x, 5x, 6x, 7x, 9x): drawn with shaders/any_scale.inc's modules, whose
 // specialization constants hold the factor itself, across and down, instead of its log2. Dev: N64_SCALE_ANY=1 draws
 // 2x, 4x and 8x with them too, to check them against the banks' own.
 static inline bool any_scale(unsigned factor)
@@ -41,7 +41,10 @@ static inline bool any_scale(unsigned factor)
 	return (factor & (factor - 1)) != 0 || (all && factor > 1);
 }
 
-// How many samples an N64 pixel has across and down. Packed: one factor for both as itself (1-8), or across | down << 4.
+// Edges are kept in 16 bits, an eighth of a sample each: 9 is the largest factor whose 640-pixel lines fit.
+static constexpr unsigned MaxUpscale = 9;
+
+// How many samples an N64 pixel has across and down. Packed: one factor for both as itself (1-9), or across | down << 4.
 struct Upscale
 {
 	unsigned x = 1, y = 1;

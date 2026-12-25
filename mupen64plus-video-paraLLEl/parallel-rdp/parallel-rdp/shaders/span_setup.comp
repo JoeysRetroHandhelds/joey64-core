@@ -225,6 +225,11 @@ void main()
 
     ivec4 lo_scissor = ivec4(SCALE_X * (scissor.xlo << 1));
     ivec4 hi_scissor = ivec4(SCALE_X * (scissor.xhi << 1));
+#if SCALE_ANY
+    // Past 8x, 1024 pixels don't fit xleft and xright's 16 bits (shading.h stops at the same sample).
+    if (SCALE_X > 8)
+        hi_scissor = min(hi_scissor, ivec4(0xfff8));
+#endif
 
     bool all_over = all(greaterThanEqual(min(xleft, xright), hi_scissor));
     bool all_under = all(lessThan(max(xleft, xright), lo_scissor));

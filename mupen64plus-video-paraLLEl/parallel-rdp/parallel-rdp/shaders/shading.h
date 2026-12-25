@@ -273,6 +273,10 @@ bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded)
 	}
 
 	int coverage = compute_coverage(span_setup.xleft, span_setup.xright, x);
+#if SCALE_ANY
+	if (SCALE_X > 8 && x >= 0x1fff) // past what xleft and xright's 16 bits reach (span_setup.comp)
+		coverage = 0;
+#endif
 
 	// There is no way we can gain coverage here.
 	// Reject work as fast as possible.

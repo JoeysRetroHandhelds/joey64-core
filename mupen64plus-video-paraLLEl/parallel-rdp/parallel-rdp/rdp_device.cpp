@@ -275,8 +275,8 @@ void CommandProcessor::init_renderer()
 	else if (flags & COMMAND_PROCESSOR_UPSCALING_FACTOR_MASK)
 		factor = Upscale(unsigned(flags & COMMAND_PROCESSOR_UPSCALING_FACTOR_MASK) >> COMMAND_PROCESSOR_UPSCALING_FACTOR_SHIFT);
 
-	factor.x = std::min(8u, factor.x);
-	factor.y = std::min(8u, factor.y);
+	factor.x = std::min(MaxUpscale, factor.x);
+	factor.y = std::min(MaxUpscale, factor.y);
 	if (factor.up())
 		LOGI("Enabling upscaling: %u across, %u down.\n", factor.x, factor.y);
 

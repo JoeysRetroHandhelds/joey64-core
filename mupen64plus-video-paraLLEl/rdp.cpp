@@ -6047,7 +6047,7 @@ bool init()
 
 // The biggest upscale that got its GPU buffers in this process (create_frontend steps down when one doesn't): a later
 // option change asking for more isn't tried again.
-static unsigned upscale_fit_cap = 8;
+static unsigned upscale_fit_cap = MaxUpscale;
 
 static unsigned upscale_samples(unsigned packed) { return Upscale(packed).samples(); }
 

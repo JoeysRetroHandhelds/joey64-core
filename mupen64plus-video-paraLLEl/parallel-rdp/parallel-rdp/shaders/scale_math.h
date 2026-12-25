@@ -15,7 +15,7 @@
 #if SCALE_ANY
 const bool SCALE_NATIVE = SCALE_X * SCALE_Y == 1;
 const uint SCALE_SAMPLES = uint(SCALE_X * SCALE_Y);
-const int SCALE_X_BITS = SCALE_X <= 1 ? 0 : SCALE_X <= 2 ? 1 : SCALE_X <= 4 ? 2 : 3;
+const int SCALE_X_BITS = SCALE_X <= 1 ? 0 : SCALE_X <= 2 ? 1 : SCALE_X <= 4 ? 2 : SCALE_X <= 8 ? 3 : 4;
 
 int scale_floor(int v, int f) { return v >= 0 ? v / f : ~(~v / f); }
 ivec2 scale_floor(ivec2 v, int f) { return ivec2(scale_floor(v.x, f), scale_floor(v.y, f)); }
