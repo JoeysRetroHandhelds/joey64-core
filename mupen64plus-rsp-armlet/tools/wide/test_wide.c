@@ -16,6 +16,7 @@ uint32_t g_cc0, g_cc1, g_omh, g_oml;
 struct wide2d_counts g_w2;
 struct wide2d_state g_w2s;
 int g_wide_vt;
+int g_wide_bd;
 static uint32_t cap[4096][2];
 static int ncap;
 static int capture(void *c, uint32_t w0, uint32_t w1) { (void)c; cap[ncap][0] = w0; cap[ncap][1] = w1; ncap++; return 0; }
@@ -788,6 +789,21 @@ static void layout(void)
         in = wide2d_inset(1920, tx, &d);
         CHECK(in == (tx != 640) && abs((in ? d : 0) - want) <= 1, "view at %d: inset %d, moved %d (want %d)", tx, in, d, want);
     }
+    /* the board opens from the left, its scissor going across the picture: the view and the scissor move about the picture's centre all the way */
+    for (int seen = 0; seen < 3; seen++)
+        for (int r = 48; r <= 304; r += 32) {
+            int d = 0, in;
+            const double want = r == 304 ? 304 : 160 + (r - 160) * 0.75;
+            memset(&g_w2s, 0, sizeof(g_w2s)); g_wide_bd = 1;
+            cimg(320); mode(0);
+            if (seen) { if (seen == 2) scissor(0, 0, 320, 240); else scissor(16, 12, 304, 228); wide2d_commit(); (void)wide2d_window(); memset(g_w2s.win, 0, sizeof(g_w2s.win)); }
+            g_w2s.vp_sx = 1920; g_w2s.vp_sy = 1440; g_w2s.vp_tx = 900; g_w2s.vp_ty = -296; ncap = 0;
+            scissor(16, 12, r, 228); wide2d_commit();
+            in = wide2d_inset(1920, 900, &d); ncap = 0; scissor(16, 12, r, 228);
+            CHECK(in == 1 && abs(d + 65) <= 1, "a board open to %d: inset %d, moved %d (want -65)", r, in, d);
+            CHECK(fabs(SR(0) - want) <= 1 && fabs(SL(0) - 16) <= 1, "a board open to %d: scissor %.2f..%.2f (want ..%.2f)", r, SL(0), SR(0), want);
+        }
+    g_wide_bd = 0;
     { int d = 0; game(320, 0, 0, 320, 240); scissor(0, 0, 160, 120); CHECK(!wide2d_inset(960, 320, &d), "player 1's wider view moved by %d", d); }
     /* corners the game places on the screen itself (G_MODIFYVTX): a gauge is squeezed about the centre, tiles over the whole picture stay */
     for (int ex2 = 0; ex2 < 2; ex2++) {

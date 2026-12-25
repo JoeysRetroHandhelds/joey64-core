@@ -286,6 +286,7 @@ int g_sq2d, g_om_restore;
 struct wide2d_counts g_w2;
 struct wide2d_state g_w2s;
 int g_wide_vt;
+int g_wide_bd;                          /* a painted board is shown (wide_board_now), for the task that runs */
 static int g_wide_paused;
 /* the probe's canned tasks (probe.c) compare a derived build with the JIT, which never widens: N64_WIDE is off while one runs, and the
  * game's own state of it comes back afterwards */
@@ -404,7 +405,7 @@ void armlet_wide_task(const struct armlet_ctx *c, int own)
     if (!own)
         g_ws_native = 4;
     g_ws_kind = own ? WS_NONE : ws_kind_at(ws_rdram, c->rsp.RDRAM, armlet_dmem32(c, ARMLET_TASK_UCODE_DATA));
-    g_ws.board = wide_board_now(c->rsp.RDRAM);
+    g_wide_bd = g_ws.board = wide_board_now(c->rsp.RDRAM);
     g_ws.keep = ws_keep(c->rsp.RDRAM);
     w = ws_task(&g_ws, ws_rdram, c->rsp.RDRAM, armlet_dmem32(c, ARMLET_TASK_DATA_PTR), g_ws_kind, g_ws_kind == WS_NONE ? ws_still(c->rsp.RDRAM, g_ws_cam > 0 || g_ws_seen > 0) : -1);     /* (g_ws_seen: a task the native build declined ran on the recompiler) */
     if (g_ws_cam > 0)

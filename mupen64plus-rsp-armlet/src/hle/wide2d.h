@@ -147,10 +147,12 @@ struct wide2d_state {
     int32_t bk;                         /* what the first batch's matrix is to be multiplied by (wide2d_batch) */
     int mask;                           /* the current orthographic matrix's triangles are a mask over the whole picture with a hole in it (wide2d_is_mask) */
     int eb[4], edx;                     /* N64_WIDE_EDGE: the item at the picture's side, and how far it moves (0: none yet) */
+    int bdl, bdr, bdw;                  /* the picture's sides while a painted board was last shown whole, and the image's width (0: not seen) */
     int mv_n, mv_keep;                  /* wide2d_modxy: corners left of the run read ahead, and whether it stays as it is */
     struct wide2d_run rr, fr;           /* what was read ahead: rectangles, flat (orthographic) triangles by matrix */
 };
 extern struct wide2d_state g_w2s;
+extern int g_wide_bd;                   /* a painted board is shown (wide_board.h) */
 extern int g_wide_edge;                 /* N64_WIDE_EDGE=1 or 2, set for a game: wide2d_edge */
 extern int g_wide_bar;                  /* N64_WIDE_BAR=1, set for a game: a low band from side to side is its status bar and moves as one item with what is on it (Goemon) */
 extern int g_wide_ink;                  /* N64_WIDE_INK: letters drawn column by column at native 1x (wide2d_ink): 1 every one (set for a game), 2 (unset) those with strokes one pixel wide, 0 none */
@@ -176,6 +178,13 @@ static inline struct wide2d_win wide2d_window(void)
         if (u[1] < w.t) w.t = u[1];
         if (u[2] > w.r) w.r = u[2];
         if (u[3] > w.b) w.b = u[3];
+    }
+    /* (Mario Party opens a board from one side, the scissor going across the picture: its sides are those of the whole board, or as far
+     * in on both as on the side it begins at) */
+    if (g_wide_bd && w.r) {
+        if ((w.r - w.l) * 100 >= cw * 88) { g_w2s.bdl = w.l; g_w2s.bdr = w.r; g_w2s.bdw = cw; }
+        else if (g_w2s.bdw == cw) { w.l = g_w2s.bdl; w.r = g_w2s.bdr; }
+        else { const int in = w.l < cw - w.r ? w.l : cw - w.r; w.l = in > 0 && in * 12 <= cw ? in : 0; w.r = cw - w.l; }
     }
     if (w.r > cw)
         w.r = cw;
@@ -217,7 +226,7 @@ static inline int wide2d_inset(int sx, int tx, int *d)
     if (!sx)
         return 0;
     /* (half as wide again as the picture, and shown across it: the game scrolls by moving the view, so it moves with the squeeze from the first pixel; Mario Party's boards) */
-    if (off && vw * 2 >= W * 3 && g_w2s.have_sc && ((int)(g_w2s.sc1 >> 12 & 0xfff) - (int)(g_w2s.sc0 >> 12 & 0xfff)) * 10 >= W * 9) {
+    if (off && vw * 2 >= W * 3 && g_w2s.have_sc && (g_wide_bd || ((int)(g_w2s.sc1 >> 12 & 0xfff) - (int)(g_w2s.sc0 >> 12 & 0xfff)) * 10 >= W * 9)) {
         *d = wide2d_x(tx, w.c) - tx;
         return 1;
     }
@@ -1428,7 +1437,7 @@ static inline void wide2d_scissor_eff(uint32_t *e0, uint32_t *e1)
             return;
         W = w.r - w.l;
         /* (a narrow one is a view placed in the picture: both its sides move, unless one lies at the picture's edge) */
-        d = (r - l) * 10 < W * 6 ? 50 : 10;
+        d = (r - l) * 10 < W * 6 && !g_wide_bd ? 50 : 10;                 /* (a board opens from its own side) */
         if (l > w.l + W / d) {                          /* (outwards to a whole pixel) */
             int n = wide2d_x(l, w.c) & ~3;
             *e0 = (*e0 & 0xff000fffu) | (uint32_t)(n < 0 ? 0 : n) << 12;

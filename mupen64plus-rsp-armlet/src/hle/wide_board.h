@@ -54,7 +54,7 @@ static int wb_painting(const void *ram, const uint8_t *rom, uint32_t size)
 }
 /* before a task: a board (a painting larger than the picture) is shown, with tiles unpacked. A painting of one picture has nothing beyond its sides and stays at 4:3.
  * The word after the painting's address: flags (1 shown) */
-int wide_board_now(const void *ram)
+static int wb_shown(const void *ram)
 {
     const uint8_t *rom;
     uint32_t size = 0, dram = 0;
@@ -66,6 +66,24 @@ int wide_board_now(const void *ram)
         for (uint32_t i = 0; i < g_b->n; i++)
             if (wb_ram32(ram, g_b->slots + 20 * i) >> 16 && wb_ram32(ram, g_b->slots + 20 * i + 4))
                 return 1;
+    }
+    return 0;
+}
+/* The game puts all tiles away on the black screen between two turns and unpacks others, in the same painting: for a few tasks it is still shown */
+int wide_board_now(const void *ram)
+{
+    static int left;
+    static uint32_t base;
+    if (wb_shown(ram)) {
+        left = 4; base = g_b->base;
+        return 1;
+    }
+    if (left > 0) {
+        left--;
+        for (g_b = g_wbset; g_b < g_wbset + g_wb.sets; g_b++)
+            if (base && wb_ram32(ram, g_b->basep) == base && wb_ram32(ram, g_b->basep + 8) >> 16 & 1)
+                return 1;
+        left = 0;
     }
     return 0;
 }
