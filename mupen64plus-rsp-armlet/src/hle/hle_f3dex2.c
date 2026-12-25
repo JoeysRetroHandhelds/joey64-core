@@ -25,6 +25,7 @@
 #include "prsp_native.h"
 #include "wide.h"
 #include "wide2d.h"
+#include "wide_board.h"
 
 #ifdef ARMLET_NATIVE
 
@@ -992,6 +993,11 @@ static int run_loop(struct f3 *f, int *handover)
         case K_HALF2:
             if (g_wide_k > 0 && wide2d_on()) {          /* (N64_WIDE 2D: the rectangle squeezed, wide2d.h) */
                 struct wide2d_src src = w2_src2(f);
+                const int bd = wide_board_rect(t, f, w2e2, hle_dm32(t, 0xd0), hle_dm32(t, 0xd4));     /* (N64_WIDE_BOARD) */
+                if (bd >= 0) {
+                    rc = bd ? HLE_DECLINE : HLE_OK;
+                    break;
+                }
                 rc = wide2d_rect(f, w2e2, hle_dm32(t, 0xd0), hle_dm32(t, 0xd4), hle_dm32(t, 0xd8), w1, hle_dm32(t, 0xc8), hle_dm32(t, 0xcc), &src) ? HLE_DECLINE : HLE_OK;
                 break;
             }
@@ -1400,6 +1406,7 @@ static int f3dex2_run(struct hle_task *t, const struct hle_ucode *u)
     }
     memset(&f, 0, sizeof(f));
     wide2d_task_begin();
+    wide_board_task();
     f.t = t;
     f.k0 = c.r[HLE_REG_K0];
     f.k1 = c.r[HLE_REG_K1];

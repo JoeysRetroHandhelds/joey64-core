@@ -367,6 +367,7 @@ static int ws_still(uint8_t *ram, int cam)
     memcpy(prev[0], pic, sizeof(pic));
     return ok;
 }
+int wide_board_now(const void *rdram);                  /* wide_board.h, in hle_f3dex2.c */
 /* before a fresh graphics task (under the front-end lock: the validator pauses N64_WIDE for its own) */
 void armlet_wide_task(const struct armlet_ctx *c, int own)
 {
@@ -378,6 +379,7 @@ void armlet_wide_task(const struct armlet_ctx *c, int own)
     if (!own)
         g_ws_native = 4;
     g_ws_kind = own ? WS_NONE : ws_kind_at(ws_rdram, c->rsp.RDRAM, armlet_dmem32(c, ARMLET_TASK_UCODE_DATA));
+    g_ws.board = wide_board_now(c->rsp.RDRAM);
     w = ws_task(&g_ws, ws_rdram, c->rsp.RDRAM, armlet_dmem32(c, ARMLET_TASK_DATA_PTR), g_ws_kind, g_ws_kind == WS_NONE ? ws_still(c->rsp.RDRAM, g_ws_cam > 0 || g_ws_seen > 0) : -1);     /* (g_ws_seen: a task the native build declined ran on the recompiler) */
     if (g_ws_cam > 0)
         g_ws_cam--;
