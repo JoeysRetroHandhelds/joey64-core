@@ -3362,6 +3362,13 @@ void new_dynarec_blocklist_tick(void)
         (int)(used >> 10), blk_queued);
     }
   }
+  /* Not while blocks are compiled at once after a full invalidation (N64_DRC_SETTLE_MS): a compile the emulation thread
+   * waits for first waits for the early one in flight. N64_DRC_SETTLE_LIST=1: early compiles then too (dev, A/B). */
+  if (drc_settle_until > 1 && now < drc_settle_until) {
+    static int all = -1;
+    if (all < 0) { const char *l = getenv("N64_DRC_SETTLE_LIST"); all = l && *l == '1'; if (!all) DebugMessage(M64MSG_INFO, "dynarec: block list: no early compiles while blocks are compiled at once"); }
+    if (!all) return;
+  }
   int checked, queued = 0;
   for (checked = 0; checked < 512 && blk_n > 0 && !blk_full && queued < 8 && ((drc_qt - drc_qh) & 4095) < 4; checked++) {
     struct blk_ent *b = &blk_tab[blk_rr];
