@@ -2900,6 +2900,20 @@ unsigned Renderer::pass_max_prims() const
 	return std::min(most, n <= 128 ? 128u : n <= 256 ? 256u : n <= 512 ? 512u : most);
 }
 
+// Dev N64_RDP_IDLE_PRIMS=<n> (measuring): a pass ends at n triangles instead of joey_max_prims() while the GPU has nothing
+// submitted, so it starts drawing instead of waiting for a big pass to fill. Unset or 0: off.
+static unsigned joey_idle_prims()
+{
+	static const unsigned n = [] {
+		const char *e = getenv("N64_RDP_IDLE_PRIMS");
+		const unsigned v = e && *e ? unsigned(strtoul(e, nullptr, 0)) : 0;
+		if (e && *e)
+			LOGI("parallel-RDP: a pass ends at %u primitives while the GPU is idle (N64_RDP_IDLE_PRIMS)\n", v);
+		return v;
+	}();
+	return n;
+}
+
 bool Renderer::need_flush() const
 {
 	bool cache_full =
@@ -2912,8 +2926,11 @@ bool Renderer::need_flush() const
 	// must flush there: with full() a pass took up to 512 triangles, the ones past 256 were never binned (whole
 	// tiles undrawn: Super Mario 64, Banjo-Kazooie, Tony Hawk 2 on the RG 476H, RG 55G1, Pocket Block, Odin 3 Portal)
 	// and their binning writes ran past the buffers.
+	const unsigned idle_prims = joey_idle_prims();
 	bool triangle_full =
-			stream.triangle_setup.size() >= joey_max_prims();
+			stream.triangle_setup.size() >= joey_max_prims() ||
+			(idle_prims != 0 && stream.triangle_setup.size() >= idle_prims &&
+			 active_submissions.load(std::memory_order_relaxed) == 0);
 	bool span_info_full =
 			(stream.span_info_jobs.size() * ImplementationConstants::DefaultWorkgroupSize + Limits::MaxHeight > joey_max_span_setups());
 	bool max_shaded_tiles =
