@@ -374,8 +374,9 @@ void shade_and_store(int x, int y, uint index, uint primitive_index)
 
 #if GROUP_NATIVE
 // Joey64 (with SCALE_ANY only): a primitive drawn at native resolution has one colour, depth and coverage for all samples
-// of an N64 pixel. An invocation shades one N64 pixel of a tile and stores it to that pixel's samples, and a workgroup
-// takes as many tiles as fit. The renderer uses it for the raster states with nothing else in them.
+// of an N64 pixel. An invocation shades one N64 pixel of a tile, a workgroup takes as many tiles as fit, and then every
+// invocation stores one sample of each tile (storing its own pixel's samples left most of them waiting: 0.72x the plain
+// rasterizer's speed at 9x). The renderer uses it for the raster states with nothing else in them.
 layout(set = 1, binding = 1, std430) readonly buffer GroupCount
 {
     uvec4 counts; // .x = this state's tiles
@@ -386,52 +387,67 @@ const int GROUP_X = 8 % SCALE_X == 0 ? 8 / SCALE_X : (SCALE_X + 6) / SCALE_X + 1
 const int GROUP_Y = 8 % SCALE_Y == 0 ? 8 / SCALE_Y : (SCALE_Y + 6) / SCALE_Y + 1;
 const int GROUP_TILES = 64 / (GROUP_X * GROUP_Y); // Renderer::group_tiles
 
+shared uint group_color[64];
+shared int group_z_dith[64];
+shared uint group_cov_alpha[64]; // coverage count (-1 = not drawn) in the low byte, shade alpha above it
+
 void main()
 {
+    uint first_item = gl_WorkGroupID.x * uint(GROUP_TILES);
     int cell = int(gl_LocalInvocationIndex);
     int slot = cell / (GROUP_X * GROUP_Y);
-    uint item = gl_WorkGroupID.x * uint(GROUP_TILES) + uint(slot);
-    if (slot >= GROUP_TILES || item >= group_count.counts.x)
-        return;
-    cell -= slot * (GROUP_X * GROUP_Y);
-    uvec4 work = tile_work_list.elems[item];
-    ivec2 origin = ivec2(work.xy) * 8;
-    ivec2 pixel = ivec2(SDX(origin.x) + cell % GROUP_X, SDY(origin.y) + cell / GROUP_X) * ivec2(SCALE_X, SCALE_Y);
-    ivec2 first = max(pixel, origin) - origin;
-    ivec2 last = min(pixel + ivec2(SCALE_X, SCALE_Y), origin + 8) - origin;
-    if (any(greaterThanEqual(first, last)))
-        return;
-
-    ShadedData shaded;
-    bool drawn = shade_pixel(pixel.x, pixel.y, work.w, shaded);
-    int count = drawn ? int(shaded.coverage_count) : -1;
-    bool blended = drawn && count <= 8;
-    bool copied = drawn && !blended && (count & COVERAGE_COPY_BIT) != 0;
-    for (int y = first.y; y < last.y; y++)
+    if (slot < GROUP_TILES && first_item + uint(slot) < group_count.counts.x)
     {
-        for (int x = first.x; x < last.x; x++)
+        int in_tile = cell - slot * (GROUP_X * GROUP_Y);
+        uvec4 work = tile_work_list.elems[first_item + uint(slot)];
+        ivec2 origin = ivec2(work.xy) * 8;
+        ivec2 pixel = ivec2(SDX(origin.x) + in_tile % GROUP_X, SDY(origin.y) + in_tile / GROUP_X) * ivec2(SCALE_X, SCALE_Y);
+        if (all(lessThan(pixel, origin + 8)))
         {
-            uint index = work.z * 64u + uint(y * 8 + x);
-            if (blended)
-            {
-#if NO_STORAGE_8BIT
-                uvec4 c = uvec4(shaded.combined) & 0xffu;
-                raw_color.elems[index] = c.x | (c.y << 8u) | (c.z << 16u) | (c.w << 24u);
-#else
-                color.elems[index] = mem_u8x4(uvec4(shaded.combined));
-                shade_alpha.elems[index] = mem_u8(shaded.shade_alpha);
-#endif
-                depth.elems[index] = shaded.z_dith;
-            }
-            else if (copied)
-                raw_color.elems[index] = shaded.z_dith;
-#if NO_STORAGE_8BIT
-            uint alpha = blended ? uint(shaded.shade_alpha) & 0xffu : 0u;
-            coverage_shade_alpha.elems[index] = mem_cov((alpha << 8u) | (uint(count) & 0xffu));
-#else
-            coverage.elems[index] = mem_i8(count);
-#endif
+            ShadedData shaded;
+            bool drawn = shade_pixel(pixel.x, pixel.y, work.w, shaded);
+            int count = drawn ? int(shaded.coverage_count) : -1;
+            uvec4 c = drawn ? uvec4(shaded.combined) & 0xffu : uvec4(0u);
+            group_color[cell] = c.x | (c.y << 8u) | (c.z << 16u) | (c.w << 24u);
+            group_z_dith[cell] = drawn ? shaded.z_dith : 0;
+            group_cov_alpha[cell] = (uint(count) & 0xffu) | (drawn ? (uint(shaded.shade_alpha) & 0xffu) << 8u : 0u);
         }
+    }
+
+    barrier();
+
+    ivec2 local = ivec2(gl_LocalInvocationIndex & 7u, gl_LocalInvocationIndex >> 3u);
+    for (int s = 0; s < GROUP_TILES; s++)
+    {
+        uint item = first_item + uint(s);
+        if (item >= group_count.counts.x)
+            break;
+        uvec4 work = tile_work_list.elems[item];
+        ivec2 origin = ivec2(work.xy) * 8;
+        ivec2 at = ivec2(SDX(origin.x + local.x) - SDX(origin.x), SDY(origin.y + local.y) - SDY(origin.y));
+        int from = s * (GROUP_X * GROUP_Y) + at.y * GROUP_X + at.x;
+        uint index = work.z * 64u + gl_LocalInvocationIndex;
+        uint cov_alpha = group_cov_alpha[from];
+        int count = bitfieldExtract(int(cov_alpha), 0, 8);
+        bool blended = count >= 0 && count <= 8;
+        if (blended)
+        {
+#if NO_STORAGE_8BIT
+            raw_color.elems[index] = group_color[from];
+#else
+            uint c = group_color[from];
+            color.elems[index] = mem_u8x4(uvec4(c, c >> 8u, c >> 16u, c >> 24u) & 0xffu);
+            shade_alpha.elems[index] = mem_u8(cov_alpha >> 8u);
+#endif
+            depth.elems[index] = group_z_dith[from];
+        }
+        else if (count >= 0 && (count & COVERAGE_COPY_BIT) != 0)
+            raw_color.elems[index] = group_z_dith[from];
+#if NO_STORAGE_8BIT
+        coverage_shade_alpha.elems[index] = mem_cov((blended ? cov_alpha & 0xff00u : 0u) | (cov_alpha & 0xffu));
+#else
+        coverage.elems[index] = mem_i8(count);
+#endif
     }
 }
 #elif QUAD_SHADE
