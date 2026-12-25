@@ -786,6 +786,15 @@ static int loop_reg(int i, int r, int hr)
 static int rsv_raises(int i);
 #endif
 
+/* BLTZAL/BGEZAL ("bal" too) whose delay slot reads or writes $ra: the link is there before the delay slot runs, so the
+ * branch must be assembled in order (link, test, delay slot). Out of order the delay slot read the old $ra and the link
+ * then overwrote its result. libdragon's aPLib decompressor returns through "bal; addiu $ra,$ra,-16" and never came back. */
+static int link_in_ds(int i)
+{
+  return itype[i]==SJUMP&&rt1[i]==31&&rs1[i]!=31&&
+         (rs1[i+1]==31||rs2[i+1]==31||rt1[i+1]==31||rt2[i+1]==31);
+}
+
 // Basic liveness analysis for MIPS registers
 static void unneeded_registers(int istart,int iend,int r)
 {
@@ -11168,14 +11177,13 @@ static int new_recompile_block_once(int addr)
             if (rt1[i]==31) { // BLTZAL/BGEZAL
               alloc_reg(&current,i,31);
               dirty_reg(&current,31);
-              assert(rs1[i+1]!=31&&rs2[i+1]!=31);
               //#ifdef REG_PREFETCH
               //alloc_reg(&current,i,PTEMP);
               //#endif
               //current.is32|=1LL<<rt1[i];
             }
-            if(rs1[i]&&(rs1[i]==rt1[i+1]||rs1[i]==rt2[i+1])) {
-              // The delay slot overwrites the branch condition.
+            if((rs1[i]&&(rs1[i]==rt1[i+1]||rs1[i]==rt2[i+1]))||link_in_ds(i)) {
+              // The delay slot overwrites the branch condition, or uses the link.
               // Allocate the branch condition registers instead.
               current.isconst=0;
               current.wasconst=0;
@@ -11553,8 +11561,8 @@ static int new_recompile_block_once(int addr)
           {
             alloc_cc(&current,i-1);
             dirty_reg(&current,CCREG);
-            if(rs1[i-1]==rt1[i]||rs1[i-1]==rt2[i]) {
-              // The delay slot overwrote the branch condition
+            if(rs1[i-1]==rt1[i]||rs1[i-1]==rt2[i]||link_in_ds(i-1)) {
+              // The delay slot overwrote the branch condition, or uses the link
               // Delay slot goes after the test (in order)
               current.u=branch_unneeded_reg[i-1]&~((1LL<<rs1[i])|(1LL<<rs2[i]));
               current.uu=branch_unneeded_reg_upper[i-1]&~((1LL<<us1[i])|(1LL<<us2[i]));
