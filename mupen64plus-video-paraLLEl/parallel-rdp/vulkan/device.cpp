@@ -23,6 +23,7 @@
 #define NOMINMAX
 #include "device.hpp"
 #include "wait_retry.hpp"
+#include "joey_gpu_note.hpp"
 #include <stdlib.h>
 
 // Joey64 dev switch N64_VK_ALLOC_LOG=1: log GPU memory allocations of 1 MB and up (what parallel-RDP holds on
@@ -1144,6 +1145,9 @@ void Device::set_context(const Context &context)
 	ctx = &context;
 	table = &context.get_device_table();
 
+	// Joey64: a new device answers until shown otherwise (wait_retry.hpp).
+	joey_gpu_lost().store(0);
+
 	register_thread_index(0);
 	instance = context.get_instance();
 	gpu = context.get_gpu();
@@ -1500,6 +1504,15 @@ void Device::submit_nolock(CommandBufferHandle cmd, Fence *fence, unsigned semap
 		             semaphore_count, semaphores,
 		             profiled_submit ? 0 : -1);
 	}
+	else if (!profiled_submit)
+	{
+		// Joey64: work without a fence waits for the next submit with one. No path should let much pile up, but one did
+		// (run-ahead's copies while a game drew nothing: 2446 in one submit, a lost GPU), so 64 go to the GPU as they
+		// are. A frame has a handful. Dev: N64_SUBMIT_CAP=<n>, 0 = no cap.
+		static const size_t cap = getenv("N64_SUBMIT_CAP") ? size_t(atoi(getenv("N64_SUBMIT_CAP"))) : 64;
+		if (cap && submissions.size() >= cap)
+			submit_queue(physical_type, nullptr);
+	}
 
 	if (fence)
 	{
@@ -1594,7 +1607,7 @@ void Device::submit_empty_inner(QueueIndices physical_type, InternalFence *fence
 	auto end_ts = write_calibrated_timestamp_nolock();
 	register_time_interval_nolock("CPU", std::move(start_ts), std::move(end_ts), "submit");
 
-	if (result != VK_SUCCESS)
+	if (result != VK_SUCCESS && joey_log_gpu_failure())
 		LOGE("vkQueueSubmit2 failed (code: %d).\n", int(result));
 
 	if (!ext.vk12_features.timelineSemaphore)
@@ -1897,13 +1910,38 @@ VkResult Device::queue_submit(VkQueue queue, uint32_t count, const VkSubmitInfo2
 	}
 }
 
+// Joey64: the submit in the ring for a lost GPU (joey_gpu_note.hpp), with the timeline value that tells it is done.
+static void joey_note_submit(size_t count, const VkSubmitInfo2 *submits, VkFence fence, VkResult result)
+{
+	uint32_t commands = 0;
+	VkSemaphore timeline = VK_NULL_HANDLE;
+	uint64_t value = 0;
+	for (size_t i = 0; i < count; i++)
+	{
+		commands += submits[i].commandBufferInfoCount;
+		for (uint32_t k = 0; k < submits[i].signalSemaphoreInfoCount; k++)
+		{
+			if (submits[i].pSignalSemaphoreInfos[k].value == 0)
+				continue;
+			timeline = submits[i].pSignalSemaphoreInfos[k].semaphore;
+			value = submits[i].pSignalSemaphoreInfos[k].value;
+		}
+	}
+	JoeyGpuNote::submitted('c', commands, timeline, value, int(result), fence);
+}
+
 VkResult Device::submit_batches(Helper::BatchComposer &composer, VkQueue queue, VkFence fence, int profiling_iteration)
 {
 	auto &submits = composer.bake(profiling_iteration);
 	if (queue_lock_callback)
 		queue_lock_callback();
 
-	VkResult result = queue_submit(queue, uint32_t(submits.size()), submits.data(), fence);
+	const int test = joey_test_submit();
+	VkResult result = test == 1 ? VK_ERROR_DEVICE_LOST : test == 2 ? VK_SUCCESS :
+	                  queue_submit(queue, uint32_t(submits.size()), submits.data(), fence);
+	joey_note_submit(submits.size(), submits.data(), fence, result);
+	if (result == VK_ERROR_DEVICE_LOST)
+		joey_note_gpu_lost(1, "a submit was refused", result);
 
 	if (ImplementationQuirks::get().queue_wait_on_submission)
 		table->vkQueueWaitIdle(queue);
@@ -2008,7 +2046,7 @@ void Device::submit_queue(QueueIndices physical_type, InternalFence *fence,
 	auto end_ts = write_calibrated_timestamp_nolock();
 	register_time_interval_nolock("CPU", std::move(start_ts), std::move(end_ts), "submit");
 
-	if (result != VK_SUCCESS)
+	if (result != VK_SUCCESS && joey_log_gpu_failure())
 		LOGE("vkQueueSubmit2 failed (code: %d).\n", int(result));
 	submissions.clear();
 

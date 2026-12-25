@@ -2543,6 +2543,7 @@ static void tlb_speed_hacks()
         break;
     }
     uintptr_t rom_addr=(uintptr_t)g_dev.cart.cart_rom.rom;
+    size_t rom_size=g_dev.cart.cart_rom.rom_size;
     #ifdef ROM_COPY
     // Since memory_map is 32-bit, on 64-bit systems the rom needs to be
     // in the lower 4G of memory to use this hack.  Copy it if necessary.
@@ -2554,10 +2555,14 @@ static void tlb_speed_hacks()
               -1, 0) <= 0) {DebugMessage(M64MSG_ERROR, "mmap() failed");}
       memcpy(ROM_COPY,g_dev.cart.cart_rom.rom,12582912);
       rom_addr=(uintptr_t)ROM_COPY;
+      if(rom_size>12582912) rom_size=12582912;
     }
     #endif
     if(addr) {
-      for(n=0x7F000;n<0x80000;n++) {
+      // Joey64: only the pages that lie wholly inside the cartridge. The window is 16 MB, the game's ROM 12 MB, and a wrong
+      // pointer past its end read memory that isn't the ROM's (the app ended). The pages left out keep what the TLB says,
+      // so such a read is a TLB miss for the game's own handler, as on the console and in the interpreters.
+      for(n=0x7F000;n<0x80000&&addr+((size_t)(n-0x7F000)<<12)+4096<=rom_size;n++) {
         g_dev.r4300.new_dynarec_hot_state.memory_map[n]=(((uintptr_t)(rom_addr+addr-0x7F000000))>>2)|WRITE_PROTECT;
       }
     }

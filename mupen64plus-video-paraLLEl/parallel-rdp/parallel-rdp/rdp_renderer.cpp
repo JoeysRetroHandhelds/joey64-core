@@ -23,6 +23,7 @@
 #define NOMINMAX
 #include "rdp_renderer.hpp"
 #include "one_compile.hpp"
+#include "joey_gpu_note.hpp"
 #include "../../joey/rg353p_native.hpp"
 #include "rdp_device.hpp"
 #include "logging.hpp"
@@ -1357,6 +1358,7 @@ void Renderer::ra_copy(Vulkan::Buffer &dst, Vulkan::Buffer &src)
 	             VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
 	             VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
 	cmd->copy_buffer(dst, src);
+	Vulkan::JoeyGpuNote::work().kept.fetch_add(1, std::memory_order_relaxed);
 	cmd->barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
 	             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT,
 	             VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
@@ -1372,6 +1374,13 @@ void Renderer::ra_state(bool restore)
 	{ joey_flush_tag = 4; flush_queues(); }
 	flush_deferred_upscaled();
 	submit_to_queue();
+
+	// Nothing drawn, loaded or uploaded since the last copy: both sides still hold the same (2026-12-25). It also must not
+	// copy then: a copy only goes to the GPU with the next real submit, so in a stretch without drawing (GoldenEye's black
+	// screens) four a frame piled up, and the first draw after it sent them all at once: 2446 in one submit, more than
+	// Android lets a GPU work on (Adreno 735 and 740: device lost). N64_RA_COPY_ALWAYS=1 (dev): as before.
+	static const bool always = getenv("N64_RA_COPY_ALWAYS") && atoi(getenv("N64_RA_COPY_ALWAYS")) == 1;
+	const bool same = !always && ra_saved.valid && ra_saved.work == stream_work;
 
 	auto make = [&](Vulkan::BufferHandle &h, const Vulkan::Buffer &like) {
 		if (!h || h->get_create_info().size != like.get_create_info().size)
@@ -1411,12 +1420,16 @@ void Renderer::ra_state(bool restore)
 			ra_saved.valid = false;
 			return;
 		}
-		ra_copy(*ra_saved.hidden_rdram, *hidden_rdram);
-		ra_copy(*ra_saved.tmem, *tmem);
+		if (!same)
+		{
+			ra_copy(*ra_saved.hidden_rdram, *hidden_rdram);
+			ra_copy(*ra_saved.tmem, *tmem);
+		}
 		// Not the upscaled copy (64 MB at 4x, two copies a frame cost a quarter of the frame rate on the Thor):
 		// it only feeds the picture, and update_upscaled_domain_pre rewrites its samples from the 1x RDRAM and
 		// hidden bits wherever the put-back RDRAM differs from what the extra frames left.
 		ra_saved.valid = true;
+		ra_saved.work = stream_work;
 	}
 	else
 	{
@@ -1428,8 +1441,12 @@ void Renderer::ra_state(bool restore)
 		stream.scissor_state = ra_saved_cpu.scissor_state;
 		stream.static_raster_state = ra_saved_cpu.static_raster_state;
 		stream.depth_blend_state = ra_saved_cpu.depth_blend_state;
-		ra_copy(*hidden_rdram, *ra_saved.hidden_rdram);
-		ra_copy(*tmem, *ra_saved.tmem);
+		if (!same)
+		{
+			ra_copy(*hidden_rdram, *ra_saved.hidden_rdram);
+			ra_copy(*tmem, *ra_saved.tmem);
+		}
+		ra_saved.work = stream_work;
 	}
 }
 
@@ -4334,6 +4351,13 @@ void Renderer::submit_tile_binning_combined(Vulkan::CommandBuffer &cmd, bool ups
 	unsigned num_meta_tiles_y = (num_tiles_y + meta_tiles_y - 1) / meta_tiles_y;
 	cmd.dispatch(num_primitives_32, num_meta_tiles_x, num_meta_tiles_y);
 
+	{
+		auto &work = Vulkan::JoeyGpuNote::work();
+		(upscale ? work.passes_upscaled : work.passes).fetch_add(1, std::memory_order_relaxed);
+		work.triangles.fetch_add(push.num_primitives, std::memory_order_relaxed);
+		work.tiles.fetch_add(num_tiles_x * num_tiles_y, std::memory_order_relaxed);
+	}
+
 	if (caps.timestamp >= 2)
 	{
 		end_ts = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
@@ -6359,7 +6383,10 @@ bool Renderer::should_render_upscaled() const
 void Renderer::ensure_command_buffer()
 {
 	if (!stream.cmd)
+	{
 		stream.cmd = device->request_command_buffer(Vulkan::CommandBuffer::Type::AsyncCompute);
+		stream_work++;
+	}
 
 	if (!caps.ubershader && indirect_dispatch_buffer && !joey_indirect_cleared)
 	{

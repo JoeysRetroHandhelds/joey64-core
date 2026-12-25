@@ -60,15 +60,23 @@ void FenceHolder::wait()
 		info.semaphoreCount = 1;
 		info.pSemaphores = &timeline_semaphore;
 		info.pValues = &timeline_value;
-		if (joey_wait_semaphores(table, device->get_device(), &info) != VK_SUCCESS)
-			LOGE("Failed to wait for timeline semaphore!\n");
+		const VkResult r = joey_wait_semaphores(table, device->get_device(), &info);
+		if (r != VK_SUCCESS)
+		{
+			if (joey_log_gpu_failure())
+				LOGE("Failed to wait for timeline semaphore! (%d)\n", int(r));
+		}
 		else
 			observed_wait = true;
 	}
 	else
 	{
-		if (joey_wait_fences(table, device->get_device(), 1, &fence) != VK_SUCCESS)
-			LOGE("Failed to wait for fence!\n");
+		const VkResult r = joey_wait_fences(table, device->get_device(), 1, &fence);
+		if (r != VK_SUCCESS)
+		{
+			if (joey_log_gpu_failure())
+				LOGE("Failed to wait for fence! (%d)\n", int(r));
+		}
 		else
 			observed_wait = true;
 	}
@@ -111,6 +119,8 @@ bool FenceHolder::wait_timeout(uint64_t timeout)
 			ret = table.vkGetFenceStatus(device->get_device(), fence) == VK_SUCCESS;
 		else
 			ret = table.vkWaitForFences(device->get_device(), 1, &fence, VK_TRUE, timeout) == VK_SUCCESS;
+		if (ret)
+			JoeyGpuNote::waited(fence);
 	}
 
 	if (ret)

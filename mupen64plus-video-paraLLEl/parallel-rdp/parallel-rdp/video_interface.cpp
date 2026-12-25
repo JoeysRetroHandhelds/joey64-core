@@ -22,6 +22,7 @@
 
 #define NOMINMAX
 #include "video_interface.hpp"
+#include "joey_gpu_note.hpp"
 #include <unordered_set>
 #include "rdp_renderer.hpp"
 #include "luts.hpp"
@@ -1878,6 +1879,7 @@ Vulkan::ImageHandle VideoInterface::scanout(VkImageLayout target_layout, const S
 		prev_blend_image.reset();
 	}
 
+	Vulkan::JoeyGpuNote::work().pictures.fetch_add(1, std::memory_order_relaxed);
 	// N64_VI_HASH=<n> (dev): a hash of every n-th picture's pixels, to compare two builds' or switches' pictures.
 	static const unsigned hash_every = [] { const char *e = getenv("N64_VI_HASH"); return e ? unsigned(atoi(e)) : 0u; }();
 	if (hash_every && scale_image && frame_count % hash_every == 0)

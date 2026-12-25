@@ -21,6 +21,7 @@
  */
 
 #include "rdp_device.hpp"
+#include "joey_gpu_note.hpp"
 #include "rdp_common.hpp"
 #include <chrono>
 #include <algorithm>
@@ -687,6 +688,7 @@ void CommandProcessor::texpack_grow_run()
 			if (copy_rows)
 			{
 				const VkImageSubresourceLayers sub = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+				Vulkan::JoeyGpuNote::work().textures.fetch_add(1, std::memory_order_relaxed);
 				cmd->copy_image(img->get_image(), old->get_image(), { 0, 0, 0 }, { 0, 0, 0 }, { w, copy_rows, 1 }, sub, sub);
 			}
 			cmd->barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
