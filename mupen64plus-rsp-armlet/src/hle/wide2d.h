@@ -340,6 +340,27 @@ static inline int wide2d_over(void) { return !g_wide2d_cur && g_w2s.world && g_w
 /* The pieces k0..k1, which don't cover each other: background are those that fill a band across the picture, rows covered over 0.9 of its
  * width one after the other, half its height or pieces 16 pixels wide at least (a line of text is neither). Text above or below is not
  * background; a low band with a step in it is one item and none is (Paper Mario's status bar: all of it moves). 1 when there is one. */
+/* A smaller piece that the pieces from side to side in k0..k1 cover: an item under them (the last digit of F-Zero X's counter, drawn right
+ * before the strips of one line that darken the picture). lines: from where to where the wide one of each line goes, from the picture's top. */
+#define W2_LINES 320
+static inline void wide2d_lines(const struct wide2d_run *q, const struct wide2d_win *w, int k0, int k1, int16_t (*lines)[2])
+{
+    memset(lines, 0, W2_LINES * sizeof(*lines));
+    for (int k = k0; k < k1; k++) {
+        const struct wide2d_piece *o = &q->p[k];
+        if ((o->r - o->l) * 10 >= (w->r - w->l) * 9)
+            for (int y = (o->t - w->t) >> 2; y < (o->b - w->t) >> 2; y++)
+                if (y >= 0 && y < W2_LINES) { lines[y][0] = o->l; lines[y][1] = o->r; }
+    }
+}
+static inline int wide2d_beneath(const struct wide2d_piece *p, const struct wide2d_win *w, int16_t (*lines)[2])
+{
+    int t = p->t > w->t ? (p->t - w->t) >> 2 : 0, b = ((p->b < w->b ? p->b : w->b) - w->t) >> 2;
+    if ((p->r - p->l) * 10 >= (w->r - w->l) * 9 || p->l <= w->l || p->r >= w->r || b <= t || b > W2_LINES)      /* (one at the side is the band's edge) */
+        return 0;
+    while (t < b && lines[t][0] <= p->l && lines[t][1] >= p->r) t++;
+    return t == b;
+}
 /* covered along all four sides of the picture */
 static inline int wide2d_rim(const struct wide2d_grid *g)
 {
@@ -352,6 +373,7 @@ static inline int wide2d_rim(const struct wide2d_grid *g)
 static inline int wide2d_whole(struct wide2d_run *q, struct wide2d_grid *g, const struct wide2d_win *w, int k0, int k1)
 {
     int W = w->r - w->l, H = w->b - w->t, l = g->l > w->l ? g->l : w->l, r = g->r < w->r ? g->r : w->r, found = 0;
+    int16_t lines[W2_LINES][2];
     wide2d_merge(g);
     if (!g->n || (r - l) * 10 < W * 9)
         return 0;
@@ -416,8 +438,9 @@ static inline int wide2d_whole(struct wide2d_run *q, struct wide2d_grid *g, cons
             continue;
         if (low && t > w->t + 16 && b < w->b - 16 && wide2d_over())                 /* (a banner over the world, clear of the top and the bottom: Snowboard Kids 2's logo) */
             continue;
+        wide2d_lines(q, w, k0, k1, lines);
         for (int k = k0; k < k1; k++)
-            if (W2_ROW(&q->p[k]) >= y0 && W2_ROW(&q->p[k]) < y1) {
+            if (W2_ROW(&q->p[k]) >= y0 && W2_ROW(&q->p[k]) < y1 && !wide2d_beneath(&q->p[k], w, lines)) {
                 wide2d_keep(q, q->p[k].id);
                 found = 1;
             }

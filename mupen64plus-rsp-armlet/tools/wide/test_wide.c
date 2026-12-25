@@ -644,6 +644,18 @@ static void layout(void)
     game(320, 0, 0, 320, 240); run(q, n, 1, 1024, 0x05000000u); g_w2s.rr.i = g_w2s.rr.n = 0; d = 0;
     for (int i = 0; i < n; i++) { if (i == 7) continue; ncap = 0; trect(q[i].l, q[i].t, q[i].r, q[i].b, 0, 1024, (uint32_t)(2 + 10 * i + 10) * 4, 1); d += CL(0) == q[i].l && CR(0) == q[i].r; }
     CHECK(d == 19, "one of a layer's rectangles left out: %d kept (want 19)", d);
+    /* a counter's digits right before a shade of one-line strips (F-Zero X's retired screen): the strips stay, every digit is squeezed; the same
+     * over a tiled background in the run, which stays too */
+    for (int bg = 0; bg < 2; bg++) {
+        static const double x[5][4] = { { 118, 20, 146, 52 }, { 146, 20, 174, 52 }, { 172, 40, 180, 52 }, { 180, 40, 188, 52 }, { 187, 40, 195, 52 } };
+        for (n = 0; n < (bg ? 20 : 0); n++) { q[n].l = n & 1 ? 160 : 12; q[n].r = n & 1 ? 308 : 160; q[n].t = 16 + n / 2 * 20.75; q[n].b = q[n].t + 20.75; }
+        for (int i = 0; i < 5; i++, n++) { q[n].l = x[i][0]; q[n].t = x[i][1]; q[n].r = x[i][2]; q[n].b = x[i][3]; }
+        for (int y = 16; y < 224; y++, n++) { q[n].l = 12; q[n].r = 308; q[n].t = y; q[n].b = y + 1; }
+        game(320, 12, 16, 308, 224); d = run(q, n, 1, 1024, 0x05000000u); CHECK(d == n - 5, "digits under a shade of lines%s: %d kept (want %d)", bg ? " on tiles" : "", d, n - 5);
+    }
+    /* a picture in two columns, the wide one nearly from side to side: the narrow one stays with it (J.League Eleven Beat 1997's title) */
+    for (n = 0; n < 40; n++) { q[n].l = n < 20 ? 0 : 308.5; q[n].r = n < 20 ? 308.5 : 318.5; q[n].t = n % 20 * 12; q[n].b = q[n].t + 12; }
+    game(320, 0, 0, 320, 240); d = run(q, n, 1, 1024, 0x05000000u); CHECK(d == n, "a picture in two columns: %d of %d kept", d, n);
     /* flat tiles with a matrix each: Super Mario 64's title, 4 x 3 of 80; 9 x 6 of 64 that go on past the picture's sides; icons; a title over tiles */
     for (int gbi = 0; gbi < 3; gbi++) for (int push = 0; push < 2; push++) for (int fan = 0; fan < 2; fan++) {
         for (n = 0; n < 12; n++) { q[n].l = n % 4 * 80; q[n].r = q[n].l + 80; q[n].t = n / 4 * 80; q[n].b = q[n].t + 80; }
