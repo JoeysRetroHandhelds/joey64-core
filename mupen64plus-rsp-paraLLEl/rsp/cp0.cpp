@@ -253,7 +253,8 @@ extern "C"
 		if (rdram_read_guard)
 		{
 			rdram_dma_guard_src = 1;
-			rdram_read_guard(source & 0x7FFFFC, (count + 1) * (length + skip));
+			if (source < 0x800000)
+				rdram_read_guard(source, (count + 1) * (length + skip));
 			rdram_dma_guard_src = 0;
 		}
 #endif
@@ -261,7 +262,7 @@ extern "C"
 		do
 		{
 			const uint32_t dest_start = dest & 0x1FFC;
-			const uint32_t source_start = source & 0x7FFFFC;
+			const uint32_t source_start = source & 0xFFFFFC;
 			if (rsp->fast_dma && (dest_start & 0xfff) + length <= 0x1000 && source_start + length <= 0x800000)
 			{
 				// The row neither wraps in RDRAM nor straddles DMEM / IMEM: plain copy.
@@ -285,9 +286,10 @@ extern "C"
 			unsigned j = 0;
 			do
 			{
-				uint32_t source_addr = (source + j) & 0x7FFFFC;
+				uint32_t source_addr = (source + j) & 0xFFFFFC;
 				uint32_t dest_addr = (dest + j) & 0x1FFC;
-				uint32_t word = rsp->rdram[source_addr >> 2];
+				// Past the 8 MB of RDRAM: zeros (it wrapped to the start of memory; parallel-n64 0a7bf964).
+				uint32_t word = source_addr < 0x800000 ? rsp->rdram[source_addr >> 2] : 0;
 
 				if ((dest_addr & 0x1000) && rsp->fast_dma)
 					changed |= copy_to_imem(rsp, dest_addr & 0xfff, &word, 4); // a row that wraps (N64_RSP_BJIT=1)
@@ -377,12 +379,12 @@ extern "C"
 		// Dev (low-end, 2026-12-08): N64_RDP_ASYNC_GUARD_RSP=0 leaves the microcode's DMA out of the guard (as before the
 		// 0.2.14 release audit), to measure what this hook costs async Mali (Banjo / OoT 26-57% slower than 0.2.13).
 		static const int rsp_guard = !(getenv("N64_RDP_ASYNC_GUARD_RSP") && getenv("N64_RDP_ASYNC_GUARD_RSP")[0] == '0');
-		if (rdram_dma_guard && rsp_guard)
+		if (rdram_dma_guard && rsp_guard && dest < 0x800000)
 		{
 			// 1: one run of bytes, all written; 2: the range holds skip gaps the DMA doesn't write (N64_AGUARD_FORWARD
 			// forwards only whole runs: a gap may hold drawn bytes still to come back).
-			rdram_dma_guard_src = skip == 0 ? 1 : 2;
-			rdram_dma_guard(dest & 0x7FFFFC, (count + 1) * (length + skip));
+			rdram_dma_guard_src = skip == 0 && dest + (count + 1) * length <= 0x800000 ? 1 : 2;
+			rdram_dma_guard(dest, (count + 1) * (length + skip));
 			rdram_dma_guard_src = 0;
 		}
 
@@ -390,7 +392,7 @@ extern "C"
 		do
 		{
 			const uint32_t source_start = source & 0x1FFC;
-			const uint32_t dest_start = dest & 0x7FFFFC;
+			const uint32_t dest_start = dest & 0xFFFFFC;
 			if (rsp->fast_dma && (source_start & 0xfff) + length <= 0x1000 && dest_start + length <= 0x800000)
 			{
 				// From beebono's fork (N64_RSP_BJIT=1 only): one memcpy per row.
@@ -409,14 +411,15 @@ extern "C"
 			do
 			{
 				uint32_t source_addr = (source + j) & 0x1FFC;
-				uint32_t dest_addr = (dest + j) & 0x7FFFFC;
+				uint32_t dest_addr = (dest + j) & 0xFFFFFC;
 
+				j += 4;
+				if (dest_addr >= 0x800000)
+					continue; // past RDRAM: nothing is written
 				NAT_DMA_ROW_BEFORE(dest_addr, 4);
 				rsp->rdram[dest_addr >> 2] =
 				    (source_addr & 0x1000) ? rsp->imem[(source_addr & 0xfff) >> 2] : rsp->dmem[source_addr >> 2];
 				NAT_DMA_ROW_AFTER(dest_addr, 4);
-
-				j += 4;
 			} while (j < length);
 
 			source += length;

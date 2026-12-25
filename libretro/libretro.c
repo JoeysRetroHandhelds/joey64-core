@@ -2289,6 +2289,9 @@ void retro_run (void)
     }
 #endif
 
+    /* Joey64: a cheat turned off since the last frame: put back what it changed */
+    cheat_undo_removed(&g_cheat_ctx, &g_dev.r4300);
+
     co_switch(game_thread);
 
     /* N64_RDP_ADAPT (dev switch): dento's sleepTime, game time against wall time since the last reset, once a frame. A frame
@@ -2351,6 +2354,8 @@ void retro_run (void)
     }
 }
 
+static void state_hooks(void);
+
 void retro_reset (void)
 {
     /* Joey64 (2026-11-16): a hard reset (power off and on), not the Reset button's soft one. The soft reset raises the
@@ -2363,6 +2368,8 @@ void retro_reset (void)
     const char *soft = getenv("N64_SOFT_RESET");
     if (armlet_wide_start)
         armlet_wide_start();
+    cheat_originals_forget();
+    state_hooks(); /* reset_hard_handler waits for the RDP before it clears RDRAM */
     CoreDoCommand(M64CMD_RESET, soft && *soft == '1' ? 0 : 1, (void*)0);
 }
 
@@ -2502,6 +2509,9 @@ static uint32_t ra_gen_next;
 static void state_hooks(void)
 {
    savestates_rdp_scissor = current_rdp_type == RDP_PLUGIN_PARALLEL ? parallel_state_scissor : NULL;
+#if !defined(_WIN32)
+   savestates_load_settle = current_rdp_type == RDP_PLUGIN_PARALLEL ? parallel_state_settle : NULL;
+#endif
 }
 
 static int ra_cow_allowed(void)
@@ -2577,11 +2587,24 @@ static void rb_side_load(uint32_t gen)
    g_dev.ai.samples_format_changed = s->ai_format_changed;
 }
 
+/* This save is a moment of the frontend's rewind recording. Asked with a call of our own, since GET_SAVESTATE_CONTEXT has no
+ * value for it; a frontend that doesn't know the call (RetroArch) isn't asked again, and all its saves wait for the RDP. */
+#define JOEY64_ENVIRONMENT_GET_REWIND_SAVE (RETRO_ENVIRONMENT_PRIVATE | 0x64)
+static int rewind_save(void)
+{
+   static int known = 1;
+   int on = 0;
+   if (known && !environ_cb(JOEY64_ENVIRONMENT_GET_REWIND_SAVE, &on))
+      known = on = 0;
+   return on;
+}
+
 bool retro_serialize(void *data, size_t size)
 {
    if (initializing)
       return false;
    state_hooks();
+   savestates_rewind_save = rewind_save();
    /* both ways below write the whole state into data (audit 3 L3: a guard, the host always passes this size) */
    if (!data || size < retro_serialize_size())
       return false;
@@ -2826,6 +2849,7 @@ unsigned retro_api_version(void) { return RETRO_API_VERSION; }
 
 void retro_cheat_reset(void)
 {
+    cheat_list_changing();
     cheat_delete_all(&g_cheat_ctx);
     /* Joey64 (2026-12-06): the ROM database's own fixes (its Cheat0 lines, e.g. Star Revenge 4.9's osViBlack) stay on
      * when the frontend resets its cheats; before, any cheat change dropped them until the next start. */

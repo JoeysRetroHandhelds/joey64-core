@@ -65,6 +65,8 @@ extern int savestates_ra_context; /* 1: run-ahead's own state, 2: and copy-on-wr
 /* set by libretro.c: parallel-RDP's scissor, two words read (restore 0) or put back; null words: a state without them */
 extern void (*savestates_rdp_scissor)(uint32_t *words, int restore);
 extern void (*savestates_rdp_settle)(void); /* set by libretro.c: parallel-RDP's settle for run-ahead */
+extern void (*savestates_load_settle)(void); /* the same before any other load */
+extern int savestates_rewind_save; /* set by libretro.c: this save is a moment of the frontend's rewind recording */
 /* audit 3 L2: the next save writes savestates_ra_gen into its mark (0: none); a load leaves the state's in
  * savestates_loaded_gen */
 extern unsigned int savestates_ra_gen, savestates_loaded_gen;

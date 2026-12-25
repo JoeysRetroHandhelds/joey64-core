@@ -517,6 +517,9 @@ void reset_hard_handler(void* opaque)
 #endif
 #endif
 
+    /* what the RDP still draws must not land in the cleared RDRAM (savestates.c, savestates_load_settle) */
+    if (savestates_load_settle)
+        savestates_load_settle();
     poweron_device(dev);
 
     pif_bootrom_hle_execute(r4300);
