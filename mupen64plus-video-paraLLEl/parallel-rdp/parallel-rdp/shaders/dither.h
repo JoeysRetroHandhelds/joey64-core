@@ -67,12 +67,4 @@ void dither_coefficients(int x, int y, int dither_mode_rgb, int dither_mode_alph
 	}
 }
 
-#if SCALE_ANY
-// Joey64: the colour dither of one sample of a primitive drawn at native resolution, rgb_dith the pixel's.
-int dither_sample(int x, int y, int dither_mode_rgb, int rgb_dith)
-{
-	return dither_mode_rgb < 2 ? int(dither_matrices[dither_mode_rgb][(y & 3) * 4 + (x & 3)]) * 73 : rgb_dith;
-}
-#endif
-
 #endif
