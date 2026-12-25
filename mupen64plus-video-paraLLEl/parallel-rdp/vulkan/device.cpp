@@ -1902,7 +1902,7 @@ VkResult Device::queue_submit(VkQueue queue, uint32_t count, const VkSubmitInfo2
 }
 
 // Joey64: the submit in the ring for a lost GPU (joey_gpu_note.hpp), with the timeline value that tells it is done.
-static void joey_note_submit(size_t count, const VkSubmitInfo2 *submits, VkResult result)
+static void joey_note_submit(size_t count, const VkSubmitInfo2 *submits, VkFence fence, VkResult result)
 {
 	uint32_t commands = 0;
 	VkSemaphore timeline = VK_NULL_HANDLE;
@@ -1918,7 +1918,7 @@ static void joey_note_submit(size_t count, const VkSubmitInfo2 *submits, VkResul
 			value = submits[i].pSignalSemaphoreInfos[k].value;
 		}
 	}
-	JoeyGpuNote::submitted('c', commands, timeline, value, int(result));
+	JoeyGpuNote::submitted('c', commands, timeline, value, int(result), fence);
 }
 
 VkResult Device::submit_batches(Helper::BatchComposer &composer, VkQueue queue, VkFence fence, int profiling_iteration)
@@ -1930,7 +1930,7 @@ VkResult Device::submit_batches(Helper::BatchComposer &composer, VkQueue queue, 
 	const int test = joey_test_submit();
 	VkResult result = test == 1 ? VK_ERROR_DEVICE_LOST : test == 2 ? VK_SUCCESS :
 	                  queue_submit(queue, uint32_t(submits.size()), submits.data(), fence);
-	joey_note_submit(submits.size(), submits.data(), result);
+	joey_note_submit(submits.size(), submits.data(), fence, result);
 	if (result == VK_ERROR_DEVICE_LOST)
 		joey_note_gpu_lost(1, "a submit was refused", result);
 

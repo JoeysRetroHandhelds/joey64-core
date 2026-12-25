@@ -119,6 +119,8 @@ bool FenceHolder::wait_timeout(uint64_t timeout)
 			ret = table.vkGetFenceStatus(device->get_device(), fence) == VK_SUCCESS;
 		else
 			ret = table.vkWaitForFences(device->get_device(), 1, &fence, VK_TRUE, timeout) == VK_SUCCESS;
+		if (ret)
+			JoeyGpuNote::waited(fence);
 	}
 
 	if (ret)

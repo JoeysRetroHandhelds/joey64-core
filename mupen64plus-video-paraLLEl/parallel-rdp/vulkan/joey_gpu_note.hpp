@@ -26,7 +26,7 @@ static inline uint64_t now_ns()
 // Work recorded since the last submit. Reset by the submit that takes it along; a few counts may land in the next one.
 struct Work
 {
-	std::atomic<uint32_t> passes{0}, passes_upscaled{0}, triangles{0}, tiles{0}, pictures{0};
+	std::atomic<uint32_t> passes{0}, passes_upscaled{0}, triangles{0}, tiles{0}, pictures{0}, textures{0}, kept{0};
 };
 inline Work &work() { static Work w; return w; }
 
@@ -34,9 +34,10 @@ struct Submit
 {
 	std::atomic<uint64_t> at{0};
 	uint32_t number, frame;
-	uint32_t passes, passes_upscaled, triangles, tiles, pictures, commands;
+	uint32_t passes, passes_upscaled, triangles, tiles, pictures, textures, kept, commands;
 	VkSemaphore timeline;
 	uint64_t value;
+	std::atomic<VkFence> fence; // without timeline semaphores (Vulkan 1.1)
 	int result;
 	char owner; // 'c' the core, 'p' the frontend's picture, 's' its frame that isn't shown, 'i' in-between pictures
 };
@@ -58,12 +59,13 @@ struct Ring
 	Submit submits[Submits];
 	Pipeline pipelines[Pipelines];
 	std::atomic<uint32_t> submitted{0}, built{0}, frame{0};
+	std::atomic<uint32_t> fenced{0}; // the newest submit whose fence a wait saw signalled: it and all before it are done
 	std::atomic<int> building{0};
 	std::atomic<uint64_t> building_since{0};
 };
 inline Ring &ring() { static Ring r; return r; }
 
-static inline void submitted(char owner, uint32_t commands, VkSemaphore timeline, uint64_t value, int result)
+static inline void submitted(char owner, uint32_t commands, VkSemaphore timeline, uint64_t value, int result, VkFence fence = VK_NULL_HANDLE)
 {
 	Ring &r = ring();
 	const uint32_t n = r.submitted.fetch_add(1, std::memory_order_relaxed);
@@ -74,8 +76,9 @@ static inline void submitted(char owner, uint32_t commands, VkSemaphore timeline
 	s.commands = commands;
 	s.timeline = timeline;
 	s.value = value;
+	s.fence.store(fence, std::memory_order_relaxed);
 	s.result = result;
-	s.passes = s.passes_upscaled = s.triangles = s.tiles = s.pictures = 0;
+	s.passes = s.passes_upscaled = s.triangles = s.tiles = s.pictures = s.textures = s.kept = 0;
 	if (owner == 'c')
 	{
 		Work &w = work();
@@ -84,8 +87,24 @@ static inline void submitted(char owner, uint32_t commands, VkSemaphore timeline
 		s.triangles = w.triangles.exchange(0, std::memory_order_relaxed);
 		s.tiles = w.tiles.exchange(0, std::memory_order_relaxed);
 		s.pictures = w.pictures.exchange(0, std::memory_order_relaxed);
+		s.textures = w.textures.exchange(0, std::memory_order_relaxed);
+		s.kept = w.kept.exchange(0, std::memory_order_relaxed);
 	}
 	s.at.store(now_ns(), std::memory_order_release);
+}
+
+static inline void waited(VkFence fence)
+{
+	Ring &r = ring();
+	const uint32_t total = r.submitted.load(std::memory_order_acquire);
+	for (uint32_t i = total; i > 0 && i + Submits > total; i--)
+	{
+		if (r.submits[(i - 1) % Submits].fence.load(std::memory_order_relaxed) != fence)
+			continue;
+		if (r.fenced.load(std::memory_order_relaxed) < i)
+			r.fenced.store(i, std::memory_order_relaxed);
+		return;
+	}
 }
 
 static inline void waited(VkSemaphore semaphore, uint64_t value)
@@ -148,8 +167,12 @@ static inline int state(const Submit &s, const Query &query)
 {
 	if (s.result != 0)
 		return -1;
-	if (s.timeline == VK_NULL_HANDLE)
+	if (s.owner != 'c')
 		return -3;
+	if (s.number <= ring().fenced.load(std::memory_order_relaxed))
+		return 1;
+	if (s.timeline == VK_NULL_HANDLE)
+		return -2;
 	for (auto &t : ring().timelines)
 		if (t.semaphore.load(std::memory_order_relaxed) == s.timeline && t.value.load(std::memory_order_relaxed) >= s.value)
 			return 1;
@@ -189,8 +212,8 @@ static inline int write(char *out, int size, const Query &query)
 			continue;
 		text.put("submit %u, frame %u, %.0f ms ago: ", s.number, s.frame, double(now - at) / 1e6);
 		if (s.owner == 'c')
-			text.put("%u passes (%u upscaled), %u triangles, %u tiles, %u pictures, %u command buffers",
-			         s.passes + s.passes_upscaled, s.passes_upscaled, s.triangles, s.tiles, s.pictures, s.commands);
+			text.put("%u passes (%u upscaled), %u triangles, %u tiles, %u pictures, %u texture pack copies, %u run-ahead copies, %u command buffers",
+			         s.passes + s.passes_upscaled, s.passes_upscaled, s.triangles, s.tiles, s.pictures, s.textures, s.kept, s.commands);
 		else
 			text.put("%s", s.owner == 'p' ? "picture to the screen" : s.owner == 's' ? "frame not shown" : "in-between pictures");
 		const int st = state(s, query);

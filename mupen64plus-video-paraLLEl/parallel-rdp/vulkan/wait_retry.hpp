@@ -137,9 +137,13 @@ static inline VkResult joey_wait_done(const char *what, const Wait &wait)
 static inline VkResult joey_wait_fences(const VolkDeviceTable &table, VkDevice device, uint32_t count,
                                         const VkFence *fences)
 {
-	return joey_wait_done("vkWaitForFences", [&](uint64_t timeout) {
+	const VkResult r = joey_wait_done("vkWaitForFences", [&](uint64_t timeout) {
 		return table.vkWaitForFences(device, count, fences, VK_TRUE, timeout);
 	});
+	if (r == VK_SUCCESS)
+		for (uint32_t i = 0; i < count; i++)
+			JoeyGpuNote::waited(fences[i]);
+	return r;
 }
 
 static inline VkResult joey_wait_semaphores(const VolkDeviceTable &table, VkDevice device,
