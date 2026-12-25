@@ -10,6 +10,15 @@
 #include <stdlib.h>
 #include <string.h>
 
+// The core's DMA hooks (async parallel-RDP's guards): none here
+extern "C"
+{
+	void (*rdram_dma_guard)(uint32_t, uint32_t);
+	void (*rdram_read_guard)(uint32_t, uint32_t);
+	void (*rdram_dma_guard_end)(void);
+	int rdram_dma_guard_src;
+}
+
 namespace RSP
 {
 RSP_INFO rsp;
@@ -106,7 +115,7 @@ int main(int argc, char **argv)
 				uint32_t s = d + r * (l + skip), t = c + r * l;
 				for (unsigned j = 0; j < l; j += 4)
 				{
-					uint32_t sa = (s + j) & 0x7FFFFC, da = (t + j) & 0x1FFC;
+					uint32_t sa = (s + j) & 0x7FFFFC, da = (t & 0x1000) | ((t + j) & 0xFFC);
 					bool same = mode == 0 ? true : mode == 1 ? ((da >> 8) & 1) : mode == 2 ? (rnd() % 16 != 0) : (rnd() % 2);
 					if ((da & 0x1000) && same)
 						a.rdram[sa >> 2] = a.imem[(da & 0xfff) >> 2];

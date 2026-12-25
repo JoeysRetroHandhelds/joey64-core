@@ -217,6 +217,14 @@ extern "C"
 		return changed;
 	}
 
+	// An SP DMA stays in the 4 KB it starts in: the address wraps from the end of DMEM to its start (IMEM likewise), also
+	// from row to row. It ran on from DMEM into IMEM, so libdragon's depth clear (one DMA of 40 rows of 3840 bytes from a
+	// filled DMEM) put microcode into every second 4 KB of the depth buffer: fog coloured stripes in Half-Life 64.
+	static inline uint32_t sp_dma_add(uint32_t addr, uint32_t n)
+	{
+		return (addr & 0x1000) | ((addr + n) & 0xfff);
+	}
+
 	static int rsp_dma_read(RSP::CPUState *rsp)
 	{
 		uint32_t length_reg = *rsp->cp0.cr[CP0_REGISTER_DMA_READ_LENGTH];
@@ -236,6 +244,9 @@ extern "C"
 		unsigned i = 0;
 		uint32_t source = *rsp->cp0.cr[CP0_REGISTER_DMA_DRAM];
 		uint32_t dest = *rsp->cp0.cr[CP0_REGISTER_DMA_CACHE];
+#ifdef PARALLEL_INTEGRATION
+		const uint32_t dest_first = dest;
+#endif
 		// Joey64 (2026-11-13): an RSP program that never halts and waits for the CPU by reading the same RDRAM again
 		// and again (Thornmarked's microcode) held the emulation thread for good: the core runs a task until it halts,
 		// and only an SP_STATUS polling loop gave the CPU its turn (MFC0_count).
@@ -279,7 +290,7 @@ extern "C"
 					}
 				}
 				source += length + skip;
-				dest += length;
+				dest = sp_dma_add(dest, length);
 				continue;
 			}
 
@@ -287,7 +298,7 @@ extern "C"
 			do
 			{
 				uint32_t source_addr = (source + j) & 0xFFFFFC;
-				uint32_t dest_addr = (dest + j) & 0x1FFC;
+				uint32_t dest_addr = sp_dma_add(dest, j) & 0x1FFC;
 				// Past the 8 MB of RDRAM: zeros (it wrapped to the start of memory; parallel-n64 0a7bf964).
 				uint32_t word = source_addr < 0x800000 ? rsp->rdram[source_addr >> 2] : 0;
 
@@ -312,12 +323,12 @@ extern "C"
 			} while (j < length);
 
 			source += length + skip;
-			dest += length;
+			dest = sp_dma_add(dest, length);
 		} while (++i <= count);
 
 #ifdef PARALLEL_INTEGRATION
-		if (rsp_wide_dma && (length == 64 || length == 72) && count == 0 && !((dest - length) & 0x1000) && ((dest - length) & 0xfff) <= 0xfc0)
-			rsp_wide_dma(rsp->dmem + (((dest - length) & 0xfff) >> 2)); // (72: F3DEX 0.96 and 1.00 give the length as 64, not 63)
+		if (rsp_wide_dma && (length == 64 || length == 72) && count == 0 && !(dest_first & 0x1000) && (dest_first & 0xfff) <= 0xfc0)
+			rsp_wide_dma(rsp->dmem + ((dest_first & 0xfff) >> 2)); // (72: F3DEX 0.96 and 1.00 give the length as 64, not 63)
 #endif
 
 		*rsp->cp0.cr[CP0_REGISTER_DMA_DRAM] = source;
@@ -401,7 +412,7 @@ extern "C"
 				NAT_DMA_ROW_BEFORE(dest_start, length);
 				memcpy(rsp->rdram + (dest_start >> 2), src, length);
 				NAT_DMA_ROW_AFTER(dest_start, length);
-				source += length;
+				source = sp_dma_add(source, length);
 				dest += length + skip;
 				continue;
 			}
@@ -410,7 +421,7 @@ extern "C"
 
 			do
 			{
-				uint32_t source_addr = (source + j) & 0x1FFC;
+				uint32_t source_addr = sp_dma_add(source, j) & 0x1FFC;
 				uint32_t dest_addr = (dest + j) & 0xFFFFFC;
 
 				j += 4;
@@ -422,7 +433,7 @@ extern "C"
 				NAT_DMA_ROW_AFTER(dest_addr, 4);
 			} while (j < length);
 
-			source += length;
+			source = sp_dma_add(source, length);
 			dest += length + skip;
 		} while (++i <= count);
 
