@@ -368,6 +368,15 @@ void CommandBuffer::barrier(const VkDependencyInfo &dep)
 	VK_ASSERT(!actual_render_pass);
 	VK_ASSERT(!framebuffer);
 
+	// A barrier from compute to compute ends what wait_for_push_constants waits for.
+	const auto ends = [](VkPipelineStageFlags2 src, VkPipelineStageFlags2 dst) {
+		const VkPipelineStageFlags2 c = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+		return (src & c) != 0 && (dst & c) != 0;
+	};
+	for (uint32_t i = 0; i < dep.memoryBarrierCount; i++)
+		if (ends(dep.pMemoryBarriers[i].srcStageMask, dep.pMemoryBarriers[i].dstStageMask))
+			running_push_constant_size = 0;
+
 #ifdef VULKAN_DEBUG
 	VkPipelineStageFlags2 stages = 0;
 	VkAccessFlags2 access = 0;
@@ -1839,11 +1848,49 @@ void CommandBuffer::bind_pipeline(VkPipelineBindPoint bind_point, VkPipeline pip
 	set_dirty(static_state_clobber);
 }
 
+// On the Adreno 722 a compute dispatch that is still running now and then reads the push constants of the next one, with
+// Turnip and with Qualcomm's driver, although Vulkan asks for no barrier there: single pictures and memory come out wrong. So
+// on that GPU a dispatch whose push constants differ from those of one that may still be running waits for it.
+// N64_PUSH_WAIT=1 does the same on any GPU, 0 on none.
+static bool push_wait_on(const VkPhysicalDeviceProperties &props)
+{
+	static const bool on = [&] {
+		const char *e = getenv("N64_PUSH_WAIT");
+		const bool v = e && *e ? *e == '1' : props.vendorID == VENDOR_ID_QCOM && strstr(props.deviceName, "722") != nullptr;
+		LOGI("wait between dispatches with other push constants: %s (%s)\n", v ? "on" : "off", e && *e ? "N64_PUSH_WAIT" : props.deviceName);
+		return v;
+	}();
+	return on;
+}
+
+void CommandBuffer::wait_for_push_constants()
+{
+	if (!push_wait_on(device->get_gpu_properties()))
+		return;
+	auto &range = pipeline_state.layout->get_resource_layout().push_constant_range;
+	if (range.stageFlags == 0)
+		return;
+	if (running_push_constant_size && (running_push_constant_size != range.size ||
+	                                   memcmp(running_push_constants, bindings.push_constant_data, range.size) != 0))
+	{
+		static std::atomic<uint32_t> waits;
+		const uint32_t n = ++waits;
+		if (n == 1 || n % 10000 == 0)
+			LOGI("push constant waits: %u\n", n);
+		barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+		        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+	}
+	running_push_constant_size = range.size;
+	memcpy(running_push_constants, bindings.push_constant_data, range.size);
+}
+
 VkPipeline CommandBuffer::flush_compute_state(bool synchronous)
 {
 	if (!pipeline_state.program)
 		return VK_NULL_HANDLE;
 	VK_ASSERT(pipeline_state.layout);
+	if (synchronous)
+		wait_for_push_constants();
 
 	if (current_pipeline.pipeline == VK_NULL_HANDLE)
 		set_dirty(COMMAND_BUFFER_DIRTY_PIPELINE_BIT);

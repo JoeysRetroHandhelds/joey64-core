@@ -848,6 +848,10 @@ private:
 
 	CommandBufferDirtyFlags dirty = ~0u;
 	uint32_t dirty_sets_realloc = 0;
+	// The push constants of the compute dispatch that may still be running (0 bytes: none), see wait_for_push_constants.
+	uint8_t running_push_constants[VULKAN_PUSH_CONSTANT_SIZE];
+	uint32_t running_push_constant_size = 0;
+	void wait_for_push_constants();
 	uint32_t dirty_sets_rebind = 0;
 	uint32_t dirty_vbos = 0;
 	uint32_t active_vbos = 0;
