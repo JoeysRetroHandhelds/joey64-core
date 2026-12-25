@@ -752,12 +752,6 @@ M64P_FPU_INLINE void c_un_d(uint32_t* fcr31, const double* source, const double*
 {
     fpu_reset_cause(fcr31);
 
-    if (isnan(*source) || isnan(*target))
-    { 
-        (*fcr31) &= ~FCR31_CMP_BIT;
-        return;
-    }
-
     *fcr31 = (isnan(*source) || isnan(*target))
         ? (*fcr31 |  FCR31_CMP_BIT)
         : (*fcr31 & ~FCR31_CMP_BIT);

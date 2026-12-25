@@ -3960,8 +3960,8 @@ static void fcomp_assemble(int i,struct regstat *i_regs)
     return;
   }
 
-  if((source[i]&0x3e)==0x38) {
-    // sf/ngle - these should throw exceptions for NaNs
+  if((source[i]&0x3f)==0x38) {
+    // sf - this should throw an exception for NaNs
     emit_andimm(fs,~0x800000,fs);
     return;
   }
@@ -3974,7 +3974,7 @@ static void fcomp_assemble(int i,struct regstat *i_regs)
     emit_andimm(fs,~0x800000,fs);
     emit_orimm(fs,0x800000,temp);
     emit_fcmps(30,31);
-    if((source[i]&0x3f)==0x31) emit_csel_vs(temp,fs,fs); // c_un_s
+    if((source[i]&0x3f)==0x31||(source[i]&0x3f)==0x39) emit_csel_vs(temp,fs,fs); // c_un_s, c_ngle_s
     if((source[i]&0x3f)==0x32) emit_csel_eq(temp,fs,fs); // c_eq_s
     if((source[i]&0x3f)==0x33) {emit_csel_eq(temp,fs,fs);emit_csel_vs(temp,fs,fs);} // c_ueq_s
     if((source[i]&0x3f)==0x34) emit_csel_cc(temp,fs,fs); // c_olt_s
@@ -3982,11 +3982,11 @@ static void fcomp_assemble(int i,struct regstat *i_regs)
     if((source[i]&0x3f)==0x36) emit_csel_ls(temp,fs,fs); // c_ole_s
     if((source[i]&0x3f)==0x37) {emit_csel_ls(temp,fs,fs);emit_csel_vs(temp,fs,fs);} // c_ule_s
     if((source[i]&0x3f)==0x3a) emit_csel_eq(temp,fs,fs); // c_seq_s
-    if((source[i]&0x3f)==0x3b) emit_csel_eq(temp,fs,fs); // c_ngl_s
+    if((source[i]&0x3f)==0x3b) {emit_csel_eq(temp,fs,fs);emit_csel_vs(temp,fs,fs);} // c_ngl_s (true for NaNs)
     if((source[i]&0x3f)==0x3c) emit_csel_cc(temp,fs,fs); // c_lt_s
-    if((source[i]&0x3f)==0x3d) emit_csel_cc(temp,fs,fs); // c_nge_s
+    if((source[i]&0x3f)==0x3d) {emit_csel_cc(temp,fs,fs);emit_csel_vs(temp,fs,fs);} // c_nge_s (true for NaNs)
     if((source[i]&0x3f)==0x3e) emit_csel_ls(temp,fs,fs); // c_le_s
-    if((source[i]&0x3f)==0x3f) emit_csel_ls(temp,fs,fs); // c_ngt_s
+    if((source[i]&0x3f)==0x3f) {emit_csel_ls(temp,fs,fs);emit_csel_vs(temp,fs,fs);} // c_ngt_s (true for NaNs)
     return;
   }
   if(opcode2[i]==0x11) {
@@ -3997,7 +3997,7 @@ static void fcomp_assemble(int i,struct regstat *i_regs)
     emit_andimm(fs,~0x800000,fs);
     emit_orimm(fs,0x800000,temp);
     emit_fcmpd(30,31);
-    if((source[i]&0x3f)==0x31) emit_csel_vs(temp,fs,fs); // c_un_d
+    if((source[i]&0x3f)==0x31||(source[i]&0x3f)==0x39) emit_csel_vs(temp,fs,fs); // c_un_d, c_ngle_d
     if((source[i]&0x3f)==0x32) emit_csel_eq(temp,fs,fs); // c_eq_d
     if((source[i]&0x3f)==0x33) {emit_csel_eq(temp,fs,fs);emit_csel_vs(temp,fs,fs);} // c_ueq_d
     if((source[i]&0x3f)==0x34) emit_csel_cc(temp,fs,fs); // c_olt_d
@@ -4005,11 +4005,11 @@ static void fcomp_assemble(int i,struct regstat *i_regs)
     if((source[i]&0x3f)==0x36) emit_csel_ls(temp,fs,fs); // c_ole_d
     if((source[i]&0x3f)==0x37) {emit_csel_ls(temp,fs,fs);emit_csel_vs(temp,fs,fs);} // c_ule_d
     if((source[i]&0x3f)==0x3a) emit_csel_eq(temp,fs,fs); // c_seq_d
-    if((source[i]&0x3f)==0x3b) emit_csel_eq(temp,fs,fs); // c_ngl_d
+    if((source[i]&0x3f)==0x3b) {emit_csel_eq(temp,fs,fs);emit_csel_vs(temp,fs,fs);} // c_ngl_d (true for NaNs)
     if((source[i]&0x3f)==0x3c) emit_csel_cc(temp,fs,fs); // c_lt_d
-    if((source[i]&0x3f)==0x3d) emit_csel_cc(temp,fs,fs); // c_nge_d
+    if((source[i]&0x3f)==0x3d) {emit_csel_cc(temp,fs,fs);emit_csel_vs(temp,fs,fs);} // c_nge_d (true for NaNs)
     if((source[i]&0x3f)==0x3e) emit_csel_ls(temp,fs,fs); // c_le_d
-    if((source[i]&0x3f)==0x3f) emit_csel_ls(temp,fs,fs); // c_ngt_d
+    if((source[i]&0x3f)==0x3f) {emit_csel_ls(temp,fs,fs);emit_csel_vs(temp,fs,fs);} // c_ngt_d (true for NaNs)
     return;
   }
 #endif

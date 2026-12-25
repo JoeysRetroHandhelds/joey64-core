@@ -39,6 +39,16 @@
 #include "api/callbacks.h"
 #include "mupen64plus-next_common.h" /* enum rsp_plugin_type (rsp_interrupt_event) */
 
+/* How much of a row at dramaddr is inside the 8 MB of RDRAM. Past it an SP DMA reads zeros and writes nothing, as the PI
+ * and SI DMAs here do; it wrapped to the start of memory (libdragon's IPL3 clears memory with zeros it reads from past
+ * 8 MB). After parallel-n64 0a7bf964. */
+static unsigned int sp_dma_inside(unsigned int dramaddr, unsigned int length)
+{
+    if (dramaddr >= 0x800000)
+        return 0;
+    return length < 0x800000 - dramaddr ? length : 0x800000 - dramaddr;
+}
+
 static void do_sp_dma(struct rsp_core* sp, const struct sp_dma* dma)
 {
     unsigned int i,j;
@@ -57,23 +67,23 @@ static void do_sp_dma(struct rsp_core* sp, const struct sp_dma* dma)
 
     if (dma->dir == SP_DMA_READ)
     {
-        if (rdram_dma_guard) rdram_dma_guard(dramaddr, count * (length + skip));
+        if (rdram_dma_guard && dramaddr < 0x800000) rdram_dma_guard(dramaddr, sp_dma_inside(dramaddr, count * (length + skip)));
         for(j=0; j<count; j++) {
+            const unsigned int inside = sp_dma_inside(dramaddr, length);
             /* Smart sync: a row that misses what the RDP drew goes through the second mapping, no wait. */
             unsigned char *row = dram;
-            if (((dramaddr & 0x7fffff) + length) <= 0x800000) {
-                void *alias = rdp_smart_alias_base(dramaddr & 0x7fffff, length, 1);
+            if (inside == length) {
+                void *alias = rdp_smart_alias_base(dramaddr, length, 1);
                 if (alias)
                     row = (unsigned char*)alias;
             }
-            for(i=0; i<length; i++) {
-                row[(dramaddr^S8) & 0x7fffff] = spmem[(memaddr^S8) & 0xfff];
-                memaddr++;
-                dramaddr++;
-            }
+            for(i=0; i<inside; i++)
+                row[(dramaddr + i)^S8] = spmem[((memaddr + i)^S8) & 0xfff];
+            memaddr += length;
+            dramaddr += length;
             if (dramaddr <= 0x800000)
                 post_framebuffer_write(&sp->dp->fb, dramaddr - length, length);
-            dramaddr+=skip;
+            dramaddr = (dramaddr + skip) & 0xfffff8;
         }
 
         sp->regs[SP_MEM_ADDR_REG] = memaddr & 0xfff;
@@ -83,27 +93,28 @@ static void do_sp_dma(struct rsp_core* sp, const struct sp_dma* dma)
     else
     {
         /* Dev (N64_AGUARD_READ): drawn bytes still to land wait for their stamp before the copy. */
-        if (rdram_read_guard) {
+        if (rdram_read_guard && dramaddr < 0x800000) {
             rdram_dma_guard_src = 1;
-            rdram_read_guard(dramaddr, count * (length + skip));
+            rdram_read_guard(dramaddr, sp_dma_inside(dramaddr, count * (length + skip)));
             rdram_dma_guard_src = 0;
         }
         for(j=0; j<count; j++) {
+            const unsigned int inside = sp_dma_inside(dramaddr, length);
             if (dramaddr < 0x800000)
                 pre_framebuffer_read(&sp->dp->fb, dramaddr);
 
             unsigned char *row = dram;
-            if (((dramaddr & 0x7fffff) + length) <= 0x800000) {
-                void *alias = rdp_smart_alias_base(dramaddr & 0x7fffff, length, 0);
+            if (inside == length) {
+                void *alias = rdp_smart_alias_base(dramaddr, length, 0);
                 if (alias)
                     row = (unsigned char*)alias;
             }
-            for(i=0; i<length; i++) {
-                spmem[(memaddr^S8) & 0xfff] = row[(dramaddr^S8) & 0x7fffff];
-                memaddr++;
-                dramaddr++;
-            }
-            dramaddr+=skip;
+            for(i=0; i<inside; i++)
+                spmem[((memaddr + i)^S8) & 0xfff] = row[(dramaddr + i)^S8];
+            for(; i<length; i++)
+                spmem[((memaddr + i)^S8) & 0xfff] = 0;
+            memaddr += length;
+            dramaddr = (dramaddr + length + skip) & 0xfffff8;
         }
 
         sp->regs[SP_MEM_ADDR_REG] = memaddr & 0xfff;

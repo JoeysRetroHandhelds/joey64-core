@@ -941,8 +941,9 @@ static void unneeded_registers(int istart,int iend,int r)
         //bu=1;
         //branch_unneeded_reg[i]=b;
         //branch_unneeded_reg_upper[i]=bu;
-            // Branch delay slot
-            tdep=(~uu>>rt1[i+1])&1;
+            // Branch delay slot (on the taken path: what the target needs of its result, not what the fall-through does;
+            // a value whose upper half only the target reads lost it. ctr64 0831afba, found by its CPU fuzz test)
+            tdep=(~bu>>rt1[i+1])&1;
             b|=(1LL<<rt1[i+1])|(1LL<<rt2[i+1]);
             bu|=(1LL<<rt1[i+1])|(1LL<<rt2[i+1]);
             b&=~((1LL<<rs1[i+1])|(1LL<<rs2[i+1]));
