@@ -1152,6 +1152,9 @@ static void jit_tests(void)
     jit_tri(t, 200, 100, 240, 120, 1); for (int i = 0; i < 12; i++) wj_add(t[2 * i], t[2 * i + 1]);
     wj_flush();
     CHECK(nfd == 13 && !memcmp(fd[1], t, sizeof(t)) && g_wj.tris == 2, "a perspective triangle stays (%u out)", nfd);
+    /* a flat top, its long side upright on the right: the corner the short sides share is the far left (Ocarina's beating heart: one half moved, the other not) */
+    jit_tri(t, 44, 20, 56, 31, 1); t[4] = 56u << 16; t[5] = 0; t[2] = 44u << 16; t[3] = (uint32_t)(int32_t)(12.0 / 11 * 65536); t[6] = 56u << 16; t[7] = 0;
+    { const struct wide2d_piece p = wj_box(t); CHECK(p.l == 44 * 4 && abs(p.r - 56 * 4) <= 1 && p.t == 80 && p.b == 124, "a flat-topped triangle is %d..%d", p.l, p.r); }
     /* on a rectangle that was squeezed: a needle follows it, but not what a camera drew (NBA Live 99's team badges): W changes over it, along x or y */
     for (int deep = 0; deep < 5; deep++) {
         nfd = 0;

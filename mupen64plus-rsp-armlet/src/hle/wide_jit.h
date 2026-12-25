@@ -68,13 +68,14 @@ static struct wide2d_piece wj_box(const uint32_t *t)
     const int yl = (int)((int32_t)(t[0] << 18) >> 18), ym = (int)((int32_t)((t[1] >> 16) << 18) >> 18), yh = (int)((int32_t)(t[1] << 18) >> 18);
     const int32_t *e = (const int32_t *)(const void *)t;                    /* xl dxl, xh dxh, xm dxm */
     const double y0 = (yh & ~3) / 4.0, a = yh / 4.0 - y0, b = yl / 4.0 - y0;
-    double x[5], lo, hi;
+    double x[6], lo, hi;
     struct wide2d_piece p;
     x[0] = e[4] + a * e[5]; x[1] = e[4] + b * e[5];
     x[2] = e[6] + a * e[7]; x[3] = e[6] + (ym / 4.0 - y0) * e[7];
     x[4] = yl > ym ? e[2] + (yl - ym) / 4.0 * e[3] : x[3];
+    x[5] = yl > ym ? e[2] : x[3];                       /* (the corner between the two short edges: all there is of it where the top is flat) */
     lo = hi = x[0];
-    for (int i = 1; i < 5; i++) { if (x[i] < lo) lo = x[i]; if (x[i] > hi) hi = x[i]; }
+    for (int i = 1; i < 6; i++) { if (x[i] < lo) lo = x[i]; if (x[i] > hi) hi = x[i]; }
     lo = lo / 16384.0; hi = hi / 16384.0;
 #define WJ_C(v) (int16_t)((v) < -8000 ? -8000 : (v) > 8000 ? 8000 : (v))
     p.l = WJ_C(lo + (lo < 0 ? -0.5 : 0.5)); p.r = WJ_C(hi + (hi < 0 ? -0.5 : 0.5)); p.t = WJ_C(yh); p.b = WJ_C(yl); p.id = 0;
