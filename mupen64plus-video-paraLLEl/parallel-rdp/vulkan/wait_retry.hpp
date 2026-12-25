@@ -131,6 +131,14 @@ static inline VkResult joey_wait_done(const char *what, const Wait &wait)
 	}
 	if (early)
 		joey_wait_retry_note(what, first, r, tries);
+	// The longest wait so far, from a quarter of a second: how close a healthy game comes to the 5 s.
+	static std::atomic<uint64_t> longest{250000000ull};
+	const uint64_t whole = joey_wait_retry_now_ns() - start;
+	if (whole > longest.load(std::memory_order_relaxed))
+	{
+		longest.store(whole, std::memory_order_relaxed);
+		LOGI("Joey64: longest wait for the GPU so far: %.0f ms (%s).\n", whole * 1e-6, what);
+	}
 	return r;
 }
 
