@@ -261,7 +261,8 @@ static inline void wide2d_scratch(void)
         }
     }
     if (v[2] <= 0 || abs(v[0]) > 2 || abs(v[1]) > 2 || !g_w2s.have_sc
-        || (int)(g_w2s.sc1 >> 12 & 0xfff) > v[2] + 4 || (int)(g_w2s.sc1 & 0xfff) > v[3] + 4)
+        || (int)(g_w2s.sc1 >> 12 & 0xfff) > v[2] + 4 || (int)(g_w2s.sc1 & 0xfff) > v[3] + 4
+        || (int)(g_w2s.sc0 >> 12 & 0xfff) > 8 || (int)(g_w2s.sc0 & 0xfff) > 8)     /* (cut on the left or at the top: a picture smaller than its image, Castlevania - Legacy of Darkness' 497x369 in 640) */
         return;
     w = wide2d_window();
     g_w2s.scr = v[2] * 20 < w.r * 19 && abs(v[2] * 2 - w.r) > 8 && v[3] * 20 < w.b * 19;

@@ -862,6 +862,14 @@ static void layout(void)
     wide2d_view(0, capture, 640, 240, 640, 240); scissor(0, 0, 320, 120); CHECK(!wide2d_offscreen(), "the upper player's view taken for scratch memory");
     wide2d_view(0, capture, 640, 480, 640, 480); scissor(0, 0, 100, 80); CHECK(!wide2d_offscreen(), "a door at the corner taken for scratch memory");
     scissor(0, 0, 320, 240);
+    /* a picture smaller than its image, the view at its corner and cut on the left or at the top, is the picture (Castlevania - Legacy of Darkness, high resolution) */
+    for (int e = 0; e < 2; e++) {
+        const int l = e ? 0 : 24, t = e ? 16 : 48, r = e ? 448 : 472, y = e ? 352 : 330, h = e ? 898 : 994;
+        memset(&g_w2s, 0, sizeof(g_w2s)); wide2d_task_begin(); cimg(640); scissor(l, t, r, y);
+        wide2d_view(0, capture, h, 738, h, 738); CHECK(!wide2d_offscreen(), "a 640 image's %d..%d picture taken for scratch memory", l, r);
+        wide2d_commit(); CHECK(wide2d_inset(h, h, &d) == 0, "its view taken for a small one: %d..%d", l, r);
+    }
+    memset(&g_w2s, 0, sizeof(g_w2s)); game(320, 0, 0, 320, 240);
     /* an orthographic batch through a small view: all of it */
     { struct f3d_mtx o; double full[4][3] = { { 0, 0, 0 }, { 320, 0, 0 }, { 0, 240, 0 }, { 320, 240, 0 } };
       ortho(&o, 0, 320, 0, 240, -10, 10, 1);
