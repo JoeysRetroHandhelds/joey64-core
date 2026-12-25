@@ -364,7 +364,7 @@ void hle_dma_read(struct hle_task *t, unsigned mem_addr, unsigned dram_addr, uin
         uint32_t cache = (mem_addr & 0x1fff) & ~3u, dram = (dram_addr & 0xffffff) & ~7u;
         if ((cache & 0xfff) + length > 0x1000)
             length = 0x1000 - (cache & 0xfff);
-        if (length && (dram & 0x7ffffc) + length <= 0x800000) {
+        if (length && (dram & 0xfffffc) + length <= 0x800000) {
             HLE_SEEN(t, dram & 0x7ffffc, length);
             memcpy(t->dmem + (cache >> 2), ram_for(t->rdram, dram & 0x7ffffc, length, 0) + (dram & 0x7ffffc), length);
             *t->cr[0] = cache + length;
@@ -391,7 +391,7 @@ void hle_dma_write(struct hle_task *t, unsigned mem_addr, unsigned dram_addr, ui
         uint32_t cache = (mem_addr & 0x1fff) & ~3u, dram = (dram_addr & 0xffffff) & ~7u;
         if ((cache & 0xfff) + length > 0x1000)
             length = 0x1000 - (cache & 0xfff);
-        if (length && (dram & 0x7ffffc) + length <= 0x800000) {
+        if (length && (dram & 0xfffffc) + length <= 0x800000) {
             hle_rdram_write(t, dram & 0x7ffffc, &t->dmem[cache >> 2], length);
             *t->cr[0] = cache + length;
             *t->cr[1] = dram + length + skip;

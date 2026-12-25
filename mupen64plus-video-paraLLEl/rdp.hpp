@@ -29,6 +29,7 @@ bool dma_guard_on();
 void read_guard(uint32_t addr, uint32_t len); // N64_AGUARD_READ: a DMA read of drawn bytes still to land waits for their stamp
 void dma_guard_end(); // N64_AGUARD_READ=1: a guarded DMA's copy is done (shuts again the pages it opened)
 void ra_settle(); // run-ahead's take and put back: smart_settle, or a wait for all queued work (audit 3 M2)
+void state_settle(); // before any other savestate, load or a hard reset: all queued work done and in RDRAM
 void set_hidden_frame(int av);
 void drop_pending_commands();
 void ra_state(bool restore);

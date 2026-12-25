@@ -47,6 +47,9 @@ void cheat_uninit(struct cheat_ctx* ctx);
 int cheat_add_new(struct cheat_ctx* ctx, const char* name, m64p_cheat_code* code_list, int num_codes);
 int cheat_set_enabled(struct cheat_ctx* ctx, const char* name, int enabled);
 void cheat_delete_all(struct cheat_ctx* ctx);
+void cheat_list_changing(void);
+void cheat_undo_removed(struct cheat_ctx* ctx, struct r4300_core* r4300);
+void cheat_originals_forget(void);
 int cheat_add_hacks(struct cheat_ctx* ctx, const char* rom_cheats);
 
 #endif

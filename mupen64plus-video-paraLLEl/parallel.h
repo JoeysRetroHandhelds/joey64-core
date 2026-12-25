@@ -24,6 +24,7 @@ void parallel_state_scissor(uint32_t *words, int restore);
 int parallel_smart_on(void);
 void parallel_smart_settle(void);
 void parallel_ra_settle(void);
+void parallel_state_settle(void);
 void parallel_dma_guard(uint32_t addr, uint32_t len);
 void parallel_read_guard(uint32_t addr, uint32_t len);
 void parallel_dma_guard_end(void);

@@ -22,6 +22,7 @@
 
 #define NOMINMAX
 #include "context.hpp"
+#include "one_compile.hpp"
 #include "limits.hpp"
 #include "small_vector.hpp"
 #include "environment.hpp"
@@ -1752,6 +1753,24 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
 #endif
 
 	volkLoadDeviceTable(&device_table, device);
+
+	joey_one_compile::on() = joey_one_compile::wanted(gpu_props.vendorID);
+	if (joey_one_compile::on())
+	{
+		// Joey64: one_compile.hpp
+		auto &real = joey_one_compile::real();
+		real.module = device_table.vkCreateShaderModule;
+		real.compute = device_table.vkCreateComputePipelines;
+		real.graphics = device_table.vkCreateGraphicsPipelines;
+		real.cache = device_table.vkCreatePipelineCache;
+		real.cache_data = device_table.vkGetPipelineCacheData;
+		device_table.vkCreateShaderModule = joey_one_compile::create_module;
+		device_table.vkCreateComputePipelines = joey_one_compile::create_compute;
+		device_table.vkCreateGraphicsPipelines = joey_one_compile::create_graphics;
+		device_table.vkCreatePipelineCache = joey_one_compile::create_cache;
+		device_table.vkGetPipelineCacheData = joey_one_compile::cache_data;
+		LOGI("Joey64: shaders and pipelines are made one at a time on this GPU (vendor 0x%x).\n", gpu_props.vendorID);
+	}
 
 	if (!device_table.vkCreateRenderPass2)
 		device_table.vkCreateRenderPass2 = device_table.vkCreateRenderPass2KHR;
