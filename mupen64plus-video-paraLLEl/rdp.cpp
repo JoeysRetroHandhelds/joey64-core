@@ -9,6 +9,7 @@
 #include "joey/texpack_ghq.h"
 #include "joey/fd_link.h"
 #include "wait_retry.hpp"
+#include "joey_gpu_note.hpp"
 #include "timeline_trace_file.hpp"
 #include "Gfx #1.3.h"
 #include "parallel.h"
@@ -6754,6 +6755,62 @@ extern "C" __attribute__((visibility("default"))) uint64_t joey64_rdp_wait_ns()
 extern "C" __attribute__((visibility("default"))) int joey64_rdp_gpu_lost()
 {
 	return Vulkan::joey_gpu_lost().load(std::memory_order_relaxed);
+}
+
+// Joey64 (2026-12-25), for the log when the GPU was lost (vulkan/joey_gpu_note.hpp). The frontend gives the number of the
+// frame it runs and tells of its own submits on the same queue ('p' a picture to the screen, 's' a frame that isn't shown,
+// 'i' in-between pictures); after a loss it asks for the block of text. Returns its length.
+extern "C" __attribute__((visibility("default"))) void joey64_gpu_note_frame(uint32_t frame)
+{
+	Vulkan::JoeyGpuNote::ring().frame.store(frame, std::memory_order_relaxed);
+}
+
+extern "C" __attribute__((visibility("default"))) void joey64_gpu_note_submit(char kind, int result)
+{
+	Vulkan::JoeyGpuNote::submitted(kind, 1, VK_NULL_HANDLE, 0, result);
+}
+
+// device_lost: Vulkan itself said VK_ERROR_DEVICE_LOST, the only case the driver may be asked for its fault report in.
+extern "C" __attribute__((visibility("default"))) int joey64_gpu_note_write(char *out, int size, int device_lost)
+{
+	int length = Vulkan::JoeyGpuNote::write(out, size, [](VkSemaphore semaphore, uint64_t *value) {
+		if (!RDP::device)
+			return false;
+		const VkResult r = RDP::device->get_device_table().vkGetSemaphoreCounterValue(RDP::device->get_device(), semaphore, value);
+		return r == VK_SUCCESS;
+	});
+	if (!RDP::device || length >= size - 1)
+		return length;
+	Vulkan::JoeyGpuNote::Text text{out, size, length};
+	if (!RDP::device->get_device_features().fault_features.deviceFault)
+	{
+		text.put("driver's fault report: not offered\n");
+		return text.length;
+	}
+	if (!device_lost || getenv("N64_GPU_LOST_TEST"))
+	{
+		text.put("driver's fault report: offered, not asked (the driver didn't say the device was lost)\n");
+		return text.length;
+	}
+	VkDeviceFaultCountsEXT counts = { VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT };
+	VkDeviceFaultInfoEXT info = { VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_EXT };
+	VkDeviceFaultAddressInfoEXT addresses[4] = {};
+	VkDeviceFaultVendorInfoEXT vendor[4] = {};
+	counts.addressInfoCount = counts.vendorInfoCount = 4;
+	info.pAddressInfos = addresses;
+	info.pVendorInfos = vendor;
+	const VkResult r = RDP::device->get_device_table().vkGetDeviceFaultInfoEXT(RDP::device->get_device(), &counts, &info);
+	text.put("driver's fault report (%d): %.200s\n", int(r), info.description);
+	if (r >= 0)
+	{
+		for (uint32_t i = 0; i < counts.addressInfoCount && i < 4; i++)
+			text.put("fault address: type %d, 0x%llx, precision 0x%llx\n", int(addresses[i].addressType),
+			    (unsigned long long)addresses[i].reportedAddress, (unsigned long long)addresses[i].addressPrecision);
+		for (uint32_t i = 0; i < counts.vendorInfoCount && i < 4; i++)
+			text.put("fault detail: %.120s, code 0x%llx, data 0x%llx\n", vendor[i].description,
+			    (unsigned long long)vendor[i].vendorFaultCode, (unsigned long long)vendor[i].vendorFaultData);
+	}
+	return text.length;
 }
 
 // Joey64 DEV N64_GPU_TIME=1 (2026-12-05): nanoseconds the GPU has spent on the RDP's render passes since start, read

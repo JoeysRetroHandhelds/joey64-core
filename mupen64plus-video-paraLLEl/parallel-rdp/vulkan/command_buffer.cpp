@@ -22,6 +22,7 @@
 
 #define NOMINMAX
 #include "command_buffer.hpp"
+#include "joey_gpu_note.hpp"
 #include <atomic>
 #define JOEY_CC_LOG(...) LOGI(__VA_ARGS__)
 #include <stdlib.h>
@@ -1257,6 +1258,7 @@ Pipeline CommandBuffer::build_compute_pipeline(Device *device, const DeferredPip
 	auto start_ts = Util::get_current_time_nsecs();
 	VkResult vr;
 	{
+		JoeyGpuNote::Building joey_note(true);
 		JoeyCompileMark joey_mark;
 		vr = table.vkCreateComputePipelines(device->get_device(), compile.cache, 1, &info, nullptr, &compute_pipeline);
 	}
@@ -1665,6 +1667,7 @@ Pipeline CommandBuffer::build_graphics_pipeline(Device *device, const DeferredPi
 	auto start_ts = Util::get_current_time_nsecs();
 	VkResult res;
 	{
+		JoeyGpuNote::Building joey_note(false);
 		JoeyCompileMark joey_mark;
 		res = table.vkCreateGraphicsPipelines(device->get_device(), compile.cache, 1, &pipe, nullptr, &pipeline);
 	}

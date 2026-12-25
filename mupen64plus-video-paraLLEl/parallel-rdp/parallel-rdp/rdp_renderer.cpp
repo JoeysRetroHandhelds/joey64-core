@@ -23,6 +23,7 @@
 #define NOMINMAX
 #include "rdp_renderer.hpp"
 #include "one_compile.hpp"
+#include "joey_gpu_note.hpp"
 #include "../../joey/rg353p_native.hpp"
 #include "rdp_device.hpp"
 #include "logging.hpp"
@@ -4211,6 +4212,13 @@ void Renderer::submit_tile_binning_combined(Vulkan::CommandBuffer &cmd, bool ups
 	unsigned num_meta_tiles_x = (num_tiles_x + meta_tiles_x - 1) / meta_tiles_x;
 	unsigned num_meta_tiles_y = (num_tiles_y + meta_tiles_y - 1) / meta_tiles_y;
 	cmd.dispatch(num_primitives_32, num_meta_tiles_x, num_meta_tiles_y);
+
+	{
+		auto &work = Vulkan::JoeyGpuNote::work();
+		(upscale ? work.passes_upscaled : work.passes).fetch_add(1, std::memory_order_relaxed);
+		work.triangles.fetch_add(push.num_primitives, std::memory_order_relaxed);
+		work.tiles.fetch_add(num_tiles_x * num_tiles_y, std::memory_order_relaxed);
+	}
 
 	if (caps.timestamp >= 2)
 	{

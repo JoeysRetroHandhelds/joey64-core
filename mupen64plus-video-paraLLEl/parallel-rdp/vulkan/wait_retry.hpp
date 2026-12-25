@@ -20,6 +20,7 @@
 
 #include "vulkan_headers.hpp"
 #include "logging.hpp"
+#include "joey_gpu_note.hpp"
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -144,8 +145,12 @@ static inline VkResult joey_wait_fences(const VolkDeviceTable &table, VkDevice d
 static inline VkResult joey_wait_semaphores(const VolkDeviceTable &table, VkDevice device,
                                             const VkSemaphoreWaitInfo *info)
 {
-	return joey_wait_done("vkWaitSemaphores", [&](uint64_t timeout) {
+	const VkResult r = joey_wait_done("vkWaitSemaphores", [&](uint64_t timeout) {
 		return table.vkWaitSemaphores(device, info, timeout);
 	});
+	if (r == VK_SUCCESS)
+		for (uint32_t i = 0; i < info->semaphoreCount; i++)
+			JoeyGpuNote::waited(info->pSemaphores[i], info->pValues[i]);
+	return r;
 }
 }

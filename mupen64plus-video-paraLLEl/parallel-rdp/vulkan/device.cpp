@@ -23,6 +23,7 @@
 #define NOMINMAX
 #include "device.hpp"
 #include "wait_retry.hpp"
+#include "joey_gpu_note.hpp"
 #include <stdlib.h>
 
 // Joey64 dev switch N64_VK_ALLOC_LOG=1: log GPU memory allocations of 1 MB and up (what parallel-RDP holds on
@@ -1900,6 +1901,26 @@ VkResult Device::queue_submit(VkQueue queue, uint32_t count, const VkSubmitInfo2
 	}
 }
 
+// Joey64: the submit in the ring for a lost GPU (joey_gpu_note.hpp), with the timeline value that tells it is done.
+static void joey_note_submit(size_t count, const VkSubmitInfo2 *submits, VkResult result)
+{
+	uint32_t commands = 0;
+	VkSemaphore timeline = VK_NULL_HANDLE;
+	uint64_t value = 0;
+	for (size_t i = 0; i < count; i++)
+	{
+		commands += submits[i].commandBufferInfoCount;
+		for (uint32_t k = 0; k < submits[i].signalSemaphoreInfoCount; k++)
+		{
+			if (submits[i].pSignalSemaphoreInfos[k].value == 0)
+				continue;
+			timeline = submits[i].pSignalSemaphoreInfos[k].semaphore;
+			value = submits[i].pSignalSemaphoreInfos[k].value;
+		}
+	}
+	JoeyGpuNote::submitted('c', commands, timeline, value, int(result));
+}
+
 VkResult Device::submit_batches(Helper::BatchComposer &composer, VkQueue queue, VkFence fence, int profiling_iteration)
 {
 	auto &submits = composer.bake(profiling_iteration);
@@ -1909,6 +1930,7 @@ VkResult Device::submit_batches(Helper::BatchComposer &composer, VkQueue queue, 
 	const int test = joey_test_submit();
 	VkResult result = test == 1 ? VK_ERROR_DEVICE_LOST : test == 2 ? VK_SUCCESS :
 	                  queue_submit(queue, uint32_t(submits.size()), submits.data(), fence);
+	joey_note_submit(submits.size(), submits.data(), result);
 	if (result == VK_ERROR_DEVICE_LOST)
 		joey_note_gpu_lost(1, "a submit was refused", result);
 

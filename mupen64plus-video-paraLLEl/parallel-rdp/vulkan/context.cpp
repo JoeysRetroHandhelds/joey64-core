@@ -1386,6 +1386,13 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
 		ext.supports_memory_budget = true;
 	}
 
+	// Joey64: asked only after the device was lost (joey64_gpu_note_write). Without the vendor binary, a dump for the maker.
+	if (has_extension(VK_EXT_DEVICE_FAULT_EXTENSION_NAME))
+	{
+		enabled_extensions.push_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
+		ADD_CHAIN(ext.fault_features, FAULT_FEATURES_EXT);
+	}
+
 	if (has_extension(VK_EXT_ASTC_DECODE_MODE_EXTENSION_NAME))
 	{
 		ext.supports_astc_decode_mode = true;
@@ -1524,6 +1531,8 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
 	{
 		vkGetPhysicalDeviceFeatures2(gpu, &pdf2);
 	}
+
+	ext.fault_features.deviceFaultVendorBinary = VK_FALSE;
 
 	// Promote fallback features to core structs.
 	if (ext.host_query_reset_features.hostQueryReset)
