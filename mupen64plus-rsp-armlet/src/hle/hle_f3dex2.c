@@ -185,10 +185,14 @@ void f3_overlay_load(struct f3 *f, int which)
 /* N64_WIDE 2D (wide2d.h): the emitter, a command into the output buffer and the build's flush entry */
 int w2e2(void *c, uint32_t w0, uint32_t w1)
 {
+    static int half;                                    /* the last one was the first half of a texture rectangle */
     struct f3 *f = (struct f3 *)c;
     hle_st32(f->t, f->s7, w0);
     hle_st32(f->t, f->s7 + 4, w1);
     f->s7 += 8;
+    half = !half && (w0 >> 24 & 0x3e) == 0x24;
+    if (half && f2L->pipe_sync)                         /* (S2DEX 2.05 [Safe] puts a sync after what it writes: not between the halves) */
+        return 0;
     return after_emit(f) != HLE_OK;
 }
 
