@@ -952,6 +952,19 @@ static void shapes(void)
     begin(A); fill(); CHECK(task() == 1 && ws_shown(&ws, A) == 1, "the blank picture after play");
     begin(B); image(P, 0, 0, 320, 240, 320); camera(0, 0, 320, 240); CHECK(task() == 0 && ws_shown(&ws, B) == 0, "a title after a blank picture is wide");
     far_ = -50; begin(C); image(P, 0, 0, 320, 240, 320); camera(0, 0, 320, 240); CHECK(task() == 1 && ws_shown(&ws, C) == 1, "play before a painted sky is not wide (2D %d%%, 3D %d%%)", ws.s.bgc, ws.s.geo); far_ = 0;
+    /* a planet page a ship flies past (Bomberman Hero): the background stays as it was, so it is still the page; one that moves is a scene's */
+    for (int moves = 0; moves < 2; moves++) {
+        int v[3] = { 0 };
+        memset(&ws, 0, sizeof(ws)); paint(A, 2); paint(B, 3);
+        for (int k = 0; k < 24; k++) {
+            const uint32_t I = k & 1 ? B : A;
+            far_ = k < 20 ? 400 : k < 23 ? -20 : -80;
+            begin(I); image(P + (moves ? 2 * k : 0), 0, 0, 320, 240, 320); camera(0, 0, 320, 240); v[k < 20 ? 0 : k < 23 ? 1 : 2] = task(); ws_shown(&ws, I);
+            if (k == 20) CHECK(ws.s.geo >= WS_GEO_OUT && ws.s.geo < WS_GEO_STOOD, "the ship covers %d%%", ws.s.geo);
+        }
+        CHECK(!v[0] && v[1] == moves && v[2], moves ? "a scene before a sky that moves: %d %d %d" : "a page something large passes over: %d %d %d", v[0], v[1], v[2]);
+    }
+    far_ = 0;
     /* a page in two tasks (Perfect Striker's team pages): its background and a flat box first, then the players in 3D. In play the same first task has none before it */
     memset(&ws, 0, sizeof(ws)); far_ = 300;
     for (int k = 0; k < 3; k++) {
@@ -1042,6 +1055,21 @@ static void shapes(void)
     for (uint32_t i = 0; i < 320 * 240; i++) { int v = (ram[(B + 2 * i) / 4] >> (i & 1 ? 1 : 17) & 31) / 2; half(P + 2 * i, v << 11 | v << 6 | v << 1 | 1); }
     for (int i = 0; i < 3; i++) { begin(i & 1 ? A : C); image(P, 0, 0, 320, 240, 320); CHECK(task() == 1 && ws_shown(&ws, i & 1 ? A : C) == 1, "frozen scene, picture %d: 4:3", i); }
     paint(P, 6); begin(B); image(P, 0, 0, 320, 240, 320); CHECK(task() == 0, "another background after the frozen scene is wide");
+    /* a painted sheet a little deeper than a plane, to the sides of what the scissor shows (Star Fox 64's last page): 4:3; one short of them is a scene */
+    for (int i = 0; i < 2; i++) {
+        memset(&ws, 0, sizeof(ws)); begin(A); cmd(0xed000000u | 8u << 14 | 8u << 2, 312u << 14 | 232u << 2); camera(0, 0, 320, 240);
+        for (int k = 0; k < 4; k++) { const int z = 100 + 5 * (k >> 1); half(0x100300 + 16 * k, (int)((k & 1 ? 1 : -1) * z * (i ? 0.85 : 0.955) * 0.7698 + (k & 1 ? 0.5 : -0.5))); half(0x100304 + 16 * k, -z); }
+        { const int w = task(); CHECK(w == i, "a sheet to %s: %d (%.3f..%.3f, relief %.3f, deep %d)", i ? "85%" : "the visible sides", w, ws.s.xl, ws.s.xr, ws.s.relief, ws.s.deep); }
+    }
+    memset(&ws, 0, sizeof(ws));
+    /* a scene under water (Quake): the wide picture read back in strips of three lines, each a little further along; not one from another image */
+    for (uint32_t i = 0, v = 1; i < 320 * 240; i++) { v = v * 1103515245u + 12345u; half(A + 2 * i, (int)(v >> 16 & 31) * 0x842 | 1); half(P + 2 * i, (int)(v >> 20 & 31) * 0x842 | 1); }
+    for (int i = 0; i < 6; i++) {
+        begin(A); camera(0, 0, 320, 240); CHECK(task() == 1, "the scene under water is 4:3");
+        begin(B); for (int y = 0; y < 240; y += 3) { image(i < 3 ? A : P, 0, y, 320, y + 3, 320); ram[dlp / 4 - 3] += (uint32_t)(3 + y / 3 % 5) << 21; }
+        { const int w = task(); CHECK(w == (i < 3), "%s in strips, picture %d: %d", i < 3 ? "that scene" : "another image", i, w); }
+        ws_shown(&ws, B);
+    }
     /* a loaded state: the shape saved with it, until a task says otherwise */
     memset(&ws, 0, sizeof(ws)); ws.last = 1; ws.hint = 1;
     CHECK(ws_shown(&ws, A) == 1, "a loaded wide picture is shown 4:3");
@@ -1144,7 +1172,7 @@ static void jit_tests(void)
         for (int i = 0; i < 12; i++) wj_add(t[2 * i], t[2 * i + 1]);
         wj_add(0x29000000u, 0);
         for (at = 0; at < nfd && (fd[at][0] >> 24 & 63) != 0x0a; at++) { }
-        CHECK(at < nfd && !memcmp(fd[at], t, sizeof(t)) == deep, "a flat triangle, W %d", deep);
+        CHECK(at < nfd && (!memcmp(fd[at], t, sizeof(t))) == deep, "a flat triangle, W %d", deep);
     }
     wj_add(0xef080cf0, 0x00504240); wj_flush();
     /* a task that ends inside a command: its start goes out, the rest straight on */
