@@ -55,17 +55,17 @@ int maximum4(ivec4 v)
 	return max(maximum2.x, maximum2.y);
 }
 
-ivec4 madd_32_64(ivec4 a, int b, int c, out ivec4 hi_bits)
+ivec4 madd_32_64(ivec4 a, ivec4 b, ivec4 c, out ivec4 hi_bits)
 {
 	ivec4 lo, hi;
-	imulExtended(a, ivec4(b), hi, lo);
+	imulExtended(a, b, hi, lo);
 	uvec4 carry;
 	lo = ivec4(uaddCarry(lo, uvec4(c), carry));
 	// Joey64: c is signed, so its sign extension goes into the high word with the carry. Without it an edge starting
 	// left of x = 0 and moving right (negative c, positive product) read as a 64-bit overflow, and the primitive was
 	// binned over the whole scissor width. The CPU's tile estimate (64-bit, right) then let a pass run past the tile
 	// instance buffers; the tiles binned past the end read zeros (black, depth 0) in whole binning groups.
-	hi += ivec4(carry) + ivec4(c >> 31);
+	hi += ivec4(carry) + (c >> 31);
 	hi_bits = hi;
 	return lo;
 }
@@ -78,7 +78,7 @@ ivec4 madd_32_64(ivec4 a, int b, int c, out ivec4 hi_bits)
 ivec4 bin_edge(ivec4 n, int slope, int c, ivec2 scaling, out ivec4 hi_bits)
 {
 	if (scaling.x == scaling.y)
-		return madd_32_64(n, slope, c, hi_bits);
+		return madd_32_64(n, ivec4(slope), ivec4(c), hi_bits);
 	int across = slope * scaling.x;
 	int part = scale_floor(across, scaling.y);
 	ivec4 base = c + scale_floor(n, scaling.y) * (across - part * scaling.y);
@@ -91,7 +91,7 @@ ivec4 bin_edge(ivec4 n, int slope, int c, ivec2 scaling, out ivec4 hi_bits)
 }
 #define BIN_EDGE(n, slope, c, hi) bin_edge(n, slope, c, scaling, hi)
 #else
-#define BIN_EDGE(n, slope, c, hi) madd_32_64(n, slope, c, hi)
+#define BIN_EDGE(n, slope, c, hi) madd_32_64(n, ivec4(slope), ivec4(c), hi)
 #endif
 
 ivec2 interpolate_xs(TriangleSetup setup, ivec4 ys, bool flip, BIN_SCALE scaling)
@@ -103,12 +103,21 @@ ivec2 interpolate_xs(TriangleSetup setup, ivec4 ys, bool flip, BIN_SCALE scaling
 	ym_interpolation_base *= BIN_Y(scaling);
 
 	// Interpolate in 64-bit so we can detect quirky overflow scenarios.
-	ivec4 xh_hi, xm_hi, xl_hi;
+	ivec4 xh_hi, xl_hi;
 	ivec4 xh = BIN_EDGE(ys - yh_interpolation_base, setup.dxhdy, BIN_X(scaling) * setup.xh, xh_hi);
+#if SCALE_ANY
+	ivec4 xm_hi;
 	ivec4 xm = BIN_EDGE(ys - yh_interpolation_base, setup.dxmdy, BIN_X(scaling) * setup.xm, xm_hi);
 	ivec4 xl = BIN_EDGE(ys - ym_interpolation_base, setup.dxldy, BIN_X(scaling) * setup.xl, xl_hi);
 	xl = mix(xl, xm, lessThan(ys, ivec4(BIN_Y(scaling) * setup.ym)));
 	xl_hi = mix(xl_hi, xm_hi, lessThan(ys, ivec4(BIN_Y(scaling) * setup.ym)));
+#else
+	// Select the active minor edge before the extended multiply at each sample.
+	bvec4 upper = lessThan(ys, ivec4(ym_interpolation_base));
+	ivec4 xl = madd_32_64(ys - mix(ivec4(ym_interpolation_base), ivec4(yh_interpolation_base), upper),
+	                       mix(ivec4(setup.dxldy), ivec4(setup.dxmdy), upper),
+	                       mix(ivec4(scaling * setup.xl), ivec4(scaling * setup.xm), upper), xl_hi);
+#endif
 
 	// Handle overflow scenarios. Saturate 64-bit signed to 32-bit signed without 64-bit math.
 	xh = mix(xh, ivec4(0x7fffffff), greaterThan(xh_hi, ivec4(0)));
