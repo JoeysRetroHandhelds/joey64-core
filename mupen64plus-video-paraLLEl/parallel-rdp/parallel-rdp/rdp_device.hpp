@@ -252,6 +252,12 @@ public:
 	void *texpack_grow(unsigned height, unsigned copy_rows, size_t &row_pitch, const std::function<bool()> &give_up);
 	// Emulation thread, before any set_tile_replace that may name the grown rows: queues a grow the loader asked for.
 	void texpack_grow_poll();
+	// What the replacements are in now, for a second processor (share_texpack). After enable_texpack, or on the loader's
+	// thread after texpack_grow.
+	void get_texpack(Vulkan::LinearHostImageHandle &image, Vulkan::BufferHandle &texels) const;
+	// Draws from here on read another processor's replacements (same device): the TEXPACK shaders over its image or buffer,
+	// no memory of its own. Again after each grow. Its owner keeps what these draws name until they are through.
+	void share_texpack(Vulkan::LinearHostImageHandle image, Vulkan::BufferHandle texels);
 	void set_tile_replace(uint32_t tile, bool present, uint32_t offset, uint32_t size, uint32_t orig, bool mips = false);
 
 	// Interact with memory.
@@ -325,6 +331,10 @@ private:
 	std::unique_ptr<ShaderBank> shader_bank;
 	std::unique_ptr<TexpackShaderBank> texpack_bank;
 	Vulkan::LinearHostImageHandle texpack_image;
+	Vulkan::BufferHandle texpack_texels;
+	// share_texpack's, on their way to the command thread (under texpack_grow_lock)
+	Vulkan::LinearHostImageHandle texpack_shared_image;
+	Vulkan::BufferHandle texpack_shared_texels;
 #endif
 	// Texture-pack growth: the loader's request, run on the command thread (texpack_grow_run).
 	struct TexpackGrow
@@ -340,6 +350,7 @@ private:
 	TexpackGrow texpack_grow_req;
 	std::atomic<bool> texpack_grow_wanted{false};
 	void texpack_grow_run();
+	void texpack_share_run();
 
 	// Tear-down order is important here.
 	Renderer renderer;

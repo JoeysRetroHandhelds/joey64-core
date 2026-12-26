@@ -566,6 +566,7 @@ void itp_task_begin(int fresh_gfx, uint32_t sp_pc)
     s->uc = NULL;
     s->gen = atomic_load(&g_gen);
     s->scissor = itp_scissor();
+    itp_tex_begin();
     s->path_n = 0;
     g_fill = s;
     r_comb = r_oml = r_omh = r_geom = r_tex = r_timg = 0;
@@ -891,6 +892,7 @@ void itp_task_end(int native, const char *why)
     if (!native || !s->uc || s->r.overflow) {
         static unsigned jit, over;
         unsigned n = native ? ++over : ++jit;
+        itp_tex_end(0);
         atomic_store(&s->state, 0);
         atomic_fetch_add(&g_gen, 1);
         for (unsigned j = 0; j < 8; ++j)
@@ -905,6 +907,7 @@ void itp_task_end(int native, const char *why)
     }
     if (side_picture(&s->r)) {
         unsigned n = ++g_side;
+        itp_tex_end(0);
         atomic_store(&s->state, 0);
         if (n == 1 || n == 100 || n % 2000 == 0)
             armlet_log(ITP_INFO, "interp: small pictures drawn on the side (shadows and the like), not the screen's: %u", n);
@@ -913,6 +916,7 @@ void itp_task_end(int native, const char *why)
     s->seq = ++g_seq;
     s->after = s->seq - 1;
     s->last = s->seq;
+    itp_tex_end(s->seq);
     s->npre = s->ntail = 0;
     {
         unsigned i, j;
@@ -2837,6 +2841,8 @@ static int replay_point(struct slot *s, unsigned index, unsigned count)
                 return 0;
             p->size = pre_size + (size_t)w_dx.st.len;
             p->scissor = s->npre ? s->pre[0]->scissor : s->scissor;
+            p->first = s->after + 1;
+            p->last = s->last;
             static int early;           /* the display can change its mind during a job */
             /* Also when the real picture waits: its first swap needs one point, not all three or five of them. */
             static int all = -1;

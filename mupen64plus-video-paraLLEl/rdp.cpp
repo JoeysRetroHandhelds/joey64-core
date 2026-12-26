@@ -3995,6 +3995,14 @@ static void warm_taken(Entry *e)
 }
 static bool full_logged;
 static std::atomic<uint32_t> frame_no{1}; // render thread counts frames, the worker reads them
+// The frame the oldest generated picture still in work took its replacements from (ItpPack), 0 for none: the worker leaves
+// everything drawn since then in its place.
+static std::atomic<uint32_t> held_from{0};
+static bool held(const Entry *e)
+{
+	const uint32_t from = held_from.load();
+	return from && int32_t(e->last_used.load() - from) >= 0;
+}
 // Worker only. A ring of positions [0, len): the buffer, or one image shelf (x positions).
 struct Ring
 {
@@ -4033,12 +4041,12 @@ static size_t texels_of(const Entry *e) { return size_t(e->size & 0xffffu) * (e-
 // Worker: take e out of the buffer unless a draw used it in the last `hot` frames (NEVER: leave everything).
 static bool try_evict(Entry *e, uint32_t hot)
 {
-	if (frame_no.load() - e->last_used.load() < hot)
+	if (frame_no.load() - e->last_used.load() < hot || held(e))
 		return false; // recent: not even the brief state 3, which would make a draw skip it
 	int one = 1;
 	if (!e->state.compare_exchange_strong(one, 3))
 		return false;
-	if (frame_no.load() - e->last_used.load() < hot)
+	if (frame_no.load() - e->last_used.load() < hot || held(e)) // the frame first, then the hold: see ItpPack::Use
 	{
 		e->state.store(1);
 		return false;
@@ -4055,7 +4063,7 @@ static bool try_evict(Entry *e, uint32_t hot)
 static bool cold_any(const Entry *e, uint32_t hot)
 {
 	if (!e->carve)
-		return frame_no.load() - e->last_used.load() >= hot;
+		return frame_no.load() - e->last_used.load() >= hot && !held(e);
 	for (auto &s : subs)
 		if (!s.dead && s.parent == e->carve)
 			for (auto &r : s.ring.resident)
@@ -4285,6 +4293,10 @@ static Shelf *carve(Shelf &tall, uint32_t cls, uint32_t sw, uint32_t &x, uint32_
 // to its cap, keeping every placed replacement where it is (same width, the used rows copied on the GPU). After the
 // first refusal it stays at its size.
 static std::atomic<unsigned> grown_count;
+#ifdef JOEY64_INTERP_TRACE
+static void shared_changed(); // the second processor's pictures use the same image (ItpPack)
+static void shared_gone();
+#endif
 static bool grow(uint32_t cls)
 {
 	if (image.max_height <= image.height || !image.grow_rows)
@@ -4312,6 +4324,9 @@ static bool grow(uint32_t cls)
 	image.height = h;
 	image.row_pitch = pitch;
 	capacity = std::min(pitch * h / 4, size_t(1) << 28);
+#ifdef JOEY64_INTERP_TRACE
+	shared_changed(); // before a draw can name the new rows
+#endif
 	grown_count++;
 	if (!warm_path.empty() && h > warm_img_h)
 		warm_dirty++; // the pre-size remembers it
@@ -4776,6 +4791,9 @@ static void stop()
 		worker.join();
 		warm_save();
 	}
+#ifdef JOEY64_INTERP_TRACE
+	shared_gone();
+#endif
 	stopping = false;
 	index_ready.store(false);
 	queue.clear();
@@ -4893,6 +4911,9 @@ static void init(const char *romname)
 	rom = romname;
 	warm_saved_at = std::chrono::steady_clock::now();
 	warm_queue();
+#ifdef JOEY64_INTERP_TRACE
+	shared_changed();
+#endif
 	worker = std::thread(run);
 	enabled = true;
 }
@@ -6084,7 +6105,184 @@ void ra_state(bool restore, unsigned slot)
 #include "itp_replay.h"
 #include "../mupen64plus-rsp-armlet/src/interp_cadence.h"
 #include "framegen_hold.h"
+#include "itp_texture.h"
 extern "C" int vi_dp_held;
+// Texture packs in generated pictures (itp_texture.h). The first processor's loader owns the image and every place in it;
+// the second one reads the same image. Each real task's replacements are written down as its draws get them, and its
+// replays get those, never a newer one: a texture still loading looks the same in the pictures between.
+// How long a place stays: the loader takes out nothing drawn in the last 120 frames, and a replay whose replacements were
+// drawn over MAX_AGE frames ago isn't made. While one is in work on the GPU, whatever its replacements' frame, the loader
+// leaves everything drawn since then alone (TexPack::held). The two meet as in Dekker's algorithm: a replay stores its
+// frame, then reads the frame counter; the loader reads the counter, then the stored frame.
+namespace ItpPack
+{
+static const uint32_t MAX_AGE = 60;
+static std::mutex mtx;                         // all below but state and filling
+static Vulkan::LinearHostImageHandle image;
+static Vulkan::BufferHandle texels;
+static unsigned pack, serial;                  // pack: one TexPack::init to its stop, 0 none; serial: every image
+static std::shared_ptr<ItpTexTask> tasks[32];
+static ItpTexHolds holds;
+static ItpTexState state;                      // emulation thread, as filling: the game's own texture commands so far
+static std::shared_ptr<ItpTexTask> filling, spare;
+static std::atomic<unsigned> st_found{0}, st_older{0}, st_missing{0}, st_refused{0};
+
+static void command(unsigned op, const uint32_t *w)
+{
+	if (!itp_textured(op))
+		state.command(op, w);
+	else if (filling)
+		filling->add(state.key(op, w), TexPack::sent);
+}
+static void hold_changed() { TexPack::held_from.store(holds.oldest()); }
+
+// The second processor, from the thread that holds Itp::mtx: the image as it is now. have: the serial it has.
+static void adopt(CommandProcessor &cp, unsigned &have)
+{
+	std::lock_guard<std::mutex> l(mtx);
+	if (!pack || have == serial)
+		return;
+	cp.share_texpack(image, texels);
+	have = serial;
+}
+// The second processor is gone, and its GPU work with it.
+static void forget()
+{
+	std::lock_guard<std::mutex> l(mtx);
+	holds.list.clear();
+	hold_changed();
+}
+static void release(const CommandProcessor *cp)
+{
+	if (!TexPack::held_from.load(std::memory_order_relaxed))
+		return;
+	std::lock_guard<std::mutex> l(mtx);
+	holds.release([cp](uint64_t v) { return !cp || cp->timeline_reached(v); });
+	hold_changed();
+}
+
+// One replay's replacements, held from open to the GPU's end of the timeline value given to close.
+struct Use
+{
+	ItpTexReplay replay;
+	ItpWant now = {};
+	bool on = false;
+	uint32_t frame = 0;
+
+	// False: there is a pack and this picture's replacements aren't known or may be gone: it can't be drawn.
+	bool open(uint64_t first, uint64_t last)
+	{
+		std::lock_guard<std::mutex> l(mtx);
+		if (!pack)
+			return true;
+		replay.own.clear();
+		replay.older.clear();
+		for (uint64_t s = first; s <= last; s++)
+			if (auto &t = tasks[s % 32])
+				if (t->seq == s && t->pack == pack)
+					replay.own.push_back(t);
+		if (first > last || replay.own.size() != last - first + 1)
+			return refuse();
+		const uint32_t limit = TexPack::hot8_on ? 4 : MAX_AGE;
+		frame = replay.own[0]->frame;
+		for (uint64_t s = first; s-- > 1 && first - s <= 3;)
+			if (auto &t = tasks[s % 32])
+				if (t->seq == s && t->pack == pack && TexPack::frame_no.load() - t->frame <= limit / 2)
+				{
+					replay.older.push_back(t);
+					frame = t->frame;
+				}
+		holds.list.push_back({ frame, UINT64_MAX });
+		hold_changed();
+		if (TexPack::frame_no.load() - frame > limit)
+		{
+			holds.list.pop_back();
+			hold_changed();
+			return refuse();
+		}
+		replay.begin();
+		return on = true;
+	}
+	void command(CommandProcessor &cp, ItpWant &sent, const uint32_t *w)
+	{
+		if (!replay.command(w[0] >> 24 & 63, w, now))
+			return;
+		for (unsigned i = 0; i < 8; i++)
+			if (memcmp(now[i], sent[i], sizeof(now[i])))
+			{
+				cp.set_tile_replace(i, now[i][0] != 0, now[i][1], now[i][2], now[i][3], (now[i][0] & 2) != 0);
+				memcpy(sent[i], now[i], sizeof(now[i]));
+			}
+	}
+	void close(uint64_t timeline)
+	{
+		if (!on)
+			return;
+		st_found += replay.found;
+		st_older += replay.from_older;
+		st_missing += replay.missing;
+		std::lock_guard<std::mutex> l(mtx);
+		for (auto &h : holds.list)
+			if (h.value == UINT64_MAX)
+				h.value = timeline;         // one at a time: Itp::mtx is held from open to close
+	}
+
+private:
+	bool refuse()
+	{
+		st_refused++;
+		return false;
+	}
+};
+}
+static void TexPack::shared_changed()
+{
+	std::lock_guard<std::mutex> l(ItpPack::mtx);
+	static unsigned packs;
+	if (!ItpPack::pack)
+		ItpPack::pack = ++packs;
+	frontend->get_texpack(ItpPack::image, ItpPack::texels);
+	ItpPack::serial++;
+}
+static void TexPack::shared_gone()
+{
+	std::lock_guard<std::mutex> l(ItpPack::mtx);
+	ItpPack::pack = 0;
+	ItpPack::image.reset();
+	ItpPack::texels.reset();
+	for (auto &t : ItpPack::tasks) t.reset();
+	ItpPack::filling.reset();
+}
+// interp_gen.c, around a recorded task on the emulation thread. seq 0: it is no part of a picture.
+extern "C" void itp_tex_begin(void)
+{
+	using namespace ItpPack;
+	filling.reset();
+	if (!TexPack::enabled)
+		return;
+	{
+		std::lock_guard<std::mutex> l(mtx);
+		if (!spare || spare.use_count() > 1) // a replay still reads it
+			spare.reset(new ItpTexTask);
+		spare->begin(state, TexPack::frame_no.load(), pack);
+	}
+	filling = std::move(spare);
+}
+extern "C" void itp_tex_end(uint64_t seq)
+{
+	using namespace ItpPack;
+	if (!filling)
+		return;
+	std::shared_ptr<ItpTexTask> done = std::move(filling);
+	filling.reset();
+	if (seq)
+	{
+		done->seq = seq;
+		std::lock_guard<std::mutex> l(mtx);
+		done.swap(tasks[seq % 32]);
+	}
+	spare = std::move(done); // its memory for the next one
+}
 namespace Itp
 {
 // The thread driving the second processor (the emulation thread at a scanout or a rebuild, the worker at a submit)
@@ -6119,6 +6317,8 @@ static unique_ptr<CommandProcessor> cp;
 static uint8_t *mem;                          // its RDRAM (host memory, imported where the GPU allows)
 static unsigned cp_upscale;
 static uint64_t last_tl;
+static unsigned cp_pack;                       // ItpPack::serial it reads
+static ItpWant cp_tiles;                       // the replacements it was last told
 struct Drawn { uint32_t addr, width, siz; uint64_t seq; bool batched; };
 static Drawn drawn[8];                        // colour images the generated frames drew, by the real task they stand for
 static itp_stream pending[5];
@@ -6272,15 +6472,7 @@ static bool enqueue_point(const itp_stream &point);
 static uint32_t last_origin;
 static unsigned run_now, run_prev;
 static bool create_failed;                     // not supported here: no generated frames, no retry every refresh
-// A texture pack's pictures are in the first processor only: generated frames would show the game's own textures.
-static bool unavailable()
-{
-	static bool logged;
-	if (TexPack::enabled && !logged)
-		log_cb(RETRO_LOG_INFO, "interp: a texture pack is on: no generated frames.\n");
-	logged = TexPack::enabled;
-	return create_failed || TexPack::enabled;
-}
+static bool unavailable() { return create_failed; }
 static unsigned st_vis, st_new, st_shown, st_forced, st_late, st_short, st_busy, st_repeat;
 namespace Ahead
 {
@@ -6290,6 +6482,7 @@ static unsigned st_held_us, st_held_n;
 
 static void create()
 {
+	ItpPack::forget();
 	CommandProcessorFlags flags = upscale_flags(active_upscaling) | COMMAND_PROCESSOR_FLAG_SECOND_BIT;
 	if (active_upscaling > 1 && super_sampled_read_back)
 		flags |= COMMAND_PROCESSOR_FLAG_SUPER_SAMPLED_READ_BACK_BIT;
@@ -6313,6 +6506,9 @@ static void create()
 		return;
 	}
 	send_quirks(*cp);
+	cp_pack = 0;
+	memset(cp_tiles, 0, sizeof(cp_tiles));
+	ItpPack::adopt(*cp, cp_pack);
 	cp_upscale = active_upscaling;
 	last_tl = 0;
 	memset(drawn, 0, sizeof(drawn));
@@ -6337,6 +6533,12 @@ static void log_stats()
 		snprintf(line, sizeof(line), "interp: waited for a replay %u times, %.2f ms each", Ahead::st_held_n, Ahead::st_held_us / 1e3 / Ahead::st_held_n);
 		itp_note_stat(line);
 		Ahead::st_held_us = Ahead::st_held_n = 0;
+	}
+	if (TexPack::enabled)
+	{
+		snprintf(line, sizeof(line), "interp: texture pack: replacements as the real picture's %u, as the one's before %u, not known %u; pictures refused %u",
+		         ItpPack::st_found.exchange(0), ItpPack::st_older.exchange(0), ItpPack::st_missing.exchange(0), ItpPack::st_refused.exchange(0));
+		itp_note_stat(line);
 	}
 	st_vis = st_new = st_shown = st_forced = st_late = st_short = st_busy = st_repeat = 0;
 }
@@ -6728,6 +6930,7 @@ static void follow_frame_context()
 	{
 		ThreadIndex2 ti;
 		send_quirks(*cp);
+		ItpPack::adopt(*cp, cp_pack);
 		cp->follow_frame_context();
 	}
 }
@@ -6815,8 +7018,19 @@ static Vulkan::ImageHandle scanout(const ScanoutOptions &opts, bool *more = null
 // the worker thread: one generated frame's RDP stream (big-endian bytes) and the texture blocks it reads
 static bool Itp::enqueue_point(const itp_stream &point)
 {
-	const bool whole = itp_replay(point, cmd_len_lut, [](unsigned n, const uint32_t *words) { cp->enqueue_command(n, words); });
+	static ItpPack::Use pack; // under mtx, as cp
+	pack.on = false;
+	if (!pack.open(point.first, point.last))
+		return false;
+	if (pack.on)
+		ItpPack::adopt(*cp, cp_pack);
+	const bool whole = itp_replay(point, cmd_len_lut, [](unsigned n, const uint32_t *words) {
+		if (pack.on)
+			pack.command(*cp, cp_tiles, words);
+		cp->enqueue_command(n, words);
+	});
 	last_tl = cp->signal_timeline();
+	pack.close(last_tl);
 	return whole;
 }
 
@@ -7257,6 +7471,10 @@ void process_commands()
 		// before the command is queued: texture packs queue the draw's replacements ahead of it
 		if (TexKeys::enabled)
 			TexKeys::track(RDP::Op(command), &cmd_data[2 * cmd_cur]);
+#ifdef JOEY64_INTERP_TRACE
+		if (TexPack::enabled && itp_started())
+			ItpPack::command(command, &cmd_data[2 * cmd_cur]); // after track: what this draw got
+#endif
 		// N64_DBG_NO_ZCLEAR=1 (measurement only, wrong pictures): fill rectangles into the depth image drawn as the colour
 		// image (every game's depth clear) are left out, so an A/B gives the most a depth-clear fast path could save.
 		static const bool no_zclear = getenv("N64_DBG_NO_ZCLEAR") && *getenv("N64_DBG_NO_ZCLEAR") == '1';
@@ -7602,6 +7820,7 @@ void deinit()
 		Itp::ThreadIndex2 ti;
 		Itp::retire_spare();
 		Itp::cp.reset();
+		ItpPack::forget();
 		Itp::Ahead::drop();
 		for (auto &batch : Itp::batches) batch.release();
 		for (auto &img : Itp::second_images) img.reset();
@@ -7843,6 +8062,9 @@ void complete_frame()
 	timeline_value = frontend->signal_timeline();
 	if (TexKeys::enabled)
 		TexKeys::on_frame();
+#ifdef JOEY64_INTERP_TRACE
+	ItpPack::release(Itp::cp.get());
+#endif
 
 	// New pipelines show up as the game reaches new effects; save only when there are new ones.
 	// Joey64 (2026-12-07, low-end plan 1): by time, not frames: the first save comes 2 s after the first new pipeline,

@@ -44,8 +44,12 @@ unsigned itp_path_event(void *dx, uint32_t pc, unsigned depth, unsigned taken);
 
 /* rdp.cpp, implemented there: the second parallel-RDP (its own RDRAM) the generated frames are drawn by */
 /* scissor: the real processor's when the real task began, both words in one (0: none), for a task that sends none itself */
-struct itp_stream { uint8_t *data; size_t size, capacity; uint64_t scissor; };
+/* first, last: the real tasks it stands for, by seq */
+struct itp_stream { uint8_t *data; size_t size, capacity; uint64_t scissor, first, last; };
 uint64_t itp_scissor(void);
+/* texture packs: what the draws of the real task get, for its replays; seq 0: it is no part of a picture */
+void itp_tex_begin(void);
+void itp_tex_end(uint64_t seq);
 /* Lend the single midpoint. Transfer owned buffers for a complete multi-point batch. */
 int itp_gpu_submit(struct itp_stream *points, unsigned count, const uint8_t *src_rdram, const uint32_t *blocks, unsigned nblocks,
                    uint64_t seq, const uint32_t *cimgs, unsigned ncimg,    /* cimgs: ncimg pairs (address, colour image word 0) */

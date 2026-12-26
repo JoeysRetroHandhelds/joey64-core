@@ -596,6 +596,7 @@ void *CommandProcessor::enable_texpack(size_t max_bytes, size_t &bytes, TexpackI
 	BankDevice bank_device{device, renderer.sample_major(), renderer.get_upscale().any()};	texpack_bank.reset(new TexpackShaderBank(bank_device, layout, [&](const char *name, const char *define) -> int {
 		return renderer.resolve_shader_define(name, define);
 	}));
+	texpack_texels = texels;
 	renderer.set_texpack(texpack_bank.get(), std::move(texels), {});
 	bytes = size;
 	LOGI("Texture packs: %u MB replacement buffer.\n", unsigned(size >> 20));
@@ -718,6 +719,61 @@ void CommandProcessor::texpack_grow_run()
 	texpack_grow_req.row_pitch = pitch;
 	texpack_grow_req.fence = std::move(fence);
 	texpack_grow_cv.notify_all();
+#endif
+}
+
+void CommandProcessor::get_texpack(Vulkan::LinearHostImageHandle &image, Vulkan::BufferHandle &texels) const
+{
+#ifndef PARALLEL_RDP_SHADER_DIR
+	image = texpack_image;
+	texels = texpack_texels;
+#else
+	(void)image;
+	(void)texels;
+#endif
+}
+
+void CommandProcessor::share_texpack(Vulkan::LinearHostImageHandle image, Vulkan::BufferHandle texels)
+{
+#ifndef PARALLEL_RDP_SHADER_DIR
+	if (!is_supported || (!image && !texels))
+		return;
+	{
+		std::lock_guard<std::mutex> l(texpack_grow_lock);
+		texpack_shared_image = std::move(image);
+		texpack_shared_texels = std::move(texels);
+	}
+	// MetaTileReplace with bit 7 (texpack_share_run), in order with the draws around it.
+	const uint32_t words[4] = { (uint32_t(Op::MetaTileReplace) << 24u) | 128u, 0, 0, 0 };
+	enqueue_command_inner(4, words);
+#else
+	(void)image;
+	(void)texels;
+#endif
+}
+
+// Command thread.
+void CommandProcessor::texpack_share_run()
+{
+#ifndef PARALLEL_RDP_SHADER_DIR
+	Vulkan::LinearHostImageHandle image;
+	Vulkan::BufferHandle texels;
+	{
+		std::lock_guard<std::mutex> l(texpack_grow_lock);
+		image = std::move(texpack_shared_image);
+		texels = std::move(texpack_shared_texels);
+	}
+	if (!image && !texels)
+		return; // two on their way at once: the first took the newer one
+	if (!texpack_bank)
+	{
+		Vulkan::ResourceLayout layout;
+		BankDevice bank_device{device, renderer.sample_major(), renderer.get_upscale().any()};
+		texpack_bank.reset(new TexpackShaderBank(bank_device, layout, [&](const char *name, const char *define) {
+			return renderer.resolve_shader_define(name, define);
+		}));
+	}
+	renderer.set_texpack(texpack_bank.get(), std::move(texels), std::move(image));
 #endif
 }
 
@@ -1948,6 +2004,11 @@ void CommandProcessor::enqueue_command_direct(unsigned, const uint32_t *words)
 		if (words[0] & 32u)
 		{
 			texpack_grow_run();
+			break;
+		}
+		if (words[0] & 128u)
+		{
+			texpack_share_run();
 			break;
 		}
 		if (words[0] & 64u)
