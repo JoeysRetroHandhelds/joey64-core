@@ -24,6 +24,7 @@
 #include "device.hpp"
 #include "wait_retry.hpp"
 #include "joey_gpu_note.hpp"
+#include "rdp_window.hpp"
 #include <stdlib.h>
 
 // Joey64 dev switch N64_VK_ALLOC_LOG=1: log GPU memory allocations of 1 MB and up (what parallel-RDP holds on
@@ -3083,7 +3084,13 @@ void Device::PerFrame::begin()
 			// Joey64 N64_GPU_TIME: the RDP's GPU intervals also go to joey64_rdp_gpu_ns.
 			// Only the render passes: PARALLEL_RDP_BENCH=2's nested intervals (shading, binning...) are inside them.
 			if (joey_s > 0.0 && ts.tid == "RDP GPU" && ts.timestamp_tag->get_tag().compare(0, 11, "render-pass") == 0)
-				RDP::joey_gpu_total_ns.fetch_add(uint64_t(joey_s * 1e9), std::memory_order_relaxed);
+			{
+				const uint64_t ns = uint64_t(joey_s * 1e9);
+				RDP::joey_gpu_total_ns.fetch_add(ns, std::memory_order_relaxed);
+				RDP::draw_window().add(ts.timestamp_tag->get_tag() == "render-pass-upscaled" ?
+				                       RDP::DrawWindow::UpscaledNs : RDP::DrawWindow::NativeNs, ns);
+				RDP::draw_window().add(RDP::DrawWindow::Timed);
+			}
 
 			if (device.system_handles.timeline_trace_file)
 			{

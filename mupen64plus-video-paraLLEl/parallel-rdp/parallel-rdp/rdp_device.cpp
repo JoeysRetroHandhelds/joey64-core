@@ -22,6 +22,7 @@
 
 #include "rdp_device.hpp"
 #include "joey_gpu_note.hpp"
+#include "rdp_window.hpp"
 #include "rdp_common.hpp"
 #include <chrono>
 #include <algorithm>
@@ -1053,7 +1054,7 @@ void CommandProcessor::clear_buffer(Vulkan::Buffer &buffer, uint32_t value)
 
 void CommandProcessor::op_sync_full(const uint32_t *)
 {
-	renderer.flush_and_signal();
+	renderer.flush_and_signal(true);
 }
 
 void CommandProcessor::decode_triangle_setup(TriangleSetup &setup, const uint32_t *words) const
@@ -1832,6 +1833,7 @@ void CommandProcessor::enqueue_command(unsigned num_words, const uint32_t *words
 	{
 		// Draw numbers (wait_for_draws): counted the same way here and in enqueue_command_direct.
 		const uint32_t op = (words[0] >> 24) & 63;
+		window_triangles += unsigned(op >= 0x08 && op <= 0x0f);
 		if ((op >= 0x08 && op <= 0x0f) || op == 0x24 || op == 0x25 || op == 0x36)
 			enqueued_draws++;
 	}
@@ -2169,7 +2171,10 @@ void CommandProcessor::wait_for_timeline(uint64_t index)
 		return e && *e ? int(strtol(e, nullptr, 0)) : 2;
 	}();
 	bool joey_spun = false;
-	if (joey_spin_ns && !timeline_reached(index))
+	const bool pending = !timeline_reached(index);
+	if (pending)
+		draw_window().add(DrawWindow::Waits);
+	if (joey_spin_ns && pending)
 	{
 		static bool joey_spin_logged = false;
 		if (!joey_spin_logged)
@@ -2217,6 +2222,8 @@ void CommandProcessor::wait_for_draws(uint64_t n, uint64_t index)
 		ring.kick();
 	}
 	const uint64_t joey_t0 = joey_now_ns();
+	if (!draws_landed(n) && !timeline_reached(index))
+		draw_window().add(DrawWindow::Waits);
 	timeline_worker.wait([this, n, index]() -> bool {
 		return thread_landed_draws >= n || thread_timeline_value >= index;
 	});
@@ -2426,8 +2433,10 @@ void CommandProcessor::FenceExecutor::perform_work(CoherencyOperation &work)
 			                                  [reached](const ForwardRange &r) { return r.value <= reached; }),
 			                   forward_list.end());
 		}
+		uint64_t bytes = 0;
 		for (auto &copy : work.copies)
 		{
+			bytes += copy.size;
 			auto *mapped_data = static_cast<uint8_t *>(device->map_host_buffer(*work.src, MEMORY_ACCESS_READ_BIT, copy.src_offset, copy.size));
 			auto *mapped_mask = static_cast<uint8_t *>(device->map_host_buffer(*work.src, MEMORY_ACCESS_READ_BIT, copy.mask_offset, copy.size));
 			if (forwarding && keep_on)
@@ -2481,6 +2490,8 @@ void CommandProcessor::FenceExecutor::perform_work(CoherencyOperation &work)
 			}
 		}
 
+		// Payload covered by the copy-back mask, excluding the mask itself.
+		draw_window().add(DrawWindow::ReadBytes, bytes);
 #ifdef __SSE2__
 		_mm_mfence();
 #endif

@@ -204,7 +204,7 @@ public:
 	// Called when the command thread has not seen any activity in a given period of time.
 	// This is useful so we don't needlessly queue up work when we might as well kick it to the GPU.
 	void notify_idle_command_thread();
-	void flush_and_signal();
+	void flush_and_signal(bool sync_full = false);
 	// Joey64 (N64_AGUARD_READ=3): the draw number every draw up to which has gone to the GPU with its copy-back.
 	uint64_t draws_submitted() const { return submitted_draws; }
 	// flush_and_signal with the held-back upscaled passes too (native-first): before the picture is read.
@@ -576,7 +576,7 @@ private:
 	bool should_render_upscaled() const;
 	bool skip_upscaled = false;
 
-	void flush_queues();
+	void flush_queues(bool sync_full = false);
 	unsigned fill_fast_count = 0;
 	void submit_fill_fast(Vulkan::CommandBuffer &cmd, uint32_t y0, uint32_t y1, uint32_t word);
 	// Joey64: part rows (x0..x1 of each row), through joey/fill_rect.comp, once fill_rect_ready() made its program.

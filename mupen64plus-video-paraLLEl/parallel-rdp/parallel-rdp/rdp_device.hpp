@@ -151,6 +151,12 @@ public:
 	// to number n has been drawn and copied back to RDRAM (published per submission after its copy-back, and with
 	// each timeline value). wait_for_draws(n, value): until draws_landed(n) or timeline_reached(value), whichever first;
 	// [value] must be signalled already and cover draw n, so the wait always ends.
+	unsigned take_triangles()
+	{
+		const unsigned n = window_triangles;
+		window_triangles = 0;
+		return n;
+	}
 	uint64_t draws_enqueued() const { return enqueued_draws; }
 	bool draws_landed(uint64_t n) const { return __atomic_load_n(&thread_landed_draws, __ATOMIC_ACQUIRE) >= n; }
 	void wait_for_draws(uint64_t n, uint64_t value);
@@ -390,6 +396,7 @@ private:
 	uint64_t timeline_value = 0;
 	uint64_t thread_timeline_value = 0;
 	uint64_t thread_landed_draws = 0;   // draw_seq of the newest operation done (FenceExecutor)
+	unsigned window_triangles = 0;
 	uint64_t enqueued_draws = 0;        // emulation thread
 	std::atomic<uint64_t> worker_draws{0}; // command thread (scanout's flush reads it on the emulation thread after a drain)
 

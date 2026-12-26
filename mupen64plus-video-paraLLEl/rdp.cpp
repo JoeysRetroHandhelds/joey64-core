@@ -10,6 +10,7 @@
 #include "joey/fd_link.h"
 #include "wait_retry.hpp"
 #include "joey_gpu_note.hpp"
+#include "rdp_window.hpp"
 #include "timeline_trace_file.hpp"
 #include "Gfx #1.3.h"
 #include "parallel.h"
@@ -6209,6 +6210,40 @@ void profile_refresh_end()
 	}
 }
 
+// One aggregate line per five seconds, including repeated VIs. Independent of
+// the host's window start. A long pause appears in the measured duration.
+static struct
+{
+	std::chrono::steady_clock::time_point start;
+	unsigned vi, scanned, triangles, smart;
+
+	void reset()
+	{
+		start = std::chrono::steady_clock::now();
+		vi = scanned = triangles = 0;
+		smart = Smart::faults_total.load(std::memory_order_relaxed);
+		draw_window().take();
+	}
+
+	void finish()
+	{
+		++vi;
+		if (frontend)
+			triangles += frontend->take_triangles();
+		const auto now = std::chrono::steady_clock::now();
+		const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - start).count();
+		if (ms < 5000)
+			return;
+		const unsigned waits = Smart::faults_total.load(std::memory_order_relaxed);
+		char line[768];
+		draw_window().take().format(line, sizeof(line), unsigned(ms), vi, scanned, triangles, waits - smart);
+		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: %s\n", line);
+		start = now;
+		vi = scanned = triangles = 0;
+		smart = waits;
+	}
+} work_window;
+
 void begin_frame()
 {
 	unsigned mask = vulkan->get_sync_index_mask(vulkan->handle);
@@ -6346,6 +6381,7 @@ bool init()
 	width = 0;
 	height = 0;
 	Smart::init(gfx_info.RDRAM, rdram_size, host_import);
+	work_window.reset();
 	AGuard::init();
 	// Repeat-frame skipping hashes RDRAM, which smart sync may have protected: only with its alias, or without it.
 	const char *dup = getenv("N64_RDP_SKIP_DUP");
@@ -6661,6 +6697,7 @@ void complete_frame()
 		return;
 	}
 
+	struct FinishWork { ~FinishWork() { work_window.finish(); } } finish_work;
 	if (!AGuard::fwd_pending.empty())
 		AGuard::flush_forwards(); // before the scanout reads RDRAM on the GPU
 	AGuard::on_frame();
@@ -6863,6 +6900,7 @@ void complete_frame()
 	opts.crop_overscan_pixels = overscan;
 	const bool joey_ws = RDP::joey_waitstats_on();
 	const auto joey_t0 = std::chrono::steady_clock::now();
+	++work_window.scanned;
 	auto image = frontend->scanout(opts);
 	if (joey_ws)
 	{

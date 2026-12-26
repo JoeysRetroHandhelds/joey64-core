@@ -25,6 +25,7 @@
 #include "joey_adreno.hpp"
 #include "one_compile.hpp"
 #include "joey_gpu_note.hpp"
+#include "rdp_window.hpp"
 #include "../../joey/rg353p_native.hpp"
 #include "rdp_device.hpp"
 #include "logging.hpp"
@@ -1318,9 +1319,9 @@ void Renderer::set_tmem(Vulkan::Buffer *buffer)
 	device->set_name(*tmem, "tmem");
 }
 
-void Renderer::flush_and_signal()
+void Renderer::flush_and_signal(bool sync_full)
 {
-	{ joey_flush_tag = 1; flush_queues(); }
+	{ joey_flush_tag = 1; flush_queues(sync_full); }
 	submit_to_queue();
 	assert(!stream.cmd);
 }
@@ -2490,7 +2491,7 @@ void Renderer::draw_shaded_primitive(TriangleSetup &setup, const AttributeSetup 
 	    caps.max_num_tile_instances)
 	{
 		joey_flush_why[4].fetch_add(1, std::memory_order_relaxed);
-		{ joey_flush_tag = 11; flush_queues(); }
+		{ joey_flush_tag = 10; flush_queues(); }
 	}
 	if (joey_dbox_stats_on() || joey_dbox_on())
 		joey_box_add(setup, stream.scissor_state);
@@ -4463,6 +4464,8 @@ void Renderer::submit_tile_binning_combined(Vulkan::CommandBuffer &cmd, bool ups
 		auto &work = Vulkan::JoeyGpuNote::work();
 		(upscale ? work.passes_upscaled : work.passes).fetch_add(1, std::memory_order_relaxed);
 		work.triangles.fetch_add(push.num_primitives, std::memory_order_relaxed);
+		draw_window().add(upscale ? DrawWindow::Upscaled : DrawWindow::Native);
+		draw_window().add(DrawWindow::Grid, num_tiles_x * num_tiles_y);
 		work.tiles.fetch_add(num_tiles_x * num_tiles_y, std::memory_order_relaxed);
 	}
 
@@ -5892,7 +5895,7 @@ void Renderer::resolve_coherency_host_to_gpu(Vulkan::CommandBuffer &cmd)
 	cmd.end_region();
 }
 
-void Renderer::flush_queues()
+void Renderer::flush_queues(bool sync_full)
 {
 	struct JoeyTagReset { ~JoeyTagReset() { joey_flush_tag = 0; } } joey_tag_reset;
 	// Every draw handed over so far is in the stream now and is recorded below (or was already).
@@ -5916,6 +5919,8 @@ void Renderer::flush_queues()
 		reset_context();
 		return;
 	}
+	if (fb.width && fb.deduced_height && !stream.span_info_jobs.empty())
+		draw_window().end(joey_flush_tag, sync_full, unsigned(stream.triangle_setup.size()), stream.max_shaded_tiles);
 	joey_flush_why[0].fetch_add(1, std::memory_order_relaxed);
 	if (joey_flush_stats_on())
 		joey_flush_stats_pass(unsigned(stream.triangle_setup.size()));
