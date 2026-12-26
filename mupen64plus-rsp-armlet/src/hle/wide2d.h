@@ -169,7 +169,8 @@ extern int g_wide_bd;                   /* a painted board is shown (wide_board.
 extern int g_wide_edge;                 /* N64_WIDE_EDGE=1 or 2, set for a game: wide2d_edge */
 extern int g_wide_panel;                /* N64_WIDE_PANEL=1, set for a game (wide_jit.h) */
 extern int g_wide_bar;                  /* N64_WIDE_BAR=1, set for a game: a low band from side to side is its status bar and moves as one item with what is on it (Goemon); 2: so does a frame drawn in low strips over the 3D (Excitebike 64) */
-extern int g_wide_ink;                  /* N64_WIDE_INK: letters drawn column by column at native 1x (wide2d_ink): 1 every one (set for a game), 2 (unset) those with strokes one pixel wide, 0 none */
+extern int g_wide_ink;                  /* N64_WIDE_INK: letters drawn column by column at native 1x (wide2d_ink): 1 every one (set for a game), 2 (unset) those with strokes one pixel wide, 0 none; 3: as 2, and digits up to 4 pixels wide keep their width at any scale */
+extern int g_wide_tiny;
 extern int g_wide_wall;                 /* N64_WIDE_WALL=1, set for a game: what is hung on a background behind the scene belongs to it (Fighters Destiny: wide2d_wall) */
 extern int g_wide_vt;                   /* added to the viewport's x translation as the vertex code reads it (a small viewport moved with the squeeze) */
 
@@ -2245,6 +2246,14 @@ static inline int wide2d_rect0(void *ctx, wide_emit_fn emit, uint32_t w0, uint32
         xh += 4;                                        /* copy mode's lower-right edge is inclusive, 1-cycle's is not */
         yh += 4;
         dsdx /= 4;                                      /* copy mode's 4.0 = one texel a pixel = 1-cycle's 1.0 */
+    }
+    /* (N64_WIDE_INK=3: a digit up to 4 pixels wide, with room beside it, keeps its width: at 3/4 of it a stroke is lost at any scale, California Speed's total time) */
+    if (g_wide_tiny && !copy && dsdx == 1024 && xh > xl && xh - xl <= 16) {
+        const int half = (int)(xh - xl) / 2, m = (int)xl + half;
+        int l = ((c + (int)((int64_t)(m - c) * g_wide_k >> 16) - half) + 2) & ~3;
+        if (l < 0) l = 0;
+        g_w2.rect_sq++;
+        return emit(ctx, (w0 & 0xff000fffu) | ((uint32_t)l + (xh - xl)) << 12, (w1 & 0xff000fffu) | (uint32_t)l << 12) || emit(ctx, h1, h2);
     }
     {
         int64_t nxl = c + ((int64_t)((int32_t)xl - c) * g_wide_k >> 16), nxh = c + ((int64_t)((int32_t)xh - c) * g_wide_k >> 16);

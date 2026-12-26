@@ -274,6 +274,7 @@ void wide_trace(const char *f, ...)
     armlet_log(M64MSG_INFO, "wtr T%d %s", g_wide_tr, b);
 }
 #endif
+int g_wide_tiny;                                /* N64_WIDE_INK=3: digits up to 4 pixels wide keep their width */
 int g_wide_ink;                                 /* N64_WIDE_INK: letters drawn column by column at native 1x: 1 all (set for a game), 2 (unset) those with thin strokes, 0 none (wide2d_ink) */
 int g_wide_wall;                                /* N64_WIDE_WALL=1 (set for a game): panels on a background belong to it (wide2d_wall) */
 int g_wide_panel;                               /* N64_WIDE_PANEL=1 (set for a game): flat panels drawn with the texture's perspective on, on the recompiler (wide_jit.h) */
@@ -452,6 +453,8 @@ void armlet_wide_task_jit(const struct armlet_ctx *c)
         ws_draw(g_ws.last);
         return;
     }
+    if (ws_keep(c->rsp.RDRAM))                          /* (Stunt Racer 64's menus) */
+        w = 0;
     if (w && !g_wide_load) {
         g_ws_kind = ws_kind_at(ws_rdram, c->rsp.RDRAM, armlet_dmem32(c, ARMLET_TASK_UCODE_DATA));
         if (g_ws_kind != WS_NONE) {
@@ -541,7 +544,8 @@ void armlet_wide_start(void)
     if (g_wide_own < 1 || g_wide_own > 4)
         g_wide_own = 0;
     e = getenv("N64_WIDE_INK");
-    g_wide_ink = !e || !*e ? 2 : *e == '1';
+    g_wide_ink = !e || !*e || *e == '3' ? 2 : *e == '1';
+    g_wide_tiny = e && *e == '3';
     e = getenv("N64_WIDE_PANEL");
     g_wide_panel = e && *e == '1';
     e = getenv("N64_WIDE_LOAD");

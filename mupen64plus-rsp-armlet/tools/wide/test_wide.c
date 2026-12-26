@@ -21,7 +21,7 @@ static void hle_rdram_write(struct hle_task *t, uint32_t a, const uint32_t *w, u
 
 /* wide2d.h's state (f3d.c's in the core) */
 int32_t g_wide_k = 49152;
-int g_wide2d_cur, g_ortho_pending, g_cc_seen, g_om_seen, g_sq2d, g_om_restore, g_wide_down, g_wide_edge, g_wide_panel, g_wide_bar, g_wide_wall, g_wide_ink;
+int g_wide2d_cur, g_ortho_pending, g_cc_seen, g_om_seen, g_sq2d, g_om_restore, g_wide_down, g_wide_edge, g_wide_panel, g_wide_bar, g_wide_wall, g_wide_ink, g_wide_tiny;
 uint32_t g_cc0, g_cc1, g_omh, g_oml;
 struct wide2d_counts g_w2;
 struct wide2d_state g_w2s;
@@ -1540,6 +1540,17 @@ static void game_rules(void)
         CHECK(ncap && (abs(l + r - 1920) <= 4) == on && abs(r - l - 60) <= 2, "in the middle of a quarter, rule %d: %d..%d", on, l, r);
     }
     g_wide_part = 0;
+    for (int on = 0; on < 2; on++) {
+        memset(&g_w2s, 0, sizeof(g_w2s)); g_wide2d_cur = 1;
+        wide2d_pass(0, capture, 0xff10013fu, 0x100000); wide2d_pass(0, capture, 0xed000000u, 0x005003c0u);
+        g_wide_tiny = on; ncap = 0;
+        wide2d_rect(0, capture, 0xe4000000u | 1056u << 12 | 88u, 1044u << 12 | 64u, 0, step, 0, 0, 0);          /* a digit 261..264 */
+        int at = 0;
+        while (at < ncap - 1 && cap[at][0] >> 24 != 0xe4) at++;
+        const int l = cap[at][1] >> 12 & 0xfff, r = cap[at][0] >> 12 & 0xfff;
+        CHECK((r - l == 12 && !(l & 3) && abs(l + r - 1895) <= 4) == on, "a small digit, rule %d: %d..%d", on, l, r);
+    }
+    g_wide_tiny = 0;
 }
 int main(void)
 {
