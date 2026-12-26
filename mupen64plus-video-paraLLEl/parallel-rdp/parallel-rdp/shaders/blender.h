@@ -54,7 +54,7 @@ const int BLEND_MODE_2B_ZERO = 3;
 
 u8x3 blender(BlendInputs inputs, u8x4 blend_modes,
              bool force_blend, bool blend_en, bool color_on_coverage, bool coverage_wrap, u8x2 blend_shift,
-             bool final_cycle)
+             bool final_cycle FINE_BLEND_ARGS)
 {
 	u8x3 rgb1;
 	switch (int(blend_modes.z))
@@ -100,6 +100,17 @@ u8x3 blender(BlendInputs inputs, u8x4 blend_modes,
 	case BLEND_MODE_1B_SHADE_ALPHA: a0 = inputs.shade_alpha; break;
 	case BLEND_MODE_1B_ZERO: a0 = U8_C(0); break;
 	}
+
+#if FINE_DITHER || SCALE_ANY
+	if (final_cycle ? fine_any(fine, DEPTH_BLEND_FINE_ALPHA_LAST) : fine_any(fine, DEPTH_BLEND_FINE_ALPHA_FIRST))
+	{
+		a0 = a0 == U8_C(0xff) ? a0 : u8(min(int(a0) + fine_change(fine, fine_x, fine_y), 0xff));
+		// Full by its own dither: opaque, as above.
+		if (final_cycle && a0 == U8_C(0xff) && blend_modes.y == BLEND_MODE_1B_PIXEL_ALPHA &&
+		    blend_modes.w == BLEND_MODE_2B_INV_PIXEL_ALPHA)
+			return rgb0;
+	}
+#endif
 
 	switch (int(blend_modes.w))
 	{
@@ -165,7 +176,7 @@ uint joey_pick(int mode, uint pixel, uint memory, uint blend, uint fog)
 
 uint joey_blender(uint pixel, uint memory, uint blend, uint fog, int shade_alpha, uint modes,
                   bool force_blend, bool blend_en, bool color_on_coverage, bool coverage_wrap, ivec2 blend_shift,
-                  bool final_cycle)
+                  bool final_cycle FINE_BLEND_ARGS)
 {
 	int m1a = int(modes & 0xffu);
 	int m1b = int((modes >> 8u) & 0xffu);
@@ -185,6 +196,15 @@ uint joey_blender(uint pixel, uint memory, uint blend, uint fog, int shade_alpha
 	int a0 = m1b == BLEND_MODE_1B_PIXEL_ALPHA ? pixel_alpha :
 	         (m1b == BLEND_MODE_1B_FOG_ALPHA ? int(fog >> 24u) :
 	          (m1b == BLEND_MODE_1B_SHADE_ALPHA ? shade_alpha : 0));
+#if FINE_DITHER || SCALE_ANY
+	if (final_cycle ? fine_any(fine, DEPTH_BLEND_FINE_ALPHA_LAST) : fine_any(fine, DEPTH_BLEND_FINE_ALPHA_FIRST))
+	{
+		a0 = a0 == 0xff ? a0 : min(a0 + fine_change(fine, fine_x, fine_y), 0xff);
+		// Full by its own dither: opaque, as above.
+		if (final_cycle && a0 == 0xff && m1b == BLEND_MODE_1B_PIXEL_ALPHA && m2b == BLEND_MODE_2B_INV_PIXEL_ALPHA)
+			return c0 & 0xffffffu;
+	}
+#endif
 	int a1 = m2b == BLEND_MODE_2B_INV_PIXEL_ALPHA ? (~a0 & 0xff) :
 	         (m2b == BLEND_MODE_2B_MEMORY_ALPHA ? int(memory >> 24u) :
 	          (m2b == BLEND_MODE_2B_ONE ? 0xff : 0));

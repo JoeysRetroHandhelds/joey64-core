@@ -259,6 +259,8 @@ void init_rsp(struct rsp_core* sp,
     sp->ri = ri;
 }
 
+extern int joey64_rsp_task_intr; /* below */
+
 void poweron_rsp(struct rsp_core* sp)
 {
     memset(sp->mem, 0, SP_MEM_SIZE);
@@ -267,6 +269,7 @@ void poweron_rsp(struct rsp_core* sp)
     memset(sp->fifo, 0, SP_DMA_FIFO_SIZE*sizeof(struct sp_dma));
 
     sp->rsp_task_locked = 0;
+    joey64_rsp_task_intr = 0;
     sp->mi->r4300->cp0.interrupt_unsafe_state &= ~INTR_UNSAFE_RSP;
     sp->regs[SP_STATUS_REG] = 1;
     sp->regs[SP_RD_LEN_REG] = 0xff8;
@@ -311,6 +314,10 @@ static uint32_t rsp_resume_wait;
  * Not static: run-ahead and rollback keep it with their states (libretro.c ra_side / rb_side, audit 0.2.9 core M2). */
 int joey64_rsp_task_intr;
 #define rsp_task_intr joey64_rsp_task_intr
+/* The bits of joey64_rsp_task_intr, all for the coming SP event. Kept in state files too (savestates.c). */
+#define RSP_EV_INTR       1 /* raise the SP interrupt */
+#define RSP_EV_SIG2_KNOWN 2 /* RSP_EV_SIG2_HELD is right; 0 after a state from before it was kept */
+#define RSP_EV_SIG2_HELD  4 /* the task halted with SIG2 (TASKDONE) set, held back until the event */
 /* Set by parallel-RSP (rsp/cp0.cpp) at each poll yield: 1 = the same DMA brought nothing new 256 times (waiting on
  * RDRAM), 0 = SP_STATUS read 16 times. */
 int joey64_rsp_dma_yield;
@@ -406,6 +413,14 @@ void do_SP_Task(struct rsp_core* sp)
     if (keep_pending < 0) { const char* e = getenv("N64_RSP_KEEP_PENDING"); keep_pending = !(e && e[0] == '0'); }
     const uint32_t cpu_pending = keep_pending ? (sp->mi->regs[MI_INTR_REG] & MI_INTR_SP) : 0;
 
+    /* The CPU started the task again before its SP event: it sees the SIG2 it left (libdragon's next syncpoint waits
+     * until the CPU has cleared the one before). */
+    if (rsp_task_intr & RSP_EV_SIG2_HELD)
+    {
+        sp->regs[SP_STATUS_REG] |= SP_STATUS_SIG2;
+        rsp_task_intr &= ~RSP_EV_SIG2_HELD;
+    }
+
     if (sp->mem[0xfc0/4] == 1)
     {
         unprotect_framebuffers(&sp->dp->fb);
@@ -464,7 +479,7 @@ void do_SP_Task(struct rsp_core* sp)
     /* What this run raised itself; the SP event is scheduled from a local flag, not from MI_INTR_SP. */
     int schedule = (sp->mi->regs[MI_INTR_REG] & MI_INTR_SP) != 0;
     if (schedule)
-        rsp_task_intr = 1;
+        rsp_task_intr |= RSP_EV_INTR;
     sp->mi->regs[MI_INTR_REG] &= ~MI_INTR_SP;
     sp->rsp_task_locked = 0;
     sp->mi->r4300->cp0.interrupt_unsafe_state &= ~INTR_UNSAFE_RSP;
@@ -508,13 +523,28 @@ void do_SP_Task(struct rsp_core* sp)
     {
         static int keep_halt = -1;
         if (keep_halt < 0) { const char* e = getenv("N64_RSP_HALT_KEEP"); keep_halt = !(e && e[0] == '0'); }
-        /* Snatcher64 v1.1 (#2926) uses SIG2 while its RSP task is still running.
-         * TASKDONE aliases SIG2. Keep the task's signal until it yields or halts.
-         * Match the current image, since other homebrew shares its cartridge ID. */
-        if ((!keep_halt || schedule) &&
-            !(sp->rsp_task_locked && memcmp(ROM_SETTINGS.MD5, "A6C92F0E7E7D64A98295BCCCF5B39B15", 32) == 0))
+        /* Not while the task is still running (BattleTryst, Snatcher64 v1.1). HALT and BROKE are clear then, so this
+         * cleared only TASKDONE, which is SIG2, and rsp_interrupt_event resumes a running task without setting it
+         * again: a SIG2 the task set itself in that run was lost. libdragon's syncpoints are SIG2 + SET_INTR, so the
+         * CPU's handler saw the interrupt but no syncpoint, and rspq_syncpoint_wait timed out.
+         * Dev: N64_RSP_KEEP_SIG2=0 clears it as before. */
+        static int keep_sig2 = -1;
+        if (keep_sig2 < 0) { const char* e = getenv("N64_RSP_KEEP_SIG2"); keep_sig2 = !(e && e[0] == '0'); }
+        /* The event gives back SIG2 only if the task left it set (Half-Life 64). It always set it, as the graphics and
+         * audio tasks of licensed games end with it, so a libdragon queue that halted for lack of commands got one it
+         * had not set: the CPU's handler counted a syncpoint that had not been reached, and a buffer the RSP still had
+         * to read was used again. Dev: N64_RSP_REAL_SIG2=0 always sets it, as before. */
+        static int real_sig2 = -1;
+        if (real_sig2 < 0) { const char* e = getenv("N64_RSP_REAL_SIG2"); real_sig2 = !(e && e[0] == '0'); }
+        if (real_sig2)
+            rsp_task_intr |= RSP_EV_SIG2_KNOWN;
+        if ((!keep_halt || schedule) && !(keep_sig2 && sp->rsp_task_locked))
+        {
+            if (real_sig2 && (sp->regs[SP_STATUS_REG] & SP_STATUS_SIG2))
+                rsp_task_intr |= RSP_EV_SIG2_HELD;
             sp->regs[SP_STATUS_REG] &=
                 ~(SP_STATUS_TASKDONE | SP_STATUS_BROKE | SP_STATUS_HALT);
+        }
     }
 }
 
@@ -536,9 +566,9 @@ void rsp_interrupt_event(void* opaque)
     {
         static int taskintr = -1;
         if (taskintr < 0) { const char* e = getenv("N64_RSP_TASK_INTR"); taskintr = !(e && e[0] == '0'); }
-        if (rsp_task_intr && taskintr)
+        if ((rsp_task_intr & RSP_EV_INTR) && taskintr)
             raise_rcp_interrupt(sp->mi, MI_INTR_SP);
-        rsp_task_intr = 0;
+        rsp_task_intr &= ~RSP_EV_INTR;
     }
     extern enum rsp_plugin_type current_rsp_type;
     static int keeprun = -1;
@@ -561,8 +591,10 @@ void rsp_interrupt_event(void* opaque)
 
     if (!sp->rsp_task_locked)
     {
-        sp->regs[SP_STATUS_REG] |=
-            SP_STATUS_TASKDONE | SP_STATUS_BROKE | SP_STATUS_HALT;
+        sp->regs[SP_STATUS_REG] |= SP_STATUS_BROKE | SP_STATUS_HALT;
+        if ((rsp_task_intr & (RSP_EV_SIG2_KNOWN | RSP_EV_SIG2_HELD)) != RSP_EV_SIG2_KNOWN)
+            sp->regs[SP_STATUS_REG] |= SP_STATUS_SIG2;
+        rsp_task_intr &= ~RSP_EV_SIG2_HELD;
     }
 
     if ((sp->regs[SP_STATUS_REG] & SP_STATUS_INTR_BREAK) != 0)

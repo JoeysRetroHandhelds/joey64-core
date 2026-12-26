@@ -22,6 +22,7 @@
 
 #define NOMINMAX
 #include "rdp_renderer.hpp"
+#include "joey_adreno.hpp"
 #include "one_compile.hpp"
 #include "joey_gpu_note.hpp"
 #include "../../joey/rg353p_native.hpp"
@@ -1366,9 +1367,11 @@ void Renderer::ra_copy(Vulkan::Buffer &dst, Vulkan::Buffer &src)
 	device->submit(cmd);
 }
 
-void Renderer::ra_state(bool restore)
+void Renderer::ra_state(bool restore, unsigned slot)
 {
-	if (restore && !ra_saved.valid)
+	RaSaved &saved = ra_saved[slot];
+	auto &saved_cpu = ra_saved_cpu[slot];
+	if (restore && !saved.valid)
 		return;
 	// Everything queued so far goes to the GPU first, so the copies see (or replace) all of it.
 	{ joey_flush_tag = 4; flush_queues(); }
@@ -1380,7 +1383,7 @@ void Renderer::ra_state(bool restore)
 	// screens) four a frame piled up, and the first draw after it sent them all at once: 2446 in one submit, more than
 	// Android lets a GPU work on (Adreno 735 and 740: device lost). N64_RA_COPY_ALWAYS=1 (dev): as before.
 	static const bool always = getenv("N64_RA_COPY_ALWAYS") && atoi(getenv("N64_RA_COPY_ALWAYS")) == 1;
-	const bool same = !always && ra_saved.valid && ra_saved.work == stream_work;
+	const bool same = !always && saved.valid && saved.work == stream_work;
 
 	auto make = [&](Vulkan::BufferHandle &h, const Vulkan::Buffer &like) {
 		if (!h || h->get_create_info().size != like.get_create_info().size)
@@ -1397,19 +1400,19 @@ void Renderer::ra_state(bool restore)
 	{
 		// A triangle's noise seed is base_primitive_index + its place in its pass, and each pass adds its count,
 		// so after the flush this is the count however passes are cut.
-		ra_saved.primitive_index = base_primitive_index;
-		ra_saved_cpu.constants = constants;
-		ra_saved_cpu.fb_state = fb;
-		memcpy(ra_saved_cpu.tiles, tiles, sizeof(tiles));
-		ra_saved_cpu.scissor_state = stream.scissor_state;
-		ra_saved_cpu.static_raster_state = stream.static_raster_state;
-		ra_saved_cpu.depth_blend_state = stream.depth_blend_state;
-		make(ra_saved.hidden_rdram, *hidden_rdram);
-		make(ra_saved.tmem, *tmem);
+		saved.primitive_index = base_primitive_index;
+		saved_cpu.constants = constants;
+		saved_cpu.fb_state = fb;
+		memcpy(saved_cpu.tiles, tiles, sizeof(tiles));
+		saved_cpu.scissor_state = stream.scissor_state;
+		saved_cpu.static_raster_state = stream.static_raster_state;
+		saved_cpu.depth_blend_state = stream.depth_blend_state;
+		make(saved.hidden_rdram, *hidden_rdram);
+		make(saved.tmem, *tmem);
 		// audit 3 part 6b L5 (2026-11-11): out of GPU memory: no copies, and the renderer puts nothing back for this
 		// state (it crashed on the empty handle). The CommandProcessor's registers still go back; what the extra
 		// frames left in the renderer (hidden bits, TMEM, noise seed, tiles) stays.
-		if (!ra_saved.hidden_rdram || !ra_saved.tmem)
+		if (!saved.hidden_rdram || !saved.tmem)
 		{
 			static bool logged;
 			if (!logged)
@@ -1417,36 +1420,38 @@ void Renderer::ra_state(bool restore)
 				logged = true;
 				LOGE("Run-ahead: no GPU memory for the RDP's run-ahead copies, the RDP's hidden bits and TMEM aren't put back.\n");
 			}
-			ra_saved.valid = false;
+			saved.valid = false;
 			return;
 		}
 		if (!same)
 		{
-			ra_copy(*ra_saved.hidden_rdram, *hidden_rdram);
-			ra_copy(*ra_saved.tmem, *tmem);
+			ra_copy(*saved.hidden_rdram, *hidden_rdram);
+			ra_copy(*saved.tmem, *tmem);
 		}
 		// Not the upscaled copy (64 MB at 4x, two copies a frame cost a quarter of the frame rate on the Thor):
 		// it only feeds the picture, and update_upscaled_domain_pre rewrites its samples from the 1x RDRAM and
 		// hidden bits wherever the put-back RDRAM differs from what the extra frames left.
-		ra_saved.valid = true;
-		ra_saved.work = stream_work;
+		saved.valid = true;
+		ra_any_valid = true;
+		saved.work = stream_work;
 	}
 	else
 	{
-		base_primitive_index = ra_saved.primitive_index;
-		constants = ra_saved_cpu.constants;
-		fb = ra_saved_cpu.fb_state;
-		memcpy(tiles, ra_saved_cpu.tiles, sizeof(tiles));
+		base_primitive_index = saved.primitive_index;
+		constants = saved_cpu.constants;
+		fb = saved_cpu.fb_state;
+		memcpy(tiles, saved_cpu.tiles, sizeof(tiles));
 	memo_dirty = 255;
-		stream.scissor_state = ra_saved_cpu.scissor_state;
-		stream.static_raster_state = ra_saved_cpu.static_raster_state;
-		stream.depth_blend_state = ra_saved_cpu.depth_blend_state;
+		stream.scissor_state = saved_cpu.scissor_state;
+		stream.static_raster_state = saved_cpu.static_raster_state;
+		stream.depth_blend_state = saved_cpu.depth_blend_state;
 		if (!same)
 		{
-			ra_copy(*hidden_rdram, *ra_saved.hidden_rdram);
-			ra_copy(*tmem, *ra_saved.tmem);
+			ra_copy(*hidden_rdram, *saved.hidden_rdram);
+			ra_copy(*tmem, *saved.tmem);
+			stream_work++; // the RDP's own buffers changed: no other slot holds the same any more
 		}
-		ra_saved.work = stream_work;
+		saved.work = stream_work;
 	}
 }
 
@@ -2711,7 +2716,38 @@ void Renderer::draw_shaded_primitive(TriangleSetup &setup, const AttributeSetup 
 			}
 		}
 	}
-	indices.depth_blend_index = stream.depth_blend_state_cache.add(stream.depth_blend_state);
+	// Joey64: 2D and other primitives drawn at native resolution are shaded once an N64 pixel. The depth blend of an
+	// upscaled pass reads their dither by sample (memory_interfacing.h); in a pass at 1x these bits do nothing.
+	DepthBlendState blend_state = stream.depth_blend_state;
+	const auto &shade_state = stream.static_raster_state;
+	if (fine_dither && (setup.flags & TRIANGLE_SETUP_DISABLE_UPSCALING_BIT) != 0 &&
+	    (shade_state.flags & (RASTERIZATION_COPY_BIT | RASTERIZATION_FILL_BIT)) == 0)
+	{
+		const unsigned rgb_mode = (shade_state.dither >> 2) & 3, alpha_mode = shade_state.dither & 3; // dither.h
+		DepthBlendFlags fine = 0;
+		if (rgb_mode < 2 && (blend_state.flags & DEPTH_BLEND_DITHER_ENABLE_BIT) != 0)
+			fine |= DEPTH_BLEND_FINE_COLOR_BIT;
+		if (alpha_mode < 2)
+		{
+			// Only the blender reads these alphas. A pixel alpha made from coverage or a key has no dither in it.
+			const bool pixel_dither = (shade_state.flags & (RASTERIZATION_ALPHA_CVG_SELECT_BIT | RASTERIZATION_KEY_ENABLE_BIT)) == 0;
+			const unsigned cycles = (blend_state.flags & DEPTH_BLEND_MULTI_CYCLE_BIT) != 0 ? 2 : 1;
+			for (unsigned i = 0; i < cycles; i++)
+			{
+				const BlendMode1B alpha = blend_state.blend_cycles[i].blend_1b;
+				if (alpha == BlendMode1B::ShadeAlpha || (alpha == BlendMode1B::PixelAlpha && pixel_dither))
+					fine |= i + 1 == cycles ? DEPTH_BLEND_FINE_ALPHA_LAST_BIT : DEPTH_BLEND_FINE_ALPHA_FIRST_BIT;
+			}
+			if (fine && alpha_mode == 1)
+				fine |= DEPTH_BLEND_FINE_INVERT_ALPHA_BIT;
+		}
+		if (fine && (rgb_mode & 1))
+			fine |= DEPTH_BLEND_FINE_MATRIX_BIT;
+		if (fine && (shade_state.flags & RASTERIZATION_INTERLACE_FIELD_BIT) != 0)
+			fine |= DEPTH_BLEND_FINE_INTERLACE_BIT;
+		blend_state.flags |= fine;
+	}
+	indices.depth_blend_index = stream.depth_blend_state_cache.add(blend_state);
 	indices.tile_instance_index = uint8_t(stream.tmem_upload_infos.size());
     if (!memo_on)
     {
@@ -3429,8 +3465,9 @@ void Renderer::init_snap()
     } else {
         dl.sets[1].storage_buffer_mask |= 1;
         dl.sets[1].array_size[0] = 1;
-        auto b = blend[i * 2 + unsigned(caps.subgroup_depth_blend)];
-        snap_d = device->request_program(b.data,b.size,&dl);
+        size_t size;
+        const uint32_t *code = fine_dither_code(2, i, caps.subgroup_depth_blend, size);
+        snap_d = device->request_program(code, size, &dl);
         if (!snap_d) return;
     }
     auto a = snap_audit ? audit[i] : compact[i];
@@ -3483,6 +3520,77 @@ void Renderer::init_snap()
     if (snap_d) device->tag_program(snap_d, "joey.snap_d");
     if (snap_count) device->tag_program(snap_count, "joey.snap_count");
     LOGI("Snap active mode=%c scale=%u bank=%u subgroup=%u\n",*mode,unsigned(caps.upscaling),i,unsigned(caps.subgroup_depth_blend));
+}
+
+// Joey64: joey_adreno.hpp's rule for the dither of native-resolution primitives above 1x (N64_FINE_DITHER=0/1 forces it).
+static bool joey_fine_dither_for(Vulkan::Device *device)
+{
+	const char *name = device->get_gpu_properties().deviceName, *env = getenv("N64_FINE_DITHER");
+	const bool on = env && env[0] ? env[0] != '0' : joey_fine_dither_gpu(name);
+	LOGI("paraLLEl-RDP: dither by sample above 1x: %s on %s.\n", on ? "on" : "off", name);
+	return on;
+}
+
+void Renderer::init_fine_blend()
+{
+	fine_blend = nullptr;
+	fine_dither = caps.upscaling > 1 && joey_fine_dither_for(device);
+	if (!fine_dither || caps.scale.any() || caps.ubershader || debug_channel)
+		return;
+	const unsigned storage = caps.no_storage_16bit ? 3 : caps.no_storage_8bit ? 2 : caps.supports_small_integer_arithmetic ? 0 : 1;
+	auto layout = shader_bank->depth_blend->get_shader(Vulkan::ShaderStage::Compute)->get_layout();
+	size_t size;
+	const uint32_t *code = fine_dither_code(use_planes ? 1 : 0, storage, caps.subgroup_depth_blend, size);
+	fine_blend = device->request_program(code, size, &layout);
+	device->tag_program(fine_blend, "joey.fine_blend");
+}
+
+Vulkan::Program *Renderer::upscaled_blend() const
+{
+	return fine_blend ? fine_blend : shader_bank->depth_blend;
+}
+
+// fine_dither.h's bits of constant 7 for the pass being drawn: the flags its primitives have, and whether those with any
+// share one pattern.
+uint32_t Renderer::pass_fine_bits() const
+{
+	if (recording_deferred)
+		return recording_deferred->fine_bits;
+	const uint32_t alphas = DEPTH_BLEND_FINE_ALPHA_FIRST_BIT | DEPTH_BLEND_FINE_ALPHA_LAST_BIT;
+	const uint32_t pattern = DEPTH_BLEND_FINE_MATRIX_BIT | DEPTH_BLEND_FINE_INTERLACE_BIT, invert = DEPTH_BLEND_FINE_INVERT_ALPHA_BIT;
+	const auto &cache = stream.depth_blend_state_cache;
+	uint32_t any = 0, colour_all = ~0u, alpha_all = ~0u;
+	for (size_t i = 0; i < cache.size(); i++)
+	{
+		const uint32_t flags = cache.data()[i].flags;
+		if (!(flags & (alphas | DEPTH_BLEND_FINE_COLOR_BIT)))
+			continue;
+		any |= flags;
+		colour_all &= flags;
+		if (flags & alphas)
+			alpha_all &= flags;
+	}
+	any &= alphas | pattern | invert | DEPTH_BLEND_FINE_COLOR_BIT;
+	if (!any)
+		return 0;
+	if (((any ^ colour_all) & pattern) == 0 && (!(any & alphas) || ((any ^ alpha_all) & invert) == 0))
+		return (any >> 9) << 17 | 1u << 23;
+	return ((any & ~(pattern | invert)) >> 9) << 17;
+}
+
+// Device::resolve_pipeline_record, but a list learned before the upscaled passes had their own depth blend names the
+// bank's for them.
+bool Renderer::resolve_record(const Vulkan::PipelineRecord &record, Vulkan::DeferredPipelineCompile &compile) const
+{
+	if (fine_blend && record.program_hash == shader_bank->depth_blend->get_tag() &&
+	    ((record.spec_constants[7] >> 1) & 0x7f) != 0)
+	{
+		Vulkan::PipelineRecord upscaled = record;
+		upscaled.program_hash = fine_blend->get_tag();
+		upscaled.spec_constants[7] |= FineBitsAny;
+		return device->resolve_pipeline_record(upscaled, compile);
+	}
+	return device->resolve_pipeline_record(record, compile);
 }
 
 void Renderer::init_group(Vulkan::Program *program)
@@ -4675,7 +4783,16 @@ void Renderer::submit_depth_blend(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &tm
 		if (upscaled && pass_single)
             cmd.set_program(pass_snap ? snap_single : plain_single);
         else
-            cmd.set_program(upscaled && pass_snap && snap_d ? snap_d : shader_bank->depth_blend);
+            cmd.set_program(!upscaled ? shader_bank->depth_blend : pass_snap && snap_d ? snap_d : upscaled_blend());
+		if (upscaled && fine_dither && !pass_single && !texpack_bank)
+		{
+			// The shader made for what this pass has, once it is built; until then the one for any pass.
+			const uint32_t any = depth_blend_scaling | FineBitsAny, exact = depth_blend_scaling | pass_fine_bits();
+			auto *program = pass_snap && snap_d ? snap_d : upscaled_blend();
+			cmd.set_specialization_constant(7, exact);
+			if (exact != any && !program_ready(cmd, program))
+				cmd.set_specialization_constant(7, any);
+		}
 		if (native_depth && !upscaled && !texpack_bank)
 		{
 			native_count[0] += native_prims != 0;
@@ -5542,7 +5659,7 @@ void Renderer::resolve_coherency_host_to_gpu(Vulkan::CommandBuffer &cmd)
 	// needed this.
 	// N64_RDP_ORDERED_UPLOAD=0: never (the old default: only after the first run-ahead state), 1 or unset: always.
 	static const int ordered_env = getenv("N64_RDP_ORDERED_UPLOAD") ? atoi(getenv("N64_RDP_ORDERED_UPLOAD")) : -1;
-	const bool ordered = ordered_env != 0 || ra_saved.valid;
+	const bool ordered = ordered_env != 0 || ra_any_valid;
 	Util::SmallVector<std::pair<unsigned, unsigned>, 64> ordered_copies; // first page, page count
 
 	// If we're able to map RDRAM directly, we can just memcpy straight into RDRAM if we have an unmasked copy.
@@ -6271,6 +6388,7 @@ void Renderer::defer_upscaled_pass(bool need_tmem_upload)
 	d.box_any = joey_box_any;
 	memcpy(d.state_tiles, stream.state_tiles, sizeof(d.state_tiles));
     memcpy(d.snap_states,stream.snap_states,sizeof(d.snap_states));
+	d.fine_bits = pass_fine_bits();
 
 	if (!deferred_tmem_pool.empty())
 	{
@@ -7281,22 +7399,6 @@ void Renderer::set_tile_binning_constants(Vulkan::CommandBuffer &cmd, bool upsca
 	cmd.set_specialization_constant(6, caps.scale.any() ? caps.scale.bits(upscale) : upscale ? caps.upscaling : 1u);
 }
 
-// Joey64: the Adreno model number in a Vulkan device name ("Adreno (TM) 613" from Qualcomm's driver, "Turnip Adreno (TM) 740"
-// from Turnip): the first run of digits after "Adreno". 0 when the name has none.
-static int joey_adreno_model(const char *name)
-{
-	const char *p = name ? strstr(name, "Adreno") : nullptr;
-	if (!p)
-		return 0;
-	p += 6;
-	while (*p && (*p < '0' || *p > '9'))
-		p++;
-	int model = 0;
-	while (*p >= '0' && *p <= '9')
-		model = model * 10 + (*p++ - '0');
-	return model;
-}
-
 // Joey64: the depth_blend strip used when N64_DB_STRIP is unset; logged once.
 static int joey_db_strip_for(Vulkan::Device *device)
 {
@@ -7327,8 +7429,10 @@ void Renderer::set_depth_blend_constants(Vulkan::CommandBuffer &cmd, uint32_t fm
 	// Bits 1-7: the scale's log2, or with any_scale bits 9-12 across and 13-16 down.
 	const uint32_t scale_bits = caps.scale.any() ? caps.scale.bits(upscaled) << 9 :
 	                            (upscaled ? Util::trailing_zeroes(caps.upscaling) : 0u) << 1u;
-	cmd.set_specialization_constant(7, uint32_t(force_write_mask || (!is_host_coherent && !upscaled)) | scale_bits |
-	                                   (upscaled && joey_up_flat ? 0x100u : 0u));
+	depth_blend_scaling = uint32_t(force_write_mask || (!is_host_coherent && !upscaled)) | scale_bits |
+	                      (upscaled && joey_up_flat ? 0x100u : 0u);
+	// Upscaled: bits 17-23, fine_dither.h, at first for any pass.
+	cmd.set_specialization_constant(7, depth_blend_scaling | (upscaled && fine_dither && !caps.ubershader ? FineBitsAny : 0u));
 	// Joey64 DEV N64_DB_STRIP=1..11 (1-7: Tennis plan step 5 M2/M2b, timing only, pictures wrong; 8-11: register-cut candidates, pictures exact): depth_blend.comp's JOEY_STRIP,
 	// in bits 16+ of constant 6 (MAX_WIDTH stays in the low 16). Not for the ubershader, which reads constant 6 whole.
 	// Strip 0 (N64_DB_STRIP=0, or a GPU not on the list below): constant 6 as before, so stock pipelines keep their keys.
@@ -7464,7 +7568,7 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 			cmd.set_program(texpack_bank ? (texpack_image ? texpack_bank->ubershader_img : texpack_bank->ubershader) :
 			                shader_bank->ubershader);
 		else
-			cmd.set_program(shader_bank->depth_blend);
+			cmd.set_program(upscaled != 0 ? upscaled_blend() : shader_bank->depth_blend);
 		for (uint32_t fmt = uint32_t(FBFormat::I4); fmt <= uint32_t(FBFormat::RGBA8888); fmt++)
 			for (unsigned same_addr = 0; same_addr < 2; same_addr++)
 			{
@@ -7741,7 +7845,7 @@ void Renderer::build_pipelines_ahead(const Vulkan::PipelineRecord *records, size
             for (size_t i = 0; i < count; ++i)
             {
                 Vulkan::DeferredPipelineCompile item;
-                if (!device->resolve_pipeline_record(records[i], item) || item.hash == general ||
+                if (!resolve_record(records[i], item) || item.hash == general ||
                     program_unused_this_run(item.program) ||
                     item.program->get_pipeline(item.hash).pipeline != VK_NULL_HANDLE)
                     continue;
@@ -7864,7 +7968,7 @@ void Renderer::build_pipelines_ahead(const Vulkan::PipelineRecord *records, size
 	{
 		Vulkan::DeferredPipelineCompile compile;
 		// Skip what this run no longer has, or has built already.
-		if (!device->resolve_pipeline_record(records[i], compile) ||
+		if (!resolve_record(records[i], compile) ||
 		    program_unused_this_run(compile.program) ||
 		    compile.program->get_pipeline(compile.hash).pipeline != VK_NULL_HANDLE)
 			continue;

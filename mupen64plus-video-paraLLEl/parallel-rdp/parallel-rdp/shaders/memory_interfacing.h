@@ -25,7 +25,10 @@
 
 #include "dither.h"
 #include "z_encode.h"
+#if !FINE_DITHER && !SCALE_ANY
+#include "fine_dither.h"
 #include "blender.h"
+#endif
 #include "depth_test.h"
 #include "coverage.h"
 #include "fb_formats.h"
@@ -47,6 +50,10 @@ const bool JOEY_UP_FLAT = (RDRAM_INCOHERENT_SCALING & 0x100) != 0;
 const int SCALING_FACTOR = 1 << SCALING_LOG2;
 #endif
 #include "scale_math.h"
+#if FINE_DITHER || SCALE_ANY
+#include "fine_dither.h"
+#include "blender.h"
+#endif
 const bool RDRAM_UNSCALED_WRITE_MASK = RDRAM_INCOHERENT && SCALE_NATIVE;
 const bool RDRAM_SCALED_WRITE_MASK = RDRAM_INCOHERENT && SCALE_UP;
 
@@ -656,10 +663,10 @@ void depth_blend(int x, int y, uint primitive_index, ShadedData shaded)
 			if (blend_multicycle)
 				pixel = (pixel & 0xff000000u) |
 				        joey_blender(pixel, memory, blend, fog, int(shade_alpha), joey_pack(ivec4(depth_blend.blend_modes0)),
-				                     force_blend, blend_en, color_on_coverage, coverage_wrap, ivec2(blend_shift), false);
+				                     force_blend, blend_en, color_on_coverage, coverage_wrap, ivec2(blend_shift), false FINE_BLEND);
 			uint res = joey_blender(pixel, memory, blend, fog, int(shade_alpha),
 			                        joey_pack(ivec4(blend_multicycle ? depth_blend.blend_modes1 : depth_blend.blend_modes0)),
-			                        force_blend, blend_en, color_on_coverage, coverage_wrap, ivec2(blend_shift), true);
+			                        force_blend, blend_en, color_on_coverage, coverage_wrap, ivec2(blend_shift), true FINE_BLEND);
 			rgb = u8x3(joey_rgb(res));
 		}
 		else if (JOEY_STRIP == 9)
@@ -670,7 +677,7 @@ void depth_blend(int x, int y, uint primitive_index, ShadedData shaded)
 			{
 				bool fin = cyc == 1;
 				u8x3 res = blender(blender_inputs, fin ? (blend_multicycle ? depth_blend.blend_modes1 : depth_blend.blend_modes0) : depth_blend.blend_modes0,
-				                   force_blend, blend_en, color_on_coverage, coverage_wrap, blend_shift, fin);
+				                   force_blend, blend_en, color_on_coverage, coverage_wrap, blend_shift, fin FINE_BLEND);
 				if (fin)
 				{
 					rgb = res;
@@ -722,7 +729,7 @@ void depth_blend(int x, int y, uint primitive_index, ShadedData shaded)
 				else
 					modes = joey_pack(ivec4(second ? depth_blend.blend_modes1 : depth_blend.blend_modes0));
 				res = joey_blender(pixel, memory, blend, fog, int(shade_alpha), modes,
-				                   force_blend, blend_en, color_on_coverage, coverage_wrap, ivec2(blend_shift), fin);
+				                   force_blend, blend_en, color_on_coverage, coverage_wrap, ivec2(blend_shift), fin FINE_BLEND);
 				if (fin)
 					break;
 				pixel = (pixel & 0xff000000u) | res;
@@ -737,12 +744,12 @@ void depth_blend(int x, int y, uint primitive_index, ShadedData shaded)
 				blender_inputs.pixel_color.rgb =
 						blender(blender_inputs,
 								blend_modes,
-								force_blend, blend_en, color_on_coverage, coverage_wrap, blend_shift, false);
+								force_blend, blend_en, color_on_coverage, coverage_wrap, blend_shift, false FINE_BLEND);
 				blend_modes = depth_blend.blend_modes1;
 			}
 			rgb = blender(blender_inputs,
 			              blend_modes,
-			              force_blend, blend_en, color_on_coverage, coverage_wrap, blend_shift, true);
+			              force_blend, blend_en, color_on_coverage, coverage_wrap, blend_shift, true FINE_BLEND);
 		}
 #else
 		u8x4 blend_modes = depth_blend.blend_modes0;
@@ -751,17 +758,23 @@ void depth_blend(int x, int y, uint primitive_index, ShadedData shaded)
 			blender_inputs.pixel_color.rgb =
 					blender(blender_inputs,
 							blend_modes,
-							force_blend, blend_en, color_on_coverage, coverage_wrap, blend_shift, false);
+							force_blend, blend_en, color_on_coverage, coverage_wrap, blend_shift, false FINE_BLEND);
 			blend_modes = depth_blend.blend_modes1;
 		}
 		u8x3 rgb = blender(blender_inputs,
 						   blend_modes,
-						   force_blend, blend_en, color_on_coverage, coverage_wrap, blend_shift, true);
+						   force_blend, blend_en, color_on_coverage, coverage_wrap, blend_shift, true FINE_BLEND);
 #endif
 
 		// Dither
 		if (dither_en)
+		{
+#if FINE_DITHER || SCALE_ANY
+			if (fine_any(depth_blend.flags, DEPTH_BLEND_FINE_COLOR))
+				dith = fine_dither(depth_blend.flags, x, y) * 0x49;
+#endif
 			rgb = rgb_dither(rgb, dith);
+		}
 
 		// Coverage blending
 		int new_coverage = blend_coverage(coverage_count, memory_coverage, blend_en, depth_blend.coverage_mode);
