@@ -1040,7 +1040,7 @@ static void note_fb()
 		}
 }
 
-static void mark_draw(bool zbuffered, int32_t yl_sub = 0x7fffffff)
+static void mark_draw(int32_t yl_sub)
 {
 	if (debug)
 		note_fb();
@@ -1067,13 +1067,15 @@ static void mark_draw(bool zbuffered, int32_t yl_sub = 0x7fffffff)
 	if (!stride || y1 <= y0)
 		return;
 	set_pages(color_addr + y0 * stride, color_addr + y1 * stride, 1);
-	if (zbuffered && depth_write)
+	// Match Renderer::update_deduced_height. Even a rectangle or a triangle without
+	// Z coefficients can write depth, including a second mask on an already dirty page.
+	if (depth_write)
 		set_pages(depth_addr + y0 * color_width * 2, depth_addr + y1 * color_width * 2, 2);
 	if (prdp_ranges)
 	{
 		if (y0)
 			set_pages_written(color_addr, color_addr + y0 * stride, 1);
-		if (zbuffered && depth_write)
+		if (depth_write)
 		{
 			if (y0)
 				set_pages_written(depth_addr, depth_addr + y0 * color_width * 2, 2);
@@ -1846,18 +1848,16 @@ static void track(RDP::Op op, uint32_t w1, uint32_t w2)
 	case RDP::Op::TextureTriangle:
 	case RDP::Op::ShadeTriangle:
 	case RDP::Op::ShadeTextureTriangle:
-		mark_draw(false, int32_t(w1 << 18) >> 18);
-		break;
-	case RDP::Op::TextureRectangle:
-	case RDP::Op::TextureRectangleFlip:
-	case RDP::Op::FillRectangle:
-		mark_draw(false, int32_t((w1 & 0xFFF) | (fill_copy ? 3u : 0u)));
-		break;
 	case RDP::Op::FillZBufferTriangle:
 	case RDP::Op::TextureZBufferTriangle:
 	case RDP::Op::ShadeZBufferTriangle:
 	case RDP::Op::ShadeTextureZBufferTriangle:
-		mark_draw(true, int32_t(w1 << 18) >> 18);
+		mark_draw(int32_t(w1 << 18) >> 18);
+		break;
+	case RDP::Op::TextureRectangle:
+	case RDP::Op::TextureRectangleFlip:
+	case RDP::Op::FillRectangle:
+		mark_draw(int32_t((w1 & 0xFFF) | (fill_copy ? 3u : 0u)));
 		break;
 	default:
 		break;
@@ -2819,7 +2819,8 @@ static void draw_aux(int32_t yh_sub, int32_t yl_sub)
 	}
 }
 
-static void draw(bool zbuffered)
+// Like Smart sync, guard depth updates even when the opcode carries no Z coefficients.
+static void draw()
 {
 	uint32_t stride = color_size ? (color_width << (color_size - 1)) : (color_width >> 1);
 	// parallel-RDP writes back rows 0 .. ((yhi - 1) >> 2) (Renderer::update_deduced_height): with a whole-line scissor
@@ -2828,7 +2829,7 @@ static void draw(bool zbuffered)
 	uint32_t rows = scissor_yl_sub ? ((scissor_yl_sub - 1) >> 2) + 1 : 0;
 	if (stride)
 		mark(color_addr, color_addr + rows * stride);
-	if (zbuffered && depth_write)
+	if (depth_write)
 	{
 		mark(depth_addr, depth_addr + rows * color_width * 2);
 		zold_note(depth_addr, depth_addr + rows * color_width * 2);
@@ -2836,7 +2837,7 @@ static void draw(bool zbuffered)
 }
 
 // N64_AGUARD_BOX: yh_sub / yl_sub are the primitive's top and bottom (subscanlines, s11.2 / u10.2).
-static void draw_box(bool zbuffered, int32_t yh_sub, int32_t yl_sub)
+static void draw_box(int32_t yh_sub, int32_t yl_sub)
 {
 	uint32_t stride = color_size ? (color_width << (color_size - 1)) : (color_width >> 1);
 	// Renderer::update_deduced_height: the copy-back covers rows 0 .. last.
@@ -2846,7 +2847,7 @@ static void draw_box(bool zbuffered, int32_t yh_sub, int32_t yl_sub)
 	uint32_t y0 = top > 0 ? std::min(uint32_t(top), rows) : 0;
 	if (stride)
 		mark(color_addr, color_addr + rows * stride, color_addr + y0 * stride, color_addr + rows * stride);
-	if (zbuffered && depth_write)
+	if (depth_write)
 	{
 		uint32_t dstride = color_width * 2;
 		mark(depth_addr, depth_addr + rows * dstride, depth_addr + y0 * dstride, depth_addr + rows * dstride);
@@ -2870,22 +2871,18 @@ static void track(RDP::Op op, uint32_t w1, uint32_t w2)
 	case RDP::Op::SetOtherModes:
 		depth_write = ((w1 >> 20) & 2) == 0 && ((w2 >> 5) & 1); fill_copy = ((w1 >> 20) & 2) != 0; break;
 	case RDP::Op::FillTriangle: case RDP::Op::TextureTriangle: case RDP::Op::ShadeTriangle: case RDP::Op::ShadeTextureTriangle:
+	case RDP::Op::FillZBufferTriangle: case RDP::Op::TextureZBufferTriangle: case RDP::Op::ShadeZBufferTriangle:
+	case RDP::Op::ShadeTextureZBufferTriangle:
 		// Triangle: YL in the first word's low 14 bits, YH in the second's (both s11.2).
-		if (box) draw_box(false, int32_t(w2 << 18) >> 18, int32_t(w1 << 18) >> 18);
-		else draw(false);
+		if (box) draw_box(int32_t(w2 << 18) >> 18, int32_t(w1 << 18) >> 18);
+		else draw();
 		if (aux_target) draw_aux(int32_t(w2 << 18) >> 18, int32_t(w1 << 18) >> 18);
 		break;
 	case RDP::Op::TextureRectangle: case RDP::Op::TextureRectangleFlip: case RDP::Op::FillRectangle:
 		// Rectangle: YL in w1 bits 0-11, YH in w2 bits 0-11 (u10.2); fill/copy mode takes the whole last row.
-		if (box) draw_box(false, int32_t(w2 & 0xFFF), int32_t((w1 & 0xFFF) | (fill_copy ? 3u : 0u)));
-		else draw(false);
+		if (box) draw_box(int32_t(w2 & 0xFFF), int32_t((w1 & 0xFFF) | (fill_copy ? 3u : 0u)));
+		else draw();
 		if (aux_target) draw_aux(int32_t(w2 & 0xFFF), int32_t((w1 & 0xFFF) | (fill_copy ? 3u : 0u)));
-		break;
-	case RDP::Op::FillZBufferTriangle: case RDP::Op::TextureZBufferTriangle: case RDP::Op::ShadeZBufferTriangle:
-	case RDP::Op::ShadeTextureZBufferTriangle:
-		if (box) draw_box(true, int32_t(w2 << 18) >> 18, int32_t(w1 << 18) >> 18);
-		else draw(true);
-		if (aux_target) draw_aux(int32_t(w2 << 18) >> 18, int32_t(w1 << 18) >> 18);
 		break;
 	default: break;
 	}
