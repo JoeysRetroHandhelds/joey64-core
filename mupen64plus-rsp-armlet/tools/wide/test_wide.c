@@ -27,6 +27,10 @@ struct wide2d_counts g_w2;
 struct wide2d_state g_w2s;
 int g_wide_vt;
 int g_wide_bd;
+int32_t g_wide_on = 49152;
+static int g_wide_seen, g_wide_norm, g_wide_turns, g_prod, g_wide_recheck, g_ws_kind, g_ws_cam;
+static int32_t g_mp_x[4];
+#include "wide_replay.h"
 static uint32_t cap[4096][2];
 static int ncap;
 static int capture(void *c, uint32_t w0, uint32_t w1) { (void)c; cap[ncap][0] = w0; cap[ncap][1] = w1; ncap++; return 0; }
@@ -69,6 +73,7 @@ static void xform(const struct f3d_mtx *m, const double v[4], double out[4])
     }
 }
 
+static void replays(void);
 /* ---- the layout rules, with commands measured in games (pixels) ---- */
 #define W0(op, xh, yh) ((uint32_t)(op) << 24 | (uint32_t)((xh) * 4) << 12 | (uint32_t)((yh) * 4))
 #define W1(xl, yl) ((uint32_t)((xl) * 4) << 12 | (uint32_t)((yl) * 4))
@@ -1510,6 +1515,50 @@ static void boards(void)
     wide_board_stop(); free(ram); free(cpu);
 }
 
+/* A task run again for an in-between picture (wide_replay.h): the next real task goes by the last real one, and the replay by what the real task went by.
+ * Mario Tennis shows 304 of its image's 384 columns (centre 152); a replay that rolled the history left the whole image's (192). */
+static void replays(void)
+{
+    struct wide_replay *from = NULL, *none = NULL;
+    static struct wide2d_state had;
+    struct wide2d_win w, r;
+    int d = 0;
+    game(384, 0, 8, 304, 232);
+    g_wide_on = 0;
+    CHECK(!armlet_wide_replay_take(&none) && !none, "N64_WIDE off: something was made");
+    g_wide_on = 49152;
+    g_w2s.pn[0].pair = 5; g_w2s.pn[0].age = 1; g_wide_down = 0; g_prod = 7;
+    had = g_w2s;
+    CHECK(armlet_wide_replay_take(&from) && from, "nothing taken");
+    /* the real task: it draws in the picture's columns and leaves its own history */
+    wide2d_task_begin();
+    w = wide2d_window();
+    CHECK(w.l == 0 && w.r == 1216, "the real task's window %d..%d", w.l, w.r);
+    cimg(384); scissor(0, 8, 304, 232); mode(0); fillrect(0, 8, 304, 232);
+    {
+        static struct wide2d_state real;
+        real = g_w2s;
+        for (int n = 0; n < 3; n++) {
+            armlet_wide_replay_begin(from);
+            CHECK(!memcmp(&g_w2s, &had, sizeof(had)), "replay %d doesn't start where its task did", n);
+            wide2d_task_begin();
+            r = wide2d_window();
+            CHECK(r.l == w.l && r.r == w.r && r.c == w.c, "replay %d: window %d..%d, its task's was %d..%d", n, r.l, r.r, w.l, w.r);
+            cimg(384); scissor(0, 0, 384, 240); mode(0); fillrect(0, 0, 384, 240);
+            g_wide_k = 0; g_wide_down = 1; g_prod = -3; g_om_restore = 1; g_mp_x[2] = 9; g_ws_cam = 3;
+            armlet_wide_replay_end();
+        }
+        CHECK(!memcmp(&g_w2s, &real, sizeof(real)), "a replay changed the 2D history");
+        CHECK(g_wide_k == 49152 && !g_wide_down && g_prod == 7 && !g_mp_x[2] && !g_ws_cam, "a replay changed what is kept beside it");
+        CHECK(g_w2s.pn[0].pair == 4 && g_w2s.pn[0].age == 2, "a replay aged the panels: %d, %d", g_w2s.pn[0].pair, g_w2s.pn[0].age);
+    }
+    wide2d_task_begin();
+    w = wide2d_window();
+    CHECK(w.l == 0 && w.r == 1216 && w.c == 608 && wide2d_inset(768, 368, &d) == 1 && d == 60, "after replays: %d..%d, centre %d, moved %d", w.l, w.r, w.c, d);
+    free(from);
+    memset(&g_w2s, 0, sizeof(g_w2s));
+    g_prod = 0;
+}
 int main(void)
 {
     /* words written over a squeezed product (gSPInsertMatrix), in any order: as if the game's whole product had been squeezed */
@@ -1790,6 +1839,7 @@ int main(void)
     shapes();
     jit_tests();
     boards();
+    replays();
     printf(fails ? "%d FAILED\n" : "all passed\n", fails);
     return fails != 0;
 }

@@ -517,9 +517,23 @@ __attribute__((visibility("default"))) void joey64_wide_shape_set(int shape)
     g_ws.hint = shape == 2;
 }
 void armlet_wide_jit_reset(void);
+/* a replay for an in-between picture (wide_replay.h) has the state on its own thread, under the front-end lock: who touches it outside a native task takes that too */
+int armlet_wide_lock(void)
+{
+    if (g_wide_on <= 0 || !armlet_hle_fe_on())
+        return 0;
+    armlet_hle_fe_lock();
+    return 1;
+}
+void armlet_wide_unlock(int locked)
+{
+    if (locked)
+        armlet_hle_fe_unlock();
+}
 /* A game starts (its N64_WIDE settings are read here: the process can have run another game with others), or is reset. */
 void armlet_wide_start(void)
 {
+    const int locked = armlet_wide_lock();
     const char *e = getenv("N64_WIDE_CODE");
     g_wide_on = g_wide_k = wide_parse_env(getenv("N64_WIDE"));
     memset(&g_ws, 0, sizeof(g_ws));
@@ -551,16 +565,19 @@ void armlet_wide_start(void)
     if (g_wide_k > 0)
         armlet_log(M64MSG_INFO, "wide: N64_WIDE on, a 4:3 perspective's clip X times %.4f%s%s", g_wide_k / 65536.0,
                    g_wide_edge ? "; N64_WIDE_EDGE: a 2D item at the picture's side goes on to the wide picture's side" : "", g_wide_bar ? "; N64_WIDE_BAR" : g_wide_wall ? "; N64_WIDE_WALL" : "");
+    armlet_wide_unlock(locked);
 }
 /* A save state was loaded. It may have the game's own 16:9 option the other way: a stand down is over when the next camera is a 4:3 one. */
 void armlet_wide_loaded(void)
 {
+    const int locked = armlet_wide_lock();
     g_wide_recheck = 1;
     g_wide_dma16 = g_wide_dma_bal = 0;
     memset(g_ws.buf, 0, sizeof(g_ws.buf));
     g_ws.have = g_ws.late = g_ws.sig_ok = g_ws.hint = 0;
     g_ws_load = g_ws_old = 1;
     g_ws_quiet = g_ws_cpu = g_ws_viw = 0;
+    armlet_wide_unlock(locked);
 }
 int armlet_wide_env(void) { return wide_parse_env(getenv("N64_WIDE")) > 0; }
 static void wide_note(void)
@@ -700,6 +717,7 @@ void armlet_wide_dma(uint32_t *w)
 }
 
 static int32_t g_mp_x[4];                               /* clip X of the last camera product squeezed, as the game made it (wide_insert) */
+#include "wide_replay.h"
 void wide_mvp(const struct f3d_mtx *pj, struct f3d_mtx *mp, int sx, int sy, int tx, int ty)
 {
     double a;

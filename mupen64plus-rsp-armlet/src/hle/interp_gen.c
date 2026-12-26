@@ -53,6 +53,7 @@
 
 #include "armlet.h"
 #include "hle_internal.h"
+#include "probe.h"
 #include "../interp_gen.h"
 #include "../interp_cadence.h"
 #include "../interp_trace.h"
@@ -125,6 +126,8 @@ struct slot {
     uint32_t *blocks, nblocks;  /* every block copied (for re-poisoning) */
     uint32_t *tex, ntex;        /* the texture blocks for the second RDP */
     struct rec r;
+    struct wide_replay *wide;   /* what N64_WIDE went by when the task began (wide_replay.h), made only with N64_WIDE on */
+    int has_wide;
     uint8_t *real;              /* N64_INTERP_IDENT: the real stream, normalised */
     size_t real_n, real_cap;
 };
@@ -568,6 +571,7 @@ void itp_task_begin(int fresh_gfx, uint32_t sp_pc)
     s->scissor = itp_scissor();
     itp_tex_begin(s->gen);
     s->path_n = 0;
+    s->has_wide = 0;
     g_fill = s;
     r_comb = r_oml = r_omh = r_geom = r_tex = r_timg = 0;
     r_mvw = 0;
@@ -584,6 +588,12 @@ void itp_task_begin(int fresh_gfx, uint32_t sp_pc)
         itp_mark(dm[0xfe0 >> 2], dm[0xfe4 >> 2] ? dm[0xfe4 >> 2] : 0x400);     /* the matrix stack */
         itp_mark(dm[0xff0 >> 2], 0x140);               /* the display list's first block */
     }
+}
+
+void itp_wide_begin(void)
+{
+    if (g_fill)
+        g_fill->has_wide = armlet_wide_replay_take(&g_fill->wide);
 }
 
 void itp_rec_restart(void)
@@ -2782,7 +2792,9 @@ static int replay_point(struct slot *s, unsigned index, unsigned count)
         path_replay = s;
         itp_shadow_dx = &w_dx;
         w_mark = s->mark;
+        armlet_wide_replay_begin(s->has_wide ? s->wide : NULL);
         rc = armlet_hle_dx_run(&w_dx, s->uc, &s->s0);
+        armlet_wide_replay_end();
         itp_shadow_dx = NULL;
         path_replay = NULL;
         if (path_locked) {
@@ -2905,7 +2917,9 @@ static int run_part(struct slot *q, unsigned upto)
     armlet_hle_fe_lock();
     itp_shadow_dx = &w_dx;
     w_mark = q->mark;
+    armlet_wide_replay_begin(q->has_wide ? q->wide : NULL);
     rc = armlet_hle_dx_run(&w_dx, q->uc, &q->s0);
+    armlet_wide_replay_end();
     itp_shadow_dx = NULL;
     armlet_hle_fe_unlock();
     if (rc != HLE_OK || w_diverged || w_k != upto || w_dx.st.len > w_dx.st.keep) {

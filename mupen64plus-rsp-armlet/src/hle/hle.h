@@ -156,6 +156,7 @@ static inline void hle_st32(struct hle_task *t, unsigned a, uint32_t v) { t->dme
 extern "C" {
 #endif
 extern __thread int itp_live;
+void itp_wide_begin(void);              /* interp_gen.h */
 void itp_mark(uint32_t addr, uint32_t len);
 #ifdef __cplusplus
 }

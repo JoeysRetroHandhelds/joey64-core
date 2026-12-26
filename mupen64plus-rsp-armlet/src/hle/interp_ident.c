@@ -24,6 +24,7 @@
 
 #include "armlet.h"
 #include "hle_internal.h"
+#include "probe.h"
 #include "../interp_trace.h"
 
 int itr_ident;                  /* N64_ITR_IDENT=1 */
@@ -157,7 +158,9 @@ void itr_ident_end(int native)
     l_dx.st.keep = 8u << 20;
     t0 = ns();
     armlet_hle_fe_lock();
+    armlet_wide_replay_begin(NULL);
     rc = armlet_hle_dx_run(&l_dx, uc, &l_s0);
+    armlet_wide_replay_end();
     armlet_hle_fe_unlock();
     dt = ns() - t0;
     l_run_ns += dt;

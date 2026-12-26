@@ -71,7 +71,11 @@ bool armlet_gfx_try_native(struct armlet_ctx *c)
     armlet_ustats_offer(c, u, n != 0);
 #ifdef ARMLET_NATIVE
     if (!armlet_gfx_native_find(u->id) || !armlet_gfx_allowed(&c->cfg, u->id))
-        armlet_wide_task_jit(c);
+        {
+            const int locked = armlet_wide_lock();
+            armlet_wide_task_jit(c);
+            armlet_wide_unlock(locked);
+        }
 #endif
     if (!n || !armlet_gfx_allowed(&c->cfg, u->id))
         return false;

@@ -1376,6 +1376,10 @@ static int hle_run_locked(struct armlet_ctx *c, const struct hle_ucode *uc)
             report(0);
         if (!(armlet_dmem32(c, ARMLET_TASK_FLAGS) & 1))
             armlet_wide_task(c, !strcmp(uc->fam->name, "rare") || !strcmp(uc->fam->name, "indy"));
+#ifdef JOEY64_INTERP_TRACE
+        if (__builtin_expect(itp_live, 0))
+            itp_wide_begin();
+#endif
     }
     /* the JIT's own preconditions (run_rsp_task), and the one thing the replay relies on: the video plugin is foir, behind the coalescing path.
      * Joey64: or parallel-RDP called directly (rdp_direct): it takes a list as foir does (end <= current ignored, then START = CURRENT = END), so the replay's DPC writes
@@ -1981,6 +1985,7 @@ static int g_fe_on;                                 /* set and cleared on the em
 static _Atomic uint64_t g_fe_busy;
 
 void armlet_hle_fe_enable(int on) { g_fe_on = on; }
+int armlet_hle_fe_on(void) { return g_fe_on; }
 int armlet_hle_fe_trylock(void)
 {
     if (!g_fe_on)

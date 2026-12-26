@@ -208,6 +208,7 @@ struct hle_dx_jit {
 unsigned armlet_hle_dx_compare(const struct hle_dx *dx, const struct hle_ucode *uc, const struct hle_dx_jit *j, const struct hle_probe_opts *opts, char *rep, size_t repsz, int *tol_used,
                                struct latch_diff *diff);
 /* the front-end lock: the validator takes it around a replay; the emulation thread only tries it (the JIT runs the task when it is taken) */
+int armlet_hle_fe_on(void);
 void armlet_hle_fe_enable(int on);              /* off: no locking at all (no validator) */
 int armlet_hle_fe_trylock(void);                /* 0: taken (or locking is off) */
 int armlet_hle_fe_wait(unsigned ns);            /* the emulation thread's wait for a replay in progress, at most ns: 0 taken, -1 still busy */
