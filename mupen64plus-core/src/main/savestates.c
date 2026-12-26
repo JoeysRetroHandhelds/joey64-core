@@ -303,6 +303,16 @@ static int ss_tlb_skip_on(void)
     if (!ss_run_id) ss_run_id = ((uint32_t)time(NULL) * 2654435761u) | 1u;
     return on && savestates_ra_context;
 }
+/* A moment of the frontend's rewind recording too: its buffers go round and each is always a whole moment, the tables and
+ * their mark together, so they're written only after a TLB change. It is loaded with the full compare. */
+static int ss_tlb_skip_save(void)
+{
+    const char* e;
+    if (savestates_ra_context || !savestates_rewind_save) return ss_tlb_skip_on();
+    e = getenv("N64_STATE_TLB_SKIP");
+    if (!ss_run_id) ss_run_id = ((uint32_t)time(NULL) * 2654435761u) | 1u;
+    return !(e && e[0] == '0');
+}
 static int ss_tlb_mark_matches(const unsigned char* mark)
 {
     uint32_t m[3];
@@ -2351,7 +2361,9 @@ int savestates_save_m64p(const struct device* dev, void *data)
 
     /* Joey64: not for run-ahead's own state (savestates_ra_context): its buffer is only ever put back by this core, and
      * the 16.8 MB clear was most of the take (and would wipe the TLB tables and their mark the skip looks for). */
-    if (!savestates_ra_context)
+    /* Nor for a rewind moment, 30 of them a second: all of it is written below but for the few bytes after the TLB tables,
+     * cleared there. */
+    if (!savestates_ra_context && !savestates_rewind_save)
         memset(save->data, 0, save->size);
 
     // Write the save state data to memory
@@ -2584,7 +2596,7 @@ int savestates_save_m64p(const struct device* dev, void *data)
         unsigned char* mark = (unsigned char*)curr;
         uint32_t m[4];
         curr += 4+8+4+4; // Here used to be flashram state (now the TLB tables' mark, Joey64)
-        if (ss_tlb_skip_on() && ss_tlb_mark_matches(mark))
+        if (ss_tlb_skip_save() && ss_tlb_mark_matches(mark))
         {
             curr += 0x100000 * 4 * 2; /* already in this buffer */
             ss_tlb_saves_skipped++;
@@ -2597,6 +2609,11 @@ int savestates_save_m64p(const struct device* dev, void *data)
         if (!ss_run_id) ss_run_id = ((uint32_t)time(NULL) * 2654435761u) | 1u;
         m[0] = 0x5434364Au; m[1] = ss_run_id; m[2] = g_tlb_lut_gen; m[3] = savestates_ra_gen;
         memcpy(mark, m, sizeof(m));
+        if (savestates_rewind_save && !savestates_ra_context)
+        {
+            memset(mark + sizeof(m), 0, 4+8+4+4 - sizeof(m));
+            memset(curr, 0, save->size - (size_t)(curr - (char*)save->data));
+        }
     }
 
     /* OK to cast away const qualifier */

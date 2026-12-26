@@ -23,6 +23,7 @@ void feed_commands(const uint32_t *words, unsigned pairs);
 int pending_commands();
 // Joey64 (run-ahead copy-on-write): smart sync tracks every RDRAM page the RDP draws; settle waits for what it drew
 bool smart_on();
+bool smart_drawing();
 void smart_settle();
 void dma_guard(uint32_t addr, uint32_t len); // async guard: a DMA into pages with RDP writes still to come waits
 bool dma_guard_on();

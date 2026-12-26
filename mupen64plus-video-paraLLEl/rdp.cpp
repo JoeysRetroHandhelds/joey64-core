@@ -3263,6 +3263,12 @@ bool smart_on()
 	return Smart::enabled && synchronous && frontend;
 }
 
+// A copy of all of RDRAM would wait now: pages of the last SyncFull's drawing are shut and the GPU isn't through it.
+bool smart_drawing()
+{
+	return smart_on() && Smart::any_locked && Smart::sync_signal && !frontend->timeline_reached(Smart::sync_signal);
+}
+
 // Waits for everything the RDP drew up to the last SyncFull and opens the pages again (what a fault on them does).
 void smart_settle()
 {
@@ -8874,6 +8880,13 @@ extern "C" __attribute__((visibility("default"))) unsigned joey64_rdp_waits()
 extern "C" __attribute__((visibility("default"))) uint64_t joey64_rdp_wait_ns()
 {
 	return RDP::joey_wait_total_ns.load(std::memory_order_relaxed);
+}
+
+// Joey64: 1 while a state taken now would wait for the GPU (smart sync: its drawing isn't in RDRAM yet), so a frontend that
+// records one every few frames can take it a frame later instead.
+extern "C" __attribute__((visibility("default"))) int joey64_rdp_drawing()
+{
+	return RDP::smart_drawing() ? 1 : 0;
 }
 
 // Joey64 (2026-12-25): 0 while the GPU answers, else why the core gave up on it (vulkan/wait_retry.hpp): 1 a submit was
