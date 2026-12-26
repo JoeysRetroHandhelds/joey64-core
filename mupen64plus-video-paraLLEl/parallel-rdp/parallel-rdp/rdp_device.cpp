@@ -208,9 +208,9 @@ CommandProcessor::CommandProcessor(Vulkan::Device &device_, void *rdram_ptr,
 CommandProcessor::CommandProcessor(CommandProcessor &running, CommandProcessorFlags flags_)
 	: device(running.device), rdram_offset(running.rdram_offset), rdram_size(running.rdram_size), flags(flags_), renderer(*this),
 #ifdef PARALLEL_RDP_SHADER_DIR
-	  timeline_worker(Granite::Global::create_thread_context(), FenceExecutor{&device, &thread_timeline_value, &thread_landed_draws}, false)
+	  timeline_worker(Granite::Global::create_thread_context(), FenceExecutor{&device, &thread_timeline_value, &thread_landed_draws, false}, false)
 #else
-	  timeline_worker(FenceExecutor{&device, &thread_timeline_value, &thread_landed_draws}, false)
+	  timeline_worker(FenceExecutor{&device, &thread_timeline_value, &thread_landed_draws, false}, false)
 #endif
 {
 	shaders_only = single_threaded_processing = true;
