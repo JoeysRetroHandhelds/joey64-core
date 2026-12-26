@@ -1039,7 +1039,7 @@ static void note_fb()
 		}
 }
 
-static void mark_draw(bool zbuffered, int32_t yl_sub = 0x7fffffff)
+static void mark_draw(int32_t yl_sub)
 {
 	if (debug)
 		note_fb();
@@ -1066,13 +1066,15 @@ static void mark_draw(bool zbuffered, int32_t yl_sub = 0x7fffffff)
 	if (!stride || y1 <= y0)
 		return;
 	set_pages(color_addr + y0 * stride, color_addr + y1 * stride, 1);
-	if (zbuffered && depth_write)
+	// Match Renderer::update_deduced_height. Even a rectangle or a triangle without
+	// Z coefficients can write depth, including a second mask on an already dirty page.
+	if (depth_write)
 		set_pages(depth_addr + y0 * color_width * 2, depth_addr + y1 * color_width * 2, 2);
 	if (prdp_ranges)
 	{
 		if (y0)
 			set_pages_written(color_addr, color_addr + y0 * stride, 1);
-		if (zbuffered && depth_write)
+		if (depth_write)
 		{
 			if (y0)
 				set_pages_written(depth_addr, depth_addr + y0 * color_width * 2, 2);
@@ -1845,18 +1847,16 @@ static void track(RDP::Op op, uint32_t w1, uint32_t w2)
 	case RDP::Op::TextureTriangle:
 	case RDP::Op::ShadeTriangle:
 	case RDP::Op::ShadeTextureTriangle:
-		mark_draw(false, int32_t(w1 << 18) >> 18);
-		break;
-	case RDP::Op::TextureRectangle:
-	case RDP::Op::TextureRectangleFlip:
-	case RDP::Op::FillRectangle:
-		mark_draw(false, int32_t((w1 & 0xFFF) | (fill_copy ? 3u : 0u)));
-		break;
 	case RDP::Op::FillZBufferTriangle:
 	case RDP::Op::TextureZBufferTriangle:
 	case RDP::Op::ShadeZBufferTriangle:
 	case RDP::Op::ShadeTextureZBufferTriangle:
-		mark_draw(true, int32_t(w1 << 18) >> 18);
+		mark_draw(int32_t(w1 << 18) >> 18);
+		break;
+	case RDP::Op::TextureRectangle:
+	case RDP::Op::TextureRectangleFlip:
+	case RDP::Op::FillRectangle:
+		mark_draw(int32_t((w1 & 0xFFF) | (fill_copy ? 3u : 0u)));
 		break;
 	default:
 		break;
