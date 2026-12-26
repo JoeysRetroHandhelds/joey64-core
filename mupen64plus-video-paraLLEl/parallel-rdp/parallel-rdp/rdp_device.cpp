@@ -61,9 +61,9 @@ CommandProcessor::CommandProcessor(Vulkan::Device &device_, void *rdram_ptr,
                                    CommandProcessorFlags flags_)
 	: device(device_), rdram_offset(rdram_offset_), rdram_size(rdram_size_), flags(flags_), renderer(*this),
 #ifdef PARALLEL_RDP_SHADER_DIR
-	  timeline_worker(Granite::Global::create_thread_context(), FenceExecutor{&device, &thread_timeline_value, &thread_landed_draws})
+	  timeline_worker(Granite::Global::create_thread_context(), FenceExecutor{&device, &thread_timeline_value, &thread_landed_draws, (flags_ & COMMAND_PROCESSOR_FLAG_SECOND_BIT) == 0})
 #else
-	  timeline_worker(FenceExecutor{&device, &thread_timeline_value, &thread_landed_draws})
+	  timeline_worker(FenceExecutor{&device, &thread_timeline_value, &thread_landed_draws, (flags_ & COMMAND_PROCESSOR_FLAG_SECOND_BIT) == 0})
 #endif
 {
 	BufferCreateInfo info = {};
@@ -2413,14 +2413,14 @@ void CommandProcessor::FenceExecutor::perform_work(CoherencyOperation &work)
 		work.unlock_cookie->fetch_sub(1, std::memory_order_relaxed);
 
 	// Joey64 (N64_PD_ZOLD): a depth snapshot asked for at this signal.
-	if (work.timeline_value && snap_on.load(std::memory_order_acquire))
+	if (game && work.timeline_value && snap_on.load(std::memory_order_acquire))
 		snapshot_take(work.timeline_value);
 
 	if (work.src)
 	{
 		// Forwarded writes: see forward_register. The lock is taken only while forwarding is on (set before any work).
 		std::unique_lock<std::mutex> forward_hold(forward_lock, std::defer_lock);
-		const bool forwarding = forward_on.load(std::memory_order_acquire);
+		const bool forwarding = game && forward_on.load(std::memory_order_acquire);
 		if (forwarding)
 		{
 			forward_hold.lock();
@@ -2491,7 +2491,7 @@ void CommandProcessor::FenceExecutor::perform_work(CoherencyOperation &work)
 	}
 
 	// Kept pictures: a signal means every draw before it has landed.
-	if (work.timeline_value && keep_on.load(std::memory_order_acquire))
+	if (game && work.timeline_value && keep_on.load(std::memory_order_acquire))
 	{
 		std::lock_guard<std::mutex> hold(forward_lock);
 		for (uint32_t p : keep_dirty_list)

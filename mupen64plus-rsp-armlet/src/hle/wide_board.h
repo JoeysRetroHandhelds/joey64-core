@@ -417,6 +417,7 @@ static int wb_rect(struct hle_task *t, void *ctx, wide_emit_fn emit, uint32_t w0
                 a = past ? wb_own(t, j, n, 1) : wb_tile(t, j, n);
                 if (a) err = wb_piece(ctx, emit, a, x0, x1, y0, y1, top, step, c)
                     || wb_piece(ctx, emit, a + 128 * (uint32_t)top, x0, x1, y1, y2, 48 - top, step, c);
+                else if (WB_REPLAY(t)) err = 1;         /* (a tile the game's own picture had no use for: no in-between picture rather than one with a hole) */
             }
         }
         if (!err && soft)

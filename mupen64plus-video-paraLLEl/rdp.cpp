@@ -6262,7 +6262,7 @@ static unsigned st_held_us, st_held_n;
 
 static void create()
 {
-	CommandProcessorFlags flags = upscale_flags(active_upscaling);
+	CommandProcessorFlags flags = upscale_flags(active_upscaling) | COMMAND_PROCESSOR_FLAG_SECOND_BIT;
 	if (active_upscaling > 1 && super_sampled_read_back)
 		flags |= COMMAND_PROCESSOR_FLAG_SUPER_SAMPLED_READ_BACK_BIT;
 	if (super_sampled_dither)

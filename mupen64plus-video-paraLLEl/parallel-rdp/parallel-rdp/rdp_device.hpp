@@ -54,6 +54,7 @@ enum CommandProcessorFlagBits
 	COMMAND_PROCESSOR_FLAG_SUPER_SAMPLED_READ_BACK_BIT = 1 << 5,
 	COMMAND_PROCESSOR_FLAG_SUPER_SAMPLED_DITHER_BIT = 1 << 6,
 	COMMAND_PROCESSOR_FLAG_NO_HOST_IMPORT_BIT = 1 << 7, // RDRAM is copied for the GPU even where it could be imported
+	COMMAND_PROCESSOR_FLAG_SECOND_BIT = 1 << 16, // draws beside the game's own processor (interpolation), into other memory
 	// Bits 8-15: the upscale itself (Upscale's packed form), for one without a bit of its own (3, 5, 6, 7, or one factor
 	// across and another down); 0 for the others.
 	COMMAND_PROCESSOR_UPSCALING_FACTOR_SHIFT = 8,
@@ -399,14 +400,15 @@ private:
 	struct FenceExecutor
 	{
 		static constexpr const char *joey_thread_name = "j64-rdp-fence";
-		explicit inline FenceExecutor(Vulkan::Device *device_, uint64_t *ptr, uint64_t *draws_ptr)
-			: device(device_), value(ptr), landed_draws(draws_ptr)
+		explicit inline FenceExecutor(Vulkan::Device *device_, uint64_t *ptr, uint64_t *draws_ptr, bool game_)
+			: device(device_), value(ptr), landed_draws(draws_ptr), game(game_)
 		{
 		}
 
 		Vulkan::Device *device;
 		uint64_t *value;
 		uint64_t *landed_draws;
+		bool game; // the forwarded writes, kept pictures and depth snapshots are of this one's RDRAM and timeline only
 		bool is_sentinel(const CoherencyOperation &work) const;
 		void perform_work(CoherencyOperation &work);
 		void notify_work_locked(const CoherencyOperation &work);
