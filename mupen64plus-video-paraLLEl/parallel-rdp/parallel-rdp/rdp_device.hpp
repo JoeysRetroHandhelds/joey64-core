@@ -172,8 +172,8 @@ public:
 	// CPU reads back, so a read that comes before the newest one's copy-back can have the one before instead of a
 	// wait. keep_reset(on): before any command, or to forget them. keep_picture(page): keep what the GPU draws into
 	// this 4 KB page from now on. keep_serve: all of [spans] at once, so they come from the same pictures. False, and
-	// nothing done, when a span's page has no whole picture yet or one of its 64-byte blocks isn't in that picture.
-	// Else each span (in one page) gets the kept bytes the GPU drew in it put into rdram_base, and every copy-back up to
+	// nothing done, when a span's page has no whole picture yet or that picture doesn't have every byte of the span.
+	// Else each span (in one page) gets the kept bytes put into rdram_base, and every copy-back up to
 	// its timeline value [value] leaves it alone (forward_upload it before the next command, as a forwarded write);
 	// [kept]: the kept picture's timeline value, or 0 when [value] has landed and nothing was done for the span.
 	struct KeepSpan { uint32_t addr, len; uint64_t value, kept; };

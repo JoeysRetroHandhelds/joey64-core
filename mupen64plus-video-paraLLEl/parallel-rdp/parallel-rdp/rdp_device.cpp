@@ -858,18 +858,10 @@ bool CommandProcessor::keep_serve(uint8_t *rdram_base, KeepSpan *spans, size_t c
 		k.kept = keep_value[k.addr >> 12];
 		if (!k.kept)
 			return false;
-		for (uint32_t block = k.addr & ~63u; block < k.addr + k.len; block += 64)
-		{
-			uint64_t any = 0;
-			for (uint32_t i = 0; i < 64; i += 8)
-			{
-				uint64_t m;
-				memcpy(&m, keep_done_mask + block + i, 8);
-				any |= m;
-			}
-			if (!any)
-				return false;
-		}
+		// Every byte, not only some of a block: one the kept picture doesn't have would come from RDRAM, before or after
+		// the late copy-back, and that copy-back leaves the whole span alone from here on.
+		if (memchr(keep_done_mask + k.addr, 0, k.len))
+			return false;
 	}
 	for (size_t s = 0; s < count; s++)
 	{
@@ -879,9 +871,7 @@ bool CommandProcessor::keep_serve(uint8_t *rdram_base, KeepSpan *spans, size_t c
 		if (!k.kept)
 			continue;
 		forward_list.push_back({ k.addr, k.len, k.value });
-		for (uint32_t i = k.addr; i < k.addr + k.len; i++)
-			if (keep_done_mask[i])
-				rdram_base[i] = keep_done[i];
+		memcpy(rdram_base + k.addr, keep_done + k.addr, k.len);
 	}
 	return true;
 }
