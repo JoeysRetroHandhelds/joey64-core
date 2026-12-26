@@ -488,6 +488,7 @@ void armlet_wide_scanout(uint32_t origin, uint32_t width, const uint8_t *rdram, 
             if (k != WS_NONE) {
                 struct ws_rdp z = g_ws.z;
                 ws_scan(&g_ws.s, ws_rdram, (void *)(uintptr_t)rdram, d[12], k, &z);
+                ws_shade(&g_ws.s);
                 if (g_ws.s.ok && (g_ws.s.draws || g_ws.s.ncam))
                     g_ws.last = ws_is_3d(&g_ws.s);
             }

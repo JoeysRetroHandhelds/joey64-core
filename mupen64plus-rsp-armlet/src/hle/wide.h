@@ -268,7 +268,7 @@ static inline int wide_shade_grid(const double (*c)[4], const double (*v)[3], un
         const double w = c[3][3] + v[i][0] * c[0][3] + v[i][1] * c[1][3] + v[i][2] * c[2][3];
         if (w <= 0 || (i && fabs(w - w0) > 0.005 * w0))
             return 0;
-        w0 = w;
+        if (!i) w0 = w;
         for (int k = 0; k < 2; k++) {
             const double p = (c[3][k] + v[i][0] * c[0][k] + v[i][1] * c[1][k] + v[i][2] * c[2][k]) / w;
             q[i][k] = p;

@@ -1286,8 +1286,8 @@ static void shapes(void)
         for (int k = 0; k < 4; k++) { const int z = 100 + 5 * (k >> 1); half(0x100300 + 16 * k, (int)((k & 1 ? 1 : -1) * z * (i ? 0.85 : 0.955) * 0.7698 + (k & 1 ? 0.5 : -0.5))); half(0x100304 + 16 * k, -z); }
         { const int w = task(); CHECK(w == i, "a sheet to %s: %d (%.3f..%.3f, relief %.3f, deep %d)", i ? "85%" : "the visible sides", w, ws.s.xl, ws.s.xr, ws.s.relief, ws.s.deep); }
     }
-    /* a backdrop of shading alone over the whole picture with a flat page on it (Robotron 64): wide, but 4:3 on a textured one, on the recompiler, on one with a hole and on corners alone */
-    for (int i = 0; i < 6; i++) {
+    /* a backdrop of shading alone over the whole picture with a flat page on it (Robotron 64): wide, but 4:3 on a textured one, on the recompiler, on one with a hole, on corners alone and on one in another image */
+    for (int i = 0; i < 8; i++) {
         memset(&ws, 0, sizeof(ws)); begin(A); page = 1; camera(0, 0, 320, 240); page = 0;
         for (int k = 0; k < 16; k++) { half(0x100400 + 16 * k, (int)lrint((k % 4 - 1.5) / 1.5 * 0.95 * 200 * 0.7698)); half(0x100402 + 16 * k, (int)lrint((k / 4 - 1.5) / 1.5 * 0.95 * 200 * 0.57735)); half(0x100404 + 16 * k, -200); }
         cmd(0xfcffffffu, i == 1 ? 0xfffcf87cu : 0xfffe793cu); cmd(0x01010020u, 0x100400);
@@ -1296,8 +1296,9 @@ static void shapes(void)
             if ((i == 4 && k == 4) || (i == 5 && (k % 3 == 1 || k / 3 == 1))) continue;
             cmd(0x06000000u | q << 16 | (q + 2) << 8 | (q + 8), (q + 2) << 16 | (q + 10) << 8 | (q + 8));
         }
+        if (i >= 6) { cmd(0xff100000u | 319u, B); if (i == 7) cmd(0xff100000u | 319u, A); cmd(0xfcffffffu, 0xfffcf87cu); page = 1; camera(0, 0, 320, 240); page = 0; }     /* (7: and back) */
         if (i == 3) { cmd(0xe3000a01u, 3u << 20); cmd(0xf6000000u | 320u << 14 | 240u << 2, 0); }     /* (filled over again: nothing of it is left) */
-        { const int w = i == 2 ? jit() : task(); CHECK(w == (i == 0), "a page on a backdrop of shading (%d) has shape %d (shade %d plane %d)", i, w, ws.s.shade, ws.s.plane); }
+        { const int w = i == 2 ? jit() : task(); CHECK(w == (i == 0 || i == 7), "a page on a backdrop of shading (%d) has shape %d (shade %d plane %d)", i, w, ws.s.shade, ws.s.plane); }
     }
     memset(&ws, 0, sizeof(ws));
     /* a scene under water (Quake): the wide picture read back in strips of three lines, each a little further along; not one from another image */
