@@ -22,6 +22,7 @@ struct AnyModule
 };
 #include "shaders/sample_major.inc"
 #include "shaders/any_scale.inc"
+#include "../../joey/fine_dither.inc"
 
 static const uint32_t *any_code()
 {
@@ -95,6 +96,24 @@ const uint32_t *any_hide_binning(bool subgroup, bool no_small_storage, size_t &s
 	const auto &m = any_extra[int(AnyExtra::HideBinning00) + (subgroup ? 2 : 0) + (no_small_storage ? 1 : 0)];
 	size = m.size;
 	return any_code() + m.word;
+}
+
+// The upscaled passes' depth blend at 2x, 4x and 8x (joey/fine_dither.py). Kind 0 the bank's memory layout, 1 the
+// sample-major one, 2 for passes the grouped rasterizer shaded.
+const uint32_t *fine_dither_code(unsigned kind, unsigned storage, bool subgroup, size_t &size)
+{
+	static const std::vector<uint32_t> code = [] {
+		std::vector<uint32_t> c(fine_size / 4);
+		if (ZSTD_decompress(c.data(), fine_size, fine_packed, fine_packed_size) != fine_size)
+		{
+			LOGE("The upscaled depth blend modules don't unpack.\n");
+			abort();
+		}
+		return c;
+	}();
+	const auto &m = fine_modules[kind][storage][subgroup ? 1 : 0];
+	size = m.size;
+	return code.data() + m.word;
 }
 
 const uint32_t *any_vi_scale_one(size_t &size)

@@ -61,6 +61,7 @@ struct Upscale
 
 // The any-scale version of tile_hide.inc's binning program (sample_bank.hpp).
 const uint32_t *any_hide_binning(bool subgroup, bool no_small_storage, size_t &size);
+const uint32_t *fine_dither_code(unsigned kind, unsigned storage, bool subgroup, size_t &size);
 // The same of joey/vi_scale_one.inc.
 const uint32_t *any_vi_scale_one(size_t &size);
 

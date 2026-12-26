@@ -142,6 +142,7 @@ public:
 	// N64_RDP_NATIVE_BLEND=4: the bank keeps its programs; these run only for a pass with a primitive the blend shortcuts
 	// take, and for raster states marked for the strip shortcuts.
 	void init_group(Vulkan::Program *program);
+	void init_fine_blend();
 	void set_native_programs(Vulkan::Program *raster, Vulkan::Program *depth) { native_raster = raster; native_depth = depth; }
 	void set_shader_bank(const ShaderBank *bank);
 
@@ -640,6 +641,11 @@ private:
 	Vulkan::Program *quad_program = nullptr;
 	Vulkan::Program *group_r = nullptr; // joey/any_scale.py's GroupRasterizer: native-resolution states at any-scale steps
 	uint32_t group_tiles = 0;
+    // The depth blend for passes at 2x, 4x and 8x (joey/fine_dither.py); the bank's draws the 1x ones.
+    Vulkan::Program *fine_blend = nullptr;
+    bool fine_dither = false; // off at 1x and on the GPUs of joey_fine_dither_for
+    Vulkan::Program *upscaled_blend() const;
+    bool resolve_record(const Vulkan::PipelineRecord &record, Vulkan::DeferredPipelineCompile &compile) const;
     Vulkan::Program *snap_r = nullptr, *snap_d = nullptr, *snap_p = nullptr, *snap_count = nullptr;
     Vulkan::BufferHandle snap_args;
     uint32_t snap_slot = 0; // vec4s from one snap_args slot to the next (0: the packed old layout, N64_SNAP_SLOTS=0)
@@ -690,6 +696,10 @@ private:
 	bool raster_at_scale(const uint32_t *constants) const;
 	void set_span_setup_constants(Vulkan::CommandBuffer &cmd, bool upscale);
 	void set_tile_binning_constants(Vulkan::CommandBuffer &cmd, bool upscale);
+	// fine_dither.h: constant 7 for a pass with any of it, and what this pass has.
+	static constexpr uint32_t FineBitsAny = ((DEPTH_BLEND_FINE_COLOR_BIT | DEPTH_BLEND_FINE_ALPHA_FIRST_BIT | DEPTH_BLEND_FINE_ALPHA_LAST_BIT) >> 9) << 17;
+	uint32_t depth_blend_scaling = 0;
+	uint32_t pass_fine_bits() const;
 	void set_depth_blend_constants(Vulkan::CommandBuffer &cmd, uint32_t fmt, bool same_addr,
 	                               bool upscaled, bool force_write_mask);
 
