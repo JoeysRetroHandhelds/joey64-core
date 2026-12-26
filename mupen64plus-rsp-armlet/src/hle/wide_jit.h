@@ -68,13 +68,14 @@ static struct wide2d_piece wj_box(const uint32_t *t)
     const int yl = (int)((int32_t)(t[0] << 18) >> 18), ym = (int)((int32_t)((t[1] >> 16) << 18) >> 18), yh = (int)((int32_t)(t[1] << 18) >> 18);
     const int32_t *e = (const int32_t *)(const void *)t;                    /* xl dxl, xh dxh, xm dxm */
     const double y0 = (yh & ~3) / 4.0, a = yh / 4.0 - y0, b = yl / 4.0 - y0;
-    double x[5], lo, hi;
+    double x[6], lo, hi;
     struct wide2d_piece p;
     x[0] = e[4] + a * e[5]; x[1] = e[4] + b * e[5];
     x[2] = e[6] + a * e[7]; x[3] = e[6] + (ym / 4.0 - y0) * e[7];
     x[4] = yl > ym ? e[2] + (yl - ym) / 4.0 * e[3] : x[3];
+    x[5] = yl > ym ? e[2] : x[3];                       /* (the corner between the two short edges: all there is of it where the top is flat) */
     lo = hi = x[0];
-    for (int i = 1; i < 5; i++) { if (x[i] < lo) lo = x[i]; if (x[i] > hi) hi = x[i]; }
+    for (int i = 1; i < 6; i++) { if (x[i] < lo) lo = x[i]; if (x[i] > hi) hi = x[i]; }
     lo = lo / 16384.0; hi = hi / 16384.0;
 #define WJ_C(v) (int16_t)((v) < -8000 ? -8000 : (v) > 8000 ? 8000 : (v))
     p.l = WJ_C(lo + (lo < 0 ? -0.5 : 0.5)); p.r = WJ_C(hi + (hi < 0 ? -0.5 : 0.5)); p.t = WJ_C(yh); p.b = WJ_C(yl); p.id = 0;
@@ -106,6 +107,22 @@ static void wj_squeeze(uint32_t *t, int c)
     }
 }
 static int wj_is_flat(uint32_t w0, uint32_t omh) { const unsigned op = w0 >> 24 & 63; return op >= 8 && op < 16 && !(op & 1) && (op & 2) && !(omh & 0x80000u) && (omh >> 20 & 3) < 2; }
+
+/* Its corners are at different depths (the texture's W changes over it): a camera drew it, and that one is squeezed already (NBA Live 99's team
+ * badges; with the perspective off, Indiana Jones' bubbles and spray). A flat picture's W is the same all over. */
+static int wj_deep(const uint32_t *t)
+{
+    const unsigned op = t[0] >> 24 & 63;
+    const uint32_t *x = t + (op & 4 ? 24 : 8);
+    if (!(op & 2))
+        return 0;
+    for (int i = 3; i < 16; i += 8) {                   /* W's step along x, and along y */
+        const int32_t d = (int32_t)((x[i] & 0xffff0000u) | x[i + 4] >> 16);
+        if (d > 4096 || d < -4096)
+            return 1;
+    }
+    return 0;
+}
 
 static void wj_moved(int l, int t, int r, int b)
 {
@@ -212,7 +229,7 @@ static void wj_run(unsigned i, uint32_t omh)
             break;
         else if (op >= 8 && op < 16) {
             struct wide2d_piece *p = &q->p[q->np], *l = p - 1;
-            if (!wj_is_flat(t[0], omh))
+            if (!wj_is_flat(t[0], omh) || wj_deep(t))
                 break;
             *p = wj_box(t);
             p->id = (uint16_t)q->n;
@@ -289,7 +306,7 @@ static void wj_flush(void)
             int sq = 0;
             memcpy(v, t, len * 8);
             wide2d_commit();
-            if (g_om_seen && wj_is_flat(t[0], g_omh) && !wide2d_offscreen()) {
+            if (g_om_seen && wj_is_flat(t[0], g_omh) && !wj_deep(t) && !wide2d_offscreen()) {
                 if (!run) {
                     wj_run(i, g_omh);
                     run = (unsigned)g_wj.tr.np;
@@ -302,13 +319,13 @@ static void wj_flush(void)
             } else {
                 run = 0;
                 g_wj.tri_other++;
-                if (g_om_seen && !(op & 1) && g_wj.nsq && !wide2d_offscreen()) {
+                if (g_om_seen && !(op & 1) && g_wj.nsq && !wj_deep(t) && !wide2d_offscreen()) {
                     const struct wide2d_piece a = wj_box(t);
                     sq = wj_on(&a);
                     g_wj.tri_on += (unsigned)sq;
                 }
             }
-            WIDE_TR("jit tri %02x %d,%d..%d,%d om %08x %08x cc %08x sq %d", op, wj_box(t).l / 4, wj_box(t).t / 4, wj_box(t).r / 4, wj_box(t).b / 4, g_omh, g_oml, g_cc0, sq);
+            WIDE_TR("jit tri deep %d flat %d W %08x %08x op %02x %d,%d..%d,%d om %08x %08x cc %08x sq %d", wj_deep(t), wj_is_flat(t[0], g_omh), t[(op & 4 ? 24 : 8) + 3], t[(op & 4 ? 24 : 8) + 7], op, wj_box(t).l / 4, wj_box(t).t / 4, wj_box(t).r / 4, wj_box(t).b / 4, g_omh, g_oml, g_cc0, sq);
             if (sq) {
                 const struct wide2d_piece a = wj_box(t);
                 wj_moved(a.l, a.t, a.r, a.b);

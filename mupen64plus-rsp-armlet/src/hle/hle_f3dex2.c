@@ -25,6 +25,7 @@
 #include "prsp_native.h"
 #include "wide.h"
 #include "wide2d.h"
+#include "wide_board.h"
 
 #ifdef ARMLET_NATIVE
 
@@ -184,10 +185,14 @@ void f3_overlay_load(struct f3 *f, int which)
 /* N64_WIDE 2D (wide2d.h): the emitter, a command into the output buffer and the build's flush entry */
 int w2e2(void *c, uint32_t w0, uint32_t w1)
 {
+    static int half;                                    /* the last one was the first half of a texture rectangle */
     struct f3 *f = (struct f3 *)c;
     hle_st32(f->t, f->s7, w0);
     hle_st32(f->t, f->s7 + 4, w1);
     f->s7 += 8;
+    half = !half && (w0 >> 24 & 0x3e) == 0x24;
+    if (half && f2L->pipe_sync)                         /* (S2DEX 2.05 [Safe] puts a sync after what it writes: not between the halves) */
+        return 0;
     return after_emit(f) != HLE_OK;
 }
 
@@ -244,7 +249,9 @@ int f3_wide_vtx(struct f3 *f, const struct fx2_vin *in, unsigned n)
 {
     if (!hle_dm8(f->t, F2_MVP_VALID))
         do_mtx_mul_mvp(f, f->w0);
-    return g_ortho_pending && wide2d_pending(n) && wide_ortho_batch(f, in, n) < 0 ? HLE_DECLINE : HLE_OK;
+    const int r = g_ortho_pending && wide2d_pending(n) ? wide_ortho_batch(f, in, n) : 0;
+    g_w2s.cov = 0;                                      /* (the points are not changed here) */
+    return r < 0 ? HLE_DECLINE : HLE_OK;
 }
 
 static inline unsigned first_slot(unsigned first, unsigned i) { return (first + F2_VSTRIDE * i - 0x420) / F2_VSTRIDE; }
@@ -395,6 +402,11 @@ static int cmd_vtx(struct f3 *f)
         struct fx2_mtx mp;
         f2_ld_mtx(t, F2_MVP, &mp);
         wide2d_mask_in(&mp, in, n);
+    }
+    if (g_w2s.cov) {
+        struct fx2_mtx mp;
+        f2_ld_mtx(t, F2_MVP, &mp);
+        wide2d_cover_in(&mp, in, n);
     }
     fx2_vtx_xform(&c, in, n, out);
     if (t->gate || t->cmds) {                           /* (the latch policy's data situations) */
@@ -992,6 +1004,11 @@ static int run_loop(struct f3 *f, int *handover)
         case K_HALF2:
             if (g_wide_k > 0 && wide2d_on()) {          /* (N64_WIDE 2D: the rectangle squeezed, wide2d.h) */
                 struct wide2d_src src = w2_src2(f);
+                const int bd = wide_board_rect(t, f, w2e2, hle_dm32(t, 0xd0), w1);     /* (N64_WIDE_BOARD) */
+                if (bd >= 0) {
+                    rc = bd ? HLE_DECLINE : HLE_OK;
+                    break;
+                }
                 rc = wide2d_rect(f, w2e2, hle_dm32(t, 0xd0), hle_dm32(t, 0xd4), hle_dm32(t, 0xd8), w1, hle_dm32(t, 0xc8), hle_dm32(t, 0xcc), &src) ? HLE_DECLINE : HLE_OK;
                 break;
             }
@@ -1017,6 +1034,11 @@ static int run_loop(struct f3 *f, int *handover)
                 if (wide_force(&mp, (int16_t)hle_dm16(t, F2_VIEWPORT_SCALE), (int16_t)hle_dm16(t, F2_VIEWPORT_SCALE + 2), (int16_t)hle_dm16(t, F2_VIEWPORT_TRANS), (int16_t)hle_dm16(t, F2_VIEWPORT_TRANS + 2)))
                     f2_st_mtx(t, F2_MVP, (struct fx2_mtx *)(void *)&mp);
                 g_wide_new = 0;
+            } else if (g_wide_k > 0 && !g_wide_new && (addr & 0xffc) - F2_MVP < 64u && hle_dm8(t, F2_MVP_VALID)) {     /* gSPInsertMatrix */
+                struct f3d_mtx mp;
+                f2_ld_mtx(t, F2_MVP, (struct fx2_mtx *)(void *)&mp);
+                if (wide_insert(&mp, (addr & 0xffc) - F2_MVP, w1))
+                    f2_st_mtx(t, F2_MVP, (struct fx2_mtx *)(void *)&mp);
             }
             break;
         case K_MOVEMEM: {
@@ -1395,6 +1417,7 @@ static int f3dex2_run(struct hle_task *t, const struct hle_ucode *u)
     }
     memset(&f, 0, sizeof(f));
     wide2d_task_begin();
+    wide_board_task();
     f.t = t;
     f.k0 = c.r[HLE_REG_K0];
     f.k1 = c.r[HLE_REG_K1];
