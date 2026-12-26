@@ -57,6 +57,7 @@ static constexpr uint32_t JoeyUpHeader = 4096;
 
 bool joey_gpu_time_on(); // Joey64 N64_GPU_TIME (rdp_device.cpp)
 extern std::atomic<uint64_t> joey_wait_total_ns;
+extern std::atomic<uint64_t> joey_slot_wait_total_ns;
 extern thread_local bool joey_emulation_thread;
 extern std::atomic<uint32_t> joey_flush_why[5], joey_submit_why[5]; // ten ideas #1/#3 counters, defined at maintain_queues
 // Joey64 DEV N64_TILEMEM_LOG=1 (2026-12-12): the CPU-side upper bounds the tile buffers must hold per pass
@@ -5457,7 +5458,10 @@ void Renderer::bind_stream_instance()
 			draw_window().add(DrawWindow::SlotWaitNs, waited);
 			// On the command ring's worker the emulation thread runs on, so it isn't a wait of that thread's.
 			if (joey_emulation_thread)
+			{
 				joey_wait_total_ns.fetch_add(waited, std::memory_order_relaxed);
+				joey_slot_wait_total_ns.fetch_add(waited, std::memory_order_relaxed);
+			}
 		}
 		if (caps.timestamp)
 		{

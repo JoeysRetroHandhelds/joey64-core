@@ -99,6 +99,7 @@ const struct retro_hw_render_interface_vulkan *vulkan;
 extern std::atomic<uint64_t> joey_drain_ns, joey_timeline_ns;
 extern std::atomic<uint32_t> joey_timeline_waits;
 extern std::atomic<uint64_t> joey_wait_total_ns;
+extern std::atomic<uint64_t> joey_slot_wait_total_ns;
 extern thread_local bool joey_emulation_thread;
 extern std::atomic<uint64_t> joey_gpu_total_ns;
 extern std::atomic<uint32_t> joey_flush_why[5], joey_submit_why[5];
@@ -8906,6 +8907,12 @@ extern "C" __attribute__((visibility("default"))) uint64_t joey64_rdp_wait_ns()
 extern "C" __attribute__((visibility("default"))) int joey64_rdp_drawing()
 {
 	return RDP::smart_drawing() ? 1 : 0;
+}
+
+// The part of joey64_rdp_wait_ns the emulation thread waited for a free render pass slot, since the core was loaded.
+extern "C" __attribute__((visibility("default"))) uint64_t joey64_rdp_slot_wait_ns()
+{
+	return RDP::joey_slot_wait_total_ns.load(std::memory_order_relaxed);
 }
 
 // Joey64 (2026-12-25): 0 while the GPU answers, else why the core gave up on it (vulkan/wait_retry.hpp): 1 a submit was

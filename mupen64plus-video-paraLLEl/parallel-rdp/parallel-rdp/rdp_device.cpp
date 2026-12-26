@@ -2216,6 +2216,8 @@ std::atomic<uint32_t> joey_timeline_waits{0};
 // Every wait for the GPU since start, always counted (the app's stats line splits a frame's emulation time into the
 // part spent waiting for the GPU; joey64_rdp_wait_ns, report idea 2, 2026-11-16).
 std::atomic<uint64_t> joey_wait_total_ns{0};
+// The part of it spent waiting for a free render pass slot (joey64_rdp_slot_wait_ns).
+std::atomic<uint64_t> joey_slot_wait_total_ns{0};
 // Set on the thread that runs the game (process_commands), so a wait elsewhere isn't counted as its own.
 thread_local bool joey_emulation_thread = false;
 // Joey64 (thread items, 2026-12-11): the GPU-wait spin set by the app; UINT64_MAX = not set (N64_RDP_WAIT_SPIN_US holds).
