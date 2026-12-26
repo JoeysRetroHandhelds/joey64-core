@@ -81,16 +81,27 @@ static inline uint32_t wide2d_whole_px(uint32_t h1, int64_t *nxl, int64_t nxh, i
 
 /* Upscaled, texture rectangles are still sampled once per N64 pixel (the native-tex-rect option), so point sampling loses a texel in four
  * of a squeezed one. Those carry this bit of the second word, which the RDP ignores: rdp_device.cpp samples them once per upscaled pixel,
- * at its centre. Such a rectangle starts at a whole upscaled pixel (q quarters), S moved on with it, and its last centre stays in its own
- * texels. span: the texels it covers (quarters x 5.10). */
+ * at its centre. Such a rectangle starts at a whole upscaled pixel, S moved on with it, and its last centre stays in its own texels.
+ * span: the texels it covers (quarters x 5.10). u: the upscaled pixels in an N64 one, across (4 for 4 and 8). It starts and ends at multiples of
+ * wide2d_unit quarters. Where those are more than one upscaled pixel (3x, 5x, 6x, 7x, 9x) its step is made to fit: its texels fill exactly
+ * the pixels it has. */
 #define WIDE2D_FINE 0x40000000u
-static inline uint32_t wide2d_fine_px(uint32_t h1, int64_t *nxl, int64_t nxh, int64_t nd, int64_t span, int q)
+static inline int wide2d_up(void) { const int u = (int)joey64_rdp_upscaling(); return u > 4 && !(u & 3) ? 4 : u; }
+static inline int wide2d_unit(int u) { return u & 1 ? 4 : u == 4 ? 1 : 2; }
+static inline uint32_t wide2d_fine_px(uint32_t h1, int64_t *nxl, int64_t nxh, int64_t *ndp, int64_t span, int u)
 {
-    int64_t up = (*nxl + q - 1) & ~(int64_t)(q - 1), s = (up - *nxl) * nd, over;
+    const int q = wide2d_unit(u);
+    const int64_t nd = *ndp, up = (*nxl + q - 1) & ~(int64_t)(q - 1), end = (nxh + q - 1) & ~(int64_t)(q - 1);
+    int64_t s = (up - *nxl) * nd, over;
     if (nd <= 0 || up >= nxh)
         return h1;
-    over = ((((nxh + q - 1) & ~(int64_t)(q - 1)) - *nxl) * 2 - q) * nd / 2 - (span - 128);
-    if (over > 0) s -= over < s + q * nd / 2 ? over : s + q * nd / 2;
+    if (q * u != 4) {
+        if (span / (end - up) <= 0x7fff) *ndp = span / (end - up);
+        *nxl = up;
+        return h1;
+    }
+    over = ((end - *nxl) * 2 * u - 4) * nd / (2 * u) - (span - 128);
+    if (over > 0) s -= over < s + 2 * nd / u ? over : s + 2 * nd / u;
     *nxl = up;
     return wide2d_shift_s(h1, (int32_t)(s / 128));
 }
@@ -143,13 +154,16 @@ struct wide2d_state {
     uint32_t td[8][2], tz[8], ld[5];    /* tiles (G_SETTILE), their upper left corners, and the last load: G_LOADBLOCK / TILE, its G_SETTIMG, its tile (N64_WIDE_INK) */
     int vp_sy, vp_ty;
     int psq;                            /* the last product was a camera's, and squeezed */
+    uint32_t cov;                       /* of the batch that comes: the 4 vertices of a sky that go back to the picture's sides (wide2d_cover4) */
     int32_t bk;                         /* what the first batch's matrix is to be multiplied by (wide2d_batch) */
     int mask;                           /* the current orthographic matrix's triangles are a mask over the whole picture with a hole in it (wide2d_is_mask) */
     int eb[4], edx;                     /* N64_WIDE_EDGE: the item at the picture's side, and how far it moves (0: none yet) */
+    int bdl, bdr, bdw;                  /* the picture's sides while a painted board was last shown whole, and the image's width (0: not seen) */
     int mv_n, mv_keep;                  /* wide2d_modxy: corners left of the run read ahead, and whether it stays as it is */
     struct wide2d_run rr, fr;           /* what was read ahead: rectangles, flat (orthographic) triangles by matrix */
 };
 extern struct wide2d_state g_w2s;
+extern int g_wide_bd;                   /* a painted board is shown (wide_board.h) */
 extern int g_wide_edge;                 /* N64_WIDE_EDGE=1 or 2, set for a game: wide2d_edge */
 extern int g_wide_bar;                  /* N64_WIDE_BAR=1, set for a game: a low band from side to side is its status bar and moves as one item with what is on it (Goemon) */
 extern int g_wide_ink;                  /* N64_WIDE_INK: letters drawn column by column at native 1x (wide2d_ink): 1 every one (set for a game), 2 (unset) those with strokes one pixel wide, 0 none */
@@ -175,6 +189,13 @@ static inline struct wide2d_win wide2d_window(void)
         if (u[1] < w.t) w.t = u[1];
         if (u[2] > w.r) w.r = u[2];
         if (u[3] > w.b) w.b = u[3];
+    }
+    /* (Mario Party opens a board from one side, the scissor going across the picture: its sides are those of the whole board, or as far
+     * in on both as on the side it begins at) */
+    if (g_wide_bd && w.r) {
+        if ((w.r - w.l) * 100 >= cw * 88) { g_w2s.bdl = w.l; g_w2s.bdr = w.r; g_w2s.bdw = cw; }
+        else if (g_w2s.bdw == cw) { w.l = g_w2s.bdl; w.r = g_w2s.bdr; }
+        else { const int in = w.l < cw - w.r ? w.l : cw - w.r; w.l = in > 0 && in * 12 <= cw ? in : 0; w.r = cw - w.l; }
     }
     if (w.r > cw)
         w.r = cw;
@@ -213,7 +234,14 @@ static inline int wide2d_inset(int sx, int tx, int *d)
 {
     struct wide2d_win w = wide2d_window();
     int W = w.r - w.l, vw = abs(sx) * 2, off = abs(tx - w.c), l = tx - vw / 2, r = tx + vw / 2;
-    if (!sx || off * 100 <= 3 * W || (vw * 10 >= W * 9 && off * 10 <= W))
+    if (!sx)
+        return 0;
+    /* (half as wide again as the picture, and shown across it: the game scrolls by moving the view, so it moves with the squeeze from the first pixel; Mario Party's boards) */
+    if (off && vw * 2 >= W * 3 && g_w2s.have_sc && (g_wide_bd || ((int)(g_w2s.sc1 >> 12 & 0xfff) - (int)(g_w2s.sc0 >> 12 & 0xfff)) * 10 >= W * 9)) {
+        *d = wide2d_x(tx, w.c) - tx;
+        return 1;
+    }
+    if (off * 100 <= 3 * W || (vw * 10 >= W * 9 && off * 10 <= W))
         return 0;
     for (int i = 0; i < 2; i++) {
         if (l >= w.l - W / 50 && r <= w.r + W / 50) {
@@ -261,7 +289,8 @@ static inline void wide2d_scratch(void)
         }
     }
     if (v[2] <= 0 || abs(v[0]) > 2 || abs(v[1]) > 2 || !g_w2s.have_sc
-        || (int)(g_w2s.sc1 >> 12 & 0xfff) > v[2] + 4 || (int)(g_w2s.sc1 & 0xfff) > v[3] + 4)
+        || (int)(g_w2s.sc1 >> 12 & 0xfff) > v[2] + 4 || (int)(g_w2s.sc1 & 0xfff) > v[3] + 4
+        || (int)(g_w2s.sc0 >> 12 & 0xfff) > 8 || (int)(g_w2s.sc0 & 0xfff) > 8)     /* (cut on the left or at the top: a picture smaller than its image, Castlevania - Legacy of Darkness' 497x369 in 640) */
         return;
     w = wide2d_window();
     g_w2s.scr = v[2] * 20 < w.r * 19 && abs(v[2] * 2 - w.r) > 8 && v[3] * 20 < w.b * 19;
@@ -340,6 +369,27 @@ static inline int wide2d_over(void) { return !g_wide2d_cur && g_w2s.world && g_w
 /* The pieces k0..k1, which don't cover each other: background are those that fill a band across the picture, rows covered over 0.9 of its
  * width one after the other, half its height or pieces 16 pixels wide at least (a line of text is neither). Text above or below is not
  * background; a low band with a step in it is one item and none is (Paper Mario's status bar: all of it moves). 1 when there is one. */
+/* A smaller piece that the pieces from side to side in k0..k1 cover: an item under them (the last digit of F-Zero X's counter, drawn right
+ * before the strips of one line that darken the picture). lines: from where to where the wide one of each line goes, from the picture's top. */
+#define W2_LINES 320
+static inline void wide2d_lines(const struct wide2d_run *q, const struct wide2d_win *w, int k0, int k1, int16_t (*lines)[2])
+{
+    memset(lines, 0, W2_LINES * sizeof(*lines));
+    for (int k = k0; k < k1; k++) {
+        const struct wide2d_piece *o = &q->p[k];
+        if ((o->r - o->l) * 10 >= (w->r - w->l) * 9)
+            for (int y = (o->t - w->t) >> 2; y < (o->b - w->t) >> 2; y++)
+                if (y >= 0 && y < W2_LINES) { lines[y][0] = o->l; lines[y][1] = o->r; }
+    }
+}
+static inline int wide2d_beneath(const struct wide2d_piece *p, const struct wide2d_win *w, int16_t (*lines)[2])
+{
+    int t = p->t > w->t ? (p->t - w->t) >> 2 : 0, b = ((p->b < w->b ? p->b : w->b) - w->t) >> 2;
+    if ((p->r - p->l) * 10 >= (w->r - w->l) * 9 || p->l <= w->l || p->r >= w->r || b <= t || b > W2_LINES)      /* (one at the side is the band's edge) */
+        return 0;
+    while (t < b && lines[t][0] <= p->l && lines[t][1] >= p->r) t++;
+    return t == b;
+}
 /* covered along all four sides of the picture */
 static inline int wide2d_rim(const struct wide2d_grid *g)
 {
@@ -352,6 +402,7 @@ static inline int wide2d_rim(const struct wide2d_grid *g)
 static inline int wide2d_whole(struct wide2d_run *q, struct wide2d_grid *g, const struct wide2d_win *w, int k0, int k1)
 {
     int W = w->r - w->l, H = w->b - w->t, l = g->l > w->l ? g->l : w->l, r = g->r < w->r ? g->r : w->r, found = 0;
+    int16_t lines[W2_LINES][2];
     wide2d_merge(g);
     if (!g->n || (r - l) * 10 < W * 9)
         return 0;
@@ -416,8 +467,9 @@ static inline int wide2d_whole(struct wide2d_run *q, struct wide2d_grid *g, cons
             continue;
         if (low && t > w->t + 16 && b < w->b - 16 && wide2d_over())                 /* (a banner over the world, clear of the top and the bottom: Snowboard Kids 2's logo) */
             continue;
+        wide2d_lines(q, w, k0, k1, lines);
         for (int k = k0; k < k1; k++)
-            if (W2_ROW(&q->p[k]) >= y0 && W2_ROW(&q->p[k]) < y1) {
+            if (W2_ROW(&q->p[k]) >= y0 && W2_ROW(&q->p[k]) < y1 && !wide2d_beneath(&q->p[k], w, lines)) {
                 wide2d_keep(q, q->p[k].id);
                 found = 1;
             }
@@ -1105,6 +1157,106 @@ static inline int wide2d_used4(const struct f3d_mtx *mp, const double (*v)[3], u
     return m == 4;
 }
 
+/* Many vertices loaded at once, and the first piece drawn with them is a quad that fills the 4:3 picture, without depth, with others after it (F-Zero
+ * X with two players: the sky, then the haze above and below the track): that quad's 4 vertices, one bit each, or 0. */
+static inline uint32_t wide2d_cover4(const struct f3d_mtx *mp, const double (*v)[3], unsigned n, const struct wide2d_src *s)
+{
+    uint32_t pc, st[4], a, b, use = 0;
+    double q[4][3];
+    int sp = 0, v0, m = 0;
+    if (!s || s->no_dl || s->gbi != 2 || n <= 4 || n > 32 || !g_om_seen || (g_oml & 0x30))
+        return 0;
+    pc = s->pc;
+    a = s->rd(s->t, pc);
+    if (a >> 24 != 0x01u)
+        return 0;
+    v0 = (int)(a & 0xff) / 2 - (int)n;
+    for (int i = 0; i < 32; i++) {
+        pc += 8;
+        a = s->rd(s->t, pc); b = s->rd(s->t, pc + 4);
+        const unsigned op = a >> 24;
+        if (op == 0x06 || op == 0x07) {
+            for (int c = 0; c < 6; c++) {
+                const int x = (int)((c < 3 ? a : b) >> (16 - 8 * (c % 3)) & 0xff) / 2 - v0;
+                if (x < 0 || x >= (int)n) return 0;
+                use |= 1u << x;
+            }
+            break;
+        }
+        if (op == 0xde) {
+            if (!(a >> 16 & 0xff)) {
+                if (sp == 4) return 0;
+                st[sp++] = pc;
+            }
+            pc = s->seg(s->t, b) - 8;
+        } else if (op == 0xdf) {
+            if (!sp) return 0;
+            pc = st[--sp];
+        } else if (op <= 0x05 || op == 0xda || op == 0xd8 || op == 0xe4 || op == 0xe5)
+            return 0;
+    }
+    for (unsigned i = 0; i < n; i++)
+        if (use >> i & 1) {
+            if (m == 4) return 0;
+            memcpy(q[m++], v[i], sizeof(q[0]));
+        }
+    return m == 4 && wide2d_cover3d(mp, (const double (*)[3])q, 4) ? use : 0;
+}
+/* a vertex moved along the picture's width alone, so that the squeezed mp puts it where the game had it: clip Y and W stay as they are */
+static inline void wide2d_unsqueeze(const struct f3d_mtx *mp, int16_t *x, int16_t *y, int16_t *z)
+{
+    double c[3][3], o = wide_mtx_get(mp, 3, 0) / 65536.0, d[3], det;    /* (rows: clip x, y, w) */
+    const double p[3] = { *x, *y, *z };
+    for (int r = 0; r < 3; r++) {
+        c[0][r] = wide_mtx_get(mp, r, 0) / 65536.0; c[1][r] = wide_mtx_get(mp, r, 1) / 65536.0; c[2][r] = wide_mtx_get(mp, r, 3) / 65536.0;
+        o += p[r] * c[0][r];
+    }
+    d[0] = c[1][1] * c[2][2] - c[1][2] * c[2][1];
+    d[1] = c[1][2] * c[2][0] - c[1][0] * c[2][2];
+    d[2] = c[1][0] * c[2][1] - c[1][1] * c[2][0];
+    det = c[0][0] * d[0] + c[0][1] * d[1] + c[0][2] * d[2];
+    if (fabs(det) < 1e-9)
+        return;
+    o *= (65536.0 / g_wide_k - 1) / det;
+    for (int r = 0; r < 3; r++) {
+        d[r] = p[r] + o * d[r];
+        if (d[r] < -32768 || d[r] > 32767)
+            return;
+    }
+    *x = (int16_t)lrint(d[0]); *y = (int16_t)lrint(d[1]); *z = (int16_t)lrint(d[2]);
+}
+#define wide2d_cover_in(mp, in, n) do { for (unsigned i_ = 0; i_ < (n) && i_ < 32; i_++) { if (g_w2s.cov >> i_ & 1) \
+    wide2d_unsqueeze((const struct f3d_mtx *)(const void *)(mp), &(in)[i_].x, &(in)[i_].y, &(in)[i_].z); } \
+    g_w2s.cov = 0; } while (0)
+
+/* A see-through picture that faces the camera, its middle the 4:3 picture's, almost as wide as that and off its top or bottom (Mario Party's rules pages:
+ * the mist in front of the players): it lies over the picture, so it stays as wide as it, though it has a depth test. */
+static inline int wide2d_mist(const struct f3d_mtx *mp, const double (*v)[3], unsigned n)
+{
+    const double k = g_ortho_pending == 4 ? 1 : g_wide_k / 65536.0;
+    double x1 = 0, y0 = 1e9, y1 = -1e9;
+    int seen = 0;
+    if (n != 4 || !g_om_seen || (g_oml & 0x4030) != 0x4010)
+        return 0;
+    for (unsigned i = 0; i < 4; i++) {
+        double o[4];
+        for (int c = 0; c < 4; c++) {
+            o[c] = wide_mtx_get(mp, 3, c) / 65536.0;
+            for (int r = 0; r < 3; r++) o[c] += v[i][r] * wide_mtx_get(mp, r, c) / 65536.0;
+        }
+        if (o[3] <= 0)
+            return 0;
+        o[0] /= o[3] * k; o[1] /= o[3];
+        if (i && fabs(fabs(o[0]) - x1) > 0.004)
+            return 0;
+        if (!i) x1 = fabs(o[0]);
+        if (o[1] < y0) y0 = o[1];
+        if (o[1] > y1) y1 = o[1];
+        seen |= 1 << (o[0] > 0);
+    }
+    return seen == 3 && x1 >= 0.95 && x1 <= 1.05 && (y0 <= -0.97) != (y1 >= 0.97) && y1 - y0 > 0.3;
+}
+
 /* A sky of one flat panel drawn twice, edge to edge, and moved along as the view turns (Vigilante 8): the two just cover the 4:3 picture, so
  * they stay as wide as it. The same vertices at the same distance, without depth, 1.2 to 2.5 half pictures wide; known from the second of
  * them on, and in the next pictures from the first. */
@@ -1149,13 +1301,16 @@ static inline int wide2d_batch0(const struct f3d_mtx *mp, const double (*v)[3], 
     double mn = 1e30, mx = -1e30;
     int past = 0, in, big, d = 0;
     unsigned i;
+    g_w2s.cov = 0;
     if (!g_ortho_pending)
         return 0;
     g_w2s.bk = g_wide_k;
     if (g_ortho_pending >= 2) {
         double q[4][3];
         if (!g_wide_vt && wide2d_used4(mp, v, n, src, q)) { v = (const double (*)[3])q; n = 4; }
-        const int band = g_wide_vt ? -1 : wide2d_band3d(mp, v, n), full = band >= 0 && (band || wide2d_cover3d(mp, v, n) || wide2d_panel(mp, v, n, src)), was = g_ortho_pending;
+        const int band = g_wide_vt ? -1 : wide2d_band3d(mp, v, n), full = band >= 0 && (band || wide2d_cover3d(mp, v, n) || wide2d_panel(mp, v, n, src) || wide2d_mist(mp, v, n)), was = g_ortho_pending;
+        if (!full && !g_wide_vt && (g_w2s.cov = wide2d_cover4(mp, v, n, src)) != 0)
+            g_w2.cover3d++;
         g_ortho_pending = full ? 4 : band < 0 ? 0 : 3;
         if (full == (was == 4))
             return 0;
@@ -1275,6 +1430,14 @@ static inline void wide2d_task_end(void *ctx, wide_emit_fn emit)
     g_w2s.vw[2] = 0; g_w2s.scr = 0;
 }
 
+/* the game's scissor cuts the view loaded last at that view's own sides, and the view is one player's part of the picture w */
+static inline int wide2d_own_cut(const struct wide2d_win *w)
+{
+    const int l = (int)(g_w2s.sc0 >> 12 & 0xfff), r = (int)(g_w2s.sc1 >> 12 & 0xfff), vl = g_w2s.vw[0], vr = g_w2s.vw[2], vc = (vl + vr) / 2;
+    int d;
+    return vr > 0 && r > l && l >= vl - 8 && r <= vr + 8 && (l - vl) * 10 <= vr - vl && (vr - r) * 10 <= vr - vl && abs(vc - w->c) * 100 > 3 * (w->r - w->l) && !wide2d_inset((vr - vl) / 2, vc, &d);
+}
+
 /* the scissor for the RDP: an edge inside the picture moves with the squeeze (a 3D scissor too: GoldenEye clips each room to its door),
  * one at or near the picture's side stays (a scissor too wide cuts nothing) */
 static inline void wide2d_scissor_eff(uint32_t *e0, uint32_t *e1)
@@ -1289,11 +1452,14 @@ static inline void wide2d_scissor_eff(uint32_t *e0, uint32_t *e1)
         if (abs(g_w2s.vp_tx - w.c) * 100 > 3 * (w.r - w.l) && !wide2d_inset(g_w2s.vp_sx, g_w2s.vp_tx, &d) && l >= pl - 8 && r <= pr + 8) {
             w.l = pl; w.r = pr; w.c = g_w2s.vp_tx;      /* (a player's part of the picture: its 3D is squeezed about its own centre) */
         }
+        else if (wide2d_own_cut(&w)) {                  /* (or the view loaded since the last matrix, cut at its own sides: Tony Hawk's Pro Skater 3, Duke Nukem - Zero Hour) */
+            w.l = g_w2s.vw[0]; w.r = g_w2s.vw[2]; w.c = (w.l + w.r) / 2;
+        }
         if (wide2d_inner(&w) && l <= pl + 8 && r >= pr - 8)
             return;
         W = w.r - w.l;
         /* (a narrow one is a view placed in the picture: both its sides move, unless one lies at the picture's edge) */
-        d = (r - l) * 10 < W * 6 ? 50 : 10;
+        d = (r - l) * 10 < W * 6 && !g_wide_bd ? 50 : 10;                 /* (a board opens from its own side) */
         if (l > w.l + W / d) {                          /* (outwards to a whole pixel) */
             int n = wide2d_x(l, w.c) & ~3;
             *e0 = (*e0 & 0xff000fffu) | (uint32_t)(n < 0 ? 0 : n) << 12;
@@ -1433,10 +1599,11 @@ static inline void wide2d_fill(uint32_t *w0, uint32_t *w1)
 #endif
 }
 
-/* a viewport is loaded (scale and translation, 10.2): the scissor before it is judged again when the view is scratch memory, or no more */
+/* a viewport is loaded (scale and translation, 10.2): the scissor before it is judged again when the view is scratch memory, or no more, or when it is
+ * the view's own cut (Ridge Racer 64's two players side by side, each one's scissor set before their view) */
 static inline int wide2d_view(void *ctx, wide_emit_fn emit, int sx, int sy, int tx, int ty)
 {
-    int *v = g_w2s.vw, was = g_w2s.scr, inner = 0;
+    int *v = g_w2s.vw, was = g_w2s.scr, inner = 0, own = 0;
     v[0] = tx - abs(sx); v[1] = ty - abs(sy); v[2] = tx + abs(sx); v[3] = ty + abs(sy);
     wide2d_scratch();
     if (g_w2s.have_sc && !g_w2s.scr && !wide2d_offscreen()) {
@@ -1444,11 +1611,13 @@ static inline int wide2d_view(void *ctx, wide_emit_fn emit, int sx, int sy, int 
         const int o[4] = { g_w2s.vp_sx, g_w2s.vp_tx, g_w2s.vp_sy, g_w2s.vp_ty };
         g_w2s.vp_sx = sx; g_w2s.vp_tx = tx; g_w2s.vp_sy = sy; g_w2s.vp_ty = ty;
         inner = wide2d_inner(&w);
+        if (!inner)
+            own = wide2d_own_cut(&w);
         if (!inner) {                                   /* (the others as before: from the next matrix on) */
             g_w2s.vp_sx = o[0]; g_w2s.vp_tx = o[1]; g_w2s.vp_sy = o[2]; g_w2s.vp_ty = o[3];
         }
     }
-    if ((was != g_w2s.scr || inner) && g_w2s.have_sc) {
+    if ((was != g_w2s.scr || inner || own) && g_w2s.have_sc) {
         uint32_t e0, e1;
         wide2d_scissor_eff(&e0, &e1);
         if (e0 != g_w2s.se0 || e1 != g_w2s.se1) {
@@ -2004,11 +2173,11 @@ static inline int wide2d_rect0(void *ctx, wide_emit_fn emit, uint32_t w0, uint32
         if (!soft && !fine && (copy || point))
             h1 = wide2d_shift_s(h1, wide2d_s_shift((int32_t)xh, (int32_t)xl, dsdx, nxh, nxl, nd));
         if (fine)
-            h1 = wide2d_fine_px(h1, &nxl, nxh, nd, (int64_t)((int32_t)xh - (int32_t)xl) * dsdx, joey64_rdp_upscaling() >= 4 ? 1 : 2);
+            h1 = wide2d_fine_px(h1, &nxl, nxh, &nd, (int64_t)((int32_t)xh - (int32_t)xl) * dsdx, wide2d_up());
         else
             h1 = wide2d_whole_px(h1, &nxl, nxh, nd, (soft && (copy || relin)) || (!copy && !point) ? (int64_t)((int32_t)xh - (int32_t)xl) * dsdx : 0);
         {   /* it ends at a whole (upscaled) pixel too: that pixel is drawn anyway, but covered in part it let what is behind through between two pieces (Mario Kart 64's portraits) */
-            const int64_t q = fine && joey64_rdp_upscaling() < 4 ? 2 : fine ? 1 : 4, e = (nxh + q - 1) & ~(q - 1);
+            const int64_t q = fine ? wide2d_unit(wide2d_up()) : 4, e = (nxh + q - 1) & ~(q - 1);
             if (nxh != xh && nxh > nxl && e <= 0xfff) nxh = e;
         }
         nw0 = (w0 & 0xff000000u) | ((uint32_t)nxh << 12) | (yh & 0xfff);

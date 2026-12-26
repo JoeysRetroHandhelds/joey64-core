@@ -291,6 +291,7 @@ int g_sq2d, g_om_restore;
 struct wide2d_counts g_w2;
 struct wide2d_state g_w2s;
 int g_wide_vt;
+int g_wide_bd;                          /* a painted board is shown (wide_board_now), for the task that runs */
 static int g_wide_paused;
 /* the probe's canned tasks (probe.c) compare a derived build with the JIT, which never widens: N64_WIDE is off while one runs, and the
  * game's own state of it comes back afterwards */
@@ -372,6 +373,46 @@ static int ws_still(uint8_t *ram, int cam)
     memcpy(prev[0], pic, sizeof(pic));
     return ok;
 }
+int wide_board_now(const void *rdram);                  /* wide_board.h, in hle_f3dex2.c */
+void wide_board_start(void);
+/* N64_WIDE_KEEP=<address>/<number>[-<number>][/..] (the address hex, set for a game): where the game keeps the number of the part it has loaded (32 bits), and
+ * the parts that stay at 4:3: Mario Party's mini-games whose scene ends at the 4:3 picture's sides. */
+static int g_keep_n = -1;                /* -1: N64_WIDE_KEEP not read yet for this game */
+static int ws_keep(const void *rdram)
+{
+    static uint32_t at, part[32][2], was;
+    static int said;
+    int n = g_keep_n;
+    if (n < 0) {
+        const char *e = getenv("N64_WIDE_KEEP");
+        char *p = 0;
+        n = said = 0;
+        was = ~0u;
+        if (e)
+            at = (uint32_t)strtoul(e, &p, 16) & 0x7ffffc;
+        while (p && *p == '/' && n < 32) {
+            part[n][0] = part[n][1] = (uint32_t)strtoul(p + 1, &p, 10);
+            if (*p == '-')
+                part[n][1] = (uint32_t)strtoul(p + 1, &p, 10);
+            n++;
+        }
+        g_keep_n = n;
+        if (n)
+            armlet_log(M64MSG_INFO, "wide: N64_WIDE_KEEP, %d ranges of the game's parts stay at 4:3", n);
+    }
+    if (n) {
+        const uint32_t v = *(const uint32_t *)((const uint8_t *)rdram + at);
+        if (v != was && said < 100) {
+            said++;
+            armlet_log(M64MSG_INFO, "wide: the game is in part %u", v);
+        }
+        was = v;
+        for (int i = 0; i < n; i++)
+            if (v >= part[i][0] && v <= part[i][1])
+                return 1;
+    }
+    return 0;
+}
 /* before a fresh graphics task (under the front-end lock: the validator pauses N64_WIDE for its own) */
 void armlet_wide_task(const struct armlet_ctx *c, int own)
 {
@@ -383,6 +424,8 @@ void armlet_wide_task(const struct armlet_ctx *c, int own)
     if (!own)
         g_ws_native = 4;
     g_ws_kind = own ? WS_NONE : ws_kind_at(ws_rdram, c->rsp.RDRAM, armlet_dmem32(c, ARMLET_TASK_UCODE_DATA));
+    g_wide_bd = g_ws.board = wide_board_now(c->rsp.RDRAM);
+    g_ws.keep = ws_keep(c->rsp.RDRAM);
     w = ws_task(&g_ws, ws_rdram, c->rsp.RDRAM, armlet_dmem32(c, ARMLET_TASK_DATA_PTR), g_ws_kind, g_ws_kind == WS_NONE ? ws_still(c->rsp.RDRAM, g_ws_cam > 0 || g_ws_seen > 0) : -1);     /* (g_ws_seen: a task the native build declined ran on the recompiler) */
     if (g_ws_cam > 0)
         g_ws_cam--;
@@ -497,6 +540,8 @@ void armlet_wide_start(void)
         g_wide_own = 0;
     e = getenv("N64_WIDE_INK");
     g_wide_ink = !e || !*e ? 2 : *e == '1';
+    g_keep_n = -1;
+    wide_board_start();
     g_wide_down = g_wide_recheck = g_wide_dma16 = g_wide_dma_bal = g_prod = g_wide_seen = g_wide_norm = g_wide_turns = 0;
     g_wide2d_cur = g_ortho_pending = g_sq2d = g_om_restore = g_om_seen = g_cc_seen = g_wide_vt = 0;
     memset(&g_w2s, 0, sizeof(g_w2s));
@@ -648,6 +693,7 @@ void armlet_wide_dma(uint32_t *w)
     }
 }
 
+static int32_t g_mp_x[4];                               /* clip X of the last camera product squeezed, as the game made it (wide_insert) */
 void wide_mvp(const struct f3d_mtx *pj, struct f3d_mtx *mp, int sx, int sy, int tx, int ty)
 {
     double a;
@@ -721,6 +767,7 @@ void wide_mvp(const struct f3d_mtx *pj, struct f3d_mtx *mp, int sx, int sy, int 
             armlet_log(M64MSG_INFO, "wide: a widescreen projection (aspect %.4f in a viewport of %.4f): the picture is already wide (a code or the game's own option), N64_WIDE stands down while they come", a, sy ? fabs((double)sx / sy) : 0.0);
         return;
     } else if (kind == WIDE_NORMAL && in >= 0) {
+        wide_keep_x(mp, g_mp_x);
         wide_squeeze_x(mp, g_wide_k);
         if (in) {
             g_wide_vt = d;
@@ -777,9 +824,14 @@ int wide_product(struct f3d_mtx *mp, int sx, int sy, int tx, int ty)
         return 0;
     if (in)
         g_wide_vt = d;
+    wide_keep_x(mp, g_mp_x);
     wide_squeeze_x(mp, g_wide_k);
     g_wide2d_cur = 1;
     return g_w2s.psq = 1;
+}
+int wide_insert(struct f3d_mtx *mp, unsigned off, uint32_t w)
+{
+    return g_wide_k > 0 && g_w2s.psq && wide_insert_x(mp, g_mp_x, off, w, g_ortho_pending == 4 ? 65536 : g_wide_k);     /* (4: the squeeze is taken back, wide2d_pending) */
 }
 int wide_force(struct f3d_mtx *mp, int sx, int sy, int tx, int ty)
 {
@@ -1616,6 +1668,12 @@ static int f3d_run(struct hle_task *t, const struct hle_ucode *u)
                 unsigned a = hle_dm16(t, L->mw_tab + ii) + ((w0 >> 8) & 0xffff);
                 st32u(t, a, w1);
                 f.ctx_ok = 0;
+                if (g_wide_k > 0 && ii == 0 && wide_forced != 2) {      /* gSPInsertMatrix */
+                    struct f3d_mtx mp;
+                    f3d_load_mtx(&mp, t->dmem, L->mp, 0);
+                    if (wide_insert(&mp, (a & 0xfff) - L->mp, w1))
+                        f3d_store_mtx(&mp, t->dmem, L->mp);
+                }
                 if ((a & 0xfff) + 4 > (unsigned)L->vtx_base && (a & 0xfff) < (unsigned)(L->vtx_base + f3d_nslots(L) * F3D_VSTRIDE))
                     f.vb_ok = 0;
             }

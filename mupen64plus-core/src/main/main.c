@@ -127,6 +127,14 @@ uint32_t g_start_address = UINT32_C(0xa4000040);
 
 struct device g_dev;
 
+/* the cartridge (words in host order) and how much RDRAM there is, for the RSP (N64_WIDE_BOARD) */
+const uint8_t *joey64_cart_rom(uint32_t *size, uint32_t *ram)
+{
+    *size = (uint32_t)g_dev.cart.cart_rom.rom_size;
+    *ram = (uint32_t)g_dev.rdram.dram_size;
+    return g_dev.cart.cart_rom.rom;
+}
+
 m64p_media_loader g_media_loader;
 
 int g_gs_vi_counter = 0;
