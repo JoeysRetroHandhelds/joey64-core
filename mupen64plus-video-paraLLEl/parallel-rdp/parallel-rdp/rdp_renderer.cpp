@@ -573,11 +573,13 @@ void Renderer::init_pass_size(const RendererOptions &options)
 	const bool can_lean = !caps.ubershader && hide_env && atoi(hide_env) >= 1 &&
 	                      ImplementationConstants::TileWidth == 8 && ImplementationConstants::TileHeight == 8;
 	pass_size = joey_pass_size(at, getenv("N64_RDP_MAX_PRIMS"), getenv("N64_RDP_LEAN_BIN"), getenv("N64_RDP_IDLE_PRIMS"),
-	                           options.upscaling.x, options.upscaling.y, Limits::MaxPrimitives, can_lean);
+	                           getenv("N64_RDP_TIGHT_BIN"), options.upscaling.x, options.upscaling.y, Limits::MaxPrimitives, can_lean);
 	LOGI("parallel-RDP: %u primitives a pass at %ux%u%s%s\n", pass_size.prims, options.upscaling.x, options.upscaling.y,
 	     at && *at ? ", N64_RDP_LEAN_AT=" : "", at && *at ? at : "");
 	if (pass_size.idle)
 		LOGI("parallel-RDP: a pass ends at %u primitives while the GPU is idle\n", pass_size.idle);
+	if (pass_size.tight)
+		LOGI("parallel-RDP: tight tile word spacing (N64_RDP_TIGHT_BIN)\n");
 }
 
 // Joey64 (2026-12-11): span setups a pass takes before a forced flush. Upstream's 32K for passes of up to 512 primitives
@@ -2882,19 +2884,12 @@ void Renderer::update_deduced_height(const TriangleSetup &setup)
 		fb.depth_write_height = std::max(fb.depth_write_height, uint32_t(height));
 }
 
-// Dev N64_RDP_TIGHT_BIN=1 (measuring): the tiles' words are spaced for the triangles this pass has (128, 256, 512 or the most),
-// not for the most a pass may have. The binning and the blend of a pass must take the same one.
+// N64_RDP_TIGHT_BIN=1 (pass_size.tight): the tiles' words are spaced for the triangles this pass has (128, 256, 512 or the
+// most), not for the most a pass may have. The binning and the blend of a pass must take the same one.
 unsigned Renderer::pass_max_prims() const
 {
-	static const bool tight = [] {
-		const char *e = getenv("N64_RDP_TIGHT_BIN");
-		const bool v = e && *e == '1';
-		if (v)
-			LOGI("parallel-RDP: tight tile word spacing (N64_RDP_TIGHT_BIN)\n");
-		return v;
-	}();
 	const unsigned n = unsigned(num_triangles()), most = pass_size.prims;
-	if (!tight || n == 0)
+	if (!pass_size.tight || n == 0)
 		return most;
 	return std::min(most, n <= 128 ? 128u : n <= 256 ? 256u : n <= 512 ? 512u : most);
 }

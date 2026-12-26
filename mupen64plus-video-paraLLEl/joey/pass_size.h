@@ -13,6 +13,7 @@ struct PassSize
 	unsigned prims = 256; // a pass ends at this many
 	unsigned idle = 0;    // and at this many while the GPU has nothing submitted (0: off)
 	bool lean = false;    // the coarse masks are cleared first and the binning leaves early (tile_hide.inc's lean programs)
+	bool tight = false;   // the tiles' words are spaced for the triangles a pass has, not for the most it may have
 };
 
 // Is [x]x[y] in [list]: whole factors of one or two digits by "_", "2_4" for 2x and 4x. A step with different factors across
@@ -45,10 +46,12 @@ static inline bool joey_scale_listed(const char *list, unsigned x, unsigned y)
 // be used at all (tile hiding on, no ubershader).
 // N64_RDP_LEAN_AT=<factors>: lean, 992 and 256 while idle at these scales; N64_RDP_MAX_PRIMS and the plain binning at every
 // other. "0" is no scale. Not set: N64_RDP_LEAN_BIN, N64_RDP_MAX_PRIMS and N64_RDP_IDLE_PRIMS each count at every scale.
+// N64_RDP_TIGHT_BIN=1: tight, with a list only at its scales too.
 static inline PassSize joey_pass_size(const char *lean_at, const char *max_prims, const char *lean_bin, const char *idle_prims,
-                                      unsigned x, unsigned y, unsigned most, bool can_lean)
+                                      const char *tight_bin, unsigned x, unsigned y, unsigned most, bool can_lean)
 {
 	PassSize r;
+	const bool tight = tight_bin && *tight_bin == '1';
 	const unsigned long n = max_prims && *max_prims ? strtoul(max_prims, nullptr, 0) : 0;
 	if (n >= 32 && n <= most && n % 32 == 0)
 		r.prims = unsigned(n);
@@ -59,10 +62,12 @@ static inline PassSize joey_pass_size(const char *lean_at, const char *max_prims
 			r.prims = 992;
 			r.idle = 256;
 			r.lean = true;
+			r.tight = tight;
 		}
 		return r;
 	}
 	r.lean = can_lean && lean_bin && *lean_bin == '2';
+	r.tight = tight;
 	r.idle = idle_prims && *idle_prims ? unsigned(strtoul(idle_prims, nullptr, 0)) : 0;
 	return r;
 }

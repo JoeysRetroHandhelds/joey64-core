@@ -14,7 +14,7 @@ static void is(const char *what, const RDP::PassSize &r, unsigned prims, unsigne
 
 static RDP::PassSize at(const char *lean_at, const char *max_prims, unsigned x, unsigned y, bool can = true)
 {
-	return RDP::joey_pass_size(lean_at, max_prims, nullptr, nullptr, x, y, 992, can);
+	return RDP::joey_pass_size(lean_at, max_prims, nullptr, nullptr, nullptr, x, y, 992, can);
 }
 
 int main()
@@ -39,7 +39,7 @@ int main()
 	// Off, or can't.
 	is("0 at 4x", at("0", "512", 4, 4), 512, 0, false);
 	is("no lean programs", at("4", "512", 4, 4, false), 512, 0, false);
-	is("a build of 512", RDP::joey_pass_size("4", "512", nullptr, nullptr, 4, 4, 512, true), 512, 0, false);
+	is("a build of 512", RDP::joey_pass_size("4", "512", nullptr, nullptr, nullptr, 4, 4, 512, true), 512, 0, false);
 	// A list with anything but whole factors and "_" in it is refused whole, also where a factor before or after it would fit.
 	const char *const malformed[] = { "x4", "4invalid", "4x", "4_", "_4", "4__2", "2_4x", "2x_4", "4_x", "2,4", "2 4", " 4", "4 ", "+4", "-4", "4.0",
 	                                  "0x4", "4_100", "4294967300", "18446744073709551620", "_", "x" };
@@ -53,10 +53,25 @@ int main()
 	// Without a list the single switches count at every scale; with one they don't.
 	is("nothing set", at(nullptr, nullptr, 4, 4), 256, 0, false);
 	is("empty list", at("", "992", 1, 1), 992, 0, false);
-	is("single switches", RDP::joey_pass_size(nullptr, "992", "2", "256", 3, 4, 992, true), 992, 256, true);
-	is("single switches beside a list", RDP::joey_pass_size("4", "512", "2", "256", 8, 8, 992, true), 512, 0, false);
+	is("single switches", RDP::joey_pass_size(nullptr, "992", "2", "256", nullptr, 3, 4, 992, true), 992, 256, true);
+	is("single switches beside a list", RDP::joey_pass_size("4", "512", "2", "256", nullptr, 8, 8, 992, true), 512, 0, false);
 	is("a size that isn't one", at(nullptr, "500", 1, 1), 256, 0, false);
 	is("a size past the build", at(nullptr, "1024", 1, 1), 256, 0, false);
+	// The tight spacing: with a list only where it is lean, without one everywhere.
+	const struct { const char *what, *list, *tight; unsigned scale; bool can, want; } spacing[] = {
+		{ "tight at 4x", "4", "1", 4, true, true }, { "tight at 2x", "4", "1", 2, true, false },
+		{ "tight at 8x", "4", "1", 8, true, false }, { "tight, list off", "0", "1", 4, true, false },
+		{ "tight, malformed list", "4x", "1", 4, true, false }, { "tight, no lean programs", "4", "1", 4, false, false },
+		{ "tight not set", "4", nullptr, 4, true, false }, { "tight 0", "4", "0", 4, true, false },
+		{ "tight without a list", nullptr, "1", 8, true, true },
+	};
+	for (const auto &c : spacing)
+	{
+		if (RDP::joey_pass_size(c.list, "512", nullptr, nullptr, c.tight, c.scale, c.scale, 992, c.can).tight == c.want)
+			continue;
+		printf("FAILED: %s\n", c.what);
+		failed++;
+	}
 	if (!failed)
 		printf("pass size: all fine\n");
 	return failed != 0;
