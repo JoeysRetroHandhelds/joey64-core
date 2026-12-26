@@ -5962,12 +5962,12 @@ int pending_commands()
 // sent after each colour image until the game sends its own.
 static uint32_t scissor_cmd[2];
 static bool scissor_sent, scissor_stand_in;
-// The one in effect (the stand-in too), both words in one, 0: none. Read on the interpolation's threads.
-static std::atomic<uint64_t> scissor_now{0};
+// The one in effect (the stand-in too), both words in one, 0: none.
+static uint64_t scissor_now;
 
 static void note_scissor(const uint32_t *words)
 {
-	scissor_now.store(uint64_t(words[0]) << 32 | words[1], std::memory_order_relaxed);
+	scissor_now = uint64_t(words[0]) << 32 | words[1];
 }
 
 // Joey64: the options for textures above 1x, for every CommandProcessor: when it is made and with each frame.
@@ -6040,7 +6040,7 @@ void state_scissor_load(const uint32_t *words)
 void reset_scissor()
 {
 	scissor_sent = scissor_stand_in = false;
-	scissor_now.store(0, std::memory_order_relaxed);
+	scissor_now = 0;
 }
 
 void drop_pending_commands()
@@ -6081,6 +6081,7 @@ void ra_state(bool restore, unsigned slot)
 // CommandProcessor with RDRAM of its own draws the generated frames; it is shown on the VI where a new image appears, and the
 // real image on the next VI. The real frontend, its RDRAM and the emulated VI are untouched.
 #include "../mupen64plus-rsp-armlet/src/interp_gen.h"
+#include "itp_replay.h"
 #include "../mupen64plus-rsp-armlet/src/interp_cadence.h"
 #include "framegen_hold.h"
 extern "C" int vi_dp_held;
@@ -6271,7 +6272,6 @@ static bool enqueue_point(const itp_stream &point);
 static uint32_t last_origin;
 static unsigned run_now, run_prev;
 static bool create_failed;                     // not supported here: no generated frames, no retry every refresh
-static bool own_scissor;                       // a replayed task sent one since the processor was made
 // A texture pack's pictures are in the first processor only: generated frames would show the game's own textures.
 static bool unavailable()
 {
@@ -6313,7 +6313,6 @@ static void create()
 		return;
 	}
 	send_quirks(*cp);
-	own_scissor = false;
 	cp_upscale = active_upscaling;
 	last_tl = 0;
 	memset(drawn, 0, sizeof(drawn));
@@ -6816,36 +6815,13 @@ static Vulkan::ImageHandle scanout(const ScanoutOptions &opts, bool *more = null
 // the worker thread: one generated frame's RDP stream (big-endian bytes) and the texture blocks it reads
 static bool Itp::enqueue_point(const itp_stream &point)
 {
-	const uint8_t *be = point.data;
-	size_t n = point.size;
-	uint32_t words[44];
-	size_t i = 0;
-	// A game that sends its scissor once at boot (Space Invaders): the replayed tasks have none.
-	const uint64_t scissor = own_scissor ? 0 : scissor_now.load(std::memory_order_relaxed);
-	if (scissor)
-	{
-		words[0] = uint32_t(scissor >> 32);
-		words[1] = uint32_t(scissor);
-		cp->enqueue_command(2, words);
-	}
-	while (i + 8 <= n)
-	{
-		uint32_t w0 = uint32_t(be[i]) << 24 | uint32_t(be[i + 1]) << 16 | uint32_t(be[i + 2]) << 8 | be[i + 3];
-		unsigned len = cmd_len_lut[(w0 >> 24) & 63];
-		if (!len || len > 22 || i + size_t(len) * 8 > n)
-			return false;
-		for (unsigned k = 0; k < len * 2; k++)
-		{
-			const uint8_t *b = be + i + 4 * k;
-			words[k] = uint32_t(b[0]) << 24 | uint32_t(b[1]) << 16 | uint32_t(b[2]) << 8 | b[3];
-		}
-		cp->enqueue_command(len * 2, words);
-		own_scissor |= RDP::Op((w0 >> 24) & 63) == RDP::Op::SetScissor;
-		i += size_t(len) * 8;
-	}
+	const bool whole = itp_replay(point, cmd_len_lut, [](unsigned n, const uint32_t *words) { cp->enqueue_command(n, words); });
 	last_tl = cp->signal_timeline();
-	return i == n;
+	return whole;
 }
+
+// interp_gen.c, as a real task begins (emulation thread)
+extern "C" uint64_t itp_scissor(void) { return scissor_now; }
 
 extern "C" int itp_gpu_submit(itp_stream *points, unsigned count, const uint8_t *src,
                               const uint32_t *blocks, unsigned nblocks, uint64_t seq,

@@ -116,6 +116,7 @@ struct slot {
     uint32_t cimg;              /* the target it ended on */
     unsigned own_n;             /* its own draws; the tail's come after them */
     unsigned gen;
+    uint64_t scissor;           /* itp_scissor() when the task began */
     PrspNativeSnap s0;
     const struct hle_ucode *uc;
     uint8_t *rdram;             /* 8 MiB, only the marked blocks meaningful */
@@ -564,6 +565,7 @@ void itp_task_begin(int fresh_gfx, uint32_t sp_pc)
     s->real_n = 0;
     s->uc = NULL;
     s->gen = atomic_load(&g_gen);
+    s->scissor = itp_scissor();
     s->path_n = 0;
     g_fill = s;
     r_comb = r_oml = r_omh = r_geom = r_tex = r_timg = 0;
@@ -2834,6 +2836,7 @@ static int replay_point(struct slot *s, unsigned index, unsigned count)
             if (!w_dx.st.len || w_dx.st.len > w_dx.st.keep)
                 return 0;
             p->size = pre_size + (size_t)w_dx.st.len;
+            p->scissor = s->npre ? s->pre[0]->scissor : s->scissor;
             static int early;           /* the display can change its mind during a job */
             /* Also when the real picture waits: its first swap needs one point, not all three or five of them. */
             static int all = -1;
