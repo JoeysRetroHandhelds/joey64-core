@@ -2,6 +2,7 @@
 #include "../switch_wait.h"
 #include <stdio.h>
 #include <algorithm>
+#include <string>
 #include <vector>
 
 static double now = 0.0;
@@ -136,6 +137,12 @@ int main()
 		CHECK(!p.at(true, true));
 		p.reset();
 		CHECK(!p.at(false, false));
+	}
+	{ // the log's words: "built" only when every one was
+		const auto words = [](RDP::SwitchNote what, unsigned failed) { return std::string(RDP::switch_note_words(what, failed)); };
+		CHECK(words(RDP::SwitchNote::Built, 0) == "were built");
+		CHECK(words(RDP::SwitchNote::Built, 127) == "were tried");
+		CHECK(words(RDP::SwitchNote::NotAll, 0) == "weren't all built" && words(RDP::SwitchNote::NotAll, 3) == "weren't all built");
 	}
 	printf("%d checks, %d failed\n", checks, bad);
 	return bad != 0;

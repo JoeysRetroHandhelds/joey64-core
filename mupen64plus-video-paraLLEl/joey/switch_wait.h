@@ -22,6 +22,16 @@ enum class SwitchNote
 	NotAll   // the time ran out: the rest of the list is dropped, what's missing is built as it's drawn with
 };
 
+// For the log. "Built" only when every one of them was.
+inline const char *switch_note_words(SwitchNote what, unsigned failed)
+{
+	if (what == SwitchNote::Dropped)
+		return "were dropped";
+	if (what == SwitchNote::NotAll)
+		return "weren't all built";
+	return failed ? "were tried" : "were built";
+}
+
 template <typename Builder, typename Key>
 class SwitchWaiter
 {

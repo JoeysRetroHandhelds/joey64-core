@@ -7878,7 +7878,7 @@ static void note(RDP::SwitchNote what, double ms, unsigned failed)
 		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: shaders for the next resolution dropped after %.0f ms.\n", ms);
 	else
 		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: the next resolution's shaders %s after %.0f ms.\n",
-		       what == RDP::SwitchNote::Built ? "were built" : "weren't all built", ms);
+		       RDP::switch_note_words(what, failed), ms);
 	if (failed)
 		log_cb(RETRO_LOG_WARN, "paraLLEl-RDP: %u of them couldn't be built.\n", failed);
 }
