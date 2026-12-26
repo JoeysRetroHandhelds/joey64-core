@@ -51,6 +51,7 @@ struct ws_scan {
     int vw;                             /* how wide the viewport of those corners is */
     int sheet;                          /* a page drawn as a shallow relief that ends just past the 4:3 sides (World Cup 98's and Rush 2's menus) */
     int plane;                          /* the cameras show only planes that face them: a 2D page drawn in 3D (Kirby 64's pause; Toy Story 2's logos and title, its corners placed by hand; WCW Backstage Assault's title, in layers) */
+    int shade;                          /* a camera's backdrop of shading alone over the whole picture (wide_shade_grid): it is drawn as wide as the picture, so what is on it is no page */
     int deep;                           /* corners loaded together under a camera lie at different depths (clip W): it shows more than pages that face it */
     int over;                           /* a page after a camera's few triangles: images from side to side, strip after strip, over the whole picture (The New Tetris) */
     int ncam, cams[WS_CAMS][4], ntex;
@@ -230,7 +231,7 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
     int forced = 0, fcam = 0;                            /* the game puts the product there itself (gSPForceMatrix): fmt; one of them was a camera's */
     int mi = 0, mvok = 0, nin = 0, cov = 0, ct = 0;       /* ct: a camera's triangle was seen, so what comes now is not behind the 3D */
     int ntri = 0, above = 0, below = -9, strips = 0;    /* the cameras' triangle commands; the images from side to side below each other: the first's top, the last's bottom, how many */
-    int lite = 0, cyc = 0;                              /* lite: the shape is clear unless something covers it, so only that is looked for */
+    int lite = 0, cyc = 0, shcc = 0;                              /* lite: the shape is clear unless something covers it, so only that is looked for */
     uint32_t oml = 0x4000;
     int tu = -1, td = 0, te = 0, tb = -1, nim = 0, tiled = 0;      /* opaque image tiles after the cameras: this row's top, bottom and right end so far, the bottom of the full rows above it */
     uint32_t im[8], camim = 0;                          /* the images drawn into so far, and the one the last triangles went into */
@@ -309,6 +310,7 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
             } else if (op == 0xf5) { int k = b >> 24 & 7; tl[k] = a >> 9 & 0x1ff;
             } else if (op == 0xf2) { int k = b >> 24 & 7; tus[k] = a >> 12 & 0xfff; tut[k] = a & 0xfff;
             } else if (op == 0xf4 || op == 0xf3) { la = timg; lw = tw; lblock = op == 0xf3; lus = a >> 12 & 0xfff; lut = a & 0xfff; l16 = tsz == 2 && !tfm; l32 = tsz == 3 && !tfm;
+            } else if (op == 0xfc) { shcc = wide_shade_cc(a, b);
             } else if (op == 0xef) { cyc = a >> 20 & 3; copy = cyc == 2; oml = b;
             } else if (op == 0xe4 || op == 0xe5) {
                 uint32_t h1 = rd(t, pc + 4), h2 = rd(t, pc + 12);
@@ -331,7 +333,7 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
                 s->ncam = s->draws = s->ntex = s->bgc = s->geo = s->over = 0;
                 s->bgh = 0;
                 ntri = strips = tiled = 0; tu = tb = -1;
-                s->deep = 0; s->relief = s->xl = s->xr = 0;
+                s->deep = s->shade = 0; s->relief = s->xl = s->xr = 0;
                 memset(s->gb, 0, sizeof(s->gb)); memset(s->gg, 0, sizeof(s->gg));
                 s->ok = s->full = lite = ct = added = nin = mi = mvok = 0;
             }
@@ -419,6 +421,11 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
                 else if (!mvok) { if (cam) s->deep = 1; continue; }
                 else f3d_mtx_mul_scalar(&mv[mi], &pj, &r);
                 for (int i = 0; i < 4; i++) for (int k = 0; k < 4; k++) c[i][k] = r.i[i][k] + r.f[i][k] / 65536.0;
+                if (cam && shcc && !s->shade && nv >= WIDE_SHADE_N && nv <= 32) {
+                    double q[32][3];
+                    for (int i = 0; i < nv; i++) for (int k = 0; k < 3; k++) q[i][k] = ws_h(rd, t, p + 16 * (uint32_t)i + 2 * (uint32_t)k);
+                    s->shade = wide_shade_grid((const double (*)[4])c, (const double (*)[3])q, (unsigned)nv);
+                }
                 for (int i = 0; i < nv; i++, p += 16) {
                     double x = ws_h(rd, t, p), y = ws_h(rd, t, p + 2), h = ws_h(rd, t, p + 4), w = x * c[0][3] + y * c[1][3] + h * c[2][3] + c[3][3];
                     if (xy && v0 + i >= 0 && v0 + i < 128) {
@@ -712,6 +719,7 @@ static inline int ws_task(struct ws_state *w, ws_rd_fn rd, void *t, uint32_t dl,
         if (w->z.pg && ws_find(w, w->z.pg)->shown) w->z.pg = 0;
         w->z.most = w->page && w->stood >= WS_STOOD ? WS_GEO_STOOD : WS_GEO_OUT;
         ws_scan(s, rd, t, dl, kind, &w->z);
+        if (s->shade) s->plane = s->sheet = 0;
     }
     else {
         if (cam && w->fa) ws_find(w, w->fa)->own = 1;

@@ -1090,6 +1090,18 @@ static inline int wide2d_cover3d(const struct f3d_mtx *mp, const double (*v)[3],
     return seen == 15;
 }
 
+/* A backdrop of shading alone, a grid of corners at one distance over the whole 4:3 picture or all of it but a narrow border (Robotron 64's moving colours, ends
+ * at 0.95): it has no shape to keep, so it stays as wide as the picture, with a depth test too. wide_shape.h looks for the same (ws_shade3d). mp is squeezed. */
+static inline int wide2d_shade3d(const struct f3d_mtx *mp, const double (*v)[3], unsigned n)
+{
+    const double k = g_ortho_pending == 4 ? 1 : g_wide_k / 65536.0;
+    double c[4][4];
+    if (n < WIDE_SHADE_N || !g_cc_seen || !wide_shade_cc(g_cc0, g_cc1))
+        return 0;
+    for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) c[i][j] = wide_mtx_get(mp, i, j) / 65536.0 / (j ? 1 : k);
+    return wide_shade_grid((const double (*)[4])c, v, n);
+}
+
 /* A piece without a depth test that faces the camera, from one side of what the 4:3 picture shows to the other: a band or a shade placed in the
  * scene (FIFA 99's demo banner, Chameleon Twist's pause): a background, as a flat piece of the picture's width is. -1: it doesn't face the
  * camera. */
@@ -1336,7 +1348,7 @@ static inline int wide2d_batch0(const struct f3d_mtx *mp, const double (*v)[3], 
     if (g_ortho_pending >= 2) {
         double q[4][3];
         if (!g_wide_vt && wide2d_used4(mp, v, n, src, q)) { v = (const double (*)[3])q; n = 4; }
-        const int band = g_wide_vt ? -1 : wide2d_band3d(mp, v, n), full = band >= 0 && (wide2d_panel(mp, v, n, src) || band || wide2d_cover3d(mp, v, n) || wide2d_mist(mp, v, n)), was = g_ortho_pending;
+        const int band = g_wide_vt ? -1 : wide2d_band3d(mp, v, n), full = band >= 0 && (wide2d_panel(mp, v, n, src) || band || wide2d_cover3d(mp, v, n) || wide2d_mist(mp, v, n) || wide2d_shade3d(mp, v, n)), was = g_ortho_pending;
         if (!full && !g_wide_vt && (g_w2s.cov = wide2d_cover4(mp, v, n, src)) != 0)
             g_w2.cover3d++;
         g_ortho_pending = full ? 4 : band < 0 ? 0 : 3;

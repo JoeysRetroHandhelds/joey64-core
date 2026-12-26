@@ -251,4 +251,24 @@ int wide_insert(struct f3d_mtx *mp, unsigned off, uint32_t w);          /* a wor
         wide_mvp((const struct f3d_mtx *)(const void *)(pj), (struct f3d_mtx *)(void *)(mp), (sx), (sy), (tx), (ty)); \
     } while (0)
 
+/* the combiner gives the shade's colour alone, in both cycles */
+static inline int wide_shade_cc(uint32_t a, uint32_t b) { return (a & 0xffffff) == 0xffffff && b == 0xfffe793cu; }
+#define WIDE_SHADE_N 9                                  /* corners, at least: a grid, not a card */
+/* n corners through c (rows of clip X Y Z W, X as in the 4:3 picture) lie at one distance and end at the picture's sides, top and bottom, or just inside or past them */
+static inline int wide_shade_grid(const double (*c)[4], const double (*v)[3], unsigned n)
+{
+    double lo[2] = { 1e9, 1e9 }, hi[2] = { -1e9, -1e9 }, w0 = 0;
+    for (unsigned i = 0; i < n; i++) {
+        const double w = c[3][3] + v[i][0] * c[0][3] + v[i][1] * c[1][3] + v[i][2] * c[2][3];
+        if (w <= 0 || (i && fabs(w - w0) > 0.005 * w0))
+            return 0;
+        w0 = w;
+        for (int k = 0; k < 2; k++) {
+            const double p = (c[3][k] + v[i][0] * c[0][k] + v[i][1] * c[1][k] + v[i][2] * c[2][k]) / w;
+            if (p < lo[k]) lo[k] = p;
+            if (p > hi[k]) hi[k] = p;
+        }
+    }
+    return lo[0] <= -0.93 && lo[0] >= -1.3 && hi[0] >= 0.93 && hi[0] <= 1.3 && fabs(lo[0] + hi[0]) < 0.03 && lo[1] <= -0.93 && hi[1] >= 0.93;
+}
 #endif
