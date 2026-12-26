@@ -1,0 +1,18 @@
+#version 450
+// Joey64: clears the per-tile coarse masks ahead of a pass (tile_binning_combined.comp with JOEY_LEAN). GPL-3.0-or-later.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, std430) writeonly buffer Coarse
+{
+    uint elems[];
+};
+layout(push_constant, std430) uniform Registers
+{
+    uvec2 tiles;
+    uint stride;
+};
+
+void main()
+{
+    if (all(lessThan(gl_GlobalInvocationID.xy, tiles)))
+        elems[gl_GlobalInvocationID.y * stride + gl_GlobalInvocationID.x] = 0u;
+}

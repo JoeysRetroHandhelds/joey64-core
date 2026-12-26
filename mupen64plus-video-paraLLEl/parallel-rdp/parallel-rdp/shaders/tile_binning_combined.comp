@@ -292,6 +292,12 @@ void main()
     uint merged_mask = merged_mask_shared;
 #endif
 
+#if JOEY_LEAN
+    // Joey64: the coarse masks are cleared ahead of the pass, so a group no primitive touches leaves nothing to write.
+    if (merged_mask == 0u)
+        return;
+#endif
+
     uint binned_mask = 0u;
     while (merged_mask != 0u)
     {

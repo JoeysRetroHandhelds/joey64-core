@@ -23,6 +23,11 @@ OUT = [('th_binning_sg%d_ns%d' % (sg, ns), 'tile_binning_combined.comp',
         [('TILE_HIDE', 1), ('SUBGROUP', sg), ('UBERSHADER', 0), ('SMALL_TYPES', 0), ('DEBUG_ENABLE', 0),
          ('NO_STORAGE_8BIT', ns), ('NO_STORAGE_16BIT', ns)]) for sg in (0, 1) for ns in (0, 1)]
 
+OUT += [('lean_binning_h%d_sg%d_ns%d' % (h, sg, ns), 'tile_binning_combined.comp',
+         [('TILE_HIDE', h), ('JOEY_LEAN', 1), ('SUBGROUP', sg), ('UBERSHADER', 0), ('SMALL_TYPES', 0), ('DEBUG_ENABLE', 0),
+          ('NO_STORAGE_8BIT', ns), ('NO_STORAGE_16BIT', ns)]) for h in (0, 1) for sg in (0, 1) for ns in (0, 1)]
+OUT += [('coarse_clear', os.path.join(HERE, 'coarse_clear.comp'), [])]
+
 def compile(src, defines, out):
     subprocess.check_call([GLSLC, '--target-env=vulkan1.1', '-O', '-fshader-stage=compute'] +
                           ['-D%s=%d' % kv for kv in defines] + [os.path.join(SHADERS, src), '-o', out])

@@ -76,6 +76,12 @@ EXTRA += [('HideBinning%d%d' % (sg, ns), 'tile_binning_combined',
            dict(TILE_HIDE=1, SUBGROUP=sg, UBERSHADER=0, SMALL_TYPES=0, DEBUG_ENABLE=0, NO_STORAGE_8BIT=ns, NO_STORAGE_16BIT=ns))
           for sg in (0, 1) for ns in (0, 1)]
 
+# The binning that leaves early for a group no primitive touches (JOEY_LEAN), without and with the hidden tiles:
+# lean_binning_h<n>_sg<n>_ns<n>.
+EXTRA += [('LeanBinning%d%d%d' % (h, sg, ns), 'tile_binning_combined',
+           dict(TILE_HIDE=h, JOEY_LEAN=1, SUBGROUP=sg, UBERSHADER=0, SMALL_TYPES=0, DEBUG_ENABLE=0, NO_STORAGE_8BIT=ns, NO_STORAGE_16BIT=ns))
+          for h in (0, 1) for sg in (0, 1) for ns in (0, 1)]
+
 # The rasterizer for whole states of native-resolution primitives (GROUP_NATIVE), one for each rasterizer a session can have.
 EXTRA += [('GroupRasterizer%d' % i, 'rasterizer', dict(d, GROUP_NATIVE=1))
           for i, d in enumerate((dict(NO_STORAGE_8BIT=0, SMALL_TYPES=0), dict(NO_STORAGE_8BIT=0, SMALL_TYPES=1),

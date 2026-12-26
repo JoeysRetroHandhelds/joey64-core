@@ -116,6 +116,13 @@ const uint32_t *fine_dither_code(unsigned kind, unsigned storage, bool subgroup,
 	return code.data() + m.word;
 }
 
+const uint32_t *any_lean_binning(bool hide, bool subgroup, bool no_small_storage, size_t &size)
+{
+	const auto &m = any_extra[int(AnyExtra::LeanBinning000) + (hide ? 4 : 0) + (subgroup ? 2 : 0) + (no_small_storage ? 1 : 0)];
+	size = m.size;
+	return any_code() + m.word;
+}
+
 const uint32_t *any_vi_scale_one(size_t &size)
 {
 	const auto &m = any_extra[int(AnyExtra::ViScaleOne)];

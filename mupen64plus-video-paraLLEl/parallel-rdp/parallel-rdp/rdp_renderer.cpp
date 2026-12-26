@@ -2883,6 +2883,23 @@ void Renderer::update_deduced_height(const TriangleSetup &setup)
 		fb.depth_write_height = std::max(fb.depth_write_height, uint32_t(height));
 }
 
+// Dev N64_RDP_TIGHT_BIN=1 (measuring): the tiles' words are spaced for the triangles this pass has (128, 256, 512 or the most),
+// not for the most a pass may have. The binning and the blend of a pass must take the same one.
+unsigned Renderer::pass_max_prims() const
+{
+	static const bool tight = [] {
+		const char *e = getenv("N64_RDP_TIGHT_BIN");
+		const bool v = e && *e == '1';
+		if (v)
+			LOGI("parallel-RDP: tight tile word spacing (N64_RDP_TIGHT_BIN)\n");
+		return v;
+	}();
+	const unsigned n = unsigned(num_triangles()), most = joey_max_prims();
+	if (!tight || n == 0)
+		return most;
+	return std::min(most, n <= 128 ? 128u : n <= 256 ? 256u : n <= 512 ? 512u : most);
+}
+
 bool Renderer::need_flush() const
 {
 	bool cache_full =
@@ -4197,10 +4214,67 @@ void Renderer::init_tile_hide()
 	                        : device->request_program(th_binning_sg0_ns0, sizeof(th_binning_sg0_ns0), &layout));
 	if (hide_program)
 		device->tag_program(hide_program, "joey.tile_hide_binning");
+	const char *le = getenv("N64_RDP_LEAN_BIN");
+	lean_program = lean_hide_program = coarse_clear_program = nullptr;
+	if (le && *le == '2')
+	{
+		auto stock = shader_bank->tile_binning_combined->get_shader(Vulkan::ShaderStage::Compute)->get_layout();
+		if (caps.scale.any())
+		{
+			size_t size = 0, hide_size = 0;
+			const uint32_t *code = any_lean_binning(false, sg, ns, size), *hide_code = any_lean_binning(true, sg, ns, hide_size);
+			lean_program = device->request_program(code, size, &stock);
+			lean_hide_program = device->request_program(hide_code, hide_size, &layout);
+		}
+		else
+		{
+#define LEAN1(n, l) device->request_program(n, sizeof(n), l)
+#define LEAN(h, l) (sg ? (ns ? LEAN1(lean_binning_h##h##_sg1_ns1, l) : LEAN1(lean_binning_h##h##_sg1_ns0, l)) \
+                       : (ns ? LEAN1(lean_binning_h##h##_sg0_ns1, l) : LEAN1(lean_binning_h##h##_sg0_ns0, l)))
+			lean_program = LEAN(0, &stock);
+			lean_hide_program = LEAN(1, &layout);
+#undef LEAN
+#undef LEAN1
+		}
+		Vulkan::ResourceLayout clear = {};
+		clear.sets[0].storage_buffer_mask = 1u;
+		clear.sets[0].array_size[0] = 1;
+		clear.push_constant_size = 12;
+		coarse_clear_program = device->request_program(coarse_clear, sizeof(coarse_clear), &clear);
+		if (!lean_program || !lean_hide_program || !coarse_clear_program)
+			lean_program = lean_hide_program = coarse_clear_program = nullptr;
+		LOGI("lean binning %c: %s (subgroup %d, 32-bit storage %d), scale %ux%u\n", *le, lean_program ? "on" : "failed", int(sg), int(ns), caps.scale.x, caps.scale.y);
+	}
 	hide.between = caps.upscaling > 1;
 	LOGI("tile hide: %s (subgroup %d, 32-bit storage %d), scale %u%s%s%s\n", hide_program ? "on" : "failed", int(sg), int(ns), caps.upscaling,
 	     caps.upscaling == 1 ? "" : joey_up_flat ? ", flat" : ", paged", sample_major() ? ", sample-major" : "",
 	     caps.super_sample_readback ? ", super-sampled read-back" : "");
+}
+
+// N64_RDP_LEAN_BIN: the pass's coarse masks go to 0 before its binning, which then leaves groups no primitive touches alone.
+// The caller waits for it before binning.
+void Renderer::submit_coarse_clear(Vulkan::CommandBuffer &cmd, bool upscale)
+{
+	const Upscale scale = upscale ? caps.scale : Upscale();
+	const uint32_t p[3] = { (fb.width * scale.x + 7) >> 3, (fb.deduced_height * scale.y + 7) >> 3,
+	                        (upscale ? caps.max_width : unsigned(Limits::MaxWidth)) >> 3 };
+	cmd.begin_region("coarse-clear");
+	if (!upscale || !caps.super_sample_readback)
+		cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+		            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+	cmd.set_program(coarse_clear_program);
+	cmd.set_storage_buffer(0, 0, *tile_binning_buffer_coarse);
+	cmd.push_constants(p, 0, sizeof(p));
+	Vulkan::QueryPoolHandle start_ts, end_ts;
+	if (caps.timestamp >= 2)
+		start_ts = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+	cmd.dispatch((p[0] + 7) >> 3, (p[1] + 7) >> 3, 1);
+	if (caps.timestamp >= 2)
+	{
+		end_ts = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+		device->register_time_interval("RDP GPU", std::move(start_ts), std::move(end_ts), "coarse-clear");
+	}
+	cmd.end_region();
 }
 
 void Renderer::next_tile_hide()
@@ -4305,7 +4379,7 @@ bool Renderer::submit_tile_hide(Vulkan::CommandBuffer &cmd, bool upscale)
 		return false;
 	cmd.set_specialization_constant_mask(0xff);
 	cmd.set_specialization_constant(7, tile_hide_memory(upscale));
-	if (!program_ready(cmd, hide_program))
+	if (!program_ready(cmd, lean_hide_program ? lean_hide_program : hide_program))
 	{
 		cmd.set_specialization_constant_mask(0x7f);
 		return false;
@@ -4443,7 +4517,7 @@ void Renderer::submit_tile_binning_combined(Vulkan::CommandBuffer &cmd, bool ups
 	else if (hide_program)
 	{
 		if (!submit_tile_hide(cmd, upscale))
-			cmd.set_program(shader_bank->tile_binning_combined);
+			cmd.set_program(lean_program ? lean_program : shader_bank->tile_binning_combined);
 		if (upscale && !caps.super_sample_readback)
 			;
 		else if (++hide_count[0] % 1000 == 0 || hide_count[0] == 250)
@@ -4899,7 +4973,12 @@ void Renderer::submit_render_pass(Vulkan::CommandBuffer &cmd)
 	// pass should dominate here unless the workload is trivial.
 	if (need_render_pass)
 	{
+		if (lean_program)
+			submit_coarse_clear(cmd, false);
 		submit_span_setup_jobs(cmd, false);
+		if (lean_program)
+			cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+			            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
 		submit_tile_binning_combined(cmd, false);
 		if (caps.upscaling > 1)
 			submit_update_upscaled_domain(cmd, ResolveStage::Pre);
@@ -4973,6 +5052,8 @@ void Renderer::submit_render_pass_upscaled(Vulkan::CommandBuffer &cmd, Vulkan::B
 
 	bool need_tmem_upload = !stream.tmem_upload_infos.empty();
 
+	if (lean_program)
+		submit_coarse_clear(cmd, true);
 	submit_span_setup_jobs(cmd, true);
 	wait_for_spans(cmd);
 	// The hidden-tile check reads the upscaled depth, so the CPU's writes go up before it, not beside it.
@@ -7403,7 +7484,7 @@ void Renderer::set_tile_binning_constants(Vulkan::CommandBuffer &cmd, bool upsca
 	cmd.set_specialization_constant_mask(0x7f);
 	cmd.set_specialization_constant(1, ImplementationConstants::TileWidth);
 	cmd.set_specialization_constant(2, ImplementationConstants::TileHeight);
-	cmd.set_specialization_constant(3, joey_max_prims());
+	cmd.set_specialization_constant(3, pass_max_prims());
 	cmd.set_specialization_constant(4, upscale ? caps.max_width : Limits::MaxWidth);
 	cmd.set_specialization_constant(5, caps.max_num_tile_instances);
 	cmd.set_specialization_constant(6, caps.scale.any() ? caps.scale.bits(upscale) : upscale ? caps.upscaling : 1u);
@@ -7433,7 +7514,7 @@ void Renderer::set_depth_blend_constants(Vulkan::CommandBuffer &cmd, uint32_t fm
 	cmd.set_specialization_constant(2, int(same_addr));
 	cmd.set_specialization_constant(3, ImplementationConstants::TileWidth);
 	cmd.set_specialization_constant(4, ImplementationConstants::TileHeight);
-	cmd.set_specialization_constant(5, joey_max_prims());
+	cmd.set_specialization_constant(5, pass_max_prims());
 	cmd.set_specialization_constant(6, upscaled ? caps.max_width : Limits::MaxWidth);
 	// Bit 8: the flat upscaled RDRAM layout (memory_interfacing.h JOEY_UP_FLAT).
 	// Bits 1-7: the scale's log2, or with any_scale bits 9-12 across and 13-16 down.
