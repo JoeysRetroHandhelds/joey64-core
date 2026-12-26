@@ -144,7 +144,7 @@ struct wide2d_state {
     int sm[4], bx[4];                   /* this task's last squeezed scissor clear of both sides, and its last squeezed box of a fill (right 0: none) */
     uint32_t bdo;                       /* the othermode bd was drawn with */
     int lr[4];                          /* this task's last squeezed rectangle over the picture's middle column (right 0: none) */
-    int ln;                             /* this task's rectangles of one line from side to side: a picture drawn again line by line */
+    int ln, lny; uint32_t lna;          /* this task's lines drawn from side to side, each a rectangle, into one image; the last one's top, the image: a picture drawn again line by line */
     int lt[3];                          /* this task's last letter of two triangles that went out by column: its size and top (0: none) */
     uint32_t lto;                       /* the othermode it was drawn with */
     int sky[3];                         /* the last thin line behind the 3D: its sides and bottom */
@@ -1071,7 +1071,7 @@ static inline int wide2d_pending(unsigned n)
  * to the right and ends at 0.9798 on the left, 1.04 on the right). mp is squeezed. */
 static inline int wide2d_cover3d(const struct f3d_mtx *mp, const double (*v)[3], unsigned n)
 {
-    double k = g_wide_k / 65536.0, w0 = 0, lo = 0, hi = 0;
+    double k = g_wide_k / 65536.0, w0 = 0, lo = 0, hi = 0, in = 2;
     int seen = 0;
     if (g_ortho_pending == 4)                           /* (mp has the squeeze taken back) */
         k = 1;
@@ -1089,11 +1089,12 @@ static inline int wide2d_cover3d(const struct f3d_mtx *mp, const double (*v)[3],
         o[0] /= o[3] * k; o[1] /= o[3];
         if (o[0] < lo) lo = o[0];
         if (o[0] > hi) hi = o[0];
+        if (fabs(o[0]) < in) in = fabs(o[0]);
         if (fabs(o[0]) < 0.975 || fabs(o[0]) > 1.05 || fabs(o[1]) < 0.97 || fabs(o[1]) > 1.3)
             return 0;
         seen |= 1 << ((o[0] > 0) * 2 + (o[1] > 0));
     }
-    return seen == 15 && ((-lo >= 0.98 && hi >= 0.98) || hi - lo >= 2.0);
+    return seen == 15 && (in >= 0.98 || hi - lo >= 2.0);
 }
 
 /* A backdrop of shading alone, a grid of corners at one distance over the whole 4:3 picture or all of it but a narrow border (Robotron 64's moving colours, ends
@@ -1612,7 +1613,7 @@ static inline void wide2d_fill0(uint32_t *w0, uint32_t *w1)
         mr = mr || (xh >= w.r - 4 && abs(xl - g_w2s.lr[2]) <= 4);
     }
     /* (over a picture drawn again line by line, from its side to a round view in the middle, line by line too: Perfect Dark's CamSpy) */
-    if (g_w2s.ln >= 64 && yb - yl <= 4) {
+    if (g_w2s.ln >= 64 && g_w2s.lna == g_w2s.ca && yb - yl <= 4) {
         ml = ml || xl <= w.l + 4;
         mr = mr || xh >= w.r - 4;
     }
@@ -2237,7 +2238,7 @@ static inline int wide2d_rect0(void *ctx, wide_emit_fn emit, uint32_t w0, uint32
     }
     if (wide2d_offscreen()) { g_w2.rect_off++; goto as_is; }
     /* (a few points of the depth image copied into another one for the CPU to read: Perfect Dark's lamps, whose glare shows while they are in sight) */
-    if (copy && (g_w2s.za & 0x80000000u) && (int)yh == (int)(w1 & 0xfff) && xh - xl <= 12 && g_w2s.ca != (g_w2s.za & 0xffffff)
+    if (g_w2s.past && copy && (g_w2s.za & 0x80000000u) && (int)yh == (int)(w1 & 0xfff) && xh - xl <= 12 && g_w2s.ca != (g_w2s.za & 0xffffff)
         && (g_w2s.ld[3] & 0xffffff) - (g_w2s.za & 0xffffff) < (uint32_t)g_w2s.cw * 480) { g_w2.rect_off++; goto as_is; }
     if (g_w2s.fx && g_w2s.ca == g_w2s.fx && (g_w2s.ld[3] & 0xffffff) == g_w2s.fx && !copy && !fill && dsdx == 1024 && xh > xl && (w0 >> 24) == 0xe4) {
         int nl = wide2d_mix_x((int)xl), nr;
@@ -2251,10 +2252,10 @@ static inline int wide2d_rect0(void *ctx, wide_emit_fn emit, uint32_t w0, uint32
     wide2d_part(&w);
     c = w.c; W = w.r - w.l;                              /* the centre, 10.2 */
     /* (a lamp's glow that begins left of the picture: Perfect Dark) */
-    if (g_w2s.past && xl >= 0xc00 && !copy && !fill) {
+    if (g_w2s.past && xl >= 0xc00 && !copy && !fill && !(w1 & 0x80000000u)) {
         const int flip = (w0 >> 24) == 0xe5, l = (int)xl - 0x1000, r = xh >= 0xc00 ? (int)xh - 0x1000 : (int)xh;     /* (flipped: T steps along x) */
         int nl = (int)(c + ((int64_t)(l - c) * g_wide_k >> 16)), nr = (int)(c + ((int64_t)(r - c) * g_wide_k >> 16)), sh = 0;
-        int nd = (int)(((int64_t)(flip ? (int16_t)h2 : dsdx) << 16) / g_wide_k);
+        int nd = (int)((int64_t)(flip ? (int16_t)h2 : dsdx) * 65536 / g_wide_k);
         if (nr <= 0 || nr <= nl) return 0;
         nd = nd > 32767 ? 32767 : nd < -32768 ? -32768 : nd;
         if (nl < 0) { sh = -nl * nd / 128; nl = 0; }    /* (quarter pixels, 5.10 a pixel, S and T in 10.5) */
@@ -2269,7 +2270,10 @@ static inline int wide2d_rect0(void *ctx, wide_emit_fn emit, uint32_t w0, uint32
     const int strip = g_wide_bar == 2 && !fill && (int)(xh - xl) >= W * 9 / 10 && ((int)yh - (int)(w1 & 0xfff)) * 8 < w.b - w.t && (g_wide2d_cur || wide2d_over());
     if (strip) layer = 0;
     else if (fill || ((int)(xh - xl) + (copy ? 4 : 0) >= W * 9 / 10 && !((int)xl > w.l + W / 12 && (int)xh > w.r + W / 24))) {
-        if (!fill && !copy && (int)yh - (int)(w1 & 0xfff) == 4) g_w2s.ln++;
+        if (g_w2s.past && !fill && !copy && (int)yh - (int)(w1 & 0xfff) == 4) {
+            if (g_w2s.lna != g_w2s.ca) { g_w2s.lna = g_w2s.ca; g_w2s.ln = 0; }
+            if (!g_w2s.ln || g_w2s.lny != (int)(w1 & 0xfff)) { g_w2s.ln++; g_w2s.lny = (int)(w1 & 0xfff); }
+        }
         g_w2.rect_full++; goto as_is;
     }
     if (layer) { g_w2.rect_layer++; goto as_is; }
