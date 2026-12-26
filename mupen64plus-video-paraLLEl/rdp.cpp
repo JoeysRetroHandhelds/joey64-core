@@ -3893,6 +3893,8 @@ struct Entry
 	bool bumped = false;           // render thread: a draw asked for it while its warm-up job waited, so it was queued again
 	bool warm_done = false;        // worker only: its warm-up job has been counted
 	bool rice = false;             // render thread: used as a Rice Video key (alt_used counts it once)
+	uint32_t win = 0;              // render thread: the count window it was last drawn in (count_draw), and whether the
+	bool win_pack = false;         // pack's texture was on it there
 };
 // What a key was computed from (hiresKey), for the strong CRC of a texture seen for the first time: RDRAM is read
 // then, as GLideN64 does at the same draw; the worker runs later, when RDRAM may hold something else.
@@ -3974,6 +3976,32 @@ static unsigned warm_left; // worker only: warm-up jobs not taken yet
 static uint32_t warm_img_w, warm_img_h;
 static std::chrono::steady_clock::time_point warm_t0, warm_saved_at;
 
+// The pack while the game runs (joey64_rdp_texpack_set and _show, any thread): which one, and whether it shows. Taken in
+// between two frames (apply_upscaling_change). Not shown, the draws get no replacements and the pack stays loaded; another
+// pack, or the same one read again, comes with a new renderer, as at the start. Until the first ask the environment says
+// which pack there is. asked counts the asks; done is the last one taken in.
+struct Pick
+{
+	bool given = false; // dir, warm and mb are the app's; else the environment's
+	std::string dir, warm;
+	size_t mb = 0;
+	bool shown = true;
+};
+static std::mutex pick_lock;
+static Pick pick_next;                     // under pick_lock
+static bool pick_other;                    // under pick_lock: another pack was asked for since the last take
+static std::atomic<uint32_t> pick_asked{0}, pick_done{0};
+static Pick pick;                          // render thread: what is on now
+static bool parked;                        // render thread: there is a pack, not loaded because it isn't shown
+// What the app shows (joey64_rdp_texpack_state): 0 no pack on, 1 its index is being read, 2 it is in, 3 it couldn't be read.
+static std::atomic<int> now_state{0};
+// The textures drawn in the last half second and how many of them came from the pack; the draws of the last frame that
+// still wait for theirs.
+static std::atomic<uint64_t> now_counts{0}; // textures drawn (low half) and those of them from the pack, read as one
+static std::atomic<unsigned> now_waiting{0};
+static uint32_t win_no = 1, win_frames;
+static unsigned win_drawn, win_from;
+
 static void warm_read()
 {
 	warm_list.clear();
@@ -3981,7 +4009,7 @@ static void warm_read()
 	warm_gone.clear();
 	warm_dirty = warm_queued = warm_found = warm_added = warm_left = 0;
 	warm_img_w = warm_img_h = 0;
-	const char *p = getenv("N64_RDP_TEXPACK_WARM");
+	const char *p = pick.given ? pick.warm.c_str() : getenv("N64_RDP_TEXPACK_WARM");
 	warm_path = p ? p : "";
 	if (warm_path.empty())
 		return;
@@ -4404,8 +4432,9 @@ static std::atomic<unsigned> grown_count;
 #ifdef JOEY64_INTERP_TRACE
 static void shared_changed(); // the second processor's pictures use the same image (ItpPack)
 static void shared_gone();
+static void shared_history_gone();
 }
-namespace Itp { static void pack_ends(); }
+namespace Itp { static void pack_ends(bool any = false); }
 namespace TexPack
 {
 #endif
@@ -4710,11 +4739,15 @@ static void run()
 {
 	joey_name_thread("j64-texpack");
 	if (!texpack_ghq_init(dir.c_str(), rom.c_str()))
+	{
 		log_cb(RETRO_LOG_WARN, "paraLLEl-RDP: texture packs: no pack for '%s' in %s.\n", rom.c_str(), dir.c_str());
+		now_state = 3;
+	}
 	else
 	{
 		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: texture packs: '%s' from %s.\n", rom.c_str(), dir.c_str());
 		index_ready.store(true, std::memory_order_release);
+		now_state = 2;
 	}
 	std::vector<uint32_t> img;
 	for (;;)
@@ -4891,6 +4924,14 @@ static void run()
 	}
 }
 
+// A new window, with nothing drawn yet: what the textures drawn before it counted is gone.
+static void count_anew()
+{
+	now_counts = 0;
+	win_frames = win_drawn = win_from = 0;
+	win_no++;
+}
+
 static void stop()
 {
 	if (worker.joinable())
@@ -4918,6 +4959,57 @@ static void stop()
 	entries.clear(); // offsets are into the renderer's buffer, which goes with it
 	enabled = false;
 	texels = nullptr;
+	parked = false;
+	now_state = 0;
+	now_waiting = 0;
+	count_anew();
+}
+
+// A pick waits (render thread, between two frames). A pack left out because it wasn't shown comes in once it is.
+static bool pick_waits()
+{
+	return pick_asked.load(std::memory_order_acquire) != pick_done.load(std::memory_order_relaxed);
+}
+// Takes it in; n is its number, done with pick_finished. True: it needs a new renderer (another pack, one read again, or one
+// that isn't loaded). other: the index in memory is another pack's. Else it is on or off from the next draw on.
+static bool pick_take(bool &other, uint32_t &n)
+{
+	{
+		std::lock_guard<std::mutex> l(pick_lock);
+		n = pick_asked.load(std::memory_order_relaxed);
+		pick = pick_next;
+		other = pick_other;
+		pick_other = false;
+	}
+	texpack_ghq_show(pick.shown);
+	return other || (parked && pick.shown);
+}
+// The state read with this number is what came of it: after a new renderer, that one's.
+static void pick_finished(uint32_t n) { pick_done.store(n, std::memory_order_release); }
+// The game ends: the next one starts from its own environment. Its first ask is a new number, not one already done.
+static void pick_forget()
+{
+	std::lock_guard<std::mutex> l(pick_lock);
+	pick = pick_next = Pick();
+	pick_other = false;
+	pick_done.store(pick_asked.load());
+	texpack_ghq_show(true);
+}
+
+// A textured draw's texture, once per window: whether it was drawn with the pack's.
+static void count_draw(Entry *e, bool from_pack)
+{
+	if (e->win != win_no)
+	{
+		e->win = win_no;
+		e->win_pack = false;
+		win_drawn++;
+	}
+	if (from_pack && !e->win_pack)
+	{
+		e->win_pack = true;
+		win_from++;
+	}
 }
 
 // Whether dir holds a pack for this ROM, named as GLideNHQ looks for it (':' and '/' in the name become '-'): the
@@ -4938,16 +5030,26 @@ static bool pack_exists(const char *d, const char *romname)
 static void init(const char *romname)
 {
 	stop();
-	const char *d = getenv("N64_RDP_TEXPACK");
+	const char *d = pick.given ? pick.dir.c_str() : getenv("N64_RDP_TEXPACK");
 	if (!d || !*d || !frontend)
 		return;
+	if (!pick.shown)
+	{
+		// Turned off in this play: a renderer made since (another resolution) goes without it.
+		parked = true;
+		return;
+	}
 	if (!pack_exists(d, romname))
 	{
 		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: texture packs: no pack for '%s' in %s; off for this game.\n", romname, d);
+		if (pick.given)
+			now_state = 3;
 		return;
 	}
 	size_t mb = 256;
-	if (const char *e = getenv("N64_RDP_TEXPACK_MB"))
+	if (pick.given && pick.mb)
+		mb = pick.mb;
+	else if (const char *e = getenv("N64_RDP_TEXPACK_MB"))
 		mb = strtoul(e, nullptr, 0);
 	{
 		const char *m = getenv("N64_RDP_TEXPACK_MIPS");
@@ -4990,6 +5092,7 @@ static void init(const char *romname)
 	if (!texels)
 	{
 		log_cb(RETRO_LOG_WARN, "paraLLEl-RDP: texture packs: could not make the replacement buffer.\n");
+		now_state = 3;
 		return;
 	}
 	capacity = std::min(bytes / 4, size_t(1) << 28); // texel offsets are 28 bits in the tile
@@ -5027,6 +5130,7 @@ static void init(const char *romname)
 #ifdef JOEY64_INTERP_TRACE
 	shared_changed();
 #endif
+	now_state = index_ready ? 2 : 1;
 	worker = std::thread(run);
 	enabled = true;
 }
@@ -5160,7 +5264,11 @@ static void apply(const uint32_t *tiles, unsigned count, Entry *const *e, const 
 			pending_frame++;
 		}
 		if (s != 1 || orig[t][0] == 0 || orig[t][1] == 0 || orig[t][0] > 1024 || orig[t][1] > 1024)
+		{
+			count_draw(e[t], false);
 			continue;
+		}
+		count_draw(e[t], true);
 		if (t == 0)
 			hits++;
 		uint32_t *w = want[tiles[t] & 7];
@@ -5201,6 +5309,19 @@ static void apply(const uint32_t *tiles, unsigned count, Entry *const *e, const 
 	}
 }
 
+// Turned off: every tile back to the N64's own texture.
+static void hide()
+{
+	for (unsigned i = 0; i < 8; i++)
+	{
+		if (sent[i][0])
+			frontend->set_tile_replace(i, false, 0, 0, 0, false);
+		memset(sent[i], 0, sizeof(sent[i]));
+	}
+	now_waiting = 0;
+	count_anew();
+}
+
 // Dev (N64_RDP_TEXPACK_WSET=1; queue "Replacement image sized to the pack", 2026-11-29): the
 // pack's working set, every 120 frames (2 s at 60): the MB of loaded replacements drawn in those 2 s, and how many
 // textures were wanted in them but not in the image (evicted, no room); the peak of each goes in the 600-frame line.
@@ -5234,6 +5355,13 @@ static void on_frame(unsigned textured)
 {
 	frame_no.fetch_add(1, std::memory_order_relaxed);
 	frontend->texpack_grow_poll();
+	now_waiting.store(pending_frame, std::memory_order_relaxed);
+	if (++win_frames >= 30)
+	{
+		now_counts.store(uint64_t(win_from) << 32 | uint32_t(win_drawn), std::memory_order_relaxed);
+		win_frames = win_drawn = win_from = 0;
+		win_no++;
+	}
 	textured_sum += textured;
 	if (wait_budget_us < 0)
 	{
@@ -5725,6 +5853,8 @@ static TexPack::Entry *rice_pick(uint32_t t, TexPack::Entry *e, bool &switched)
 static void draw(uint32_t tile, uint8_t kind, const uint32_t *rect_words, uint32_t levels = 0)
 {
 	draws_tex++;
+	if (!TexPack::pick.shown && !out)
+		return; // turned off: no keys, nothing loaded
 	if (kind == 6 && color_size == 1)
 		copy8++;
 	if (textureLOD && levels)
@@ -5772,7 +5902,7 @@ static void draw(uint32_t tile, uint8_t kind, const uint32_t *rect_words, uint32
 		for (uint32_t s = 0; s < 2; s++)
 			if (have[s] && alt_crc[s] && cached_entry[s])
 				cached_entry[s] = rice_pick(s, TexPack::find(cached[s].crc, cached[s].fmt, cached[s].siz, key_in[s]), switched);
-	if (TexPack::enabled)
+	if (TexPack::enabled && TexPack::pick.shown)
 	{
 		TexPack::Entry *e[2] = { have[0] ? cached_entry[0] : nullptr, (two && have[1]) ? cached_entry[1] : nullptr };
 		const uint16_t orig[2][2] = { { cached[0].w, cached[0].h }, { cached[1].w, cached[1].h } };
@@ -6079,6 +6209,21 @@ static void init(const uint8_t *rdram, uint32_t size)
 	}
 	enabled = out != nullptr || TexPack::enabled;
 }
+
+// The pack was turned on or off (TexPack::pick_take): the textures of the next draws are looked at anew.
+static void pack_shown()
+{
+	if (!TexPack::enabled)
+		return;
+	dirty = true;
+	have[0] = have[1] = false;
+	cached_entry[0] = cached_entry[1] = nullptr;
+	if (!TexPack::pick.shown)
+		TexPack::hide();
+#ifdef JOEY64_INTERP_TRACE
+	TexPack::shared_history_gone();
+#endif
+}
 }
 
 
@@ -6358,6 +6503,13 @@ static void TexPack::shared_gone()
 	ItpPack::pack = 0;
 	ItpPack::image.reset();
 	ItpPack::texels.reset();
+	for (auto &t : ItpPack::tasks) t.reset();
+	ItpPack::filling.reset();
+}
+// On or off: a picture between two real ones takes no replacements from before the change.
+static void TexPack::shared_history_gone()
+{
+	std::lock_guard<std::mutex> l(ItpPack::mtx);
 	for (auto &t : ItpPack::tasks) t.reset();
 	ItpPack::filling.reset();
 }
@@ -6863,11 +7015,11 @@ static void ensure_processor()
 }
 
 // Emulation thread, before a texture pack ends: the second processor goes with it, its GPU work done first. The next refresh
-// makes a new one, for the next pack or for none.
-static void pack_ends()
+// makes a new one, for the next pack or for none. any: also one made with no pack, whose first pack comes now.
+static void pack_ends(bool any)
 {
 	std::lock_guard<std::mutex> lk(mtx);
-	if (!cp || !cp_pack.pack)
+	if (!cp || !(cp_pack.pack || any))
 		return;
 	ThreadIndex2 ti;
 	retire_spare();
@@ -8050,22 +8202,53 @@ static bool apply_upscaling_change(bool new_picture)
 	// Bit 3: a frame run ahead of the game's own, which is taken back (set_hidden_frame's [av]).
 	const bool taken_back = (RaNative::cur_av & 8) != 0;
 	const bool here = SwitchWait::point.at(taken_back, new_picture);
-	if (taken_back || !SwitchWait::ready() || !here)
+	if (taken_back)
 		return false;
+	const bool scale = SwitchWait::ready();
+	if (!here || !(scale || TexPack::pick_waits()) || !frontend || Vulkan::joey_gpu_lost().load(std::memory_order_relaxed))
+		return false;
+	bool other = false, pack = false;
+	uint32_t asked = 0;
+	if (TexPack::pick_waits())
+	{
+		pack = TexPack::pick_take(other, asked);
+		if (!pack)
+			TexKeys::pack_shown();
+		if (!pack && !scale)
+		{
+			TexPack::pick_finished(asked);
+			return false;
+		}
+	}
 	SwitchWait::blends |= frontend->used_blends();
 	if (!AGuard::fwd_pending.empty())
 		AGuard::flush_forwards();
 	frontend->wait_for_timeline(frontend->signal_timeline());
 	if (Vulkan::joey_gpu_lost().load(std::memory_order_relaxed))
 		return false;
+	if (!scale) // the pack's renderer takes a resolution still being got ready along
+		SwitchWait::waiter.cancel(SwitchWait::now_ms(), SwitchWait::note);
 	SwitchWait::waiter.switched();
 	switches_made.fetch_add(1, std::memory_order_relaxed);
 	Smart::reset_after_drain();
 	unsigned from = active_upscaling;
+#ifdef JOEY64_INTERP_TRACE
+	if (pack)
+		Itp::pack_ends(true);
+#endif
 	TexPack::stop();
+	if (other)
+		texpack_ghq_shutdown(); // the worker is gone; another pack, or this one's files as they are now
 	frontend->disable_forwarding();
 	frontend.reset();
-	if (!create_frontend())
+	const bool made = create_frontend();
+	if (asked)
+	{
+		if (!made)
+			TexPack::now_state = 3;
+		TexPack::pick_finished(asked);
+	}
+	if (!made)
 	{
 		log_cb(RETRO_LOG_ERROR, "paraLLEl-RDP: switching upscaling %s -> %s failed.\n", upscale_name(from).c_str(), upscale_name(upscaling).c_str());
 		return true;
@@ -8075,7 +8258,10 @@ static bool apply_upscaling_change(bool new_picture)
 	pending_timeline_value = 0;
 	RaNative::skip_set = RaNative::prewarmed = false; // the new renderer was told neither
 	RaNative::prewarm_frames = 0;
-	log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: upscaling %s -> %s while running.\n", upscale_name(from).c_str(), upscale_name(upscaling).c_str());
+	if (pack)
+		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: texture packs: a new renderer for the pack picked while running.\n");
+	if (scale || from != active_upscaling)
+		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: upscaling %s -> %s while running.\n", upscale_name(from).c_str(), upscale_name(upscaling).c_str());
 	return true;
 }
 
@@ -8103,6 +8289,7 @@ void deinit()
 	retro_images.clear();
 	TexPack::stop();
 	texpack_ghq_shutdown(); // the worker is gone; the next ROM opens its own pack
+	TexPack::pick_forget();
 	SwitchWait::clear();
 #ifdef JOEY64_INTERP_TRACE
 	{
@@ -9027,6 +9214,44 @@ extern "C" __attribute__((visibility("default"))) int joey64_rdp_switch_pending(
 extern "C" __attribute__((visibility("default"))) void joey64_rdp_switch_wait(int on)
 {
 	::RDP::SwitchWait::wanted.store(on != 0, std::memory_order_relaxed);
+}
+
+// Joey64: the texture pack of the running game, taken in between two frames. dir, warm and mb as N64_RDP_TEXPACK, _WARM and
+// _MB; the same dir again reads its files again. The caller has checked that the pack loads. Returns the ask's number.
+extern "C" __attribute__((visibility("default"))) uint32_t joey64_rdp_texpack_set(const char *dir, const char *warm, unsigned mb)
+{
+	using namespace RDP::TexPack;
+	std::lock_guard<std::mutex> l(pick_lock);
+	pick_next.given = true;
+	pick_next.dir = dir ? dir : "";
+	pick_next.warm = warm ? warm : "";
+	pick_next.mb = mb;
+	pick_next.shown = true;
+	pick_other = true;
+	return pick_asked.fetch_add(1, std::memory_order_release) + 1;
+}
+
+// Joey64: 0: the game's own textures, with the pack kept in memory. 1: the pack again. Returns the ask's number.
+extern "C" __attribute__((visibility("default"))) uint32_t joey64_rdp_texpack_show(int on)
+{
+	using namespace RDP::TexPack;
+	std::lock_guard<std::mutex> l(pick_lock);
+	pick_next.shown = on != 0;
+	return pick_asked.fetch_add(1, std::memory_order_release) + 1;
+}
+
+// Joey64: out[0]: 0 no pack loaded, 1 its index is being read, 2 it is in, 3 it couldn't be read; [1] the last ask taken in;
+// [2] of the [3] textures drawn in the last half second came from the pack; [4] draws of the last frame still waiting for
+// theirs.
+extern "C" __attribute__((visibility("default"))) void joey64_rdp_texpack_state(uint32_t *out)
+{
+	using namespace RDP::TexPack;
+	out[1] = pick_done.load(std::memory_order_acquire); // first: the state read after it is that ask's or a later one's
+	out[0] = uint32_t(now_state.load());
+	const uint64_t counts = now_counts.load(std::memory_order_relaxed);
+	out[2] = uint32_t(counts >> 32);
+	out[3] = uint32_t(counts);
+	out[4] = now_waiting.load(std::memory_order_relaxed);
 }
 
 // Joey64: the black border the game leaves around its picture (VI H_START/V_START), for the app to trim:

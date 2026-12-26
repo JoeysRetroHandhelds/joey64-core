@@ -7,6 +7,8 @@
 // RSP.romname: the header name with trailing spaces removed.
 bool texpack_ghq_init(const char *dir, const char *romname);
 void texpack_ghq_shutdown();
+// Whether the pack shows (joey64_rdp_pack): off while the game's own textures are picked with the pack still in memory.
+void texpack_ghq_show(bool on);
 // The pack's texture for a GLideN64 key (Rice CRC: palette CRC << 32 | texture CRC; N64 format and size), as RGBA8
 // (R in the low byte). palette: GLideN64's TexFilterPalette (512 entries), used for true CI pack textures.
 void texpack_ghq_fmtstats(bool on);

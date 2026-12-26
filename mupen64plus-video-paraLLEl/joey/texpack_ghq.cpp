@@ -29,7 +29,7 @@ enum : unsigned
 	GL_UNSIGNED_BYTE_ = 0x1401, GL_UNSIGNED_SHORT_4_4_4_4_ = 0x8033, GL_UNSIGNED_SHORT_5_5_5_1_ = 0x8034,
 	GL_UNSIGNED_SHORT_5_6_5_ = 0x8363,
 };
-bool inited;
+std::atomic<bool> inited{false}; // set on the index's thread, read by the emulation and render threads
 // As GLideN64 with its defaults (hi-res packs on, full alpha channel, compressed cache) and file storage, so a .hts of
 // any size is read entry by entry from disk instead of loaded whole. The app's conversion makes packs with the same.
 const int PACK_OPTIONS = RICE_HIRESTEXTURES | FILE_HIRESTEXCACHE | DUMP_HIRESTEXCACHE | GZ_HIRESTEXCACHE | LET_TEXARTISTS_FLY;
@@ -149,6 +149,9 @@ void texpack_ghq_fmtstats_line(char *buf, size_t len)
 	         n ? 100.0 * src16_texels.load() / n : 0.0);
 }
 
+static std::atomic<bool> shown{true};
+void texpack_ghq_show(bool on) { shown.store(on, std::memory_order_relaxed); }
+
 bool texpack_ghq_init(const char *dir, const char *romname)
 {
 	if (inited)
@@ -162,7 +165,7 @@ bool texpack_ghq_init(const char *dir, const char *romname)
 // For arMLEt's N64_WIDE 2D: a pack's rectangles keep their filtering.
 extern "C" int joey64_rdp_pack(void)
 {
-	return inited;
+	return inited && shown.load(std::memory_order_relaxed);
 }
 
 // The app's background conversion (2026-11-15, mockup texpacks4: PNG packs are made into a .hts outside
