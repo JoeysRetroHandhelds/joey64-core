@@ -546,6 +546,8 @@ __attribute__((visibility("default"))) void joey64_wide_shape_set(int shape)
     g_ws_cam = 0;
     armlet_wide_unlock(locked);
 }
+/* for the app: 1 while N64_WIDE stands down for a widescreen camera of the game's own: what the app changed in the game's memory for a wider picture goes back */
+__attribute__((visibility("default"))) int joey64_wide_down(void) { return g_wide_on > 0 && g_wide_down; }
 /* A game starts (its N64_WIDE settings are read here: the process can have run another game with others), or is reset. */
 void armlet_wide_start(void)
 {
@@ -1599,6 +1601,12 @@ static int f3d_run(struct hle_task *t, const struct hle_ucode *u)
         if (op >= 0xc0) {                               /* the RDP commands: copied, the segment address of the image commands resolved */
             if (op >= 0xfd)
                 w1 = seg(&f, w1);
+            if (op == 0xed && (w1 >> 31)) {             /* (a scissor in the wide picture's coordinates, marked by a code: the pictures it is in are wide ones, also with four players, whose views are each a quarter) */
+                if (g_ws_kind == WS_NONE && g_wide_on > 0 && !g_wide_paused)
+                    g_ws_cam = 3;
+                if (g_wide_k <= 0)
+                    w1 &= 0x7fffffffu;
+            }
             if (g_wide_k > 0) {                         /* (N64_WIDE 2D: wide2d.h) */
                 if ((op == 0xe4 || op == 0xe5) && wide2d_on()) {
                     f.held = 1; f.hw0 = w0; f.hw1 = w1;
