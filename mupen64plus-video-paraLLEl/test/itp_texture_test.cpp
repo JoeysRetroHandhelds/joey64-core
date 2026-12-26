@@ -14,10 +14,10 @@ static Cmd size(unsigned t, unsigned w) { return { 0x32, { 0x32000000, t << 24 |
 static Cmd tri(unsigned t, uint32_t pack) { return { 0x0e, { 0x0e000000u | t << 16, 0 }, pack }; }
 static Cmd rect(unsigned t, uint32_t pack) { return { 0x24, { 0x24100100, t << 24 }, pack }; }
 
-static std::shared_ptr<ItpTexTask> real(ItpTexState &s, const std::vector<Cmd> &list, uint64_t seq)
+static std::shared_ptr<ItpTexTask> real(ItpTexState &s, const std::vector<Cmd> &list, uint64_t seq, unsigned gen = 1, unsigned pack = 1)
 {
 	auto t = std::make_shared<ItpTexTask>();
-	t->begin(s, 7, 1);
+	t->begin(s, 7, pack, gen);
 	for (auto &c : list)
 	{
 		s.command(c.op, c.w);
@@ -194,5 +194,48 @@ int main()
 	assert(h.list.size() == 2 && h.oldest() == 2);
 	h.release([](uint64_t) { return true; });
 	assert(h.list.size() == 1 && h.oldest() == 2);      // still being recorded
+
+	// which tasks a picture may use: one pack's and one history's. `before` is drawn from a state no later task has.
+	{
+		std::shared_ptr<ItpTexTask> kept[32];
+		ItpTexState s6;
+		auto keep = [&](uint64_t seq, const std::vector<Cmd> &l, unsigned gen, unsigned pack = 1) { kept[seq % 32] = real(s6, l, seq, gen, pack); };
+		auto drawn = [](uint32_t addr, uint32_t pack) { return std::vector<Cmd>{ timg(addr), tile(7, 0), block(7), tile(0, 0), size(0, 124), tri(0, pack) }; };
+		const auto before = drawn(0x8000, 81), after = drawn(0x9000, 91);
+		ItpTexReplay g;
+		keep(1, before, 0);
+		keep(2, after, 0);
+		assert(g.gather(kept, 2, 2, 1, 8, 30) && g.older.size() == 1 && g.frame == 7);
+		assert(replay(g, before) == packs(before) && g.from_older == 1);        // still in view between the two
+		keep(3, after, 1);                                                      // a state load, or a pause
+		keep(4, after, 1);
+		assert(g.gather(kept, 4, 4, 1, 8, 30) && g.older.size() == 1 && g.older[0]->seq == 3);
+		assert(replay(g, before) == std::vector<uint32_t>{ 0 } && g.missing == 1 && !g.from_older);
+		assert(replay(g, after) == packs(after));
+		keep(5, after, 3);                                                      // two at once: no number in between was used
+		assert(g.gather(kept, 5, 5, 1, 8, 30) && g.older.empty());
+		assert(!g.gather(kept, 4, 5, 1, 8, 30));                                // no picture is of two histories
+		assert(!g.gather(kept, 6, 6, 1, 8, 30) && !g.gather(kept, 5, 4, 1, 8, 30));
+		keep(6, after, 3, 2);                                                   // another pack
+		assert(!g.gather(kept, 6, 6, 1, 8, 30) && g.gather(kept, 6, 6, 2, 8, 30) && g.older.empty());
+		keep(7, after, 3, 2);
+		assert(g.gather(kept, 7, 7, 2, 37, 30) && g.older.size() == 1);
+		assert(g.gather(kept, 7, 7, 2, 38, 30) && g.older.empty());             // too old
+	}
+
+	// the second processor's image: one pack's, each new one once; none of another pack's, nor drawn on once its own ended
+	{
+		ItpTexShare had;
+		bool give;
+		assert(had.take(0, 0, give) && !give);
+		assert(had.take(1, 1, give) && give);
+		assert(had.take(1, 1, give) && !give);
+		assert(had.take(1, 2, give) && give);                                   // it grew
+		assert(!had.take(0, 2, give) && !give);
+		assert(!had.take(2, 3, give) && !give);
+		assert(had.pack == 1 && had.serial == 2);
+		had = {};                                                               // made new
+		assert(had.take(2, 3, give) && give);
+	}
 	puts("itp_texture_test: ok");
 }

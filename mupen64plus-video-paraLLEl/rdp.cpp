@@ -4296,6 +4296,10 @@ static std::atomic<unsigned> grown_count;
 #ifdef JOEY64_INTERP_TRACE
 static void shared_changed(); // the second processor's pictures use the same image (ItpPack)
 static void shared_gone();
+}
+namespace Itp { static void pack_ends(); }
+namespace TexPack
+{
 #endif
 static bool grow(uint32_t cls)
 {
@@ -4792,6 +4796,7 @@ static void stop()
 		warm_save();
 	}
 #ifdef JOEY64_INTERP_TRACE
+	Itp::pack_ends(); // while the image is still this pack's
 	shared_gone();
 #endif
 	stopping = false;
@@ -6136,15 +6141,16 @@ static void command(unsigned op, const uint32_t *w)
 }
 static void hold_changed() { TexPack::held_from.store(holds.oldest()); }
 
-// The second processor, from the thread that holds Itp::mtx: the image as it is now. have: the serial it has.
-static void adopt_locked(CommandProcessor &cp, unsigned &have)
+// The second processor, from the thread that holds Itp::mtx: the image as it is now. have: what it has. False: another pack's.
+static bool adopt_locked(CommandProcessor &cp, ItpTexShare &have)
 {
-	if (!pack || have == serial)
-		return;
-	cp.share_texpack(image, texels);
-	have = serial;
+	bool give;
+	const bool ok = have.take(pack, serial, give);
+	if (give)
+		cp.share_texpack(image, texels);
+	return ok;
 }
-static void adopt(CommandProcessor &cp, unsigned &have)
+static void adopt(CommandProcessor &cp, ItpTexShare &have)
 {
 	std::lock_guard<std::mutex> l(mtx);
 	adopt_locked(cp, have);
@@ -6171,45 +6177,25 @@ struct Use
 	ItpTexReplay replay;
 	ItpWant now = {};
 	bool on = false;
-	uint32_t frame = 0;
 
 	// False: there is a pack and this picture's replacements aren't known or may be gone: it can't be drawn.
-	// The image goes to the second processor under the same lock: a pack that ends here and starts again (another
-	// resolution) can't put these places into the new image.
-	bool open(uint64_t first, uint64_t last, CommandProcessor &cp, unsigned &have, ItpWant &sent)
+	// The image goes to the second processor under the same lock, so these places and the image are one pack's.
+	bool open(uint64_t first, uint64_t last, CommandProcessor &cp, ItpTexShare &have, ItpWant &sent)
 	{
 		std::lock_guard<std::mutex> l(mtx);
-		replay.own.clear();
-		replay.older.clear();
 		if (!pack)
-		{
-			clear(cp, sent);                // none left from a pack that ended
-			return true;
-		}
-		for (uint64_t s = first; s <= last; s++)
-			if (auto &t = tasks[s % 32])
-				if (t->seq == s && t->pack == pack)
-					replay.own.push_back(t);
-		if (first > last || replay.own.size() != last - first + 1)
-			return refuse();
+			return !have.pack || refuse();
 		const uint32_t limit = TexPack::hot8_on ? 4 : MAX_AGE;
-		frame = replay.own[0]->frame;
-		for (uint64_t s = first; s-- > 1 && first - s <= 3;)
-			if (auto &t = tasks[s % 32])
-				if (t->seq == s && t->pack == pack && TexPack::frame_no.load() - t->frame <= limit / 2)
-				{
-					replay.older.push_back(t);
-					frame = t->frame;
-				}
-		holds.list.push_back({ frame, UINT64_MAX });
+		if (!replay.gather(tasks, first, last, pack, TexPack::frame_no.load(), limit / 2))
+			return refuse();
+		holds.list.push_back({ replay.frame, UINT64_MAX });
 		hold_changed();
-		if (TexPack::frame_no.load() - frame > limit)
+		if (TexPack::frame_no.load() - replay.frame > limit || !adopt_locked(cp, have))
 		{
 			holds.list.pop_back();
 			hold_changed();
 			return refuse();
 		}
-		adopt_locked(cp, have);
 		replay.begin();
 		return on = true;
 	}
@@ -6217,11 +6203,6 @@ struct Use
 	{
 		if (replay.command(w[0] >> 24 & 63, w, now))
 			send(cp, sent);
-	}
-	void clear(CommandProcessor &cp, ItpWant &sent)
-	{
-		memset(now, 0, sizeof(now));
-		send(cp, sent);
 	}
 	void send(CommandProcessor &cp, ItpWant &sent)
 	{
@@ -6272,8 +6253,8 @@ static void TexPack::shared_gone()
 	for (auto &t : ItpPack::tasks) t.reset();
 	ItpPack::filling.reset();
 }
-// interp_gen.c, around a recorded task on the emulation thread. seq 0: it is no part of a picture.
-extern "C" void itp_tex_begin(void)
+// interp_gen.c, around a recorded task on the emulation thread. gen: its history. seq 0: it is no part of a picture.
+extern "C" void itp_tex_begin(unsigned gen)
 {
 	using namespace ItpPack;
 	filling.reset();
@@ -6283,7 +6264,7 @@ extern "C" void itp_tex_begin(void)
 		std::lock_guard<std::mutex> l(mtx);
 		if (!spare || spare.use_count() > 1) // a replay still reads it
 			spare.reset(new ItpTexTask);
-		spare->begin(state, TexPack::frame_no.load(), pack);
+		spare->begin(state, TexPack::frame_no.load(), pack, gen);
 	}
 	filling = std::move(spare);
 }
@@ -6337,7 +6318,7 @@ static unique_ptr<CommandProcessor> cp;
 static uint8_t *mem;                          // its RDRAM (host memory, imported where the GPU allows)
 static unsigned cp_upscale;
 static uint64_t last_tl;
-static unsigned cp_pack;                       // ItpPack::serial it reads
+static ItpTexShare cp_pack;                    // the pack's image it reads
 static ItpWant cp_tiles;                       // the replacements it was last told
 struct Drawn { uint32_t addr, width, siz; uint64_t seq; bool batched; };
 static Drawn drawn[8];                        // colour images the generated frames drew, by the real task they stand for
@@ -6526,7 +6507,7 @@ static void create()
 		return;
 	}
 	send_quirks(*cp);
-	cp_pack = 0;
+	cp_pack = {};
 	memset(cp_tiles, 0, sizeof(cp_tiles));
 	ItpPack::adopt(*cp, cp_pack);
 	cp_upscale = active_upscaling;
@@ -6771,6 +6752,25 @@ static void ensure_processor()
 	Ahead::drop();
 	create();
 	create_failed = !cp;
+}
+
+// Emulation thread, before a texture pack ends: the second processor goes with it, its GPU work done first. The next refresh
+// makes a new one, for the next pack or for none.
+static void pack_ends()
+{
+	std::lock_guard<std::mutex> lk(mtx);
+	if (!cp || !cp_pack.pack)
+		return;
+	ThreadIndex2 ti;
+	retire_spare();
+	cp.reset();
+	ItpPack::forget();
+	Ahead::drop();
+	for (auto &b : batches) b.release();
+	pending_count = pending_index = pending_due = pending_total = 0;
+	pending_seq = 0;
+	cp_pack = {};
+	log_cb(RETRO_LOG_INFO, "interp: second parallel-RDP ended with the texture pack.\n");
 }
 
 // On every refresh, before the repeat check: 0 as usual, 1 show the generated frame, 2 scan out the real image (repeat or not)

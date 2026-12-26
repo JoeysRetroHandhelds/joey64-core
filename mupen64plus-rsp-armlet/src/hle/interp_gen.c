@@ -566,7 +566,7 @@ void itp_task_begin(int fresh_gfx, uint32_t sp_pc)
     s->uc = NULL;
     s->gen = atomic_load(&g_gen);
     s->scissor = itp_scissor();
-    itp_tex_begin();
+    itp_tex_begin(s->gen);
     s->path_n = 0;
     g_fill = s;
     r_comb = r_oml = r_omh = r_geom = r_tex = r_timg = 0;

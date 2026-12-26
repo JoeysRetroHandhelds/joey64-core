@@ -140,6 +140,7 @@ struct ItpTexTask
 	uint64_t seq = 0;
 	uint32_t frame = 0;                     // TexPack's frame it began in: its replacements were drawn then or later
 	unsigned pack = 0;                      // the pack's image they are places in
+	unsigned gen = 0;                       // interp_gen.c's history it is part of: a state load or a pause begins another
 	ItpTexState start;                      // what the task found
 	uint32_t commands = 0;                  // texture commands in it
 	std::vector<uint64_t> keys;             // a new entry wherever the state or its replacements change
@@ -147,11 +148,12 @@ struct ItpTexTask
 	std::vector<uint32_t> at;               // per entry: its words' place << 8 | the tiles that have one
 	std::vector<uint32_t> words;
 
-	void begin(const ItpTexState &now, uint32_t frame_now, unsigned pack_now)
+	void begin(const ItpTexState &now, uint32_t frame_now, unsigned pack_now, unsigned gen_now)
 	{
 		seq = 0;
 		frame = frame_now;
 		pack = pack_now;
+		gen = gen_now;
 		start = now;
 		commands = 0;
 		keys.clear();
@@ -206,7 +208,36 @@ struct ItpTexReplay
 {
 	std::vector<std::shared_ptr<const ItpTexTask>> own, older;
 	unsigned found = 0, moved = 0, from_older = 0, missing = 0; // moved: of the found, those at another place
+	uint32_t frame = 0;                     // the oldest one any of them drew in
 
+	// The picture of the real tasks first to last, from the last 32 kept by number. All are of one pack and one history: a
+	// task from before a state load, a pause or a gap in the recording is of another picture, however new. False: not all
+	// are there.
+	bool gather(const std::shared_ptr<ItpTexTask> (&kept)[32], uint64_t first_seq, uint64_t last_seq, unsigned pack, uint32_t frame_now, uint32_t max_age)
+	{
+		own.clear();
+		older.clear();
+		for (uint64_t s = first_seq; s <= last_seq; s++)
+		{
+			auto &t = kept[s % 32];
+			if (!t || t->seq != s || t->pack != pack || (!own.empty() && t->gen != own[0]->gen))
+				return false;
+			own.push_back(t);
+		}
+		if (own.empty())
+			return false;
+		frame = own[0]->frame;
+		for (uint64_t s = first_seq; s-- > 1 && first_seq - s <= 3;)
+		{
+			auto &t = kept[s % 32];
+			if (t && t->seq == s && t->pack == pack && t->gen == own[0]->gen && frame_now - t->frame <= max_age)
+			{
+				older.push_back(t);
+				frame = t->frame;
+			}
+		}
+		return true;
+	}
 	void begin()
 	{
 		state = own[0]->start;
@@ -333,6 +364,25 @@ private:
 	int64_t off = 0, other = 0;
 	uint64_t last = 0;
 	bool have = false;
+};
+
+// Which pack's image a second processor has. It gets the images of one pack only, however often that one grows: it is made
+// new when a pack ends, so an image on its way to it is never replaced by another pack's, and none stays behind in it.
+struct ItpTexShare
+{
+	unsigned pack = 0, serial = 0;          // 0: none yet
+	// The image `serial_now` of `pack_now` (0: no pack). give: hand it over. False: this processor belongs to another pack.
+	bool take(unsigned pack_now, unsigned serial_now, bool &give)
+	{
+		give = false;
+		if (pack && pack != pack_now)
+			return false;
+		if (!pack_now || serial == serial_now)
+			return true;
+		pack = pack_now;
+		serial = serial_now;
+		return give = true;
+	}
 };
 
 // Replays the GPU has not finished, by the frame their replacements were drawn in: the loader leaves everything drawn
