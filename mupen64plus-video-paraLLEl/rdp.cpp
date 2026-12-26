@@ -8562,6 +8562,7 @@ void complete_frame()
 		if (!image)
 		{
 			frame_valid = false;
+			end_repeat();
 			return;
 		}
 	}
