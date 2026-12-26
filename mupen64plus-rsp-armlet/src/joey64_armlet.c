@@ -19,6 +19,11 @@
  * Copyright (C) 2026 Joey64 contributors; arMLEt (C) 2026 arMLEt contributors
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
+#ifdef JOEY64_INTERP_TRACE
+#include "interp_gen.h"
+#include "interp_trace.h"
+const char *armlet_hle_last_why(void);
+#endif
 #include <stdlib.h>
 #include <string.h>
 
@@ -119,6 +124,22 @@ static int env_on(const char *name)
     return e && *e == '1';
 }
 
+extern m64p_rom_header ROM_HEADER;     /* mupen64plus-core, main/rom.h */
+/* Resident Evil 2 by the ROM's game code: NREE (USA, both revisions), NREP (Europe), NB5J (Biohazard 2, Japan) */
+static int rom_is_re2(void)
+{
+    const unsigned char *h = (const unsigned char *)&ROM_HEADER;
+    return !memcmp(h + 0x3b, "NREE", 4) || !memcmp(h + 0x3b, "NREP", 4) || !memcmp(h + 0x3b, "NB5J", 4);
+}
+
+/* F3DEX.Rej 2.06's lit vertices on the native path (hle/rej_dmem.h, rej206_lit_on) */
+int armlet_rej206_lit, armlet_rej206_noted;
+void armlet_rej206_note(void)
+{
+    armlet_rej206_noted = 1;
+    armlet_log(M64MSG_INFO, "hle: F3DEX.Rej 2.06 lighting runs natively (%s)", rom_is_re2() ? "Resident Evil 2" : armlet_rej206_lit == 2 ? "interpolation" : "ARMLET_REJ206_LIT=1");
+}
+
 /* parallelRSPInitiateRSP, before it stores the RSP_INFO: reads the switches and the settings; may put the coalescing callback in info->ProcessRdpList */
 int joey64_armlet_pre_init(RSP_INFO *info)
 {
@@ -193,6 +214,15 @@ void joey64_armlet_post_init(void)
     armlet_host_dma_guard_end = host_dma_guard_end;
     armlet_host_rdram_alias = rdp_smart_alias_base;
     armlet_hle_init(c);
+    {   /* ARMLET_REJ206_LIT (tests): 0 never, 1 in every game */
+        const char *e = getenv("ARMLET_REJ206_LIT");
+        armlet_rej206_lit = e && *e ? *e != '0' : rom_is_re2() ? 1 : 2;
+        armlet_rej206_noted = 0;
+    }
+#ifdef JOEY64_INTERP_TRACE
+    itr_init();
+    itp_init();
+#endif
     l_open = 1;
 }
 
@@ -223,16 +253,53 @@ static unsigned int joey64_armlet_do_rsp_cycles_(unsigned int cycles)
 {
     struct armlet_ctx *c = &l_ctx;
     unsigned int r;
+    int wide_locked = 0;
 
+#ifdef JOEY64_INTERP_TRACE
+    /* (developer only, the interpolation study P0) the task's outcome; a native task's commands are committed only when try_native says it ran */
+    if (itr_on || itp_on) {
+        const uint32_t *dm = (const uint32_t *)c->rsp.DMEM;
+        int gfx = dm[0xfcc >> 2] <= 0x1000 && dm[0xfc0 >> 2] == 1;
+        int cont = gfx && ((*c->rsp.SP_PC_REG & 0xfff) != 0 || (dm[0xfc4 >> 2] & 1));
+        if (itr_on) {
+            itr_task_begin(dm);
+            itr_ident_begin(gfx && !cont, *c->rsp.SP_PC_REG);
+        }
+        /* (developer only, interpolation P2) the real task recorded for the generated frame (interp_gen.c) */
+        itr_offered = 0;
+        itr_offer_id = 0;
+        itp_task_begin(gfx && !cont, *c->rsp.SP_PC_REG);
+        if (armlet_gfx_try_native(c)) {
+            itp_task_end(!cont, NULL);
+            if (itr_on) {
+                itr_task_end(cont ? ITR_OUT_CONTINUED : ITR_OUT_NATIVE, NULL);
+                itr_ident_end(!cont);
+            }
+            return cycles;
+        }
+        itp_task_end(0, itr_offered ? armlet_hle_last_why() : NULL);
+        if (itr_on) {
+            itr_ident_end(0);
+            itr_task_end(!gfx ? ITR_OUT_NOT_GFX : cont ? ITR_OUT_CONTINUED : itr_offered ? ITR_OUT_DECLINED : ITR_OUT_NO_NATIVE,
+                         itr_offered ? armlet_hle_last_why() : NULL);
+        }
+        goto jit;
+    }
+#endif
     if (armlet_gfx_try_native(c))
         return cycles;                  /* (the task ended in BREAK, as a JIT run that returns cycles) */
+#ifdef JOEY64_INTERP_TRACE
+jit:
+#endif
     if (armlet_hle_task_begin(c))
         return cycles;
     armlet_valid_jit_begin(c);          /* (a task the validator samples: captured; src/hle/validate.c) */
     ARMLET_NATIVE_TASK_BEGIN(c);
     armlet_rdp_defer_task_begin(c);
-    if (armlet_wide_env() && armlet_host_process_rdp_list && armlet_dmem32(c, ARMLET_TASK_TYPE) == 1)
+    if (armlet_wide_env() && armlet_host_process_rdp_list && armlet_dmem32(c, ARMLET_TASK_TYPE) == 1) {
+        wide_locked = armlet_wide_lock();
         armlet_wide_jit_begin(c, !(*c->rsp.SP_PC_REG & 0xfff) && !(armlet_dmem32(c, ARMLET_TASK_FLAGS) & 1), parallel_feed_rdp);
+    }
     if (armlet_ustats_on) {
         uint64_t t0 = armlet_ustats_now();
         r = prsp_jit_task(cycles);
@@ -241,6 +308,7 @@ static unsigned int joey64_armlet_do_rsp_cycles_(unsigned int cycles)
         r = prsp_jit_task(cycles);
     }
     armlet_wide_jit_end();
+    armlet_wide_unlock(wide_locked);
     armlet_rdp_defer_task_end();
     armlet_valid_jit_end(c);
     armlet_hle_task_end(c);

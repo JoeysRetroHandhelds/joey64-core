@@ -62,9 +62,9 @@ CommandProcessor::CommandProcessor(Vulkan::Device &device_, void *rdram_ptr,
                                    CommandProcessorFlags flags_)
 	: device(device_), rdram_offset(rdram_offset_), rdram_size(rdram_size_), flags(flags_), renderer(*this),
 #ifdef PARALLEL_RDP_SHADER_DIR
-	  timeline_worker(Granite::Global::create_thread_context(), FenceExecutor{&device, &thread_timeline_value, &thread_landed_draws})
+	  timeline_worker(Granite::Global::create_thread_context(), FenceExecutor{&device, &thread_timeline_value, &thread_landed_draws, (flags_ & COMMAND_PROCESSOR_FLAG_SECOND_BIT) == 0})
 #else
-	  timeline_worker(FenceExecutor{&device, &thread_timeline_value, &thread_landed_draws})
+	  timeline_worker(FenceExecutor{&device, &thread_timeline_value, &thread_landed_draws, (flags_ & COMMAND_PROCESSOR_FLAG_SECOND_BIT) == 0})
 #endif
 {
 	BufferCreateInfo info = {};
@@ -215,6 +215,11 @@ void CommandProcessor::begin_frame_context()
 	flush();
 	drain_command_ring();
 	device.next_frame_context();
+	vi.begin_frame_context();
+}
+
+void CommandProcessor::follow_frame_context()
+{
 	vi.begin_frame_context();
 }
 
@@ -592,6 +597,7 @@ void *CommandProcessor::enable_texpack(size_t max_bytes, size_t &bytes, TexpackI
 	BankDevice bank_device{device, renderer.sample_major(), renderer.get_upscale().any()};	texpack_bank.reset(new TexpackShaderBank(bank_device, layout, [&](const char *name, const char *define) -> int {
 		return renderer.resolve_shader_define(name, define);
 	}));
+	texpack_texels = texels;
 	renderer.set_texpack(texpack_bank.get(), std::move(texels), {});
 	bytes = size;
 	LOGI("Texture packs: %u MB replacement buffer.\n", unsigned(size >> 20));
@@ -714,6 +720,61 @@ void CommandProcessor::texpack_grow_run()
 	texpack_grow_req.row_pitch = pitch;
 	texpack_grow_req.fence = std::move(fence);
 	texpack_grow_cv.notify_all();
+#endif
+}
+
+void CommandProcessor::get_texpack(Vulkan::LinearHostImageHandle &image, Vulkan::BufferHandle &texels) const
+{
+#ifndef PARALLEL_RDP_SHADER_DIR
+	image = texpack_image;
+	texels = texpack_texels;
+#else
+	(void)image;
+	(void)texels;
+#endif
+}
+
+void CommandProcessor::share_texpack(Vulkan::LinearHostImageHandle image, Vulkan::BufferHandle texels)
+{
+#ifndef PARALLEL_RDP_SHADER_DIR
+	if (!is_supported || (!image && !texels))
+		return;
+	{
+		std::lock_guard<std::mutex> l(texpack_grow_lock);
+		texpack_shared_image = std::move(image);
+		texpack_shared_texels = std::move(texels);
+	}
+	// MetaTileReplace with bit 7 (texpack_share_run), in order with the draws around it.
+	const uint32_t words[4] = { (uint32_t(Op::MetaTileReplace) << 24u) | 128u, 0, 0, 0 };
+	enqueue_command_inner(4, words);
+#else
+	(void)image;
+	(void)texels;
+#endif
+}
+
+// Command thread.
+void CommandProcessor::texpack_share_run()
+{
+#ifndef PARALLEL_RDP_SHADER_DIR
+	Vulkan::LinearHostImageHandle image;
+	Vulkan::BufferHandle texels;
+	{
+		std::lock_guard<std::mutex> l(texpack_grow_lock);
+		image = std::move(texpack_shared_image);
+		texels = std::move(texpack_shared_texels);
+	}
+	if (!image && !texels)
+		return; // two on their way at once: the first took the newer one
+	if (!texpack_bank)
+	{
+		Vulkan::ResourceLayout layout;
+		BankDevice bank_device{device, renderer.sample_major(), renderer.get_upscale().any()};
+		texpack_bank.reset(new TexpackShaderBank(bank_device, layout, [&](const char *name, const char *define) {
+			return renderer.resolve_shader_define(name, define);
+		}));
+	}
+	renderer.set_texpack(texpack_bank.get(), std::move(texels), std::move(image));
 #endif
 }
 
@@ -1947,6 +2008,11 @@ void CommandProcessor::enqueue_command_direct(unsigned, const uint32_t *words)
 			texpack_grow_run();
 			break;
 		}
+		if (words[0] & 128u)
+		{
+			texpack_share_run();
+			break;
+		}
 		if (words[0] & 64u)
 		{
 			// Joey64 forwarded write (forward_upload): words[1] address, words[2] length.
@@ -2416,14 +2482,14 @@ void CommandProcessor::FenceExecutor::perform_work(CoherencyOperation &work)
 		work.unlock_cookie->fetch_sub(1, std::memory_order_relaxed);
 
 	// Joey64 (N64_PD_ZOLD): a depth snapshot asked for at this signal.
-	if (work.timeline_value && snap_on.load(std::memory_order_acquire))
+	if (game && work.timeline_value && snap_on.load(std::memory_order_acquire))
 		snapshot_take(work.timeline_value);
 
 	if (work.src)
 	{
 		// Forwarded writes: see forward_register. The lock is taken only while forwarding is on (set before any work).
 		std::unique_lock<std::mutex> forward_hold(forward_lock, std::defer_lock);
-		const bool forwarding = forward_on.load(std::memory_order_acquire);
+		const bool forwarding = game && forward_on.load(std::memory_order_acquire);
 		if (forwarding)
 		{
 			forward_hold.lock();
@@ -2498,7 +2564,7 @@ void CommandProcessor::FenceExecutor::perform_work(CoherencyOperation &work)
 	}
 
 	// Kept pictures: a signal means every draw before it has landed.
-	if (work.timeline_value && keep_on.load(std::memory_order_acquire))
+	if (game && work.timeline_value && keep_on.load(std::memory_order_acquire))
 	{
 		std::lock_guard<std::mutex> hold(forward_lock);
 		for (uint32_t p : keep_dirty_list)

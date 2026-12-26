@@ -77,6 +77,12 @@ void armlet_wide_dma(uint32_t *w);
 void armlet_wide_jit_begin(const struct armlet_ctx *c, int fresh, void (*feed)(const uint32_t *words, unsigned pairs));        /* the 2D of a task on the recompiler (wide_jit.h) */
 int armlet_wide_jit_take(const struct armlet_ctx *c);
 void armlet_wide_jit_end(void);
+int armlet_wide_lock(void);                             /* the 2D state is the emulation thread's until armlet_wide_unlock(what this gave): no replay (wide_replay.h) runs */
+void armlet_wide_unlock(int locked);
+struct wide_replay;
+int armlet_wide_replay_take(struct wide_replay **to);
+void armlet_wide_replay_begin(const struct wide_replay *from);
+void armlet_wide_replay_end(void);
 
 #ifdef __cplusplus
 }

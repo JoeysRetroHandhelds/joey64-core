@@ -35,6 +35,8 @@
 namespace RDP
 {
 class CommandProcessor;
+extern unsigned joey_ring_thread_index;
+
 class CommandRing
 {
 public:
@@ -75,6 +77,7 @@ private:
 	// the emulation thread fills it, so it slept after almost every command and each one woke it again
 	// (Duo, SM64: ~20,000 wakeups a second, the emulation thread's 12-20% kernel time). Now a sleeping
 	// worker is woken once lazy_words are queued or at a kick; its 0.5 ms timed wait covers the rest.
+	unsigned thread_index = 0;   // Granite thread index of the worker (joey_ring_thread_index when made)
 	bool lazy = true;
 	static constexpr uint64_t lazy_words = 1024;
 	// Adaptive (default; env N64_RDP_RING_ADAPT=0 turns it off): a game that waits on the worker (CPU reads of

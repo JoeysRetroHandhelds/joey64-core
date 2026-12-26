@@ -365,6 +365,7 @@ void hle_dma_read(struct hle_task *t, unsigned mem_addr, unsigned dram_addr, uin
         if ((cache & 0xfff) + length > 0x1000)
             length = 0x1000 - (cache & 0xfff);
         if (length && (dram & 0xfffffc) + length <= 0x800000) {
+            HLE_SEEN(t, dram & 0x7ffffc, length);
             memcpy(t->dmem + (cache >> 2), ram_for(t->rdram, dram & 0x7ffffc, length, 0) + (dram & 0x7ffffc), length);
             *t->cr[0] = cache + length;
             *t->cr[1] = dram + length + skip;
@@ -540,6 +541,13 @@ int hle_mtc0(struct hle_task *t, unsigned rd, uint32_t value)
     if (t->dx)
         return dx_mtc0(t, rd, value);
     rd &= 15;
+#ifdef JOEY64_INTERP_TRACE
+    if (rd == 2 && __builtin_expect(itp_live, 0)) {      /* a DMA of the interpreter: rows of length, skip apart */
+        uint32_t len = ((value & 0xfff) + 8) & ~7u, step = len + ((value >> 20) & 0xfff), k;
+        for (k = 0; k <= ((value >> 12) & 0xff); k++)
+            itp_mark(dram + k * step, len);
+    }
+#endif
     mode = prsp_native_mtc0(rd, value);
     if (K.stream && t->log) {
         if (rd == 9)
@@ -1368,6 +1376,10 @@ static int hle_run_locked(struct armlet_ctx *c, const struct hle_ucode *uc)
             report(0);
         if (!(armlet_dmem32(c, ARMLET_TASK_FLAGS) & 1))
             armlet_wide_task(c, !strcmp(uc->fam->name, "rare") || !strcmp(uc->fam->name, "indy"));
+#ifdef JOEY64_INTERP_TRACE
+        if (__builtin_expect(itp_live, 0))
+            itp_wide_begin();
+#endif
     }
     /* the JIT's own preconditions (run_rsp_task), and the one thing the replay relies on: the video plugin is foir, behind the coalescing path.
      * Joey64: or parallel-RDP called directly (rdp_direct): it takes a list as foir does (end <= current ignored, then START = CURRENT = END), so the replay's DPC writes
@@ -1973,6 +1985,7 @@ static int g_fe_on;                                 /* set and cleared on the em
 static _Atomic uint64_t g_fe_busy;
 
 void armlet_hle_fe_enable(int on) { g_fe_on = on; }
+int armlet_hle_fe_on(void) { return g_fe_on; }
 int armlet_hle_fe_trylock(void)
 {
     if (!g_fe_on)

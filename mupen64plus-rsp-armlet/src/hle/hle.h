@@ -149,7 +149,27 @@ static inline void hle_st8(struct hle_task *t, unsigned a, uint8_t v) { ((uint8_
 static inline void hle_st16(struct hle_task *t, unsigned a, uint16_t v) { ((hle_u16a *)t->dmem)[((a & 0xfff) ^ 2) >> 1] = v; }
 static inline void hle_st32(struct hle_task *t, unsigned a, uint32_t v) { t->dmem[(a & 0xfff) >> 2] = v; }
 /* RDRAM accessors (big-endian view, byte address) */
-static inline uint32_t hle_rd32(const struct hle_task *t, uint32_t a) { return *(const hle_u32a *)(t->rdram + (a & 0x7ffffc)); }
+/* HLE_SEEN: a real task reads [a, a + n) of RDRAM. The interpolation replay runs on a copy of just those blocks, so every read that does not
+ * go through hle_rd32 or a DMA says so here (compares of microcode text and overlays, matrices and vertices read in place). */
+#ifdef JOEY64_INTERP_TRACE
+#ifdef __cplusplus
+extern "C" {
+#endif
+extern __thread int itp_live;
+void itp_wide_begin(void);              /* interp_gen.h */
+void itp_mark(uint32_t addr, uint32_t len);
+#ifdef __cplusplus
+}
+#endif
+#define HLE_SEEN(t, a, n) do { if (__builtin_expect(itp_live, 0) && !(t)->dx) itp_mark((a), (n)); } while (0)
+#else
+#define HLE_SEEN(t, a, n) do { } while (0)
+#endif
+static inline uint32_t hle_rd32(const struct hle_task *t, uint32_t a)
+{
+    HLE_SEEN(t, a & 0x7ffffc, 4);
+    return *(const hle_u32a *)(t->rdram + (a & 0x7ffffc));
+}
 
 /* ---- shared library: the pieces every family uses (src/hle/hle_core.c; the arithmetic is in hle_fx.h) ---------------------------------------------------------------- */
 /* A family gives up on the task: the framework restores everything and the JIT runs it. `why` is a static string (statistics count the reasons). Returns HLE_DECLINE. */

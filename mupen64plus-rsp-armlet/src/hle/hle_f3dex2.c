@@ -20,9 +20,15 @@
 #include "armlet.h"
 #include "gfx_ucode.h"
 #include "hle_f3dex2_int.h"
+#include "rej_dmem.h"
 #include "latch.h"
 #include "probe.h"
 #include "prsp_native.h"
+#ifdef JOEY64_INTERP_TRACE
+#include "../interp_trace.h"
+#include "../interp_gen.h"
+#include <math.h>
+#endif
 #include "wide.h"
 #include "wide2d.h"
 #include "wide_board.h"
@@ -170,6 +176,7 @@ static int overlay_match(const struct hle_task *t, unsigned desc)
     unsigned reg = hle_dm16(t, desc + 4), imem = hle_dm16(t, desc + 6) & 0xff8, len = ((reg & 0xfff) + 1 + 7) & ~7u;
     if (imem + len > 0x1000 || (dram & 0x7fffff) + len > 0x800000)
         return 0;
+    HLE_SEEN(t, dram & 0x7ffff8, len);
     return memcmp((const uint8_t *)t->imem + imem, t->rdram + (dram & 0x7ffff8), len) == 0;
 }
 
@@ -723,6 +730,7 @@ static const struct hle_ucode *loaded_build(const struct hle_task *t, uint32_t s
     const struct hle_ucode *u = NULL;
     uint64_t key = 0;
     unsigned i;
+    HLE_SEEN(t, src, 0x1000);
     for (i = 0; i < 2; i++)
         if (slot[i].used && slot[i].addr == src && !memcmp(slot[i].text, t->rdram + src, 0xf48)) {
             key = slot[i].key;
@@ -826,6 +834,7 @@ static const char *f3_wait_state(struct hle_task *t, const struct f3dex2_build *
  * state it started from. The tracker of the fork is left as the slice's N idle polls leave it. */
 static int f3_wait_unchanged(struct hle_task *t, uint32_t target)
 {
+    HLE_SEEN(t, target, F2_IN_REFILL);
     return !MUT(481, memcmp(&t->dmem[F2_IN >> 2], t->rdram + target, F2_IN_REFILL), 0);
 }
 
@@ -890,6 +899,99 @@ static int f3_resume(struct hle_task *t, const struct f3dex2_build *b, struct hl
     return rc;
 }
 
+#ifdef JOEY64_INTERP_TRACE
+/* F3DEX2 uses a signed refill offset, a different vertex count and separate
+ * projection flag. Retain only the ranges read by the shadow interpreter. */
+static void itp_f2_command(struct f3 *f, unsigned kd)
+{
+    struct hle_task *t = f->t;
+    const uint32_t w0 = f->w0, w1 = f->w1, pc = f->k0 + f->k1 - 8;
+    /* The Rej texts have their own vertex and triangle commands over the same
+     * matrices (F-Zero X's machines and signs): the same places, up to 64 vertices. */
+    const unsigned most = kd == K_REJ_BASE ? 64 : 32;
+    static int rej_on = -1;
+    if (rej_on < 0)
+        rej_on = !getenv("N64_P2_REJ") || atoi(getenv("N64_P2_REJ"));
+    if (kd >= K_REJ_BASE && !rej_on) return;
+    if (kd == K_REJ_BASE) kd = K_VTX;
+    else if (kd == K_REJ_BASE + 1) kd = K_TRI1;
+    else if (kd == K_REJ_BASE + 2) kd = K_TRI2;
+    if (t->dx && (itp_shadow_dx != (void *)t->dx || kd != K_VTX))
+        return;
+    if (!t->dx)
+        itp_mark(pc, F2_IN_REFILL);
+    if (kd == K_VTX) {
+        double mv[16], pj[16];
+        struct fx2_mtx m, p;
+        f2_ld_mtx(t, F2_MV, &m);
+        f2_ld_mtx(t, F2_P, &p);
+        if (!t->dx) {
+            unsigned n = (w0 >> 12) & 255;
+            if (!n || n > most) return;
+            uint32_t addr = seg_addr(t, w1);
+            itp_mark(addr, n * 16);
+            for (int i = 0; i < 16; ++i) {
+                int r = i/4, c = i%4;
+                mv[i] = m.i[r][c] + m.f[r][c] / 65536.0;
+                pj[i] = p.i[r][c] + p.f[r][c] / 65536.0;
+            }
+            itp_rec_vtx(pc, addr, n, mv, pj);
+        } else if (itp_shadow_vtx(pc, mv, pj)) {
+            struct fx2_mtx a, b;
+            for (int i = 0; i < 16; ++i) {
+                int r = i/4, c = i%4;
+                for (int j = 0; j < 2; ++j) {
+                    struct fx2_mtx *dst = j ? &b : &a;
+                    double x = (j ? pj[i] : mv[i]) * 65536.0;
+                    int32_t v = x > INT32_MAX ? INT32_MAX : x < INT32_MIN ? INT32_MIN : (int32_t)llround(x);
+                    dst->i[r][c] = (int16_t)((uint32_t)v >> 16);
+                    dst->f[r][c] = (uint16_t)v;
+                }
+            }
+            if (memcmp(&m, &a, sizeof(m)) || memcmp(&p, &b, sizeof(p))) {
+                f2_st_mtx(t, F2_MV, &a);
+                f2_st_mtx(t, F2_P, &b);
+                for (int k = 0; k < 4; ++k) hle_st8(t, F2_MVP_VALID + k, 0);
+            }
+        }
+        return;
+    }
+    switch (kd) {
+    case K_MTX: {
+        uint32_t a = seg_addr(t, w1);
+        itp_mark(a, 64);
+        if (w0 & 4) itp_rec_cmd(ITP_K_PROJ, 0, 0, 0);
+        else if (w0 & 2) {
+            uint64_t h = 0xcbf29ce484222325ull;
+            for (int i = 0; i < 16; ++i)
+                h = (h ^ hle_rd32(t, a + 4*i)) * 0x100000001b3ull;
+            itp_rec_cmd(ITP_K_MTX_LOAD, 0, 0, h);
+        } else itp_rec_cmd(ITP_K_MTX_MUL, 0, 0, 0);
+        break;
+    }
+    case K_POPMTX:
+        itp_mark(hle_dm32(t, 0xf4) - w1, 64);
+        itp_rec_cmd(ITP_K_POP, 0, 0, 0);
+        break;
+    case K_MOVEMEM: itp_mark(seg_addr(t, w1), ((w0 >> 16) & 255) + 1); break;
+    case K_TRI1: itp_rec_cmd(ITP_K_TRI, 1, 0, 0); break;
+    case K_TRI2: itp_rec_cmd(ITP_K_TRI, 2, 0, 0); break;
+    case K_TRI4: itp_rec_cmd(ITP_K_TRI, 4, 0, 0); break;
+    case K_OML: itp_rec_cmd(ITP_K_STATE, 1, w0, w1); break;
+    case K_OMH: itp_rec_cmd(ITP_K_STATE, 2, w0, w1); break;
+    case K_GEOM:
+        itp_rec_cmd(ITP_K_STATE, 4, ~(w0 & 0xffffff), 0);
+        itp_rec_cmd(ITP_K_STATE, 3, w1, 0);
+        break;
+    case K_TEXTURE: itp_rec_cmd(ITP_K_STATE, 5, 0, (uint64_t)w0 << 32 | w1); break;
+    default:
+        if ((w0 >> 24) == 0xfc) itp_rec_cmd(ITP_K_STATE, 0, 0, (uint64_t)(w0 & 0xffffff) << 32 | w1);
+        if ((w0 >> 24) == 0xfd) itp_rec_cmd(ITP_K_TIMG, seg_addr(t, w1), 0, 0);
+        if ((w0 >> 24) == 0xff) itp_rec_cmd(ITP_K_CIMG, seg_addr(t, w1), w0 & 0xffffff, 0);
+    }
+}
+#endif
+
 static int run_loop(struct f3 *f, int *handover)
 {
     struct hle_task *t = f->t;
@@ -923,6 +1025,10 @@ static int run_loop(struct f3 *f, int *handover)
         f->polls++;
         f->k1 += 8;
         kd = f->kind[w0 >> 24];
+#ifdef JOEY64_INTERP_TRACE
+        if ((itp_live && !t->dx) || (itp_shadow_dx && (void *)t->dx == itp_shadow_dx))
+            itp_f2_command(f, kd);
+#endif
         if (hle_cmd(t, w0 >> 24))                       /* (the latch policy's command-kind gate; the count of a replay under validation) */
             return HLE_DECLINE;
         if (wide2d_before_cmd(f, w2e2))                 /* (N64_WIDE 2D: the game's othermode back after a squeezed orthographic matrix) */
@@ -954,6 +1060,8 @@ static int run_loop(struct f3 *f, int *handover)
                 return hle_decline(t, "G_LOAD_UCODE outside RDRAM");
             }
             f->nb = b;
+            HLE_SEEN(t, src, 0x1000);
+            HLE_SEEN(t, cur, 0x1000);
             if (memcmp(t->rdram + src, t->rdram + cur, 0xf48)) {
                 const struct hle_ucode *nu = loaded_build(t, src);
                 /* the probe derives a loaded text too (the G_RDPHALF_1 address is the image of DMEM 0: docs/design.md, "The probe and the ucode cache"); a replay notes it as well: a latched
@@ -979,6 +1087,7 @@ static int run_loop(struct f3 *f, int *handover)
             if (f->lean) {                              /* the stub reads the command's second word from the input buffer. The lean mode does not keep the buffer in DMEM, but the microcode that is loaded goes on from
                                                          * DMEM as it is: its output buffers lie over this one, and the bytes it does not write of its commands (the seven after a one-byte sync) are what the
                                                          * buffer held, so the last chunk of the display list (168 bytes before k0) is put there. */
+                HLE_SEEN(t, (f->k0 - F2_IN_REFILL) & 0x7ffff8, F2_IN_REFILL);
                 if (MUT(251, 1, 0))
                     memcpy(&t->dmem[F2_IN >> 2], t->rdram + ((f->k0 - F2_IN_REFILL) & 0x7ffff8), F2_IN_REFILL);
                 hle_st32(t, F2_IN_END + f->k1 - 8, w0);
@@ -1161,9 +1270,13 @@ static int run_loop(struct f3 *f, int *handover)
             uint32_t m = b->reject_mask;
             for (;;) {
                 m &= hle_dm32(t, a + 0x24);
-                if (!m)
-                    break;
-                if (a == z) {
+                if (!m || a == z) {
+                    unsigned culled = m != 0;
+#ifdef JOEY64_INTERP_TRACE
+                    if (t->dx || itp_live)
+                        culled = itp_path_event(t->dx, f->k0 + f->k1 - 8, 0, culled);
+#endif
+                    if (!culled) break;
                     if (hle_cmd(t, LATCH_K_CULLDL))
                         return HLE_DECLINE;
                     rc = do_enddl(f, handover);
@@ -1180,6 +1293,10 @@ static int run_loop(struct f3 *f, int *handover)
                 return hle_decline(t, "G_BRANCH_Z with an unusual vertex number");
             unsigned vs = hle_dm16(t, F2_VTAB + (w0 & 0xfff));
             uint32_t z = (b->zex && MUT(259, !b->gen204, 1) && MUT(246, 1, 0) && MUT(317, !b->bz_z, 1)) || MUT(321, b->bz_w, 0) ? (uint32_t)(int32_t)(int16_t)hle_dm16(t, vs + 6) : hle_dm32(t, vs + 0x1c);   /* F3DZEX compares the integer part of the clip w (`lh 6(vertex)`), the others (F3DEX2 2.04 / 2.04H, which have the `zex` triangle constants, too) the screen z */
+#ifdef JOEY64_INTERP_TRACE
+            if (t->dx || itp_live)
+                itp_path_event(t->dx, f->k0 + f->k1 - 8, 1, (int32_t)(z - w1) < 0);
+#endif
             if ((int32_t)(z - w1) < 0) {                /* a branch (no stack) to the address G_RDPHALF_1 left at 0xd8 */
                 if (hle_cmd(t, LATCH_K_BRZ))
                     return HLE_DECLINE;

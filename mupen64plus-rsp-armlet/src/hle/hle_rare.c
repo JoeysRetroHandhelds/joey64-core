@@ -22,6 +22,10 @@
 #include "f3d_fx.h"
 #include "hle.h"
 #include "hle_internal.h"
+#ifdef JOEY64_INTERP_TRACE
+#include <math.h>
+#include "../interp_gen.h"
+#endif
 #include "wide.h"
 #include "wide2d.h"
 
@@ -93,6 +97,12 @@ struct rare {
     uint32_t wval;
     uint64_t total;                 /* bytes put into the ring */
     struct hle_cpu *cpu;            /* the interpreter, for the lockstep */
+#ifdef JOEY64_INTERP_TRACE
+    int itp;                        /* interpolation: 1 the real task is recorded, 2 a picture in between is replayed */
+    struct { double mv[16], pj[16]; int ok; } split[8];     /* each matrix slot as model x camera */
+    double cam[4][16], cam_inv[4][16];                      /* the cameras found among the matrices loaded whole */
+    unsigned ncam;
+#endif
     int lockstep;                   /* development: HLE_RARE_LOCKSTEP=1 runs every command on the interpreter too (the exact mode) and reports the first difference */
 };
 
@@ -254,6 +264,7 @@ static int fetch_data(struct rare *f, uint32_t addr)
     } else {
         f->buf.img = t->rdram;
         f->buf.base = addr & 0x7ffff8;
+        HLE_SEEN(t, f->buf.base, len + 8);
         f->buf.mask = 0x7fffff;
     }
     f->buf.len = len;
@@ -357,6 +368,174 @@ static void copy_quads(struct rare *f, unsigned dst, unsigned nquads)
         hle_st8(f->t, dst + i, (uint8_t)bb8(&f->buf, i));
 }
 
+#ifdef JOEY64_INTERP_TRACE
+/* ---- interpolation (interp_gen.c) ----
+ * This microcode knows one matrix per slot, the whole product. The matcher wants the model and the camera apart: a product (Jet Force Gemini) names both, a matrix loaded whole is
+ * the camera itself (the world), or a model the CPU has multiplied with one (Diddy Kong Racing): over that camera it is affine. */
+static void itp_mul4(const double *a, const double *b, double *o)
+{
+    double r[16];
+    int i, j;
+    for (i = 0; i < 4; i++)
+        for (j = 0; j < 4; j++)
+            r[4 * i + j] = a[4 * i] * b[j] + a[4 * i + 1] * b[4 + j] + a[4 * i + 2] * b[8 + j] + a[4 * i + 3] * b[12 + j];
+    memcpy(o, r, sizeof(r));
+}
+
+static int itp_inv4(const double *m, double *o)
+{
+    double a[4][8];
+    int i, j, k;
+    for (i = 0; i < 4; i++)
+        for (j = 0; j < 4; j++) {
+            a[i][j] = m[4 * i + j];
+            a[i][4 + j] = i == j;
+        }
+    for (i = 0; i < 4; i++) {
+        int p = i;
+        for (k = i + 1; k < 4; k++)
+            if (fabs(a[k][i]) > fabs(a[p][i]))
+                p = k;
+        if (fabs(a[p][i]) < 1e-9)
+            return 0;
+        for (j = 0; j < 8; j++) {
+            double x = a[i][j];
+            a[i][j] = a[p][j];
+            a[p][j] = x;
+        }
+        for (k = 0; k < 4; k++)
+            if (k != i) {
+                double x = a[k][i] / a[i][i];
+                for (j = 0; j < 8; j++)
+                    a[k][j] -= x * a[i][j];
+            }
+    }
+    for (i = 0; i < 4; i++)
+        for (j = 0; j < 4; j++)
+            o[4 * i + j] = a[i][4 + j] / a[i][i];
+    return 1;
+}
+
+static void itp_identity(double *m)
+{
+    int i;
+    for (i = 0; i < 16; i++)
+        m[i] = i % 5 == 0;
+}
+
+static void itp_buf_mtx(const struct rare *f, double *o)      /* the matrix the command transferred */
+{
+    unsigned i;
+    for (i = 0; i < 16; i++)
+        o[i] = (double)(int32_t)(bb16(&f->buf, 2 * i) << 16 | bb16(&f->buf, 0x20 + 2 * i)) / 65536.0;
+}
+
+static void itp_rare_mtx(struct rare *f, unsigned dst, int mul, unsigned right)
+{
+    double m[16], q[16];
+    unsigned i;
+    itp_buf_mtx(f, m);
+    if (dst >= 8 || right >= 8)
+        return;
+    if (mul && f->split[right].ok && right != dst) {      /* (into its own right-hand slot it isn't a plain product) */
+        itp_mul4(m, f->split[right].mv, q);
+        memcpy(f->split[dst].mv, q, sizeof(q));
+        memmove(f->split[dst].pj, f->split[right].pj, sizeof(q));
+        f->split[dst].ok = 1;
+        return;
+    }
+    if (mul) {                                  /* a slot no command of this task filled: the DMEM the task began with */
+        f->split[dst].ok = 0;
+        return;
+    }
+    itp_identity(f->split[dst].mv);
+    memcpy(f->split[dst].pj, m, sizeof(m));
+    f->split[dst].ok = 1;
+    if (fabs(m[3]) + fabs(m[7]) + fabs(m[11]) < 1e-4)
+        return;                                 /* flat */
+    for (i = 0; i < f->ncam; i++) {
+        double e;
+        if (!memcmp(m, f->cam[i], sizeof(m)))
+            return;
+        itp_mul4(m, f->cam_inv[i], q);
+        e = fabs(q[3]) + fabs(q[7]) + fabs(q[11]);
+        if (e < 2e-3 && fabs(q[15] - 1) < 0.02) {
+            /* The product's depth column was rounded to 16.16, and the inverse camera takes that error to the row that is the
+             * camera's own place (4 numbers, w last): thousands of units from the origin, a kart's wheels came out 10 to 20
+             * beside the kart. What w is off by says how much of that row to take out. */
+            const double *eye = f->cam_inv[i] + 8;
+            unsigned r, k;
+            for (r = 0; r < 4 && fabs(eye[3]) > 1e-12; r++) {
+                const double off = (q[4 * r + 3] - (r == 3)) / eye[3];
+                for (k = 0; k < 3; k++)
+                    q[4 * r + k] -= off * eye[k];
+            }
+            q[3] = q[7] = q[11] = 0;
+            q[15] = 1;
+            memcpy(f->split[dst].mv, q, sizeof(q));
+            memcpy(f->split[dst].pj, f->cam[i], sizeof(q));
+            return;
+        }
+    }
+    if (f->ncam < 4 && itp_inv4(m, f->cam_inv[f->ncam]))
+        memcpy(f->cam[f->ncam++], m, sizeof(m));
+}
+
+static void itp_rare_rdp(uint32_t w0, uint32_t w1)          /* a command as the RDP gets it */
+{
+    switch (w0 >> 24) {
+    case 0xfc: itp_rec_cmd(ITP_K_STATE, 0, 0, (uint64_t)(w0 & 0xffffff) << 32 | w1); break;
+    case 0xfd: itp_rec_cmd(ITP_K_TIMG, w1, 0, 0); break;
+    case 0xff: itp_rec_cmd(ITP_K_CIMG, w1, w0 & 0xffffff, 0); break;
+    case 0xed: itp_rec_cmd(ITP_K_CLIP, w0, w1, 0); break;
+    }
+}
+
+static inline void itp_rare_out(struct rare *f, uint32_t *w0, uint32_t *w1)
+{
+    if (f->itp == 1)
+        itp_rare_rdp(*w0, *w1);
+    else if (f->itp == 2 && *w0 >> 24 == 0xed)
+        itp_shadow_clip(w0, w1);
+}
+
+/* A vertex command: recorded, or given the matrix of the picture in between. The slot in DMEM stays (later products use it). A sprite's corners (the offset vector is on) are
+ * placed by the corner drawn before them, which was moved: their own matrix only holds their size. */
+static void itp_rare_vtx(struct rare *f, struct f3d_vctx *c, unsigned n)
+{
+    unsigned slot = hle_dm32(f->t, MTX_SLOT) >> 6, i, k;
+    double mv[16], pj[16], m[16];
+    const uint32_t src = f->buf.base + (((f->w0 >> 16) & 0xff) & 6);
+    if (f->itp == 1) {
+        for (i = 0; i < 16; i++)
+            m[i] = (double)(int32_t)((uint32_t)(uint16_t)c->mp.i[i / 4][i % 4] << 16 | c->mp.f[i / 4][i % 4]) / 65536.0;
+        if (c->has_off) {
+            itp_identity(pj);
+            itp_rec_vtx(f->k0 - 8, src, n, m, pj);
+        } else if (slot < 8 && f->split[slot].ok)
+            itp_rec_vtx(f->k0 - 8, src, n, f->split[slot].mv, f->split[slot].pj);
+        else {
+            itp_identity(mv);
+            itp_rec_vtx(f->k0 - 8, src, n, mv, m);
+        }
+        itp_rec_shape();
+        return;
+    }
+    if (!itp_shadow_vtx(f->k0 - 8, mv, pj) || c->has_off)
+        return;
+    if (slot < 8 && f->split[slot].ok && !memcmp(mv, f->split[slot].mv, sizeof(mv)) && !memcmp(pj, f->split[slot].pj, sizeof(pj)))
+        return;                                 /* unchanged: the microcode's own product, to the bit */
+    itp_mul4(mv, pj, m);
+    for (i = 0; i < 4; i++)
+        for (k = 0; k < 4; k++) {
+            double x = m[4 * i + k] * 65536.0;
+            long long v = x > 2147483647.0 ? 2147483647ll : x < -2147483648.0 ? -2147483647ll - 1 : llround(x);
+            c->mp.i[i][k] = (int16_t)((uint32_t)v >> 16);
+            c->mp.f[i][k] = (uint16_t)v;
+        }
+}
+#endif
+
 static int cmd_mtx(struct rare *f)
 {
     struct hle_task *t = f->t;
@@ -369,6 +548,10 @@ static int cmd_mtx(struct rare *f)
             return hle_decline(t, "matrix: unusual slot");
         hle_st32(t, MTX_SLOT, b1);
         copy_quads(f, f->b->mtx + b1, 4);
+#ifdef JOEY64_INTERP_TRACE
+        if (f->itp)
+            itp_rare_mtx(f, b1 & 63 ? 8 : b1 >> 6, 0, 0);
+#endif
         f->vb_ok = 0;
         return HLE_OK;
     }
@@ -376,6 +559,10 @@ static int cmd_mtx(struct rare *f)
         /* JFG: b1 = multiply << 7 | right slot << 3 | destination slot; without the multiply flag the destination gets the 64 bytes, with it the product (new x slot) */
         unsigned dst = f->b->mtx + ((b1 & 7) << 6), right = f->b->mtx + ((b1 & 0x38) << 3);
         hle_st32(t, MTX_SLOT, (b1 & 7) << 6);
+#ifdef JOEY64_INTERP_TRACE
+        if (f->itp)
+            itp_rare_mtx(f, b1 & 7, b1 >> 7, (b1 >> 3) & 7);
+#endif
         if (!(b1 & 0x80)) {
             copy_quads(f, dst, 4);
         } else {
@@ -444,6 +631,10 @@ static int cmd_vtx(struct rare *f)
         return hle_decline(t, "vertices: more than was transferred");
     hle_st16(t, 0x106, hle_dm16(t, 0xbe));
     load_vctx(f, &c, 1);
+#ifdef JOEY64_INTERP_TRACE
+    if (__builtin_expect(f->itp, 0))
+        itp_rare_vtx(f, &c, n);
+#endif
     for (i = 0; i < n; i++) {
         unsigned o = pad + 10 * i, k;
         in[i].x = (int16_t)bb16(&f->buf, o);
@@ -577,6 +768,10 @@ static int cmd_tri(struct rare *f)
         return hle_decline(t, "triangles: more than was transferred");
     geom = (geom & ~2u) | (b1 & 1) << 1;
     hle_st32(t, GEOM, geom);
+#ifdef JOEY64_INTERP_TRACE
+    if (f->itp == 1)
+        itp_rec_cmd(ITP_K_TRI, n, 0, 0);
+#endif
     hle_st16(t, 0x194, (uint16_t)n);
     hle_st16(t, 0x196, b->databuf);
     for (i = 0; i < n; i++) {
@@ -647,6 +842,9 @@ static int cmd_blk(struct rare *f)         /* b1 RDP commands from the data buff
         return hle_decline(t, "RDP block: more than was transferred");
     for (i = 0; i < n; i++) {
         uint32_t w0 = bb32(&f->buf, 8 * i), w1 = bb32(&f->buf, 8 * i + 4);
+#ifdef JOEY64_INTERP_TRACE
+        itp_rare_out(f, &w0, &w1);
+#endif
         if (g_wide_k > 0) {                             /* (N64_WIDE 2D) */
             if ((w0 >> 24 == 0xe4 || w0 >> 24 == 0xe5) && wide2d_on() && i + 1 < n) {
                 i++;
@@ -829,6 +1027,10 @@ static int run_loop(struct rare *f, int *done)
         f->gp -= 8;
         op = w0 >> 24;
         cls = op >> 6;
+#ifdef JOEY64_INTERP_TRACE
+        if (f->itp == 1)
+            itp_mark(f->k0 - 8, 320);
+#endif
         if (g_prof > 0)
             t_cmd = ticks();
         if (cls == 0) {
@@ -836,6 +1038,10 @@ static int run_loop(struct rare *f, int *done)
             if (b->jfg)
                 base = op == 1 ? hle_dm32(t, 0x210) : op == 4 ? hle_dm32(t, 0x214) : 0;
             addr = seg(t, base + addr);
+#ifdef JOEY64_INTERP_TRACE
+            if (f->itp == 1)
+                itp_mark(addr & 0x7ffff8, (((w0 & 0x1ff) + 8) & ~7u) + 8);
+#endif
             fetch_data(f, addr);
             kind = f->kind0[op];
         } else if (cls == 2) {
@@ -852,6 +1058,9 @@ static int run_loop(struct rare *f, int *done)
                 }
                 w1r = seg(t, w1r);
             }
+#ifdef JOEY64_INTERP_TRACE
+            itp_rare_out(f, &w0, &w1r);
+#endif
             if (g_wide_k > 0 && (op == 0xe4 || op == 0xe5) && wide2d_on()) {      /* (N64_WIDE 2D: held for its halves) */
                 w2_held = 1; w2_hw0 = w0; w2_hw1 = w1r;
             } else if (g_wide_k > 0 ? wide2d_pass(f, w2r, w0, w1r) : emit8(f, w0, w1r) != HLE_OK)
@@ -887,16 +1096,21 @@ static int run_loop(struct rare *f, int *done)
             break;
         case K_HALF3: hle_st32(t, HALF, w1); break;
         case K_PERSP: hle_st16(t, PERSP, (uint16_t)w1); break;
-        case K_GCLR: hle_st32(t, GEOM, hle_dm32(t, GEOM) & ~w1); break;
-        case K_GSET: hle_st32(t, GEOM, hle_dm32(t, GEOM) | w1); break;
+#ifdef JOEY64_INTERP_TRACE
+#define ITP_STATE(n, a, h) do { if (f->itp == 1) itp_rec_cmd(ITP_K_STATE, n, a, h); } while (0)
+#else
+#define ITP_STATE(n, a, h) do { } while (0)
+#endif
+        case K_GCLR: ITP_STATE(4, w1, 0); hle_st32(t, GEOM, hle_dm32(t, GEOM) & ~w1); break;
+        case K_GSET: ITP_STATE(3, w1, 0); hle_st32(t, GEOM, hle_dm32(t, GEOM) | w1); break;
         case K_ENDDL:
             rc = cmd_enddl(f, done);
             if (*done)
                 return HLE_OK;
             break;
-        case K_OML: rc = cmd_other(f, 0); break;
-        case K_OMH: rc = cmd_other(f, 1); break;
-        case K_TEXTURE: rc = cmd_texture(f); break;
+        case K_OML: ITP_STATE(1, w0, w1); rc = cmd_other(f, 0); break;
+        case K_OMH: ITP_STATE(2, w0, w1); rc = cmd_other(f, 1); break;
+        case K_TEXTURE: ITP_STATE(5, 0, (uint64_t)w0 << 32 | w1); rc = cmd_texture(f); break;
         case K_MOVEWORD: rc = cmd_moveword(f); break;
         case K_TEXLOAD:
             if (f->buf.len < 64)
@@ -974,6 +1188,11 @@ static int rare_run(struct hle_task *t, const struct hle_ucode *u)
     f.s7 = c.r[HLE_REG_S7];
     f.a0 = c.r[HLE_REG_A0];
     f.lean = !hle_exact();
+#ifdef JOEY64_INTERP_TRACE
+    f.itp = itp_live && !t->dx ? 1 : itp_shadow_dx && (void *)t->dx == itp_shadow_dx ? 2 : 0;
+    if (f.itp == 1)
+        itp_rec_restart();
+#endif
     f.trace = getenv("HLE_RARE_TRACE") ? atoi(getenv("HLE_RARE_TRACE")) : 0;
     f.lockstep = getenv("HLE_RARE_LOCKSTEP") != NULL;
     f.cpu = &c;

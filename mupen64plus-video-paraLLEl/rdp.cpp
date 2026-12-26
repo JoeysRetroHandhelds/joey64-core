@@ -12,6 +12,7 @@
 #include "joey_gpu_note.hpp"
 #include "rdp_window.hpp"
 #include "timeline_trace_file.hpp"
+#include "thread_id.hpp"
 #include "Gfx #1.3.h"
 #include "parallel.h"
 #include "z64.h"
@@ -604,6 +605,28 @@ static vector<ImageHandle> retro_image_handles;
 unsigned width, height;
 unsigned overscan;
 unsigned upscaling = 1;
+
+static unsigned upscale_samples(unsigned packed) { return Upscale(packed).samples(); }
+
+static std::string upscale_name(unsigned packed)
+{
+	const Upscale s(packed);
+	return std::to_string(s.x) + (s.x == s.y ? "x" : "x" + std::to_string(s.y));
+}
+
+static CommandProcessorFlags upscale_flags(unsigned packed)
+{
+	switch (packed)
+	{
+		case 0:
+		case 1: return 0;
+		case 2: return COMMAND_PROCESSOR_FLAG_UPSCALING_2X_BIT;
+		case 4: return COMMAND_PROCESSOR_FLAG_UPSCALING_4X_BIT;
+		case 8: return COMMAND_PROCESSOR_FLAG_UPSCALING_8X_BIT;
+		default: return (packed << COMMAND_PROCESSOR_UPSCALING_FACTOR_SHIFT) & COMMAND_PROCESSOR_UPSCALING_FACTOR_MASK;
+	}
+}
+
 unsigned downscaling_steps = 0;
 bool native_texture_lod = false;
 bool native_tex_rect = true;
@@ -3970,6 +3993,14 @@ static void warm_taken(Entry *e)
 }
 static bool full_logged;
 static std::atomic<uint32_t> frame_no{1}; // render thread counts frames, the worker reads them
+// The frame the oldest generated picture still in work took its replacements from (ItpPack), 0 for none: the worker leaves
+// everything drawn since then in its place.
+static std::atomic<uint32_t> held_from{0};
+static bool held(const Entry *e)
+{
+	const uint32_t from = held_from.load();
+	return from && int32_t(e->last_used.load() - from) >= 0;
+}
 // Worker only. A ring of positions [0, len): the buffer, or one image shelf (x positions).
 struct Ring
 {
@@ -4008,12 +4039,12 @@ static size_t texels_of(const Entry *e) { return size_t(e->size & 0xffffu) * (e-
 // Worker: take e out of the buffer unless a draw used it in the last `hot` frames (NEVER: leave everything).
 static bool try_evict(Entry *e, uint32_t hot)
 {
-	if (frame_no.load() - e->last_used.load() < hot)
+	if (frame_no.load() - e->last_used.load() < hot || held(e))
 		return false; // recent: not even the brief state 3, which would make a draw skip it
 	int one = 1;
 	if (!e->state.compare_exchange_strong(one, 3))
 		return false;
-	if (frame_no.load() - e->last_used.load() < hot)
+	if (frame_no.load() - e->last_used.load() < hot || held(e)) // the frame first, then the hold: see ItpPack::Use
 	{
 		e->state.store(1);
 		return false;
@@ -4030,7 +4061,7 @@ static bool try_evict(Entry *e, uint32_t hot)
 static bool cold_any(const Entry *e, uint32_t hot)
 {
 	if (!e->carve)
-		return frame_no.load() - e->last_used.load() >= hot;
+		return frame_no.load() - e->last_used.load() >= hot && !held(e);
 	for (auto &s : subs)
 		if (!s.dead && s.parent == e->carve)
 			for (auto &r : s.ring.resident)
@@ -4260,6 +4291,14 @@ static Shelf *carve(Shelf &tall, uint32_t cls, uint32_t sw, uint32_t &x, uint32_
 // to its cap, keeping every placed replacement where it is (same width, the used rows copied on the GPU). After the
 // first refusal it stays at its size.
 static std::atomic<unsigned> grown_count;
+#ifdef JOEY64_INTERP_TRACE
+static void shared_changed(); // the second processor's pictures use the same image (ItpPack)
+static void shared_gone();
+}
+namespace Itp { static void pack_ends(); }
+namespace TexPack
+{
+#endif
 static bool grow(uint32_t cls)
 {
 	if (image.max_height <= image.height || !image.grow_rows)
@@ -4287,6 +4326,9 @@ static bool grow(uint32_t cls)
 	image.height = h;
 	image.row_pitch = pitch;
 	capacity = std::min(pitch * h / 4, size_t(1) << 28);
+#ifdef JOEY64_INTERP_TRACE
+	shared_changed(); // before a draw can name the new rows
+#endif
 	grown_count++;
 	if (!warm_path.empty() && h > warm_img_h)
 		warm_dirty++; // the pre-size remembers it
@@ -4751,6 +4793,10 @@ static void stop()
 		worker.join();
 		warm_save();
 	}
+#ifdef JOEY64_INTERP_TRACE
+	Itp::pack_ends(); // while the image is still this pack's
+	shared_gone();
+#endif
 	stopping = false;
 	index_ready.store(false);
 	queue.clear();
@@ -4868,6 +4914,9 @@ static void init(const char *romname)
 	rom = romname;
 	warm_saved_at = std::chrono::steady_clock::now();
 	warm_queue();
+#ifdef JOEY64_INTERP_TRACE
+	shared_changed();
+#endif
 	worker = std::thread(run);
 	enabled = true;
 }
@@ -5937,6 +5986,22 @@ int pending_commands()
 // sent after each colour image until the game sends its own.
 static uint32_t scissor_cmd[2];
 static bool scissor_sent, scissor_stand_in;
+// The one in effect (the stand-in too), both words in one, 0: none.
+static uint64_t scissor_now;
+
+static void note_scissor(const uint32_t *words)
+{
+	scissor_now = uint64_t(words[0]) << 32 | words[1];
+}
+
+// Joey64: the options for textures above 1x, for every CommandProcessor: when it is made and with each frame.
+static void send_quirks(CommandProcessor &to)
+{
+	RDP::Quirks quirks;
+	quirks.set_native_texture_lod(native_texture_lod);
+	quirks.set_native_resolution_tex_rect(native_tex_rect);
+	to.set_quirks(quirks);
+}
 
 static void send_scissor(const uint32_t *words)
 {
@@ -5944,6 +6009,7 @@ static void send_scissor(const uint32_t *words)
 		return;
 	if (!AGuard::fwd_pending.empty())
 		AGuard::flush_forwards();
+	note_scissor(words);
 	frontend->enqueue_command(2, words);
 	if (Smart::enabled && synchronous)
 	{
@@ -5998,6 +6064,7 @@ void state_scissor_load(const uint32_t *words)
 void reset_scissor()
 {
 	scissor_sent = scissor_stand_in = false;
+	scissor_now = 0;
 }
 
 void drop_pending_commands()
@@ -6033,6 +6100,1299 @@ void ra_state(bool restore, unsigned slot)
 		frontend->ra_state(restore, slot);
 }
 
+#ifdef JOEY64_INTERP_TRACE
+// Joey64 interpolation P2 (developer only, INTERP_TRACE=1 builds, N64_INTERP=1; design in armlet's hle/interp_gen.c): a second
+// CommandProcessor with RDRAM of its own draws the generated frames; it is shown on the VI where a new image appears, and the
+// real image on the next VI. The real frontend, its RDRAM and the emulated VI are untouched.
+#include "../mupen64plus-rsp-armlet/src/interp_gen.h"
+#include "itp_replay.h"
+#include "../mupen64plus-rsp-armlet/src/interp_cadence.h"
+#include "framegen_hold.h"
+#include "itp_texture.h"
+extern "C" int vi_dp_held;
+// Texture packs in generated pictures (itp_texture.h). The first processor's loader owns the image and every place in it;
+// the second one reads the same image. Each real task's replacements are written down as its draws get them, and its
+// replays get those, never a newer one: a texture still loading looks the same in the pictures between.
+// How long a place stays: the loader takes out nothing drawn in the last 120 frames, and a replay whose replacements were
+// drawn over MAX_AGE frames ago isn't made. While one is in work on the GPU, whatever its replacements' frame, the loader
+// leaves everything drawn since then alone (TexPack::held). The two meet as in Dekker's algorithm: a replay stores its
+// frame, then reads the frame counter; the loader reads the counter, then the stored frame.
+namespace ItpPack
+{
+static const uint32_t MAX_AGE = 60;
+static std::mutex mtx;                         // all below but state and filling
+static Vulkan::LinearHostImageHandle image;
+static Vulkan::BufferHandle texels;
+static unsigned pack, serial;                  // pack: one TexPack::init to its stop, 0 none; serial: every image
+static std::shared_ptr<ItpTexTask> tasks[32];
+static ItpTexHolds holds;
+static ItpTexState state;                      // emulation thread, as filling: the game's own texture commands so far
+static std::shared_ptr<ItpTexTask> filling, spare;
+static std::atomic<unsigned> st_found{0}, st_moved{0}, st_older{0}, st_missing{0}, st_refused{0};
+
+static void command(unsigned op, const uint32_t *w)
+{
+	if (!itp_textured(op))
+		state.command(op, w);
+	else if (filling)
+		filling->add(state.key(op, w), state.draw(filling->start.commands), TexPack::sent);
+}
+static void hold_changed() { TexPack::held_from.store(holds.oldest()); }
+
+// The second processor, from the thread that holds Itp::mtx: the image as it is now. have: what it has. False: another pack's.
+static bool adopt_locked(CommandProcessor &cp, ItpTexShare &have)
+{
+	bool give;
+	const bool ok = have.take(pack, serial, give);
+	if (give)
+		cp.share_texpack(image, texels);
+	return ok;
+}
+static void adopt(CommandProcessor &cp, ItpTexShare &have)
+{
+	std::lock_guard<std::mutex> l(mtx);
+	adopt_locked(cp, have);
+}
+// The second processor is gone, and its GPU work with it.
+static void forget()
+{
+	std::lock_guard<std::mutex> l(mtx);
+	holds.list.clear();
+	hold_changed();
+}
+static void release(const CommandProcessor *cp)
+{
+	if (!TexPack::held_from.load(std::memory_order_relaxed))
+		return;
+	std::lock_guard<std::mutex> l(mtx);
+	holds.release([cp](uint64_t v) { return !cp || cp->timeline_reached(v); });
+	hold_changed();
+}
+
+// One replay's replacements, held from open to the GPU's end of the timeline value given to close.
+struct Use
+{
+	ItpTexReplay replay;
+	ItpWant now = {};
+	bool on = false;
+
+	// False: there is a pack and this picture's replacements aren't known or may be gone: it can't be drawn.
+	// The image goes to the second processor under the same lock, so these places and the image are one pack's.
+	bool open(uint64_t first, uint64_t last, CommandProcessor &cp, ItpTexShare &have, ItpWant &sent)
+	{
+		std::lock_guard<std::mutex> l(mtx);
+		if (!pack)
+			return !have.pack || refuse();
+		const uint32_t limit = TexPack::hot8_on ? 4 : MAX_AGE;
+		if (!replay.gather(tasks, first, last, pack, TexPack::frame_no.load(), limit / 2))
+			return refuse();
+		holds.list.push_back({ replay.frame, UINT64_MAX });
+		hold_changed();
+		if (TexPack::frame_no.load() - replay.frame > limit || !adopt_locked(cp, have))
+		{
+			holds.list.pop_back();
+			hold_changed();
+			return refuse();
+		}
+		replay.begin();
+		return on = true;
+	}
+	void command(CommandProcessor &cp, ItpWant &sent, const uint32_t *w)
+	{
+		if (replay.command(w[0] >> 24 & 63, w, now))
+			send(cp, sent);
+	}
+	void send(CommandProcessor &cp, ItpWant &sent)
+	{
+		for (unsigned i = 0; i < 8; i++)
+			if (memcmp(now[i], sent[i], sizeof(now[i])))
+			{
+				cp.set_tile_replace(i, now[i][0] != 0, now[i][1], now[i][2], now[i][3], (now[i][0] & 2) != 0);
+				memcpy(sent[i], now[i], sizeof(now[i]));
+			}
+	}
+	void close(uint64_t timeline)
+	{
+		if (!on)
+			return;
+		st_found += replay.found;
+		st_moved += replay.moved;
+		st_older += replay.from_older;
+		st_missing += replay.missing;
+		std::lock_guard<std::mutex> l(mtx);
+		for (auto &h : holds.list)
+			if (h.value == UINT64_MAX)
+				h.value = timeline;         // one at a time: Itp::mtx is held from open to close
+	}
+
+private:
+	bool refuse()
+	{
+		st_refused++;
+		return false;
+	}
+};
+}
+static void TexPack::shared_changed()
+{
+	std::lock_guard<std::mutex> l(ItpPack::mtx);
+	static unsigned packs;
+	if (!ItpPack::pack)
+		ItpPack::pack = ++packs;
+	frontend->get_texpack(ItpPack::image, ItpPack::texels);
+	ItpPack::serial++;
+}
+static void TexPack::shared_gone()
+{
+	std::lock_guard<std::mutex> l(ItpPack::mtx);
+	ItpPack::pack = 0;
+	ItpPack::image.reset();
+	ItpPack::texels.reset();
+	for (auto &t : ItpPack::tasks) t.reset();
+	ItpPack::filling.reset();
+}
+// interp_gen.c, around a recorded task on the emulation thread. gen: its history. seq 0: it is no part of a picture.
+extern "C" void itp_tex_begin(unsigned gen)
+{
+	using namespace ItpPack;
+	filling.reset();
+	if (!TexPack::enabled)
+		return;
+	{
+		std::lock_guard<std::mutex> l(mtx);
+		if (!spare || spare.use_count() > 1) // a replay still reads it
+			spare.reset(new ItpTexTask);
+		spare->begin(state, TexPack::frame_no.load(), pack, gen);
+	}
+	filling = std::move(spare);
+}
+extern "C" void itp_tex_end(uint64_t seq)
+{
+	using namespace ItpPack;
+	if (!filling)
+		return;
+	std::shared_ptr<ItpTexTask> done = std::move(filling);
+	filling.reset();
+	if (seq)
+	{
+		done->seq = seq;
+		done->end(state);
+		std::lock_guard<std::mutex> l(mtx);
+		done.swap(tasks[seq % 32]);
+	}
+	spare = std::move(done); // its memory for the next one
+}
+namespace Itp
+{
+// The thread driving the second processor (the emulation thread at a scanout or a rebuild, the worker at a submit)
+// records on Granite thread index 2 while it holds mtx: index 0 is the main ring's and the emulation thread's own.
+struct ThreadIndex2
+{
+	ThreadIndex2() { Util::register_thread_index(2); }
+	~ThreadIndex2() { Util::register_thread_index(0); }
+};
+static std::mutex mtx;                        // the second processor: the worker's submit and the present's scanout
+// Dev, N64_P2_WAIT_US=<us>: how long a refresh may wait for a replay (decide, Ahead::point). The worker holds the lock while it hands one
+// over, 1 ms and more, and a refresh in that moment lost its picture (Pokemon Snap 45%, Cruis'n USA 18% on the Odin 2 Portal), so the
+// wait covers the lock too. True with the lock taken; left: what is left of the wait.
+static bool lock_in_time(std::unique_lock<std::mutex> &lk, int &left)
+{
+	const auto t0 = std::chrono::steady_clock::now();
+	const int all = left;
+	while (!lk.try_lock())
+	{
+		if (left <= 0) return false;
+		std::this_thread::sleep_for(std::chrono::microseconds(100));
+		left = all - int(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+	}
+	return true;
+}
+static int wait_budget()
+{
+	static const int us = getenv("N64_P2_WAIT_US") ? atoi(getenv("N64_P2_WAIT_US")) : 0;
+	return us;
+}
+static unique_ptr<CommandProcessor> cp;
+static uint8_t *mem;                          // its RDRAM (host memory, imported where the GPU allows)
+static unsigned cp_upscale;
+static uint64_t last_tl;
+static ItpTexShare cp_pack;                    // the pack's image it reads
+static ItpWant cp_tiles;                       // the replacements it was last told
+struct Drawn { uint32_t addr, width, siz; uint64_t seq; bool batched; };
+static Drawn drawn[8];                        // colour images the generated frames drew, by the real task they stand for
+static itp_stream pending[5];
+// A producer may finish another frame between two VIs of the one being
+// displayed. Keep its texture data off the active processor until selection.
+struct ReplayBatch {
+	itp_stream points[5]{};
+	unsigned count = 0, block_count = 0;
+	unsigned ready = 0;                     // the points replayed so far (no-hold: they come one by one)
+	uint64_t seq = 0;
+	uint32_t cimgs[8]{};
+	unsigned ncimg = 0;
+	struct Block { uint32_t index; uint8_t bytes[64]; };
+	std::unique_ptr<Block[]> blocks;
+	void release()
+	{
+		for (auto &p : points) { free(p.data); p = {}; }
+		blocks.reset();
+		count = block_count = ready = 0;
+		seq = 0;
+	}
+};
+static ReplayBatch batches[4];
+// Private pilot. The worker owns this lease exclusively while copying.
+static std::unique_ptr<ReplayBatch::Block[]> copy_spare;
+static uint64_t copy_epoch;
+static void retire_spare()
+{
+	++copy_epoch;
+	copy_spare.reset();
+}
+static unsigned next_batch;
+static std::atomic<unsigned> st_queued{0}, st_taken{0}, st_missed{0};
+static unsigned pending_count, pending_index;   // the points replayed so far; the next one not shown yet
+static unsigned pending_due, pending_total;     // the point the next slot is for; how many there will be
+static int hold_wait_us;                        // what is left of this refresh's wait for them
+static uint64_t pending_seq;
+static uint64_t selected_seq;
+static uint32_t selected_addr;
+static bool selected_batch;
+static bool next_point;
+static bool force_next;
+using StagePair = void (*)(const retro_vulkan_image *, unsigned);
+static void drop_made();
+// Query the features actually enabled by Granite, never infer from the GPU name.
+extern "C" __attribute__((visibility("default"))) int joey64_ls_features(VkDevice logical, int fp16)
+{
+	if (!device || !context || context->get_device() != logical) return 0;
+	const auto &f = device->get_device_features();
+	return f.pdf2 && f.pdf2->features.shaderStorageImageWriteWithoutFormat &&
+	       f.pdf2->features.shaderStorageImageExtendedFormats && f.vk12_features.vulkanMemoryModel &&
+	       f.vk12_features.vulkanMemoryModelDeviceScope && (!fp16 || f.vk12_features.shaderFloat16);
+}
+static StagePair stage_pair;
+static bool double_refresh;
+static Vulkan::ImageHandle second_images[8];
+static unsigned second_cursor;
+// Pictures since the real ones began to wait for the generated ones at 120 Hz in a game whose pictures stay up two refreshes or more; 0: they don't.
+static unsigned waiting;
+// Returns the rate for the app to use: 60 of 120 once the real pictures wait. They then wait one VI (17 ms) in a 30 fps game, not one and a half
+// (25 ms). A game at the screen's own rate would get nothing at 60 and stays. Dev N64_P2_HOLD_60=0: 120 there too.
+extern "C" __attribute__((visibility("default"))) unsigned joey64_interp_pair(unsigned hz, StagePair stage)
+{
+	static const bool drop = !getenv("N64_P2_HOLD_60") || *getenv("N64_P2_HOLD_60") != '0';
+	if (hz == 120 && drop && waiting >= 64) hz = 60;
+	stage_pair = stage;
+	if (itp_started() && itp_on != (hz != 0))
+	{
+		// hz 0: the app stops interpolation in a game it cannot fill. Nothing made before comes on screen after.
+		itp_pause(hz == 0);
+		drop_made();
+	}
+	const bool enable = hz == 120 && stage;
+	if (enable != double_refresh)
+	{
+		double_refresh = enable;
+		itp_set_points(enable ? 0 : 1);
+		itp_reset("presentation rate");
+		force_next = false;
+		waiting = 0;
+	}
+	return hz;
+}
+static uint64_t gpu_base;
+static unsigned gpu_samples;
+static unsigned busy_cap = 5;                  // generated pictures an interval the GPU keeps up with
+static bool gpu_full;                          // it was lowered in this game: what isn't filled may be the device's doing, not the game's
+extern "C" __attribute__((visibility("default"))) int joey64_interp_gpu_full(void) { return gpu_full; }
+static void plan_interval(unsigned held)
+{
+	static const bool multi = getenv("N64_INTERP_TARGET") && !strcmp(getenv("N64_INTERP_TARGET"), "60");
+	if (!multi && !double_refresh) return;
+	// GPU time per picture says little: an idle GPU runs at a third of its clock, and the same picture then takes three times as
+	// long. What counts is whether it is busy all the time although its governor has had a second to raise the clock.
+	static std::chrono::steady_clock::time_point window, retry;
+	static unsigned hot, last_busy, peak;
+	unsigned wanted = held && held <= 3 ? held * (double_refresh ? 2 : 1) - 1 : 0;
+	// A game between 30 and 60 fps (GoldenEye, 48) mixes pictures of one refresh and of two. Which kind the next one is shows too
+	// late for its replay, so it gets one point as long as one of the last eight was up for longer.
+	static uint8_t longer;
+	longer = uint8_t(longer << 1 | (held > 1 && held <= 3));
+	if (!wanted && held && longer && itp_nohold()) wanted = 1;
+	if (++gpu_samples >= 8)
+	{
+		const auto now = std::chrono::steady_clock::now();
+		const uint64_t total = RDP::joey_gpu_total_ns.load(std::memory_order_relaxed);
+		const uint64_t wall = std::chrono::duration_cast<std::chrono::nanoseconds>(now - window).count();
+		if (gpu_base && total > gpu_base && wall < 2000000000ull)
+		{
+			last_busy = unsigned((total - gpu_base) * 100 / wall);
+			peak = std::max(peak, last_busy);
+			hot = last_busy > 92 ? hot + 1 : 0;
+			if (hot >= 4 && std::min(busy_cap, wanted))
+			{
+				busy_cap = std::min(busy_cap, wanted) - 1;
+				gpu_full = true;
+				hot = 0;
+				retry = now + std::chrono::seconds(5);
+			}
+			else if (busy_cap < wanted && last_busy < 70 && now >= retry)
+			{
+				busy_cap++;
+				retry = now + std::chrono::seconds(2);
+			}
+		}
+		gpu_base = total;
+		window = now;
+		gpu_samples = 0;
+	}
+	unsigned points = std::min(wanted, busy_cap);
+	// The held display needs an integral number of real + intermediate pairs at 120 Hz.
+	if (double_refresh && !itp_nohold() && points && !(points & 1)) --points;
+	static const bool diagnose = getenv("N64_INTERP_CONTROL") != nullptr;
+	if (diagnose)
+	{
+		static unsigned intervals, sum_wanted, sum_points;
+		sum_wanted += wanted;
+		sum_points += points;
+		if (++intervals == 200)
+		{
+			char line[200];
+			snprintf(line, sizeof(line), "interp: budget 200 intervals wanted=%u allowed=%u cap=%u gpu busy last %u%% peak %u%%",
+			         sum_wanted, sum_points, busy_cap, last_busy, peak);
+			itp_note_stat(line);
+			intervals = sum_wanted = sum_points = peak = 0;
+		}
+	}
+	itp_set_points(points);
+}
+static bool enqueue_point(const itp_stream &point);
+static uint32_t last_origin;
+static unsigned run_now, run_prev;
+static bool create_failed;                     // not supported here: no generated frames, no retry every refresh
+static bool unavailable() { return create_failed; }
+static unsigned st_vis, st_new, st_shown, st_forced, st_late, st_short, st_busy, st_repeat;
+namespace Ahead
+{
+static std::condition_variable queued_cv;      // a batch was queued
+static unsigned st_held_us, st_held_n;
+}
+
+static void create()
+{
+	ItpPack::forget();
+	CommandProcessorFlags flags = upscale_flags(active_upscaling) | COMMAND_PROCESSOR_FLAG_SECOND_BIT;
+	if (active_upscaling > 1 && super_sampled_read_back)
+		flags |= COMMAND_PROCESSOR_FLAG_SUPER_SAMPLED_READ_BACK_BIT;
+	if (super_sampled_dither)
+		flags |= COMMAND_PROCESSOR_FLAG_SUPER_SAMPLED_DITHER_BIT;
+	if (!mem)
+	{
+		void *p = nullptr;
+		if (posix_memalign(&p, 65536, 8u << 20) != 0)
+			return;
+		memset(p, 0, 8u << 20);
+		mem = static_cast<uint8_t *>(p);
+	}
+	joey_ring_thread_index = 1;
+	cp.reset(new CommandProcessor(*device, mem, 0, 8u << 20, 4u << 20, flags));
+	joey_ring_thread_index = 0;
+	if (!cp->device_is_supported())
+	{
+		cp.reset();
+		log_cb(RETRO_LOG_WARN, "interp: the second parallel-RDP is not supported: no generated frames.\n");
+		return;
+	}
+	send_quirks(*cp);
+	cp_pack = {};
+	memset(cp_tiles, 0, sizeof(cp_tiles));
+	ItpPack::adopt(*cp, cp_pack);
+	cp_upscale = active_upscaling;
+	last_tl = 0;
+	memset(drawn, 0, sizeof(drawn));
+	for (auto &b : batches) b.release();
+	pending_count = pending_index = pending_due = pending_total = 0;
+	pending_seq = 0;
+	log_cb(RETRO_LOG_INFO, "interp: second parallel-RDP made (%s).\n", upscale_name(active_upscaling).c_str());
+}
+
+static void log_stats()
+{
+	if (st_queued.load())
+		log_cb(RETRO_LOG_INFO, "interp: batches queued %u selected %u displaced %u\n",
+		       st_queued.exchange(0), st_taken.exchange(0), st_missed.exchange(0));
+	char line[300];
+	snprintf(line, sizeof(line), "interp: present, last %u VIs: %u new images; generated shown %u, real shown a VI later %u; "
+	         "not ready %u, image shown under 2 VIs before %u, processor busy %u, repeats %u; engine=P2 full-rate bypass=%u",
+	         st_vis, st_new, st_shown, st_forced, st_late, st_short, st_busy, st_repeat, st_short);
+	itp_note_stat(line);
+	if (Ahead::st_held_n)
+	{
+		snprintf(line, sizeof(line), "interp: waited for a replay %u times, %.2f ms each", Ahead::st_held_n, Ahead::st_held_us / 1e3 / Ahead::st_held_n);
+		itp_note_stat(line);
+		Ahead::st_held_us = Ahead::st_held_n = 0;
+	}
+	if (TexPack::enabled)
+	{
+		snprintf(line, sizeof(line), "interp: texture pack: replacements as the real picture's %u (%u from another place), as the one's before %u, not known %u; pictures refused %u",
+		         ItpPack::st_found.exchange(0), ItpPack::st_moved.exchange(0), ItpPack::st_older.exchange(0), ItpPack::st_missing.exchange(0), ItpPack::st_refused.exchange(0));
+		itp_note_stat(line);
+	}
+	st_vis = st_new = st_shown = st_forced = st_late = st_short = st_busy = st_repeat = 0;
+}
+
+// No-hold display (N64_INTERP_NOHOLD=1). A game finishes a picture before it swaps to it, so the pictures between the one
+// on screen and the next are shown before that swap, and the real one goes out on its own VI, never later than without
+// interpolation. A batch belongs here only when its real task directly follows the one on screen.
+namespace Ahead
+{
+static uint32_t shown_addr;                    // the buffer on screen, and the real task that drew it
+static uint64_t shown_seq;
+static uint32_t displays[4];                   // buffers that have been on screen: which of a task's targets is the picture
+static unsigned next_display;
+static int last_point = -1;                    // of the batch now on the second processor
+static uint64_t loaded_seq;
+static ReplayBatch active;
+static uint32_t active_addr;
+static unsigned slots;                         // refreshes from the picture on screen to the next, as the last interval held
+static bool moved;                             // the VI's origin moved this refresh, by a line for the next field when interlaced
+static unsigned st_pic, st_ahead, st_none, st_locked, st_unready, st_wait_n;
+static uint64_t st_wait;
+
+// Interlaced: a scanout draws one field's lines and takes the others from the scanout before it, which can lend a line only
+// once (vi_blend_fields.frag). Pictures between the game's own come at other times than the fields do: the same field twice
+// in a row left every second line black (South Park at 120), and one field each of two pictures is a comb. So a picture is
+// scanned out twice, the other field first. Each field's registers as the game last set them. Dev N64_P2_FIELDS=0: once.
+struct Field { bool known; uint32_t offset, line, v_start, y_scale; };
+static Field fields[2];
+static uint64_t vi_n, real_vi;                 // refreshes so far; the last one the game's own picture was scanned out on
+static int real_field = -1;
+static bool both_fields(const ScanoutOptions &opts)
+{
+	static const bool on = !getenv("N64_P2_FIELDS") || *getenv("N64_P2_FIELDS") != '0';
+	return on && opts.blend_previous_frame && (*GET_GFX_INFO(VI_STATUS_REG) & 0x40) &&
+	       fields[!(*GET_GFX_INFO(VI_V_CURRENT_LINE_REG) & 1)].known;
+}
+static void set_field(CommandProcessor &to, const Field &f, uint32_t addr)
+{
+	to.set_vi_register(VIRegister::Origin, addr + f.offset);
+	to.set_vi_register(VIRegister::VCurrentLine, f.line);
+	to.set_vi_register(VIRegister::VStart, f.v_start);
+	to.set_vi_register(VIRegister::YScale, f.y_scale);
+}
+
+static bool load()                             // mtx held
+{
+	if (loaded_seq == shown_seq + 1) return true;
+	for (auto &b : batches)
+	{
+		if (!b.count || b.seq != shown_seq + 1) continue;
+		uint32_t addr = 0;
+		for (unsigned c = 0; c < b.ncimg; c++)
+			for (uint32_t d : displays)
+				if (d && d == b.cimgs[c] && d != shown_addr) addr = d;
+		if (!addr) return false;
+		const auto t0 = std::chrono::steady_clock::now();
+		if (last_tl) cp->wait_for_timeline(last_tl);
+		st_wait += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+		st_wait_n++;
+		for (unsigned i = 0; i < b.block_count; ++i)
+			memcpy(mem + size_t(b.blocks[i].index) * 64, b.blocks[i].bytes, 64);
+		for (unsigned i = 0; i < 5; i++) std::swap(active.points[i], b.points[i]);
+		active.count = b.count;
+		active.ready = b.ready;
+		b.count = 0;
+		active_addr = addr;
+		loaded_seq = shown_seq + 1;
+		last_point = -1;
+		++st_taken;
+		return true;
+	}
+	return false;
+}
+
+// The picture for refresh `slot` after the one on screen, or none when there is nothing newer to show.
+static Vulkan::ImageHandle point(unsigned slot, const ScanoutOptions &opts)
+{
+	if (!shown_seq || !slot || !cp) return {};
+	std::unique_lock<std::mutex> lk(mtx, std::defer_lock);
+	int wait_us = wait_budget();
+	if (!lock_in_time(lk, wait_us)) { st_locked++; return {}; }
+	ThreadIndex2 ti;
+	bool have = load();
+	// Dev, N64_P2_WAIT_US=<us>: a game that finishes its picture just before a refresh (Mario Kart 64: 0-4 ms) has its first
+	// generated one a moment too late for the slot after it. Wait that long at most, only while its replay is in work.
+	if (!have && wait_us > 0 && itp_in_work(shown_seq + 1))
+	{
+		const auto t0 = std::chrono::steady_clock::now();
+		queued_cv.wait_for(lk, std::chrono::microseconds(wait_us), [&] { return have = load(); });
+		st_held_us += unsigned(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+		st_held_n++;
+	}
+	if (!have) { st_none++; return {}; }
+	const unsigned per = double_refresh ? 2 : 1;
+	if (last_point < 0 && slots) slots = std::max(slots, (slot / per + 1) * per); // up longer than the one before it
+	const int due = itp_slot_point(slot, slots, active.count), i = std::min(due, int(active.ready) - 1); // the newest one replayed
+	if (i < due) st_unready++;
+	if (i <= last_point || itp_real_seq_for(active_addr) != loaded_seq) return {};
+	if (!enqueue_point(active.points[i])) return {};
+	last_point = i;
+	static const VIRegister regs[] = { VIRegister::Control, VIRegister::Origin, VIRegister::Width, VIRegister::Intr,
+	                                   VIRegister::VCurrentLine, VIRegister::Timing, VIRegister::VSync, VIRegister::HSync,
+	                                   VIRegister::Leap, VIRegister::HStart, VIRegister::VStart, VIRegister::VBurst,
+	                                   VIRegister::XScale, VIRegister::YScale };
+	const uint32_t origin = (*GET_GFX_INFO(VI_ORIGIN_REG) & 0xffffff) - shown_addr + active_addr;
+	const uint32_t vals[] = { *GET_GFX_INFO(VI_STATUS_REG), origin, *GET_GFX_INFO(VI_WIDTH_REG),
+	                          *GET_GFX_INFO(VI_INTR_REG), *GET_GFX_INFO(VI_V_CURRENT_LINE_REG), *GET_GFX_INFO(VI_V_BURST_REG),
+	                          *GET_GFX_INFO(VI_V_SYNC_REG), *GET_GFX_INFO(VI_H_SYNC_REG), *GET_GFX_INFO(VI_LEAP_REG),
+	                          *GET_GFX_INFO(VI_H_START_REG), *GET_GFX_INFO(VI_V_START_REG), *GET_GFX_INFO(VI_V_BURST_REG),
+	                          *GET_GFX_INFO(VI_X_SCALE_REG), *GET_GFX_INFO(VI_Y_SCALE_REG) };
+	for (unsigned k = 0; k < sizeof(vals) / sizeof(vals[0]); k++)
+		cp->set_vi_register(regs[k], vals[k]);
+	if (both_fields(opts))
+	{
+		const unsigned field = *GET_GFX_INFO(VI_V_CURRENT_LINE_REG) & 1;
+		set_field(*cp, fields[!field], active_addr);
+		cp->scanout(opts);
+		set_field(*cp, fields[field], active_addr);
+	}
+	auto image = cp->scanout(opts);
+	last_tl = cp->signal_timeline();
+	if (image) { st_shown++; st_ahead++; }
+	return image;
+}
+
+// Each VI: a new real picture restarts the slots. True: a picture is due from the game itself.
+static bool tick()
+{
+	const uint32_t origin = *GET_GFX_INFO(VI_ORIGIN_REG) & 0xffffff;
+	uint32_t addr = 0;
+	const uint64_t seq = itp_real_at(origin, &addr);
+	bool fresh = seq != shown_seq || (seq && addr != shown_addr) || (!seq && origin != last_origin);
+	if (vi_dp_held && origin == last_origin) fresh = false; // a later picture went into the buffer on screen early
+	moved = origin != last_origin;
+	last_origin = origin;
+	++st_vis;
+	if (fresh)
+	{
+		run_prev = run_now;
+		plan_interval(run_prev);
+		run_now = 1;
+		slots = run_prev <= 3 ? run_prev * (double_refresh ? 2 : 1) : 0;
+		shown_addr = addr;
+		shown_seq = seq;
+		last_point = -1;
+		st_new++; st_pic++;
+		bool known = false;
+		for (uint32_t d : displays) known |= d == addr;
+		if (addr && !known) displays[next_display++ % 4] = addr;
+	}
+	else
+		run_now++;
+	++vi_n;
+	if (*GET_GFX_INFO(VI_STATUS_REG) & 0x40)
+	{
+		const uint32_t line = *GET_GFX_INFO(VI_V_CURRENT_LINE_REG);
+		// No picture of ours at this address: nothing to count the offset from.
+		fields[line & 1] = { addr != 0, origin - addr, line, *GET_GFX_INFO(VI_V_START_REG), *GET_GFX_INFO(VI_Y_SCALE_REG) };
+	}
+	else
+		fields[0].known = fields[1].known = false;
+	if (st_vis >= 600)
+	{
+		char line[320];
+		snprintf(line, sizeof(line), "interp: nohold, last %u VIs: %u new images, %u generated ahead, no batch %u, locked %u, not replayed yet %u, waited %.2f ms x%u, "
+		         "GPU wait %.2f ms x%u, slots %u", st_vis, st_pic, st_ahead, st_none, st_locked, st_unready, st_held_n ? st_held_us / 1e3 / st_held_n : 0.0, st_held_n,
+		         st_wait_n ? st_wait / 1e6 / st_wait_n : 0.0, st_wait_n, slots);
+		itp_note_stat(line);
+		st_pic = st_ahead = st_none = st_locked = st_unready = st_wait_n = st_held_us = st_held_n = 0;
+		st_wait = 0;
+		log_stats();
+	}
+	return fresh;
+}
+
+// The game's own picture. Both fields unless the other one was scanned out on the refresh before.
+static Vulkan::ImageHandle real(const ScanoutOptions &opts)
+{
+	const int field = *GET_GFX_INFO(VI_V_CURRENT_LINE_REG) & 1;
+	if (shown_addr && both_fields(opts) && (real_field == field || real_vi + 1 != vi_n))
+	{
+		set_field(*frontend, fields[!field], shown_addr);
+		frontend->scanout(opts);
+		set_field(*frontend, fields[field], shown_addr);
+	}
+	real_field = field;
+	real_vi = vi_n;
+	return frontend->scanout(opts);
+}
+
+static void drop()
+{
+	active.release();
+	fields[0].known = fields[1].known = false;
+	loaded_seq = shown_seq = 0;
+	shown_addr = active_addr = 0;
+	last_point = -1;
+	next_display = 0;
+	memset(displays, 0, sizeof(displays));
+}
+}
+
+static void ensure_processor()
+{
+	if (unavailable() || (cp && cp_upscale == active_upscaling)) return;
+	std::lock_guard<std::mutex> lk(mtx);
+	ThreadIndex2 ti;
+	retire_spare();
+	cp.reset();
+	Ahead::drop();
+	create();
+	create_failed = !cp;
+}
+
+// Emulation thread, before a texture pack ends: the second processor goes with it, its GPU work done first. The next refresh
+// makes a new one, for the next pack or for none.
+static void pack_ends()
+{
+	std::lock_guard<std::mutex> lk(mtx);
+	if (!cp || !cp_pack.pack)
+		return;
+	ThreadIndex2 ti;
+	retire_spare();
+	cp.reset();
+	ItpPack::forget();
+	Ahead::drop();
+	for (auto &b : batches) b.release();
+	pending_count = pending_index = pending_due = pending_total = 0;
+	pending_seq = 0;
+	cp_pack = {};
+	log_cb(RETRO_LOG_INFO, "interp: second parallel-RDP ended with the texture pack.\n");
+}
+
+// On every refresh, before the repeat check: 0 as usual, 1 show the generated frame, 2 scan out the real image (repeat or not)
+static int decide()
+{
+	uint32_t origin = *GET_GFX_INFO(VI_ORIGIN_REG) & 0xffffff;
+	bool newimg = origin != last_origin;
+	int mode = 0;
+	if (unavailable())
+		return 0;
+	if (!cp || cp_upscale != active_upscaling)
+	{
+		std::lock_guard<std::mutex> lk(mtx);
+		ThreadIndex2 ti;
+		retire_spare();
+		cp.reset();
+		create();
+		if (!cp)
+		{
+			create_failed = true;
+			return 0;
+		}
+	}
+	if (++st_vis >= 600)
+		log_stats();
+	if (newimg)
+	{
+		run_prev = run_now;
+		plan_interval(run_prev);
+		run_now = 1;
+		last_origin = origin;
+		st_new++;
+	}
+	else
+		run_now++;
+	next_point = false;
+	// Real first. Select the forecast only on an actual spare VI, after
+	// observing a two-VI source interval. Never hold the next real picture.
+	static const bool forecast = getenv("N64_INTERP_CONTROL") && getenv("N64_P2_PREDICT60") &&
+	    getenv("N64_INTERP_TARGET") && !strcmp(getenv("N64_INTERP_TARGET"), "60") &&
+	    !getenv("N64_INTERP_IDENT");
+	if (forecast)
+	{
+		force_next = false;
+		if (newimg || run_now != 2 || run_prev != 2) return 0;
+	}
+	if (force_next)
+	{
+		force_next = false;
+		if (!newimg)
+		{
+			std::unique_lock<std::mutex> lk(mtx, std::try_to_lock);
+			if (lk.owns_lock() && selected_seq == pending_seq && pending_due < pending_total &&
+			    itp_real_seq_for(selected_addr) == selected_seq && itp_spare_vi(run_now, run_prev, double_refresh))
+			{
+				next_point = true;
+				hold_wait_us = wait_budget();
+				return 1;
+			}
+			st_forced++;
+			return 2;
+		}
+	}
+	if (!newimg && !forecast)
+	{
+		st_repeat++;
+		return 0;
+	}
+	if (run_prev < (double_refresh ? 1u : 2u))
+	{
+		st_short++;
+		return 0;
+	}
+	// The worker publishes Drawn and the replay batch together. Recheck after
+	// acquiring the scanout lock as another task can finish in between.
+	std::unique_lock<std::mutex> lk(mtx, std::defer_lock);
+	int wait_us = wait_budget();
+	if (!lock_in_time(lk, wait_us))
+	{
+		st_busy++;
+		return 0;
+	}
+	// Private 320-wide pilots. A 480-row range can overlap the next
+	// framebuffer. Do not fall back to an older image when its neighbor
+	// has no finished replay, and require the exact single-point sequence.
+	static const bool near_origin = getenv("N64_INTERP_CONTROL") && getenv("N64_P2_NEAR_ORIGIN");
+	unsigned skipped = 0;
+	const auto pick = [&] {
+	// The buffer the origin is in: the nearest one below it. 240-line buffers lie back to back, so the next ones are inside 480
+	// rows of the first too, and its replay was made while the screen's own buffer was scanned out: a picture from its last use.
+	uint32_t shown = 0;
+	itp_real_at(origin, &shown);
+	for (auto &d : drawn)
+	{
+		if (d.addr != shown) continue;
+		uint32_t bytes = (d.width << d.siz) >> 1;
+		if (d.seq && origin >= d.addr && origin < d.addr + bytes * 480)
+		{
+			if (near_origin && (origin - d.addr >= bytes * 2 || (!d.batched && d.seq != pending_seq)))
+			{
+				++skipped;
+				continue;
+			}
+			if (d.seq != itp_real_seq_for(d.addr)) continue;
+			bool queued = false;
+			for (auto &b : batches)
+				if (b.count && b.seq == d.seq) queued = true;
+			if (forecast && d.batched) continue;
+			if (d.batched ? queued : pending_count == 1)
+			{
+				selected_seq = d.seq;
+				selected_addr = d.addr;
+				selected_batch = d.batched;
+				mode = 1;
+				break;
+			}
+		}
+	}
+	return mode != 0;
+	};
+	pick();
+	// Dev, N64_P2_WAIT_US=<us>: a game that finishes its picture just before the refresh (Pokemon Snap: under 2 ms) has its replay
+	// still in work here. Wait that long at most: without it such a game never gets a generated picture.
+	if (!mode && wait_us > 0 && !forecast)
+	{
+		uint32_t addr = 0;
+		const uint64_t seq = itp_real_at(origin, &addr);
+		if (seq && itp_in_work(seq))
+		{
+			const auto t0 = std::chrono::steady_clock::now();
+			Ahead::queued_cv.wait_for(lk, std::chrono::microseconds(wait_us), [&] { return pick() || !itp_in_work(seq); });
+			Ahead::st_held_us += unsigned(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+			Ahead::st_held_n++;
+			wait_us -= int(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+		}
+	}
+	hold_wait_us = std::max(wait_us, 0);
+	if (near_origin)
+	{
+		static unsigned checks, bypassed, replaced;
+		bypassed += skipped && !mode;
+		replaced += skipped && mode;
+		if (++checks % 100 == 0)
+			log_cb(RETRO_LOG_INFO, "interp: near origin checks=%u rejected=%u redirected=%u\n",
+			       checks, bypassed, replaced);
+	}
+	static const bool misses = getenv("N64_INTERP_CONTROL") && getenv("N64_P2_MISS_TRACE");
+	if (!mode && misses)
+	{
+		static unsigned n;
+		if (n++ % 60 < 2)
+		{
+			uint32_t addr = 0;
+			const uint64_t seq = itp_real_at(origin, &addr);
+			char line[400];
+			int k = snprintf(line, sizeof(line), "interp: miss: origin %06x is %06x of task %llu%s; pending %u of task %llu; drawn", origin, addr,
+			                 (unsigned long long)seq, itp_in_work(seq) ? " (in work)" : "", pending_count, (unsigned long long)pending_seq);
+			for (auto &d : drawn)
+				if (d.seq && k < 340)
+					k += snprintf(line + k, sizeof(line) - k, " %06x:%llu%s(%llu)", d.addr, (unsigned long long)d.seq, d.batched ? "b" : "",
+					              (unsigned long long)itp_real_seq_for(d.addr));
+			itp_note_stat(line);
+		}
+	}
+	if (!mode)
+		st_late++;
+	return mode;
+}
+
+// The main processor started a new frame context: the second VI's image pool counts frames by it (without this it
+// never reused an image and made one a generated scanout until the driver ran out: Turnip at about 12,000 frames).
+// It also gets the options for textures as the first one does then, so a change of theirs reaches both.
+static void follow_frame_context()
+{
+	std::lock_guard<std::mutex> lk(mtx);
+	if (cp)
+	{
+		ThreadIndex2 ti;
+		send_quirks(*cp);
+		ItpPack::adopt(*cp, cp_pack);
+		cp->follow_frame_context();
+	}
+}
+
+static Vulkan::ImageHandle scanout(const ScanoutOptions &opts, bool *more = nullptr)
+{
+	std::unique_lock<std::mutex> lk(mtx, std::defer_lock);
+	int wait_us = wait_budget() / 4;
+	if (!lock_in_time(lk, wait_us) || !cp)
+	{
+		st_busy++;
+		return {};
+	}
+	ThreadIndex2 ti;
+	if (itp_real_seq_for(selected_addr) != selected_seq ||
+	    (next_point && selected_seq != pending_seq))
+		return {};
+	if (!next_point)
+	{
+		for (auto &b : batches)
+		{
+			if (!b.count || b.seq != selected_seq) continue;
+			if (last_tl) cp->wait_for_timeline(last_tl);
+			for (unsigned i = 0; i < b.block_count; ++i)
+				memcpy(mem + size_t(b.blocks[i].index) * 64, b.blocks[i].bytes, 64);
+			pending_count = pending_index = pending_due = pending_total = 0;
+			if (!enqueue_point(b.points[0])) return {};
+			for (unsigned i = 1; i < b.ready; ++i)
+				std::swap(pending[i], b.points[i]);
+			pending_count = b.ready;
+			pending_total = b.count;
+			pending_index = pending_due = 1;
+			pending_seq = b.seq;
+			b.count = 0;
+			++st_taken;
+			break;
+		}
+		if (getenv("N64_INTERP_CONTROL") && getenv("N64_P2_NEAR_ORIGIN") && pending_seq != selected_seq)
+			return {};
+		if (selected_batch ? (pending_total <= 1 || pending_seq != selected_seq) : pending_count != 1)
+			return {};
+	}
+	if (next_point)
+	{
+		// The points come one by one: the one this slot is for, or the newest replayed that has not been shown.
+		const unsigned due = pending_due++;
+		if (due >= pending_count && hold_wait_us > 0 && itp_in_work(selected_seq))
+		{
+			const auto t0 = std::chrono::steady_clock::now();
+			Ahead::queued_cv.wait_for(lk, std::chrono::microseconds(hold_wait_us), [&] { return due < pending_count || pending_seq != selected_seq || !itp_in_work(selected_seq); });
+			hold_wait_us -= int(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+		}
+		if (pending_seq != selected_seq || !pending_count) return {};
+		const unsigned i = std::min(due, pending_count - 1);
+		if (i < pending_index || !enqueue_point(pending[i]))
+			return {};
+		pending_index = i + 1;
+	}
+	static const VIRegister regs[] = { VIRegister::Control, VIRegister::Origin, VIRegister::Width, VIRegister::Intr,
+	                                   VIRegister::VCurrentLine, VIRegister::Timing, VIRegister::VSync, VIRegister::HSync,
+	                                   VIRegister::Leap, VIRegister::HStart, VIRegister::VStart, VIRegister::VBurst,
+	                                   VIRegister::XScale, VIRegister::YScale };
+	const uint32_t vals[] = { *GET_GFX_INFO(VI_STATUS_REG), *GET_GFX_INFO(VI_ORIGIN_REG), *GET_GFX_INFO(VI_WIDTH_REG),
+	                          *GET_GFX_INFO(VI_INTR_REG), *GET_GFX_INFO(VI_V_CURRENT_LINE_REG), *GET_GFX_INFO(VI_V_BURST_REG),
+	                          *GET_GFX_INFO(VI_V_SYNC_REG), *GET_GFX_INFO(VI_H_SYNC_REG), *GET_GFX_INFO(VI_LEAP_REG),
+	                          *GET_GFX_INFO(VI_H_START_REG), *GET_GFX_INFO(VI_V_START_REG), *GET_GFX_INFO(VI_V_BURST_REG),
+	                          *GET_GFX_INFO(VI_X_SCALE_REG), *GET_GFX_INFO(VI_Y_SCALE_REG) };
+	for (unsigned i = 0; i < sizeof(vals) / sizeof(vals[0]); i++)
+		cp->set_vi_register(regs[i], vals[i]);
+	auto image = cp->scanout(opts);
+	last_tl = cp->signal_timeline();
+	if (image)
+	{
+		st_shown++;
+		if (getenv("N64_P2_LINK_TRACE") && getenv("N64_INTERP_CONTROL") && getenv("N64_LS_VIDEO"))
+			log_cb(RETRO_LOG_INFO, "interp: link scan seq=%llu point=%u\n",
+			       (unsigned long long)selected_seq, next_point ? unsigned(pending_index - 1) : 0u);
+		force_next = true;
+		if (more) *more = pending_due < pending_total;
+	}
+	return image;
+}
+}
+
+// the worker thread: one generated frame's RDP stream (big-endian bytes) and the texture blocks it reads
+static bool Itp::enqueue_point(const itp_stream &point)
+{
+	static ItpPack::Use pack; // under mtx, as cp
+	pack.on = false;
+	if (!pack.open(point.first, point.last, *cp, cp_pack, cp_tiles))
+		return false;
+	const bool whole = itp_replay(point, cmd_len_lut, [](unsigned n, const uint32_t *words) {
+		if (pack.on)
+			pack.command(*cp, cp_tiles, words);
+		cp->enqueue_command(n, words);
+	});
+	last_tl = cp->signal_timeline();
+	pack.close(last_tl);
+	return whole;
+}
+
+// interp_gen.c, as a real task begins (emulation thread)
+extern "C" uint64_t itp_scissor(void) { return scissor_now; }
+
+extern "C" int itp_gpu_submit(itp_stream *points, unsigned count, const uint8_t *src,
+                              const uint32_t *blocks, unsigned nblocks, uint64_t seq,
+                              const uint32_t *cimgs, unsigned ncimg, int early)
+{
+	using namespace Itp;
+	std::unique_lock<std::mutex> lk(mtx);
+	if (!cp || !count || count > 5)
+		return 0;
+	constexpr unsigned limit = 32768;
+	const bool nohold = early != 0;
+	const bool stage = nohold || (count > 1 && getenv("N64_INTERP_CONTROL") && getenv("N64_P2_STAGE_BLOCKS"));
+	std::unique_ptr<ReplayBatch::Block[]> lease;
+	if (stage)
+	{
+		if (nblocks > limit) return 0;
+		const uint64_t epoch = copy_epoch;
+		lease.swap(copy_spare);
+		lk.unlock();
+		// Only the active worker slot and private memory are touched here.
+		if (!lease) lease.reset(new (std::nothrow) ReplayBatch::Block[limit]);
+		if (!lease) return 0;
+		for (unsigned i = 0; i < nblocks; ++i)
+		{
+			if (blocks[i] >= (8u << 20) / 64) return 0;
+			lease[i].index = blocks[i];
+			memcpy(lease[i].bytes, src + size_t(blocks[i]) * 64, 64);
+		}
+		lk.lock();
+		if (epoch != copy_epoch || !cp) return 0;
+		bool live = false;
+		for (unsigned c = 0; c < ncimg; ++c)
+			live |= itp_real_seq_for(cimgs[2 * c]) == seq;
+		if (!live) return 0;
+	}
+	ThreadIndex2 ti;
+	if (count > 1 || nohold)
+	{
+		if (!stage)
+		{
+			if (nblocks > limit) return 0;
+			for (unsigned i = 0; i < nblocks; ++i)
+				if (blocks[i] >= (8u << 20) / 64) return 0;
+		}
+		auto &b = batches[next_batch++ % 4];
+		if (stage)
+		{
+			b.blocks.swap(lease);
+			copy_spare.swap(lease);
+			if (getenv("N64_P2_LINK_TRACE") && seq % 100 == 0)
+				log_cb(RETRO_LOG_INFO, "interp: staged seq=%llu blocks=%u\n",
+				       (unsigned long long)seq, nblocks);
+		}
+		else
+		{
+			if (!b.blocks) b.blocks.reset(new (std::nothrow) ReplayBatch::Block[limit]);
+			if (!b.blocks) return 0;
+			for (unsigned i = 0; i < nblocks; ++i)
+			{
+				b.blocks[i].index = blocks[i];
+				memcpy(b.blocks[i].bytes, src + size_t(blocks[i]) * 64, 64);
+			}
+		}
+		if (b.count) ++st_missed;
+		b.ready = nohold ? 1 : count;
+		for (unsigned i = 0; i < b.ready; ++i) std::swap(b.points[i], points[i]);
+		b.seq = seq;
+		b.block_count = nblocks;
+		b.count = count;
+		b.ncimg = std::min(ncimg, 8u);
+		for (unsigned c = 0; c < b.ncimg; c++) b.cimgs[c] = cimgs[2 * c];
+		Ahead::queued_cv.notify_all();
+		++st_queued;
+	}
+	else
+	{
+	if (last_tl)
+		cp->wait_for_timeline(last_tl);
+	for (unsigned i = 0; i < nblocks; i++)
+		memcpy(mem + size_t(blocks[i]) * 64, src + size_t(blocks[i]) * 64, 64);
+	pending_count = pending_index = pending_due = pending_total = 0;
+	if (!enqueue_point(points[0]))
+		return 0;
+	for (unsigned i = 1; i < count; ++i)
+		std::swap(pending[i], points[i]);
+	pending_count = pending_total = count;
+	pending_index = pending_due = 1;
+	pending_seq = seq;
+	}
+	for (unsigned c = 0; c < ncimg; c++)
+	{
+		uint32_t addr = cimgs[2 * c], fmt = cimgs[2 * c + 1];
+		unsigned slot = 8;
+		for (unsigned j = 0; j < 8; j++)
+			if (drawn[j].addr == addr || (slot == 8 && !drawn[j].seq))
+			{
+				slot = j;
+				if (drawn[j].addr == addr)
+					break;
+			}
+		if (slot == 8)
+			slot = unsigned(seq % 8);
+		drawn[slot].addr = addr;
+		drawn[slot].seq = seq;
+		drawn[slot].batched = count > 1 || nohold;
+		drawn[slot].width = (fmt & 0xfff) + 1;
+		drawn[slot].siz = (fmt >> 19) & 3;
+	}
+	Ahead::queued_cv.notify_all();
+	return 1;
+}
+
+extern "C" void itp_gpu_append(itp_stream *point, unsigned index, uint64_t seq)
+{
+	using namespace Itp;
+	std::lock_guard<std::mutex> lk(mtx);
+	ReplayBatch *to = Ahead::loaded_seq == seq && Ahead::active.count ? &Ahead::active : nullptr;
+	for (auto &b : batches)
+		if (b.count && b.seq == seq) to = &b;
+	if (!to && pending_seq == seq && index < pending_total && index == pending_count) // on screen already, the real one waiting
+	{
+		std::swap(pending[index], *point);
+		pending_count = index + 1;
+		Ahead::queued_cv.notify_all();
+		return;
+	}
+	if (!to || index >= to->count || index != to->ready) return;
+	std::swap(to->points[index], *point);
+	to->ready = index + 1;
+}
+
+extern "C" int itr_on;
+extern "C" void itr_rdp_cmd(const uint32_t *words, unsigned n);
+#endif
+#ifdef JOEY64_INTERP_TRACE
+// Developer only, N64_GAP_TRACE=1, any game: how long before its swap a picture is finished. A buffer counts as finished at
+// the SyncFull after its last draw. lead: VIs from there to the VI that shows it. ready: ms from there to the VI before that.
+// Measures only, changes nothing.
+namespace Gap
+{
+struct Buf { uint32_t addr, bytes; bool drawn, open; unsigned fulls, resumed; uint64_t vi; int64_t ns; };
+static Buf bufs[16];
+static unsigned count, cursor;
+static Buf *cur;
+static uint64_t vi;
+static int64_t vi_ns[8];
+static uint32_t last_addr, last_origin;
+static uint64_t last_new;
+static int64_t shown_ns;                       // when the picture on screen was finished
+static unsigned passes;                        // how many tasks it took
+static bool track;                             // the picture engine wants the next finished buffer (Next, below)
+static bool trace()
+{
+	static const bool v = getenv("N64_GAP_TRACE") && *getenv("N64_GAP_TRACE") == '1';
+	return v;
+}
+static unsigned lead[6], hold[8], margin[6], early2[6], pics, stale, unknown, resumed, origins;
+// Dev N64_INTERP_AUTOHOLD=1 (with N64_INTERP_NOHOLD=1): a game that never finishes a picture two refreshes before its swap
+// gets the hold instead, so its generated pictures have a refresh to go to.
+static FramegenHold choice;
+static bool choose()
+{
+	static const bool v = getenv("N64_INTERP_AUTOHOLD") && *getenv("N64_INTERP_AUTOHOLD") == '1' &&
+	                      getenv("N64_INTERP_NOHOLD") && *getenv("N64_INTERP_NOHOLD") == '1';
+	return v && itp_on;
+}
+static unsigned new_lead, new_up;              // the picture that came on screen this VI: its lead, how long the one before was up
+static bool on()
+{
+	return trace() || track || choose();
+}
+static int64_t now()
+{
+	return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+static void command(unsigned op, const uint32_t *w)
+{
+	if (op == 0x3f)
+	{
+		const uint32_t addr = w[1] & 0xffffff;
+		const uint32_t bytes = (((w[0] & 0x3ff) + 1) << ((w[0] >> 19) & 3)) >> 1;
+		cur = nullptr;
+		for (unsigned i = 0; i < count; i++)
+			if (bufs[i].addr == addr) cur = &bufs[i];
+		if (!cur)
+		{
+			cur = &bufs[count < 16 ? count++ : cursor++ % 16];
+			*cur = {};
+			cur->addr = addr;
+		}
+		cur->bytes = bytes;
+	}
+	else if (cur && ((op >= 8 && op <= 15) || op == 0x24 || op == 0x25 || op == 0x36))
+	{
+		if (cur->fulls && !cur->open) cur->resumed++;
+		cur->drawn = cur->open = true;
+	}
+	else if (op == 0x29)
+	{
+		const int64_t t = now();
+		for (unsigned i = 0; i < count; i++)
+			if (bufs[i].open)
+			{
+				bufs[i].open = false;
+				bufs[i].fulls++;
+				bufs[i].vi = vi;
+				bufs[i].ns = t;
+			}
+	}
+}
+static unsigned bucket(int64_t ns)
+{
+	const double ms = ns / 1e6;
+	return ms < 2 ? 0 : ms < 5 ? 1 : ms < 10 ? 2 : ms < 16 ? 3 : ms < 25 ? 4 : 5;
+}
+static void tick()
+{
+	const uint32_t origin = *GET_GFX_INFO(VI_ORIGIN_REG) & 0xffffff;
+	Buf *b = nullptr;
+	for (unsigned i = 0; i < count; i++)
+		if (origin >= bufs[i].addr && origin - bufs[i].addr < bufs[i].bytes * 480 && (!b || bufs[i].addr > b->addr))
+			b = &bufs[i];
+	origins += origin != last_origin;
+	last_origin = origin;
+	vi_ns[vi % 8] = now();
+	new_up = new_lead = 0;
+	if (!b) unknown++;
+	else if (b->addr != last_addr)
+	{
+		pics++;
+		hold[std::min<uint64_t>(vi - last_new, 7)]++;
+		new_up = unsigned(std::min<uint64_t>(vi - last_new, 60));
+		last_new = vi;
+		last_addr = b->addr;
+		if (!b->drawn || b->open || !b->fulls) stale++;
+		else
+		{
+			const uint64_t n = vi - b->vi;
+			new_lead = unsigned(std::min<uint64_t>(n, 60));
+			lead[std::min<uint64_t>(n, 5)]++;
+			if (n >= 1) margin[bucket(vi_ns[(vi - 1) % 8] - b->ns)]++;
+			if (n >= 2) early2[bucket(vi_ns[(vi - 2) % 8] - b->ns)]++;
+			resumed += b->resumed != 0;
+		}
+		if (b->drawn && b->fulls)
+		{
+			shown_ns = b->ns;
+			passes = b->fulls;
+		}
+		b->drawn = false;
+		b->fulls = b->resumed = 0;
+	}
+	if (++vi % 300 == 0)
+		log_cb(RETRO_LOG_INFO, "gap: vis=%llu pics=%u origins=%u unknown=%u stale=%u resumed=%u hold1-7=%u,%u,%u,%u,%u,%u,%u "
+		       "lead0-5=%u,%u,%u,%u,%u,%u ready1=%u,%u,%u,%u,%u,%u ready2=%u,%u,%u,%u,%u,%u\n",
+		       (unsigned long long)vi, pics, origins, unknown, stale, resumed, hold[1], hold[2], hold[3], hold[4], hold[5], hold[6], hold[7],
+		       lead[0], lead[1], lead[2], lead[3], lead[4], lead[5], margin[0], margin[1], margin[2], margin[3], margin[4], margin[5],
+		       early2[0], early2[1], early2[2], early2[3], early2[4], early2[5]);
+}
+}
+
+namespace Itp
+{
+static void drop_made()
+{
+	Gap::choice.reset();
+	itp_choose_hold(0);
+	std::lock_guard<std::mutex> lk(mtx);
+	ThreadIndex2 ti;
+	Ahead::drop();
+	for (auto &b : batches) b.count = 0;
+	memset(drawn, 0, sizeof(drawn));
+	pending_count = pending_index = pending_due = pending_total = 0;
+	pending_seq = 0;
+	force_next = next_point = false;
+}
+}
+
+// The next finished picture, before the game swaps to it, for an engine that works on finished pictures (any game, any microcode).
+// Every VI: state 0 the same picture is on screen, 1 a new one that was handed over before, 2 a new one that was not.
+namespace Next
+{
+using Offer = void (*)(const retro_vulkan_image *, unsigned state);
+static Offer offer;
+static uint32_t shown, handed;                 // buffer addresses
+static uint32_t displays[4];
+static unsigned next_display, cursor;
+static Vulkan::ImageHandle images[8];
+static unsigned st_vis, st_new, st_known, st_offered;
+extern "C" __attribute__((visibility("default"))) void joey64_next_picture(Offer fn)
+{
+	if (bool(fn) != bool(offer))
+	{
+		shown = handed = 0;
+		memset(displays, 0, sizeof(displays));
+	}
+	offer = fn;
+	Gap::track = fn != nullptr;
+}
+static unsigned tick()
+{
+	const uint32_t addr = Gap::last_addr;
+	st_vis++;
+	unsigned state = 0;
+	if (addr != shown)
+	{
+		state = addr && addr == handed ? 1 : 2;
+		st_new++;
+		st_known += state == 1;
+		shown = addr;
+		handed = 0;
+		bool known = false;
+		for (uint32_t d : displays) known |= d == addr;
+		if (addr && !known) displays[next_display++ % 4] = addr;
+	}
+	if (st_vis >= 600)
+	{
+		log_cb(RETRO_LOG_INFO, "next: last %u VIs: %u new images, %u offered, %u of them shown next\n", st_vis, st_new, st_offered, st_known);
+		st_vis = st_new = st_offered = st_known = 0;
+	}
+	return state;
+}
+// The buffer finished first among those not shown yet, or 0.
+static uint32_t find()
+{
+	const Gap::Buf *best = nullptr;
+	if (!shown || handed) return 0;
+	// Not one finished before the picture on screen: the game left that one out.
+	const int64_t since = Gap::shown_ns;
+	for (unsigned i = 0; i < Gap::count; i++)
+	{
+		const Gap::Buf &b = Gap::bufs[i];
+		if (b.addr == shown || !b.drawn || b.open || !b.fulls) continue;
+		bool display = false;
+		for (uint32_t d : displays) display |= d && d == b.addr;
+		if (display && b.fulls >= Gap::passes && b.ns > since && (!best || b.ns < best->ns)) best = &b;
+	}
+	return best ? best->addr : 0;
+}
+}
+#endif
 static const uint32_t *feed_words;
 static unsigned feed_pairs;
 void feed_commands(const uint32_t *words, unsigned pairs)
@@ -6113,11 +7473,24 @@ void process_commands()
 			scissor_cmd[1] = cmd_data[2 * cmd_cur + 1];
 			scissor_sent = true;
 			scissor_stand_in = false;
+			note_scissor(scissor_cmd);
 		}
 
+#ifdef JOEY64_INTERP_TRACE
+		if (itr_on)
+			itr_rdp_cmd(&cmd_data[2 * cmd_cur], cmd_length * 2);
+		if (Gap::on())
+			Gap::command(command, &cmd_data[2 * cmd_cur]);
+		if (itp_on)
+			itp_rdp_words(&cmd_data[2 * cmd_cur], cmd_length * 2);
+#endif
 		// before the command is queued: texture packs queue the draw's replacements ahead of it
 		if (TexKeys::enabled)
 			TexKeys::track(RDP::Op(command), &cmd_data[2 * cmd_cur]);
+#ifdef JOEY64_INTERP_TRACE
+		if (TexPack::enabled && itp_started())
+			ItpPack::command(command, &cmd_data[2 * cmd_cur]); // after track: what this draw got
+#endif
 		// N64_DBG_NO_ZCLEAR=1 (measurement only, wrong pictures): fill rectangles into the depth image drawn as the colour
 		// image (every game's depth clear) are left out, so an A/B gives the most a depth-clear fast path could save.
 		static const bool no_zclear = getenv("N64_DBG_NO_ZCLEAR") && *getenv("N64_DBG_NO_ZCLEAR") == '1';
@@ -6178,6 +7551,9 @@ void process_commands()
 				       syncs_since_frame_context, (unsigned long long)words_since_frame_context, early_frame_contexts + 1);
 			early_frame_contexts++;
 			frontend->begin_frame_context();
+#ifdef JOEY64_INTERP_TRACE
+			Itp::follow_frame_context();
+#endif
 			syncs_since_frame_context = 0;
 			words_since_frame_context = 0;
 		}
@@ -6394,27 +7770,6 @@ bool init()
 // option change asking for more isn't tried again.
 static unsigned upscale_fit_cap = MaxUpscale;
 
-static unsigned upscale_samples(unsigned packed) { return Upscale(packed).samples(); }
-
-static std::string upscale_name(unsigned packed)
-{
-	const Upscale s(packed);
-	return std::to_string(s.x) + (s.x == s.y ? "x" : "x" + std::to_string(s.y));
-}
-
-static CommandProcessorFlags upscale_flags(unsigned packed)
-{
-	switch (packed)
-	{
-		case 0:
-		case 1: return 0;
-		case 2: return COMMAND_PROCESSOR_FLAG_UPSCALING_2X_BIT;
-		case 4: return COMMAND_PROCESSOR_FLAG_UPSCALING_4X_BIT;
-		case 8: return COMMAND_PROCESSOR_FLAG_UPSCALING_8X_BIT;
-		default: return (packed << COMMAND_PROCESSOR_UPSCALING_FACTOR_SHIFT) & COMMAND_PROCESSOR_UPSCALING_FACTOR_MASK;
-	}
-}
-
 static bool create_frontend()
 {
 	if (upscale_samples(upscaling) > upscale_samples(upscale_fit_cap))
@@ -6460,15 +7815,12 @@ static bool create_frontend()
 		return false;
 	}
 
-	RDP::Quirks quirks;
-	quirks.set_native_texture_lod(native_texture_lod);
-	quirks.set_native_resolution_tex_rect(native_tex_rect);
     // Only switch paths after a successful frontend build. Scale changes drain first.
     rg353p_native_active = joey_rg353p_native(active_upscaling);
     Smart::stamp_high = 0;
     Smart::marked_end[1] = Smart::marked_end[2] = 0;
     AGuard::prefix_limit[0] = AGuard::prefix_limit[1] = 0;
-	frontend->set_quirks(quirks);
+	send_quirks(*frontend);
 	if (scissor_sent)
 		frontend->enqueue_command(2, scissor_cmd); // the trackers keep theirs
 	return true;
@@ -6513,6 +7865,34 @@ void deinit()
 	retro_images.clear();
 	TexPack::stop();
 	texpack_ghq_shutdown(); // the worker is gone; the next ROM opens its own pack
+#ifdef JOEY64_INTERP_TRACE
+	{
+		std::lock_guard<std::mutex> lk(Itp::mtx);
+		Itp::ThreadIndex2 ti;
+		Itp::retire_spare();
+		Itp::cp.reset();
+		ItpPack::forget();
+		Itp::Ahead::drop();
+		for (auto &batch : Itp::batches) batch.release();
+		for (auto &img : Itp::second_images) img.reset();
+		for (auto &img : Next::images) img.reset();
+		for (auto &p : Itp::pending)
+		{
+			free(p.data);
+			p = {};
+		}
+		Itp::pending_count = Itp::pending_index = Itp::pending_due = Itp::pending_total = 0;
+		Itp::pending_seq = Itp::selected_seq = 0;
+		Itp::gpu_base = Itp::gpu_samples = 0;
+		Itp::busy_cap = 5;
+		Itp::gpu_full = false;
+		itp_set_points(1);
+		Gap::choice.reset();
+		itp_choose_hold(0);
+		Itp::next_point = Itp::force_next = false;
+		for (auto &d : Itp::drawn) d = {};
+	}
+#endif
 	frontend.reset();
 	device.reset();
 	context.reset();
@@ -6685,6 +8065,39 @@ static void joey_note_vi_area(uint32_t h_start_reg, uint32_t v_start_reg, uint32
 	}
 }
 
+#ifdef JOEY64_INTERP_TRACE
+// The VI's own picture with another buffer in place of the shown one.
+static Vulkan::ImageHandle scan_next(uint32_t shown, uint32_t next)
+{
+	frontend->set_vi_register(VIRegister::Control, *GET_GFX_INFO(VI_STATUS_REG));
+	frontend->set_vi_register(VIRegister::Origin, (*GET_GFX_INFO(VI_ORIGIN_REG) & 0xffffff) - shown + next);
+	frontend->set_vi_register(VIRegister::Width, *GET_GFX_INFO(VI_WIDTH_REG));
+	frontend->set_vi_register(VIRegister::Intr, *GET_GFX_INFO(VI_INTR_REG));
+	frontend->set_vi_register(VIRegister::VCurrentLine, *GET_GFX_INFO(VI_V_CURRENT_LINE_REG));
+	frontend->set_vi_register(VIRegister::Timing, *GET_GFX_INFO(VI_V_BURST_REG));
+	frontend->set_vi_register(VIRegister::VSync, *GET_GFX_INFO(VI_V_SYNC_REG));
+	frontend->set_vi_register(VIRegister::HSync, *GET_GFX_INFO(VI_H_SYNC_REG));
+	frontend->set_vi_register(VIRegister::Leap, *GET_GFX_INFO(VI_LEAP_REG));
+	frontend->set_vi_register(VIRegister::HStart, *GET_GFX_INFO(VI_H_START_REG));
+	frontend->set_vi_register(VIRegister::VStart, *GET_GFX_INFO(VI_V_START_REG));
+	frontend->set_vi_register(VIRegister::VBurst, *GET_GFX_INFO(VI_V_BURST_REG));
+	frontend->set_vi_register(VIRegister::XScale, *GET_GFX_INFO(VI_X_SCALE_REG));
+	frontend->set_vi_register(VIRegister::YScale, *GET_GFX_INFO(VI_Y_SCALE_REG));
+	ScanoutOptions opts;
+	opts.persist_frame_on_invalid_input = true;
+	opts.vi.aa = vi_aa;
+	opts.vi.scale = vi_scale;
+	opts.vi.dither_filter = dither_filter;
+	opts.vi.divot_filter = divot_filter;
+	opts.vi.gamma_dither = gamma_dither;
+	opts.upscale_deinterlacing = true;
+	opts.downscale_steps = downscaling_steps;
+	opts.crop_overscan_pixels = overscan;
+	auto image = frontend->scanout(opts);
+	return image && image->get_width() == width && image->get_height() == height ? image : Vulkan::ImageHandle{};
+}
+#endif
+
 void complete_frame()
 {
 	if (!frontend)
@@ -6701,6 +8114,9 @@ void complete_frame()
 	timeline_value = frontend->signal_timeline();
 	if (TexKeys::enabled)
 		TexKeys::on_frame();
+#ifdef JOEY64_INTERP_TRACE
+	ItpPack::release(Itp::cp.get());
+#endif
 
 	// New pipelines show up as the game reaches new effects; save only when there are new ones.
 	// Joey64 (2026-12-07, low-end plan 1): by time, not frames: the first save comes 2 s after the first new pipeline,
@@ -6786,6 +8202,83 @@ void complete_frame()
 		frame_valid = false; // the picture before it stays
 		return;
 	}
+#ifdef JOEY64_INTERP_TRACE
+	if (Gap::on())
+		Gap::tick();
+	// Early: finished by the middle of the time the one before it is up. GoldenEye mixes pictures of one and two refreshes and finishes all
+	// one before their swap: asking two of the longer ones turned the hold on and off, for one of their three generated pictures at 120.
+	if (Gap::choose() && Gap::new_up &&
+	    Gap::choice.picture(Gap::new_up * (Itp::double_refresh ? 2 : 1), Gap::new_lead && Gap::new_lead * 2 >= Gap::new_up))
+	{
+		log_cb(RETRO_LOG_INFO, "interp: real pictures %s\n", Gap::choice.hold ? "wait for the generated ones (none is ready before its swap)"
+		                                                                       : "on their own refresh again");
+		itp_choose_hold(Gap::choice.hold);
+		std::lock_guard<std::mutex> lk(Itp::mtx);
+		Itp::ThreadIndex2 ti;
+		Itp::Ahead::drop();
+		for (auto &b : Itp::batches) b.count = 0;
+		memset(Itp::drawn, 0, sizeof(Itp::drawn));
+		Itp::pending_count = Itp::pending_index = Itp::pending_due = Itp::pending_total = 0;
+		Itp::pending_seq = 0;
+		Itp::force_next = Itp::next_point = false;
+	}
+	if (Gap::choose() && Gap::new_up)
+	{
+		static uint32_t up2;    // of the last 32 pictures, those up two refreshes or more
+		up2 = up2 << 1 | (Gap::new_up >= 2);
+		Itp::waiting = Itp::double_refresh && Gap::choice.hold && __builtin_popcount(up2) >= 16 ? Itp::waiting + 1 : 0;
+	}
+	const bool itp_can = itp_on && !Itp::unavailable(); // without the second processor: repeats and all as with it off
+	const bool nohold = itp_can && itp_nohold();
+	bool ahead_fresh = true;
+	if (nohold)
+	{
+		Itp::ensure_processor();
+		ahead_fresh = Itp::Ahead::tick();
+	}
+	const int itp_mode = nohold ? 4 : itp_can ? Itp::decide() : 0;
+	const bool next_on = Next::offer && !itp_on;
+	const unsigned next_state = next_on ? Next::tick() : 0;
+	if (next_on && !(*GET_GFX_INFO(VI_STATUS_REG) & 0x40))      // (not interlaced: the fields share a picture)
+	{
+		retro_vulkan_image early{};
+		const uint32_t next_addr = Next::find();
+		Vulkan::ImageHandle picture;
+		if (next_addr)
+			picture = scan_next(Next::shown, next_addr);
+		if (picture)
+		{
+			early.image_view = picture->get_view().get_view();
+			early.image_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+			early.create_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+			early.create_info.image = picture->get_image();
+			early.create_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+			early.create_info.format = VK_FORMAT_R8G8B8A8_UNORM;
+			early.create_info.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+			Next::images[Next::cursor++ % 8] = picture;
+			Next::handed = next_addr;
+			Next::st_offered++;
+			// The app reads it on this refresh. One with nothing new for the screen returns below without a submit, and an
+			// image not drawn yet still holds an old picture (World Driver, Jet Force Gemini).
+			device->flush_frame();
+		}
+		Next::offer(picture ? &early : nullptr, next_state);
+	}
+	else if (next_on)
+		Next::offer(nullptr, next_state ? 2 : 0);
+	{
+		static uint32_t scanned;
+		const uint32_t origin = *GET_GFX_INFO(VI_ORIGIN_REG) & 0xffffff;
+		if (vi_dp_held && origin == scanned && !nohold)
+		{
+			frame_valid = false;
+			return;
+		}
+		scanned = origin;
+	}
+#else
+	const int itp_mode = 0;
+#endif
 	if (Dup::enabled)
 	{
 		bool same = Dup::same_as_last();
@@ -6859,7 +8352,7 @@ void complete_frame()
 			       Dup::skipped, Dup::why_vi, Dup::why_drew, Dup::why_overflow, Dup::why_hash);
 			Dup::skipped = Dup::scanned = Dup::why_vi = Dup::why_drew = Dup::why_overflow = Dup::why_hash = 0;
 		}
-		if (same)
+		if (same && !itp_mode)
 			return;
 	}
 	frame_valid = true;
@@ -6897,8 +8390,64 @@ void complete_frame()
 	opts.crop_overscan_pixels = overscan;
 	const bool joey_ws = RDP::joey_waitstats_on();
 	const auto joey_t0 = std::chrono::steady_clock::now();
+	Vulkan::ImageHandle image;
+#ifdef JOEY64_INTERP_TRACE
+	Vulkan::ImageHandle second;
+	bool more = false, second_generated = false;
+	if (itp_mode == 1)
+		image = Itp::scanout(opts, &more);
+	bool generated = bool(image);
+	if (itp_mode == 4 && !Itp::unavailable())
+	{
+		const unsigned m = Itp::double_refresh ? 2 : 1, slot = (Itp::run_now - 1) * m;
+		if (ahead_fresh)
+			image = Itp::Ahead::real(opts);
+		else
+		{
+			image = Itp::Ahead::point(slot, opts);
+			generated = bool(image);
+		}
+		if (m == 2 && (image || !ahead_fresh))
+		{
+			second = Itp::Ahead::point(slot + 1, opts);
+			second_generated = bool(second);
+			if (!image && second)
+			{
+				image = second;
+				second = {};
+				generated = true;
+				second_generated = false;
+			}
+		}
+		// The other field of the picture on screen (480i: THPS2 lost half its fields here), no generated one shown since.
+		if (!image && Itp::Ahead::moved && Itp::Ahead::last_point < 0)
+			image = Itp::Ahead::real(opts);
+		// Nothing newer: what is on screen stays. Scanning the game's buffer again would step back behind a generated one.
+		if (!image)
+		{
+			frame_valid = false;
+			return;
+		}
+	}
+	else if (generated && Itp::double_refresh)
+	{
+		if (more)
+		{
+			Itp::next_point = true;
+			second = Itp::scanout(opts);
+			second_generated = bool(second);
+		}
+		// One not replayed yet, with others to come: the first stays up. The real picture now would be followed by an older one.
+		if (!second && !(more && Itp::pending_due < Itp::pending_total))
+		{
+			second = frontend->scanout(opts);
+			Itp::force_next = false;
+		}
+	}
+	if (!image)
+#endif
+		image = frontend->scanout(opts);
 	++work_window.scanned;
-	auto image = frontend->scanout(opts);
 	if (joey_ws)
 	{
 		static uint64_t scan_ns = 0;
@@ -6976,19 +8525,34 @@ void complete_frame()
 	height = image->get_height();
 	retro_image_handles[index] = image;
 
+#ifdef JOEY64_INTERP_TRACE
+	const unsigned held = itp_can && !itp_nohold() ? 4u : 0u; // the real pictures wait for the generated ones: the app's delay count needs it
+	if (Itp::stage_pair && itp_on)
+	{
+		if (second && second->get_width() == width && second->get_height() == height)
+		{
+			auto extra = retro_images[index];
+			extra.create_info.image = second->get_image();
+			extra.image_view = second->get_view().get_view();
+			Itp::second_images[Itp::second_cursor++ % 8] = second;
+			Itp::stage_pair(&extra, (generated ? 1u : 0u) | (second_generated ? 2u : 0u) | held);
+		}
+		else Itp::stage_pair(nullptr, (generated ? 1u : 0u) | held);
+	}
+#endif
 	end_ts = device->write_calibrated_timestamp();
 	device->register_time_interval("Emulation", begin_ts, end_ts, "frame");
 	begin_ts.reset();
 	end_ts.reset();
 
-	RDP::Quirks quirks;
-	quirks.set_native_texture_lod(native_texture_lod);
-	quirks.set_native_resolution_tex_rect(native_tex_rect);
-	frontend->set_quirks(quirks);
+	send_quirks(*frontend);
 
 	apply_upscaling_change();
 	if (frontend)
 		frontend->begin_frame_context();
+#ifdef JOEY64_INTERP_TRACE
+		Itp::follow_frame_context();
+#endif
 	syncs_since_frame_context = 0;
 	words_since_frame_context = 0;
 }
@@ -7004,6 +8568,11 @@ bool parallel_create_device(struct retro_vulkan_context *frontend_context, VkIns
 		return false;
 
 	::RDP::context.reset(new Vulkan::Context);
+#ifdef JOEY64_INTERP_TRACE
+	// interpolation P2: 0 the emulation thread and the main ring, 1 the second processor's ring, 2 the emulation thread
+	// while it drives the second processor
+	::RDP::context->set_num_thread_indices(3);
+#endif
 
 	::Vulkan::Context::SystemHandles handles;
 
@@ -7355,10 +8924,7 @@ extern "C" __attribute__((visibility("default"))) int joey64_rdp_warmup(PFN_vkGe
 					       proc->forwarding_possible() ? "copied (not imported)" : "imported");
 					if (proc->device_is_supported())
 					{
-						RDP::Quirks quirks;
-						quirks.set_native_texture_lod(native_texture_lod);
-						quirks.set_native_resolution_tex_rect(native_tex_rect);
-						proc->set_quirks(quirks);
+						send_quirks(*proc);
 						// Joey64 (2026-12-19, launch handoff): the stop ask's save, while builds may still run (the game's
 						// own periodic save reads the cache the same way). The size can grow between the two calls: retried.
 						RDP::joey_warm_checkpoint = [&]() {

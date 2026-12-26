@@ -886,9 +886,9 @@ private:
 
 	bool flush_graphics_pipeline(bool synchronous);
 	bool flush_compute_pipeline(bool synchronous);
-	void flush_descriptor_sets();
+	bool flush_descriptor_sets();
 	void begin_graphics();
-	void flush_descriptor_set(
+	bool flush_descriptor_set(
 		uint32_t set, VkDescriptorSet *sets,
 		uint32_t &first_set, uint32_t &set_count,
 		uint32_t *dynamic_offsets, uint32_t &num_dynamic_offsets);

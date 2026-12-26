@@ -113,5 +113,11 @@ static const struct f3dex2_build l_b_turok = {
 static const struct hle_dead_range l_dead_turok[] = { F3DEX2_DEAD_RANGES, { 0x2d0, 0x2d8 } };      /* (the point-light pass's scratch: the colours of a pair, written before every read) */
 HLE_UCODE(l_turok) = { .id = 0x7847866d95f40933ull, .name = "F3DEX.NoN fifo 2.05 (Turok 2, Turok 3, Turok: Rage Wars, Armorines, South Park)", .fam = &f3dex2_fam, .fam_data = &l_b_turok,
     .ring_off = 0xfe8, .dead = l_dead_turok, .n_dead = F3DEX2_N_DEAD_OUT + 1 };
+/* F3DEX.NoN fifo 2.05 without the point lights (The New Tetris): F3DEX 2.06's text with the NoN mask and the 2.04 clipper reciprocal, its vertex code 8 bytes earlier. The record is the derivation's
+ * (EXACT, primary l_b_ex2_206, no unexplained word); 1536 real tasks replayed equal to the JIT's before each latch. */
+static const struct f3dex2_build l_b_ex2_205n = {
+    .head = 0x18c, .copy = 0x208, .sync = 0x20c, .segcopy = 0x218, .ef = 0x238, .ed = 0x244, .tri1 = 0x7ac, .tri2 = 0x7a4, .vtx = 0x4e8,
+    .mtx = 0x0f0, .geom = 0x1d0, .enddl = 0x1e4, .half2 = 0x1f8, .modvtx = 0xc6c, .culldl = 0xc2c, .branchz = 0xc54, .zex = 1, .clip204 = 1, .bz_z = 1, .reject_mask = 0x70b0, .load_key = 0xe72e59bba43c0541ull };
+HLE_UCODE(l_ex2_1393) = { .id = 0x139348abec82deadull, .name = "F3DEX.NoN fifo 2.05 (The New Tetris)", .fam = &f3dex2_fam, .fam_data = &l_b_ex2_205n, F3DEX2_DEAD };
 
 #endif

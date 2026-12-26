@@ -11,6 +11,12 @@
 #include "hle/probe.h"
 #include "prsp_bridge.h"
 #include "ustats.h"
+#ifdef JOEY64_INTERP_TRACE
+#include "interp_trace.h"
+#define ITR_OFFER() (itr_offered = 1, itr_offer_id = u->id)
+#else
+#define ITR_OFFER() ((void)0)
+#endif
 
 static const char *const l_family[] = { "other", "F3D", "F3DEX", "F3DEX2" };
 
@@ -33,7 +39,7 @@ bool armlet_gfx_try_native(struct armlet_ctx *c)
             return false;
         u = armlet_gfx_identify_continued(c);
         n = armlet_gfx_native_find(u->id);
-        return n && armlet_gfx_allowed(&c->cfg, u->id) && n->run(c, u) != 0;
+        return n && armlet_gfx_allowed(&c->cfg, u->id) && (ITR_OFFER(), n->run(c, u)) != 0;
 #else
         return false;
 #endif
@@ -45,7 +51,7 @@ bool armlet_gfx_try_native(struct armlet_ctx *c)
         /* a yielded task resumed (Gauntlet Legends: the audio task takes the RSP in the middle of nearly every graphics task): a family that takes it up runs it (the boot code's
          * restore on the interpreter, hle_core.c); no probe, no counting of tasks */
 #ifdef ARMLET_NATIVE
-        return n && armlet_gfx_allowed(&c->cfg, u->id) && n->run(c, u) != 0;
+        return n && armlet_gfx_allowed(&c->cfg, u->id) && (ITR_OFFER(), n->run(c, u)) != 0;
 #else
         return false;
 #endif
@@ -65,19 +71,23 @@ bool armlet_gfx_try_native(struct armlet_ctx *c)
     armlet_ustats_offer(c, u, n != 0);
 #ifdef ARMLET_NATIVE
     if (!armlet_gfx_native_find(u->id) || !armlet_gfx_allowed(&c->cfg, u->id))
-        armlet_wide_task_jit(c);
+        {
+            const int locked = armlet_wide_lock();
+            armlet_wide_task_jit(c);
+            armlet_wide_unlock(locked);
+        }
 #endif
     if (!n || !armlet_gfx_allowed(&c->cfg, u->id))
         return false;
     if (armlet_ustats_on) {
         uint64_t t0 = armlet_ustats_now();
-        bool ok = n->run(c, u) != 0;
+        bool ok = (ITR_OFFER(), n->run(c, u)) != 0;
         armlet_ustats_result(ok, armlet_ustats_now() - t0);
         if (!ok && c->cfg.probe)
             armlet_probe_declined(c, u);
         return ok;
     }
-    if (n->run(c, u) != 0)
+    if ((ITR_OFFER(), n->run(c, u)) != 0)
         return true;
     if (c->cfg.probe)
         armlet_probe_declined(c, u);

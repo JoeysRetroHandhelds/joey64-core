@@ -54,6 +54,7 @@ enum CommandProcessorFlagBits
 	COMMAND_PROCESSOR_FLAG_SUPER_SAMPLED_READ_BACK_BIT = 1 << 5,
 	COMMAND_PROCESSOR_FLAG_SUPER_SAMPLED_DITHER_BIT = 1 << 6,
 	COMMAND_PROCESSOR_FLAG_NO_HOST_IMPORT_BIT = 1 << 7, // RDRAM is copied for the GPU even where it could be imported
+	COMMAND_PROCESSOR_FLAG_SECOND_BIT = 1 << 16, // draws beside the game's own processor (interpolation), into other memory
 	// Bits 8-15: the upscale itself (Upscale's packed form), for one without a bit of its own (3, 5, 6, 7, or one factor
 	// across and another down); 0 for the others.
 	COMMAND_PROCESSOR_UPSCALING_FACTOR_SHIFT = 8,
@@ -200,6 +201,9 @@ public:
 	const uint8_t *debug_write_mask() { return renderer.debug_write_mask(); }
 	void idle();
 	void begin_frame_context();
+	// Joey64: a second processor on a device that another processor drives (interpolation) never calls
+	// begin_frame_context(); its VI follows that one's frame contexts with this, so its image pool reuses and trims.
+	void follow_frame_context();
 
 	// Builds the compute pipelines an earlier run listed, ahead of their first
 	// use, and returns once those a draw cannot do without are built (the rest
@@ -254,6 +258,12 @@ public:
 	void *texpack_grow(unsigned height, unsigned copy_rows, size_t &row_pitch, const std::function<bool()> &give_up);
 	// Emulation thread, before any set_tile_replace that may name the grown rows: queues a grow the loader asked for.
 	void texpack_grow_poll();
+	// What the replacements are in now, for a second processor (share_texpack). After enable_texpack, or on the loader's
+	// thread after texpack_grow.
+	void get_texpack(Vulkan::LinearHostImageHandle &image, Vulkan::BufferHandle &texels) const;
+	// Draws from here on read another processor's replacements (same device): the TEXPACK shaders over its image or buffer,
+	// no memory of its own. Again after each grow. Its owner keeps what these draws name until they are through.
+	void share_texpack(Vulkan::LinearHostImageHandle image, Vulkan::BufferHandle texels);
 	void set_tile_replace(uint32_t tile, bool present, uint32_t offset, uint32_t size, uint32_t orig, bool mips = false);
 
 	// Interact with memory.
@@ -327,6 +337,10 @@ private:
 	std::unique_ptr<ShaderBank> shader_bank;
 	std::unique_ptr<TexpackShaderBank> texpack_bank;
 	Vulkan::LinearHostImageHandle texpack_image;
+	Vulkan::BufferHandle texpack_texels;
+	// share_texpack's, on their way to the command thread (under texpack_grow_lock)
+	Vulkan::LinearHostImageHandle texpack_shared_image;
+	Vulkan::BufferHandle texpack_shared_texels;
 #endif
 	// Texture-pack growth: the loader's request, run on the command thread (texpack_grow_run).
 	struct TexpackGrow
@@ -342,6 +356,7 @@ private:
 	TexpackGrow texpack_grow_req;
 	std::atomic<bool> texpack_grow_wanted{false};
 	void texpack_grow_run();
+	void texpack_share_run();
 
 	// Tear-down order is important here.
 	Renderer renderer;
@@ -403,14 +418,15 @@ private:
 	struct FenceExecutor
 	{
 		static constexpr const char *joey_thread_name = "j64-rdp-fence";
-		explicit inline FenceExecutor(Vulkan::Device *device_, uint64_t *ptr, uint64_t *draws_ptr)
-			: device(device_), value(ptr), landed_draws(draws_ptr)
+		explicit inline FenceExecutor(Vulkan::Device *device_, uint64_t *ptr, uint64_t *draws_ptr, bool game_)
+			: device(device_), value(ptr), landed_draws(draws_ptr), game(game_)
 		{
 		}
 
 		Vulkan::Device *device;
 		uint64_t *value;
 		uint64_t *landed_draws;
+		bool game; // the forwarded writes, kept pictures and depth snapshots are of this one's RDRAM and timeline only
 		bool is_sentinel(const CoherencyOperation &work) const;
 		void perform_work(CoherencyOperation &work);
 		void notify_work_locked(const CoherencyOperation &work);
