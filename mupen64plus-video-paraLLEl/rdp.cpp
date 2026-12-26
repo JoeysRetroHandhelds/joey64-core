@@ -7021,6 +7021,9 @@ static void pack_ends(bool any)
 	std::lock_guard<std::mutex> lk(mtx);
 	if (!cp || !(cp_pack.pack || any))
 		return;
+	// The real picture still to be shown after a generated one was drawn by the renderer that goes: the next renderer only has it
+	// at native size, with the old textures, and a paused game's redraw took it for the first one with the new pack.
+	force_next = next_point = false;
 	ThreadIndex2 ti;
 	retire_spare();
 	cp.reset();
