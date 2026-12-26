@@ -4260,6 +4260,13 @@ void Renderer::init_tile_hide()
 		coarse_clear_program = device->request_program(coarse_clear, sizeof(coarse_clear), &clear);
 		if (!lean_program || !lean_hide_program || !coarse_clear_program)
 			lean_program = lean_hide_program = coarse_clear_program = nullptr;
+		else
+		{
+			// By name, so a saved pipeline list still finds them after a core update.
+			device->tag_program(lean_program, "joey.lean_binning");
+			device->tag_program(lean_hide_program, "joey.lean_hide_binning");
+			device->tag_program(coarse_clear_program, "joey.coarse_clear");
+		}
 		LOGI("lean binning %c: %s (subgroup %d, 32-bit storage %d), scale %ux%u\n", *le, lean_program ? "on" : "failed", int(sg), int(ns), caps.scale.x, caps.scale.y);
 	}
 	hide.between = caps.upscaling > 1;
@@ -7635,7 +7642,8 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 
 		set_tile_binning_constants(cmd, upscaled != 0);
 		uint32_t subgroup_size = device->get_device_features().vk11_props.subgroupSize;
-		cmd.set_program(shader_bank->tile_binning_combined);
+		// With lean binning on, its two programs stand in for the plain and the hiding one.
+		cmd.set_program(lean_program ? lean_program : shader_bank->tile_binning_combined);
 		if (caps.subgroup_tile_binning)
 		{
 			if (supports_subgroup_size_control(32, subgroup_size))
@@ -7651,12 +7659,18 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 		// Tile hiding (submit_tile_hide): the same constants and one more. The plain one stays, for passes that drop nothing.
 		if (hide_program && !native_only)
 		{
-			cmd.set_program(hide_program);
+			cmd.set_program(lean_hide_program ? lean_hide_program : hide_program);
 			cmd.set_specialization_constant_mask(0xff);
 			cmd.set_specialization_constant(7, tile_hide_memory(upscaled != 0));
 			add();
 		}
 		cmd.enable_subgroup_size_control(false);
+		if (coarse_clear_program)
+		{
+			cmd.set_program(coarse_clear_program);
+			cmd.set_specialization_constant_mask(0);
+			add();
+		}
 
 		if (!caps.ubershader)
 		{
