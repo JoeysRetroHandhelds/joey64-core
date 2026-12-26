@@ -395,7 +395,7 @@ private:
 #define JOEY_RDP_MAX_PRIMS 992
 #endif
 // Span setups a pass can hold (upstream 32 * 1024). 64K since 2026-12-11 so a 992-primitive pass does not end on the
-// span buffer at ~497 primitives; passes of 512 or fewer primitives still end at 32K (joey_max_span_setups()), as before.
+// span buffer at ~497 primitives; passes of 512 or fewer primitives still end at 32K (Renderer::max_span_setups()), as before.
 #ifndef JOEY_RDP_MAX_SPAN_SETUPS
 #define JOEY_RDP_MAX_SPAN_SETUPS (64 * 1024)
 #endif

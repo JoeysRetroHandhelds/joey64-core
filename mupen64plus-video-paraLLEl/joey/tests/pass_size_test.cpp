@@ -1,0 +1,54 @@
+// Joey64: pass_size.h's rule on a PC. sh pass_size_test.sh
+#include "../pass_size.h"
+#include <stdio.h>
+
+static int failed;
+
+static void is(const char *what, const RDP::PassSize &r, unsigned prims, unsigned idle, bool lean)
+{
+	if (r.prims == prims && r.idle == idle && r.lean == lean)
+		return;
+	printf("FAILED: %s: %u/%u/%d, should be %u/%u/%d\n", what, r.prims, r.idle, int(r.lean), prims, idle, int(lean));
+	failed++;
+}
+
+static RDP::PassSize at(const char *lean_at, const char *max_prims, unsigned x, unsigned y, bool can = true)
+{
+	return RDP::joey_pass_size(lean_at, max_prims, nullptr, nullptr, x, y, 992, can);
+}
+
+int main()
+{
+	// The measured scales.
+	is("4 at 4x", at("4", "512", 4, 4), 992, 256, true);
+	is("2_4 at 2x", at("2_4", "512", 2, 2), 992, 256, true);
+	is("2_4 at 4x", at("2_4", "512", 4, 4), 992, 256, true);
+	is("1 at 1x", at("1", "512", 1, 1), 992, 256, true);
+	// The steps in between: 3.5x is 3 across and 4 down, 1.5x 1 and 2, 2.5x 2 and 3.
+	is("4 at 3.5x", at("4", "512", 3, 4), 512, 0, false);
+	is("2_4 at 1.5x", at("2_4", "512", 1, 2), 512, 0, false);
+	is("2_4 at 2.5x", at("2_4", "512", 2, 3), 512, 0, false);
+	// Every other scale, also one changed to while running: the size that was set.
+	const unsigned others[] = { 1, 2, 3, 5, 6, 8, 9 };
+	for (unsigned s : others)
+	{
+		is("4 elsewhere", at("4", "512", s, s), 512, 0, false);
+		is("4 elsewhere, 256 set", at("4", "256", s, s), 256, 0, false);
+	}
+	is("14 isn't 4", at("14", "512", 4, 4), 512, 0, false);
+	// Off, or can't.
+	is("0 at 4x", at("0", "512", 4, 4), 512, 0, false);
+	is("no lean programs", at("4", "512", 4, 4, false), 512, 0, false);
+	is("a build of 512", RDP::joey_pass_size("4", "512", nullptr, nullptr, 4, 4, 512, true), 512, 0, false);
+	is("list not readable", at("x4", "512", 4, 4), 512, 0, false);
+	// Without a list the single switches count at every scale; with one they don't.
+	is("nothing set", at(nullptr, nullptr, 4, 4), 256, 0, false);
+	is("empty list", at("", "992", 1, 1), 992, 0, false);
+	is("single switches", RDP::joey_pass_size(nullptr, "992", "2", "256", 3, 4, 992, true), 992, 256, true);
+	is("single switches beside a list", RDP::joey_pass_size("4", "512", "2", "256", 8, 8, 992, true), 512, 0, false);
+	is("a size that isn't one", at(nullptr, "500", 1, 1), 256, 0, false);
+	is("a size past the build", at(nullptr, "1024", 1, 1), 256, 0, false);
+	if (!failed)
+		printf("pass size: all fine\n");
+	return failed != 0;
+}

@@ -1,0 +1,64 @@
+// pass_size.h: how many primitives a render pass takes before a forced flush, and whether its binning is the lean one, for
+// the scale a renderer draws at. Decided when the renderer is made, so a resolution changed while running (which makes a new
+// one), a cap or a step down out of memory all get their own. Checked by tests/pass_size_test.sh.
+#ifndef JOEY_PASS_SIZE_H
+#define JOEY_PASS_SIZE_H
+
+#include <stdlib.h>
+
+namespace RDP
+{
+struct PassSize
+{
+	unsigned prims = 256; // a pass ends at this many
+	unsigned idle = 0;    // and at this many while the GPU has nothing submitted (0: off)
+	bool lean = false;    // the coarse masks are cleared first and the binning leaves early (tile_hide.inc's lean programs)
+};
+
+// Is [x]x[y] in [list]: whole factors by "_", "2_4" for 2x and 4x. A step with different factors across and down never is.
+static inline bool joey_scale_listed(const char *list, unsigned x, unsigned y)
+{
+	if (!list || x != y || x == 0)
+		return false;
+	while (*list)
+	{
+		char *end;
+		const unsigned long v = strtoul(list, &end, 10);
+		if (end == list)
+			return false;
+		if (v == x)
+			return true;
+		if (*end != '_')
+			return false;
+		list = end + 1;
+	}
+	return false;
+}
+
+// The switches as they are set (null: not set). [most]: the largest pass the build holds. [can_lean]: the lean programs can
+// be used at all (tile hiding on, no ubershader).
+// N64_RDP_LEAN_AT=<factors>: lean, 992 and 256 while idle at these scales; N64_RDP_MAX_PRIMS and the plain binning at every
+// other. "0" is no scale. Not set: N64_RDP_LEAN_BIN, N64_RDP_MAX_PRIMS and N64_RDP_IDLE_PRIMS each count at every scale.
+static inline PassSize joey_pass_size(const char *lean_at, const char *max_prims, const char *lean_bin, const char *idle_prims,
+                                      unsigned x, unsigned y, unsigned most, bool can_lean)
+{
+	PassSize r;
+	const unsigned long n = max_prims && *max_prims ? strtoul(max_prims, nullptr, 0) : 0;
+	if (n >= 32 && n <= most && n % 32 == 0)
+		r.prims = unsigned(n);
+	if (lean_at && *lean_at)
+	{
+		if (can_lean && most >= 992 && joey_scale_listed(lean_at, x, y))
+		{
+			r.prims = 992;
+			r.idle = 256;
+			r.lean = true;
+		}
+		return r;
+	}
+	r.lean = can_lean && lean_bin && *lean_bin == '2';
+	r.idle = idle_prims && *idle_prims ? unsigned(strtoul(idle_prims, nullptr, 0)) : 0;
+	return r;
+}
+}
+#endif

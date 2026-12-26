@@ -296,6 +296,7 @@ bool Renderer::init_renderer(const RendererOptions &options)
 	}
 
 	init_blender_lut();
+	init_pass_size(options);
 	if (!init_buffers(options))
 		return false;
 	// The super-sampled write masks: a buffer of their own, bound at set 0 binding 9 of every depth_blend, ubershader and
@@ -563,30 +564,28 @@ int Renderer::resolve_shader_define(const char *name, const char *define) const
 		return 0;
 }
 
-// Joey64 (ten ideas #3): primitives a render pass takes before a forced flush, N64_RDP_MAX_PRIMS=<n> (a multiple of 32, at
-// most Limits::MaxPrimitives); 256 (upstream's) unless set. The app sets it since 2026-12-11 (GpuRules): 512 on every GPU,
-// 992 on Mali except the G615. (Run against run on 2026-12-06, before the 64K span setups, 512 was flat to 1% slower on the
-// Pocket Block, Flip and RG353P and 4-7% slower on the RG 55G1.)
-static unsigned joey_max_prims()
+// Joey64 (ten ideas #3): primitives a render pass takes before a forced flush, by the scale drawn at (joey/pass_size.h):
+// N64_RDP_MAX_PRIMS=<n> (a multiple of 32, at most Limits::MaxPrimitives; 256, upstream's, unless set), or 992 with the lean
+// binning at the scales in N64_RDP_LEAN_AT. The app sets both by GPU (GpuRules). Before init_buffers, which sizes by it.
+void Renderer::init_pass_size(const RendererOptions &options)
 {
-	static const unsigned n = [] {
-		const char *e = getenv("N64_RDP_MAX_PRIMS");
-		unsigned v = e && *e ? unsigned(strtoul(e, nullptr, 0)) : 0;
-		if (v < 32 || v > Limits::MaxPrimitives || (v % 32) != 0)
-			v = 256;
-		if (e && *e)
-			LOGI("parallel-RDP: %u primitives a pass (N64_RDP_MAX_PRIMS)\n", v);
-		return v;
-	}();
-	return n;
+	const char *at = getenv("N64_RDP_LEAN_AT"), *hide_env = getenv("N64_RDP_TILE_HIDE");
+	const bool can_lean = !caps.ubershader && hide_env && atoi(hide_env) >= 1 &&
+	                      ImplementationConstants::TileWidth == 8 && ImplementationConstants::TileHeight == 8;
+	pass_size = joey_pass_size(at, getenv("N64_RDP_MAX_PRIMS"), getenv("N64_RDP_LEAN_BIN"), getenv("N64_RDP_IDLE_PRIMS"),
+	                           options.upscaling.x, options.upscaling.y, Limits::MaxPrimitives, can_lean);
+	LOGI("parallel-RDP: %u primitives a pass at %ux%u%s%s\n", pass_size.prims, options.upscaling.x, options.upscaling.y,
+	     at && *at ? ", N64_RDP_LEAN_AT=" : "", at && *at ? at : "");
+	if (pass_size.idle)
+		LOGI("parallel-RDP: a pass ends at %u primitives while the GPU is idle\n", pass_size.idle);
 }
 
 // Joey64 (2026-12-11): span setups a pass takes before a forced flush. Upstream's 32K for passes of up to 512 primitives
 // (unchanged behaviour at 256 and 512); the whole buffer (Limits::MaxSpanSetups, 64K) above that, so a 992-primitive pass
 // ends on the triangle count rather than the span buffer.
-static unsigned joey_max_span_setups()
+unsigned Renderer::max_span_setups() const
 {
-	return joey_max_prims() > 512 ? Limits::MaxSpanSetups : std::min(Limits::MaxSpanSetups, 32u * 1024u);
+	return pass_size.prims > 512 ? Limits::MaxSpanSetups : std::min(Limits::MaxSpanSetups, 32u * 1024u);
 }
 
 bool Renderer::init_buffers(const RendererOptions &options)
@@ -600,7 +599,7 @@ bool Renderer::init_buffers(const RendererOptions &options)
 	static_assert(Limits::MaxPrimitives < (32 * 32), "MaxPrimitives must be less than 1024 (group_mask shifts by the group count).");
 
 	info.size = sizeof(uint32_t) *
-	            (joey_max_prims() / 32) *
+	            (pass_size.prims / 32) *
 	            (caps.max_width / ImplementationConstants::TileWidth) *
 	            (caps.max_height / ImplementationConstants::TileHeight);
 
@@ -617,7 +616,7 @@ bool Renderer::init_buffers(const RendererOptions &options)
 	if (!caps.ubershader)
 	{
 		info.size = sizeof(uint32_t) *
-		            (joey_max_prims() / 32) *
+		            (pass_size.prims / 32) *
 		            (caps.max_width / ImplementationConstants::TileWidth) *
 		            (caps.max_height / ImplementationConstants::TileHeight);
 
@@ -2894,24 +2893,10 @@ unsigned Renderer::pass_max_prims() const
 			LOGI("parallel-RDP: tight tile word spacing (N64_RDP_TIGHT_BIN)\n");
 		return v;
 	}();
-	const unsigned n = unsigned(num_triangles()), most = joey_max_prims();
+	const unsigned n = unsigned(num_triangles()), most = pass_size.prims;
 	if (!tight || n == 0)
 		return most;
 	return std::min(most, n <= 128 ? 128u : n <= 256 ? 256u : n <= 512 ? 512u : most);
-}
-
-// Dev N64_RDP_IDLE_PRIMS=<n> (measuring): a pass ends at n triangles instead of joey_max_prims() while the GPU has nothing
-// submitted, so it starts drawing instead of waiting for a big pass to fill. Unset or 0: off.
-static unsigned joey_idle_prims()
-{
-	static const unsigned n = [] {
-		const char *e = getenv("N64_RDP_IDLE_PRIMS");
-		const unsigned v = e && *e ? unsigned(strtoul(e, nullptr, 0)) : 0;
-		if (e && *e)
-			LOGI("parallel-RDP: a pass ends at %u primitives while the GPU is idle (N64_RDP_IDLE_PRIMS)\n", v);
-		return v;
-	}();
-	return n;
 }
 
 bool Renderer::need_flush() const
@@ -2922,17 +2907,17 @@ bool Renderer::need_flush() const
 			(stream.tile_info_state_cache.size() + 8 > Limits::MaxTileInfoStates);
 
 	// Joey64 (2026-12-06 fix for 0c9b6e6): the stream caches hold Limits::MaxPrimitives (512) but the tile-binning
-	// buffers and the shaders' MAX_PRIMITIVES take joey_max_prims() (256 unless N64_RDP_MAX_PRIMS is set), so a pass
+	// buffers and the shaders' MAX_PRIMITIVES take pass_size.prims (joey/pass_size.h), so a pass
 	// must flush there: with full() a pass took up to 512 triangles, the ones past 256 were never binned (whole
 	// tiles undrawn: Super Mario 64, Banjo-Kazooie, Tony Hawk 2 on the RG 476H, RG 55G1, Pocket Block, Odin 3 Portal)
 	// and their binning writes ran past the buffers.
-	const unsigned idle_prims = joey_idle_prims();
+	const unsigned idle_prims = pass_size.idle; // the GPU has nothing to do: it starts drawing instead of waiting for a big pass
 	bool triangle_full =
-			stream.triangle_setup.size() >= joey_max_prims() ||
+			stream.triangle_setup.size() >= pass_size.prims ||
 			(idle_prims != 0 && stream.triangle_setup.size() >= idle_prims &&
 			 active_submissions.load(std::memory_order_relaxed) == 0);
 	bool span_info_full =
-			(stream.span_info_jobs.size() * ImplementationConstants::DefaultWorkgroupSize + Limits::MaxHeight > joey_max_span_setups());
+			(stream.span_info_jobs.size() * ImplementationConstants::DefaultWorkgroupSize + Limits::MaxHeight > max_span_setups());
 	bool max_shaded_tiles =
 			(stream.max_shaded_tiles + joey_tile_reserve(stream.scissor_state) > caps.max_num_tile_instances);
 
@@ -3290,7 +3275,7 @@ void Renderer::rg353_bind(Vulkan::CommandBuffer &cmd, unsigned selected, bool fo
     cmd.set_specialization_constant(3, st.combiner[1].rgb);
     cmd.set_specialization_constant(4, st.combiner[1].alpha);
     cmd.set_specialization_constant(5, st.dither | (st.texture_size << 8u) | (st.texture_fmt << 16u));
-    cmd.set_specialization_constant(6, joey_max_prims());
+    cmd.set_specialization_constant(6, pass_size.prims);
     cmd.set_specialization_constant(7, uint32_t(force_write_mask || !is_host_coherent));
 }
 
@@ -3398,7 +3383,7 @@ void Renderer::overlay_bind(Vulkan::CommandBuffer &cmd, unsigned selected, bool 
     (void)selected;
     cmd.set_program(use_overmix ? overmix_program : overlay_program);
     cmd.set_specialization_constant_mask(0xc0);
-    cmd.set_specialization_constant(6, joey_max_prims());
+    cmd.set_specialization_constant(6, pass_size.prims);
     cmd.set_specialization_constant(7, uint32_t(force_write_mask || !is_host_coherent));
 }
 
@@ -4231,9 +4216,8 @@ void Renderer::init_tile_hide()
 	                        : device->request_program(th_binning_sg0_ns0, sizeof(th_binning_sg0_ns0), &layout));
 	if (hide_program)
 		device->tag_program(hide_program, "joey.tile_hide_binning");
-	const char *le = getenv("N64_RDP_LEAN_BIN");
 	lean_program = lean_hide_program = coarse_clear_program = nullptr;
-	if (le && *le == '2')
+	if (pass_size.lean)
 	{
 		auto stock = shader_bank->tile_binning_combined->get_shader(Vulkan::ShaderStage::Compute)->get_layout();
 		if (caps.scale.any())
@@ -4267,7 +4251,7 @@ void Renderer::init_tile_hide()
 			device->tag_program(lean_hide_program, "joey.lean_hide_binning");
 			device->tag_program(coarse_clear_program, "joey.coarse_clear");
 		}
-		LOGI("lean binning %c: %s (subgroup %d, 32-bit storage %d), scale %ux%u\n", *le, lean_program ? "on" : "failed", int(sg), int(ns), caps.scale.x, caps.scale.y);
+		LOGI("lean binning 2: %s (subgroup %d, 32-bit storage %d), scale %ux%u\n", lean_program ? "on" : "failed", int(sg), int(ns), caps.scale.x, caps.scale.y);
 	}
 	hide.between = caps.upscaling > 1;
 	LOGI("tile hide: %s (subgroup %d, 32-bit storage %d), scale %u%s%s%s\n", hide_program ? "on" : "failed", int(sg), int(ns), caps.upscaling,
@@ -4275,7 +4259,7 @@ void Renderer::init_tile_hide()
 	     caps.super_sample_readback ? ", super-sampled read-back" : "");
 }
 
-// N64_RDP_LEAN_BIN: the pass's coarse masks go to 0 before its binning, which then leaves groups no primitive touches alone.
+// Lean binning (PassSize::lean): the pass's coarse masks go to 0 before its binning, which then leaves groups no primitive touches alone.
 // The caller waits for it before binning.
 void Renderer::submit_coarse_clear(Vulkan::CommandBuffer &cmd, bool upscale)
 {
@@ -5197,8 +5181,8 @@ void Renderer::maintain_queues()
 	if (pending_render_passes >= max_passes ||
 	    (ssrb_live() && pending_render_passes_upscaled >= max_passes))
 		why = 1;
-	else if (pending_primitives >= joey_max_prims() ||
-	         pending_primitives_upscaled >= joey_max_prims())
+	else if (pending_primitives >= pass_size.prims ||
+	         pending_primitives_upscaled >= pass_size.prims)
 		why = 2;
 	else if (joey_submit_idle() && active_submissions.load(std::memory_order_relaxed) == 0)
 		why = 3;

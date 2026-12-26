@@ -26,6 +26,7 @@
 #include <functional>
 #include "rdp_data_structures.hpp"
 #include "../../joey/tile_hide.h"
+#include "../../joey/pass_size.h"
 #include "device.hpp"
 #include "rdp_common.hpp"
 #include "worker_thread.hpp"
@@ -351,7 +352,7 @@ private:
 
 	// Joey64 DEV N64_RDP_TILE_HIDE=1 (joey/tile_hide.h): shading jobs hidden behind a nearer triangle of the same pass.
 	Vulkan::Program *hide_program = nullptr;
-	// Dev N64_RDP_LEAN_BIN=2 (measuring): the coarse masks are cleared ahead of a pass, so its binning leaves early for groups
+	// Lean binning (joey/pass_size.h): the coarse masks are cleared ahead of a pass, so its binning leaves early for groups
 	// no primitive touches.
 	Vulkan::Program *lean_program = nullptr, *lean_hide_program = nullptr, *coarse_clear_program = nullptr;
 	void submit_coarse_clear(Vulkan::CommandBuffer &cmd, bool upscale);
@@ -546,6 +547,9 @@ private:
 	bool deferred_overlaps(uint32_t begin, uint32_t end) const;
 	size_t num_span_jobs() const { return recording_deferred ? recording_deferred->num_spans : stream.span_info_jobs.size(); }
 	unsigned pass_max_prims() const;
+	PassSize pass_size; // joey/pass_size.h, for this renderer's scale
+	void init_pass_size(const RendererOptions &options);
+	unsigned max_span_setups() const;
 	size_t num_triangles() const { return recording_deferred ? recording_deferred->num_triangles : stream.triangle_setup.size(); }
 	size_t num_raster_states() const { return recording_deferred ? recording_deferred->raster_states.size() : stream.static_raster_state_cache.size(); }
 	const StaticRasterizationState *raster_states() const { return recording_deferred ? recording_deferred->raster_states.data() : stream.static_raster_state_cache.data(); }
