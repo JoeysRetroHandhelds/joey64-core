@@ -2102,7 +2102,7 @@ static std::atomic<unsigned> aux_given_up{0};
 // anything else waits as in mode 1.
 static bool aux_keep;
 static vector<uint32_t> aux_pages; // pages the last stamps cover that hold a small picture
-static std::atomic<unsigned> aux_served{0}, aux_served_age{0};
+static std::atomic<unsigned> aux_served{0}, aux_served_age{0}, aux_not_ready{0};
 static inline bool aux_by_draw(uint32_t p) { return active_upscaling == 1 && aux_stamp[p] && aux_stamp[p] != AUX_SHARED; }
 // Stats (N64_AGUARD_STATS=1): the first images drawn into, and the CPU's loads and other accesses that found their page
 // shut and hit a drawn block, still to land or not.
@@ -2373,22 +2373,12 @@ static void read_guard(uint32_t addr, uint32_t len)
 // retry on that page (a real fault), so a marker left by a retry that worked never refuses a later race (rc3 audit).
 static std::atomic<uint64_t> fault_retry[64];
 // aux_keep: every small picture still to land gets its last landed copy, and its pages open. False: not possible (no
-// copy yet), nothing changed. Emulation thread, inside recompiled code.
+// copy yet, or it lacks blocks the one still to land draws into), nothing changed. Emulation thread, inside recompiled code.
 static bool serve_kept()
 {
 	uint8_t *const base = static_cast<uint8_t *>(g_rdram_alias);
-	bool any = false;
-	for (uint32_t p : aux_pages)
-		if (page_need(p))
-		{
-			if (!frontend->keep_ready(p))
-				return false;
-			any = true;
-		}
-	if (!any)
-		return false;
-	ShutHold hold;
-	uint64_t age = 0;
+	static vector<RDP::CommandProcessor::KeepSpan> spans;
+	spans.clear();
 	for (uint32_t p : aux_pages)
 	{
 		if (!page_need(p))
@@ -2399,17 +2389,28 @@ static bool serve_kept()
 			if (!(bits >> b & 1)) { b++; continue; }
 			uint32_t e = b;
 			while (e < 64 && (bits >> e & 1)) e++;
-			const uint32_t at = (p << 12) + b * 64, len = (e - b) * 64;
-			const uint64_t kept = frontend->keep_serve(base, at, len, v);
-			if (kept)
-			{
-				fwd_pending.push_back({ at, len });
-				age = std::max(age, v - kept);
-			}
+			spans.push_back({ (p << 12) + b * 64, (e - b) * 64, v, 0 });
 			b = e;
 		}
-		aux_[p] = 0;
 	}
+	if (spans.empty())
+		return false;
+	ShutHold hold;
+	if (!frontend->keep_serve(base, spans.data(), spans.size()))
+	{
+		aux_not_ready.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	uint64_t age = 0;
+	for (const auto &s : spans)
+		if (s.kept)
+		{
+			fwd_pending.push_back({ s.addr, s.len });
+			age = std::max(age, s.value - s.kept);
+		}
+	for (uint32_t p : aux_pages)
+		if (page_need(p))
+			aux_[p] = 0;
 	for (uint32_t p : aux_pages)
 	{
 		const uint32_t hp = (p << 12) >> host_shift;
@@ -2642,7 +2643,7 @@ static void init()
 		if (aux_mode && !read_cpu)
 			aux_mode = read_mode = 0; // the reads that matter are the CPU's
 		aux_keep = aux_mode && !(ax && (ax[0] == '1' || ax[0] == '2')) && g_rdram_alias && frontend && frontend->forwarding_possible() && active_upscaling == 1;
-		aux_served = 0; aux_served_age = 0;
+		aux_served = 0; aux_served_age = 0; aux_not_ready = 0;
 		if (aux_mode && log_cb)
 			log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: async guard: reads of small %s pictures %s.\n", aux_mode == 2 ? "off-screen" : "8-bit",
 			       aux_keep ? "get the last one that landed" : "wait for their drawing");
@@ -3083,9 +3084,9 @@ static void on_frame()
 					aux_images[i].loads = aux_images[i].others = 0;
 				}
 			if (aux_keep)
-				log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: async guard: last landed pictures handed out %.3f times a frame, on average %.1f signals behind\n",
-				       aux_served.load() / 600.0, aux_served.load() ? double(aux_served_age.load()) / aux_served.load() : 0.0);
-			aux_draws = 0; aux_loads = 0; aux_others = 0; aux_served = 0; aux_served_age = 0;
+				log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: async guard: last landed pictures handed out %.3f times a frame, on average %.1f signals behind, %.3f times not there yet (a wait)\n",
+				       aux_served.load() / 600.0, aux_served.load() ? double(aux_served_age.load()) / aux_served.load() : 0.0, aux_not_ready.load() / 600.0);
+			aux_draws = 0; aux_loads = 0; aux_others = 0; aux_served = 0; aux_served_age = 0; aux_not_ready = 0;
 		}
 		// Wait time per read wait (round 3), by reader, and READ=3's draw-number figures.
 		{

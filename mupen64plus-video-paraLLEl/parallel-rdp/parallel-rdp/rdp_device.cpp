@@ -791,14 +791,16 @@ bool CommandProcessor::forward_register(uint32_t addr, uint32_t len, uint64_t va
 
 // Joey64 kept pictures (the async guard's small pictures): see rdp_device.hpp. The worker writes a kept page's copy-backs into
 // keep_live as well (before the forwarded bytes are left out), and at the next timeline signal the pages it wrote go to
-// keep_done, so a reader only ever sees whole pictures. All under forward_lock; the buffers are RDRAM sized and only
+// keep_done, so a reader only ever sees whole pictures, with their own mask: keep_mask already has the bytes of copy-backs
+// that aren't in keep_done yet. All under forward_lock; the buffers are RDRAM sized and only
 // their used pages are ever touched.
 namespace
 {
 constexpr uint32_t keep_bytes = 0x800000, keep_pages = keep_bytes >> 12;
 static std::atomic<uint8_t> keep_page[keep_pages]; // set by the emulation thread, read by the worker
 static std::atomic<bool> keep_on{false};
-static uint8_t *keep_live, *keep_done, *keep_mask; // mask: bytes the GPU has drawn since the page was first kept
+static uint8_t *keep_live, *keep_mask; // mask: bytes the GPU has drawn since the page was first kept
+static uint8_t *keep_done, *keep_done_mask; // both as of the last signal
 static uint64_t keep_value[keep_pages]; // the timeline value whose picture is in keep_done, 0 = none
 static bool keep_dirty[keep_pages];
 static std::vector<uint32_t> keep_dirty_list;
@@ -812,17 +814,20 @@ void CommandProcessor::keep_reset(bool on)
 		keep_live = static_cast<uint8_t *>(calloc(keep_bytes, 1));
 		keep_done = static_cast<uint8_t *>(calloc(keep_bytes, 1));
 		keep_mask = static_cast<uint8_t *>(calloc(keep_bytes, 1));
+		keep_done_mask = static_cast<uint8_t *>(calloc(keep_bytes, 1));
 	}
 	for (uint32_t p = 0; p < keep_pages; p++)
 	{
-		if (keep_mask && keep_page[p].load(std::memory_order_relaxed))
-			memset(keep_mask + (size_t(p) << 12), 0, 0x1000);
+		if (keep_page[p].load(std::memory_order_relaxed))
+			for (uint8_t *mask : { keep_mask, keep_done_mask })
+				if (mask)
+					memset(mask + (size_t(p) << 12), 0, 0x1000);
 		keep_page[p].store(0, std::memory_order_relaxed);
 		keep_value[p] = 0;
 		keep_dirty[p] = false;
 	}
 	keep_dirty_list.clear();
-	keep_on = on && keep_live && keep_done && keep_mask;
+	keep_on = on && keep_live && keep_done && keep_mask && keep_done_mask;
 }
 
 void CommandProcessor::keep_picture(uint32_t page)
@@ -831,23 +836,54 @@ void CommandProcessor::keep_picture(uint32_t page)
 		keep_page[page].store(1, std::memory_order_release);
 }
 
-bool CommandProcessor::keep_ready(uint32_t page) const
+bool CommandProcessor::keep_serve(uint8_t *rdram_base, KeepSpan *spans, size_t count)
 {
+	// Waits for a copy-back the worker is doing right now, so none is half done when the kept bytes go in, and holds off the
+	// next signal, so all spans come from the same pictures.
 	std::lock_guard<std::mutex> hold(forward_lock);
-	return forward_on && keep_on && page < keep_pages && keep_value[page];
-}
-
-uint64_t CommandProcessor::keep_serve(uint8_t *rdram_base, uint32_t addr, uint32_t len, uint64_t value)
-{
-	// Waits for a copy-back the worker is doing right now, so none is half done when the kept bytes go in.
-	std::lock_guard<std::mutex> hold(forward_lock);
-	if (!len || addr + len > keep_bytes || timeline_reached(value))
-		return 0; // it has landed after all: RDRAM is right as it is
-	forward_list.push_back({ addr, len, value });
-	for (uint32_t i = addr; i < addr + len; i++)
-		if (keep_mask[i])
-			rdram_base[i] = keep_done[i];
-	return keep_value[addr >> 12];
+	if (!forward_on || !keep_on)
+		return false;
+	uint64_t landed = 0; // the newest value found landed: the same answer for every span of it
+	for (size_t s = 0; s < count; s++)
+	{
+		KeepSpan &k = spans[s];
+		k.kept = 0;
+		if (!k.len || uint64_t(k.addr) + k.len > keep_bytes)
+			return false;
+		if (k.value <= landed || timeline_reached(k.value))
+		{
+			landed = std::max(landed, k.value);
+			continue;
+		}
+		k.kept = keep_value[k.addr >> 12];
+		if (!k.kept)
+			return false;
+		for (uint32_t block = k.addr & ~63u; block < k.addr + k.len; block += 64)
+		{
+			uint64_t any = 0;
+			for (uint32_t i = 0; i < 64; i += 8)
+			{
+				uint64_t m;
+				memcpy(&m, keep_done_mask + block + i, 8);
+				any |= m;
+			}
+			if (!any)
+				return false;
+		}
+	}
+	for (size_t s = 0; s < count; s++)
+	{
+		KeepSpan &k = spans[s];
+		if (k.value <= landed)
+			k.kept = 0; // it has landed after all: RDRAM is right as it is
+		if (!k.kept)
+			continue;
+		forward_list.push_back({ k.addr, k.len, k.value });
+		for (uint32_t i = k.addr; i < k.addr + k.len; i++)
+			if (keep_done_mask[i])
+				rdram_base[i] = keep_done[i];
+	}
+	return true;
 }
 
 // Joey64 depth snapshots (N64_PD_ZOLD, 2026-12-11): see rdp_device.hpp. The fence worker takes a requested
@@ -2466,6 +2502,7 @@ void CommandProcessor::FenceExecutor::perform_work(CoherencyOperation &work)
 		for (uint32_t p : keep_dirty_list)
 		{
 			memcpy(keep_done + (size_t(p) << 12), keep_live + (size_t(p) << 12), 0x1000);
+			memcpy(keep_done_mask + (size_t(p) << 12), keep_mask + (size_t(p) << 12), 0x1000);
 			keep_value[p] = work.timeline_value;
 			keep_dirty[p] = false;
 		}
