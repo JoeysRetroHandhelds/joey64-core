@@ -8049,6 +8049,9 @@ bool Renderer::program_unused_this_run(const Vulkan::Program *program) const
 		return true;
 	if (texpack_bank && (program == texpack_bank->ubershader || program == texpack_bank->ubershader_img))
 		return true;
+	// Joey64 (2026-12-26): with a pack every draw binds the pack's rasterizer, never the stock one's variants.
+	if (texpack_bank && shader_bank && program == shader_bank->rasterizer)
+		return true;
 #else
 	(void)program;
 #endif

@@ -9406,6 +9406,7 @@ extern "C" __attribute__((visibility("default"))) int joey64_rdp_warmup(PFN_vkGe
 			else if (posix_memalign(&rdram, 64 * 1024, rdram_size) != 0)
 				rdram = nullptr;
 			unsigned built = 0, urgent = 0, background = 0;
+			bool no_pack = false; // asked for with the texture pack's programs, and they couldn't be made
 			vector<PipelineRecord> records;
 			// Joey64 (rf1-1217): list_path may name several lists joined by ':' (the shared common list, then the library's
 			// per-game records); each is read and checked on its own, a damaged one is skipped, and a pipeline already listed
@@ -9449,6 +9450,12 @@ extern "C" __attribute__((visibility("default"))) int joey64_rdp_warmup(PFN_vkGe
 					if (proc->device_is_supported())
 					{
 						send_quirks(*proc);
+						const char *with_pack = getenv("N64_WARM_TEXPACK");
+						if (with_pack && with_pack[0] == '1' && !proc->enable_texpack_programs())
+						{
+							no_pack = true;
+							log_cb(RETRO_LOG_WARN, "paraLLEl-RDP: warm-up: no texture pack programs here.\n");
+						}
 						// Joey64 (2026-12-19, launch handoff): the stop ask's save, while builds may still run (the game's
 						// own periodic save reads the cache the same way). The size can grow between the two calls: retried.
 						RDP::joey_warm_checkpoint = [&]() {
@@ -9547,6 +9554,9 @@ extern "C" __attribute__((visibility("default"))) int joey64_rdp_warmup(PFN_vkGe
 				// app doesn't count the run as done and the next library kick builds the rest.
 				if (result == 0 && RDP::joey_warm_was_stopped())
 					result = 3;
+				// What was built is saved, but the setup asked for isn't: a failure, which the app tries again.
+				if (result == 0 && no_pack)
+					result = -9;
 				double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 				say("uuid=%s built=%u list=%u queued=%u bytes=%u ms=%.0f%s", hex, built, unsigned(records.size()),
 				    urgent + background, unsigned(size), ms, result == 3 ? " stopped" : "");
