@@ -7844,7 +7844,8 @@ static bool create_frontend()
 // A resolution changed in play compiled its shaders as the first frame needed them: 0.2 to 1.2 s with the picture still, the
 // first time a play went there. With the app's joey64_rdp_switch_wait on, the game goes on at the resolution it has while a
 // shaders-only CommandProcessor builds them on its own thread, and changes over once those the game draws with are there.
-// N64_SWITCH_WAIT_MS (3000): after that long it changes anyway, and whatever is missing is built as before. 0: never wait.
+// N64_SWITCH_WAIT_MS (8000): after that long it changes anyway, and whatever is missing is built as before. 0: never wait.
+// 8 s: a Mali-G52 takes 3.9 s for one general rasterizer; at 3 s the change still stopped the picture for 1 to 1.4 s.
 // Everything here runs on the emulation thread, at the end of a frame. A pause just makes the wait longer, a state saved or
 // loaded meanwhile is the running renderer's, and deinit drops it all.
 namespace SwitchWait
@@ -7895,7 +7896,7 @@ static double ms_since(std::chrono::steady_clock::time_point t)
 // May the renderer for [upscaling] be made now?
 static bool ready()
 {
-	static const long limit = [] { const char *e = getenv("N64_SWITCH_WAIT_MS"); return e && *e ? strtol(e, nullptr, 0) : 3000L; }();
+	static const long limit = [] { const char *e = getenv("N64_SWITCH_WAIT_MS"); return e && *e ? strtol(e, nullptr, 0) : 8000L; }();
 	// A texture pack has shaders of its own, set after the renderer is made: at once, as before.
 	if (limit <= 0 || !wanted.load(std::memory_order_relaxed) || frontend->has_texpack())
 	{
