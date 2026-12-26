@@ -138,7 +138,7 @@ struct wide2d_state {
     int bar[2][2];                      /* the game's own bars at the sides (fills as high as the picture): the left one's right edge, the right one's left edge (0: none), this task and the last */
     uint32_t sc0, sc1, se0, se1;        /* the game's scissor, and the one the RDP has */
     int have_sc;
-    struct { uint32_t at; float x0, x1, y0, y1, w; int age, pair; } pn;     /* the last panel of a sky (wide2d_panel); pair: tasks left in which two of it count as side by side */
+    struct { uint32_t at; float x0, x1, y0, y1, w, q[4][2]; int age, pair; } pn[2];  /* the last panel of a sky (wide2d_panel), in many vertices and in 4; pair: tasks left in which two of it count as side by side */
     int sm[4], bx[4];                   /* this task's last squeezed scissor clear of both sides, and its last squeezed box of a fill (right 0: none) */
     uint32_t bdo;                       /* the othermode bd was drawn with */
     int lr[4];                          /* this task's last squeezed rectangle over the picture's middle column (right 0: none) */
@@ -1015,8 +1015,10 @@ static inline void wide2d_task_begin(void)
     g_w2s.edx = g_w2s.zs[0] = g_w2s.zs[1] = 0;
     g_w2s.fx = 0;
     g_w2s.sm[2] = g_w2s.bx[2] = g_w2s.lr[2] = g_w2s.bd[1] = g_w2s.lt[0] = 0;
-    if (g_w2s.pn.pair) g_w2s.pn.pair--;
-    g_w2s.pn.age++;
+    for (int i = 0; i < 2; i++) {
+        if (g_w2s.pn[i].pair) g_w2s.pn[i].pair--;
+        g_w2s.pn[i].age++;
+    }
     if (g_sq2d) {
         g_sq2d = 0;
         g_om_restore = 1;
@@ -1262,15 +1264,19 @@ static inline int wide2d_mist(const struct f3d_mtx *mp, const double (*v)[3], un
     return seen == 3 && x1 >= 0.95 && x1 <= 1.05 && (y0 <= -0.97) != (y1 >= 0.97) && y1 - y0 > 0.3;
 }
 
-/* A sky of one flat panel drawn twice, edge to edge, and moved along as the view turns (Vigilante 8): the two just cover the 4:3 picture, so
- * they stay as wide as it. The same vertices at the same distance, without depth, 1.2 to 2.5 half pictures wide; known from the second of
+/* A sky of one flat panel drawn twice, edge to edge, and moved along as the view turns (Vigilante 8, Star Fox 64): the two just cover the 4:3 picture, so
+ * they stay as wide as it. The same vertices at the same distance, without depth, 1.2 to 2.5 half pictures wide (one in 4
+ * vertices by the two corners they share: the view may lean); known from the second of
  * them on, and in the next pictures from the first. */
 static inline int wide2d_panel(const struct f3d_mtx *mp, const double (*v)[3], unsigned n, const struct wide2d_src *s)
 {
     const double k = g_ortho_pending == 4 ? 1 : g_wide_k / 65536.0;
     double w0 = 0, x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9;
     uint32_t a;
-    if (!s || s->no_dl || n < 12 || !g_om_seen || (g_oml & 0x30) || s->rd(s->t, s->pc) >> 24 != (s->gbi == 2 ? 0x01u : 0x04u))
+    const int four = n == 4;
+    float p[4][2];
+    int same = 0;
+    if (!s || s->no_dl || (n < 12 && n != 4) || !g_om_seen || (g_oml & 0x30) || s->rd(s->t, s->pc) >> 24 != (s->gbi == 2 ? 0x01u : 0x04u))
         return 0;
     for (unsigned i = 0; i < n; i++) {
         double o[4];
@@ -1282,6 +1288,7 @@ static inline int wide2d_panel(const struct f3d_mtx *mp, const double (*v)[3], u
             return 0;
         w0 = o[3];
         o[0] /= o[3] * k; o[1] /= o[3];
+        if (four) { p[i][0] = (float)o[0]; p[i][1] = (float)o[1]; }
         if (o[0] < x0) x0 = o[0];
         if (o[0] > x1) x1 = o[0];
         if (o[1] < y0) y0 = o[1];
@@ -1290,14 +1297,17 @@ static inline int wide2d_panel(const struct f3d_mtx *mp, const double (*v)[3], u
     if (x1 - x0 < 1.2 || x1 - x0 > 2.5 || y1 - y0 < 0.5)
         return 0;
     a = s->rd(s->t, s->pc + 4);
-    if (g_w2s.pn.at == a && !g_w2s.pn.age && fabs(g_w2s.pn.w - w0) <= 0.005 * w0 && fabs(g_w2s.pn.y0 - y0) < 0.02 && fabs(g_w2s.pn.y1 - y1) < 0.02
-        && (fabs(g_w2s.pn.x1 - x0) < 0.02 || fabs(g_w2s.pn.x0 - x1) < 0.02))
-        g_w2s.pn.pair = 8;
-    else if (g_w2s.pn.at != a)
-        g_w2s.pn.pair = 0;
-    g_w2s.pn.at = a; g_w2s.pn.age = 0; g_w2s.pn.w = (float)w0;
-    g_w2s.pn.x0 = (float)x0; g_w2s.pn.x1 = (float)x1; g_w2s.pn.y0 = (float)y0; g_w2s.pn.y1 = (float)y1;
-    return g_w2s.pn.pair > 0;
+    for (int i = 0; four && i < 16; i++)
+        same += fabsf(p[i >> 2][0] - g_w2s.pn[1].q[i & 3][0]) < 0.02f && fabsf(p[i >> 2][1] - g_w2s.pn[1].q[i & 3][1]) < 0.02f;
+    if (g_w2s.pn[four].at == a && !g_w2s.pn[four].age && fabs(g_w2s.pn[four].w - w0) <= 0.005 * w0 && (four ? same == 2
+        : fabs(g_w2s.pn[0].y0 - y0) < 0.02 && fabs(g_w2s.pn[0].y1 - y1) < 0.02 && (fabs(g_w2s.pn[0].x1 - x0) < 0.02 || fabs(g_w2s.pn[0].x0 - x1) < 0.02)))
+        g_w2s.pn[four].pair = 8;
+    else if (g_w2s.pn[four].at != a)
+        g_w2s.pn[four].pair = 0;
+    g_w2s.pn[four].at = a; g_w2s.pn[four].age = 0; g_w2s.pn[four].w = (float)w0;
+    g_w2s.pn[four].x0 = (float)x0; g_w2s.pn[four].x1 = (float)x1; g_w2s.pn[four].y0 = (float)y0; g_w2s.pn[four].y1 = (float)y1;
+    if (four) memcpy(g_w2s.pn[1].q, p, sizeof(p));
+    return g_w2s.pn[four].pair > 0;
 }
 
 /* the first batch after an orthographic recompute: 1 when the product mp is to be squeezed (then g_sq2d is set); v = model x y z */
@@ -1313,7 +1323,7 @@ static inline int wide2d_batch0(const struct f3d_mtx *mp, const double (*v)[3], 
     if (g_ortho_pending >= 2) {
         double q[4][3];
         if (!g_wide_vt && wide2d_used4(mp, v, n, src, q)) { v = (const double (*)[3])q; n = 4; }
-        const int band = g_wide_vt ? -1 : wide2d_band3d(mp, v, n), full = band >= 0 && (band || wide2d_cover3d(mp, v, n) || wide2d_panel(mp, v, n, src) || wide2d_mist(mp, v, n)), was = g_ortho_pending;
+        const int band = g_wide_vt ? -1 : wide2d_band3d(mp, v, n), full = band >= 0 && (wide2d_panel(mp, v, n, src) || band || wide2d_cover3d(mp, v, n) || wide2d_mist(mp, v, n)), was = g_ortho_pending;
         if (!full && !g_wide_vt && (g_w2s.cov = wide2d_cover4(mp, v, n, src)) != 0)
             g_w2.cover3d++;
         g_ortho_pending = full ? 4 : band < 0 ? 0 : 3;

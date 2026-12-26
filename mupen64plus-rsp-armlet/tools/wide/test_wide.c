@@ -263,6 +263,20 @@ static int column(double x, double h, int n)
     return !wide2d_batch(&mp, (const double (*)[3])v, (unsigned)n, NULL);
 }
 /* a flat panel w wide at x (half pictures) under a camera, 20 points at the address at: whether it stays as it is */
+static double lean;
+static int panel4(double x, double w, uint32_t at)      /* the same in 4 vertices, past the top and the bottom */
+{
+    struct f3d_mtx mp;
+    double v[4][3];
+    const struct wide2d_src src = { 0, 0, 2, 0, dl_rd, dl_seg, 0, 0, 0, 0, { 0 } };
+    memset(&mp, 0, sizeof(mp));
+    for (int k = 0; k < 4; k++) mp.i[k][k] = 1;
+    for (int i = 0; i < 4; i++) { v[i][0] = 0.75 * (x + (i & 1 ? w : 0)); v[i][1] = (i & 2 ? 2.7 : -0.7) + lean * (x + (i & 1 ? w : 0)); v[i][2] = 0; }
+    ndl = 0;
+    put(0x01004008u, at); put(0xdf000000u, 0);
+    g_ortho_pending = 2; g_om_seen = 1; g_oml = 0;
+    return wide2d_batch(&mp, v, 4, &src) && g_ortho_pending == 4;
+}
 static int panel(double x, double w, uint32_t at)
 {
     struct f3d_mtx mp;
@@ -303,6 +317,20 @@ static void layout(void)
         game(320, 0, 0, 320, 240);
         const int c0 = panel(-1.9, 1.5, 0x5000), c1 = panel(-0.2, 1.5, 0x5000), c2 = panel(1.3, 1.5, 0x6000);
         CHECK(!a0 && a1 && b0 && b1 && !c0 && !c1 && !c2, "Vigilante 8's sky: %d %d, then %d %d; panels apart %d %d %d", a0, a1, b0, b1, c0, c1, c2);
+    }
+    game(320, 0, 0, 320, 240);
+    {   /* Star Fox 64's: its first covers the picture, the second begins at the first one's side (it was squeezed over it); both stay as the view turns */
+        const int a0 = panel4(-1.1, 2.2, 0x5000), a1 = panel4(1.1, 2.2, 0x5000);
+        wide2d_task_begin();
+        const int m = panel(-1.9, 1.5, 0x7000);         /* (another panel, in many vertices, between them) */
+        const int b0 = panel4(-0.7, 2.2, 0x5000), b1 = panel4(-2.9, 2.2, 0x5000);
+        game(320, 0, 0, 320, 240);
+        const int c0 = panel4(-0.7, 2.2, 0x5000), c1 = panel4(1.8, 2.2, 0x5000);
+        game(320, 0, 0, 320, 240); lean = 0.1;          /* (the view leans) */
+        const int d0 = panel4(-0.7, 2.2, 0x5000), d1 = panel4(-2.9, 2.2, 0x5000);
+        lean = 0;
+        CHECK(!d0 && d1, "Star Fox 64's sky, leaning: %d %d", d0, d1);
+        CHECK(a0 && a1 && !m && b0 && b1 && !c0 && !c1, "Star Fox 64's sky: %d %d, then %d %d; apart %d %d", a0, a1, b0, b1, c0, c1);
     }
     CHECK(used4(0) == 1 && used4(1) == 0, "F-Zero X's sky: %d %d", used4(0), used4(1)); g_ortho_pending = g_om_seen = 0;
     {
