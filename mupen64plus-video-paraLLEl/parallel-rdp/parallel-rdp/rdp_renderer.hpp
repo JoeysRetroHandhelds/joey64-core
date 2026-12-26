@@ -26,6 +26,7 @@
 #include <functional>
 #include "rdp_data_structures.hpp"
 #include "../../joey/tile_hide.h"
+#include "../../joey/tile_cover.h"
 #include "../../joey/pass_size.h"
 #include "device.hpp"
 #include "rdp_common.hpp"
@@ -385,6 +386,14 @@ private:
 	Vulkan::Program *lean_program = nullptr, *lean_hide_program = nullptr, *coarse_clear_program = nullptr;
 	void submit_coarse_clear(Vulkan::CommandBuffer &cmd, bool upscale);
 	TileHide hide;
+	// Joey64 DEV N64_RDP_TILE_COVER=8|4|2 (joey/tile_cover.h): shading jobs a later triangle of the pass surely paints over.
+	TileCover cover;
+	unsigned cover_px = 0; // a cell's side in native pixels, 0: off
+	uint64_t cover_count[4] = {}; // passes, passes with a list, CPU ns (N64_RDP_TILE_HIDE=2), primitives
+	unsigned cover_rest = 0, cover_next_rest = 256, cover_look = 32, cover_seen = 0;
+	uint64_t cover_from[2] = {};
+	void next_tile_cover();
+	bool cover_on() const { return cover_px && !cover_rest; }
 	std::vector<uint32_t> hide_words;
 	bool hide_used = false; // the pass's drops reached a binning dispatch
 	Vulkan::BufferHandle hide_buffers[Limits::MaxSyncStates];

@@ -2670,6 +2670,18 @@ void Renderer::draw_shaded_primitive(TriangleSetup &setup, const AttributeSetup 
 		hide_count[4]++;
 		hide_pass_prims++;
 	}
+	if (cover_on())
+	{
+		const auto t0 = hide_time ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
+		const bool pd = constants.use_prim_depth;
+		cover.note(setup, pd ? constants.prim_depth : attr.z, pd ? 0 : attr.dzdx, pd ? 0 : attr.dzde, pd ? 0 : attr.dzdy,
+		          stream.static_raster_state.flags, stream.depth_blend_state, stream.scissor_state,
+		          fb.fmt == FBFormat::RGBA5551 || fb.fmt == FBFormat::RGBA8888,
+		          unsigned(stream.triangle_setup.size() - 1));
+		if (hide_time)
+			cover_count[2] += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+		cover_count[3]++;
+	}
 	stream.scissor_setup.add(stream.scissor_state);
 
 	deduce_static_texture_state(setup.tile & 7, setup.tile >> 3);
@@ -4380,6 +4392,36 @@ void Renderer::init_tile_hide()
 		LOGI("lean binning 2: %s (subgroup %d, 32-bit storage %d), scale %ux%u\n", lean_program ? "on" : "failed", int(sg), int(ns), caps.scale.x, caps.scale.y);
 	}
 	hide.between = caps.upscaling > 1;
+	cover_px = 0;
+	// N64_RDP_TILE_COVER_AT=<factors> as N64_RDP_LEAN_AT: only at these scales, with the finest cells each can use unless
+	// N64_RDP_TILE_COVER=8, 4 or 2 (native pixels) says another size. Without the list, N64_RDP_TILE_COVER counts at every scale.
+	const char *cover_at = getenv("N64_RDP_TILE_COVER_AT"), *cv = getenv("N64_RDP_TILE_COVER");
+	if (cover_at && *cover_at)
+		cv = !joey_scale_listed(cover_at, caps.scale.x, caps.scale.y) ? nullptr : cv && *cv ? cv : "2";
+	if (cv && lean_hide_program && !caps.scale.any())
+	{
+		const int px = atoi(cv);
+		layout.push_constant_size = 20;
+#define COVER(n) device->request_program(n, sizeof(n), &layout)
+		auto *program = sg ? (ns ? COVER(cover_binning_sg1_ns1) : COVER(cover_binning_sg1_ns0))
+		                   : (ns ? COVER(cover_binning_sg0_ns1) : COVER(cover_binning_sg0_ns0));
+#undef COVER
+		if (program && (px == 8 || px == 4 || px == 2))
+		{
+			// Never finer than an upscaled tile.
+			cover_px = std::max(unsigned(px), 8u / caps.upscaling);
+			cover = TileCover();
+			cover.log2 = Util::trailing_zeroes(cover_px);
+			cover.between = caps.upscaling > 1;
+			cover_rest = cover_seen = 0;
+			cover_next_rest = 256;
+			cover_look = 32;
+			cover_from[0] = cover_from[1] = 0;
+			lean_hide_program = program;
+			device->tag_program(lean_hide_program, "joey.cover_binning");
+		}
+		LOGI("tile cover: %s, cells of %u native pixels, scale %u\n", cover_px ? "on" : "not used", cover_px, caps.upscaling);
+	}
 	LOGI("tile hide: %s (subgroup %d, 32-bit storage %d), scale %u%s%s%s\n", hide_program ? "on" : "failed", int(sg), int(ns), caps.upscaling,
 	     caps.upscaling == 1 ? "" : joey_up_flat ? ", flat" : ", paged", sample_major() ? ", sample-major" : "",
 	     caps.super_sample_readback ? ", super-sampled read-back" : "");
@@ -4409,6 +4451,30 @@ void Renderer::submit_coarse_clear(Vulkan::CommandBuffer &cmd, bool upscale)
 		device->register_time_interval("RDP GPU", std::move(start_ts), std::move(end_ts), "coarse-clear");
 	}
 	cmd.end_region();
+}
+
+// As the tile hide list: a game with little to leave out rests, twice as long each time, with a shorter look in between.
+void Renderer::next_tile_cover()
+{
+	cover.reset();
+	if (cover_rest)
+		cover_rest--;
+	else if (cover.jobs != cover_from[0] && ++cover_seen >= cover_look)
+	{
+		const uint64_t jobs = cover.jobs - cover_from[0], gone = cover.sure_jobs + cover.check_jobs - cover_from[1];
+		const bool little = gone * 25 < jobs;
+		if (little)
+		{
+			cover_rest = cover_next_rest;
+			cover_next_rest = std::min(cover_next_rest * 2, 2048u);
+		}
+		else
+			cover_next_rest = 256;
+		cover_look = little ? 8 : 32;
+		cover_seen = 0;
+		cover_from[0] = cover.jobs;
+		cover_from[1] = cover.sure_jobs + cover.check_jobs;
+	}
 }
 
 void Renderer::next_tile_hide()
@@ -4442,12 +4508,34 @@ void Renderer::next_tile_hide()
 	hide_used = false;
 	hide_pass_listed = false;
 	hide.reset();
+	if (cover_px)
+		next_tile_cover();
 }
 
 // The pass's hidden jobs for the binning shader: a word per tile (0, 1 or 2 = check the stored dz), then the masks.
 bool Renderer::list_tile_hide()
 {
-	if (hide.drops.size() < 16 || debug_channel || fb.addr == fb.depth_addr)
+	const bool drops = hide.drops.size() >= 16;
+	if (cover_on())
+	{
+		const auto t0 = hide_time ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
+		cover.finish(fb.width);
+		if (hide_time)
+		{
+			// Counted as the cover list's, not the hide list's (whose clock runs around this).
+			const uint64_t ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+			cover_count[2] += ns;
+			hide_count[3] -= ns;
+		}
+	}
+	// The little-core devices' own list at 1x (rg353_union): what its first primitives lose goes in the same words.
+	bool cut = false;
+	if (rg353_bin && cover_on() && cover.any && cover_px == 8 && caps.upscaling == 1 && fb.fmt == FBFormat::RGBA5551 && fb.width <= 512 && rg353_count)
+	{
+		rg353_union();
+		cut = rg353_tiles != 0;
+	}
+	if ((!drops && !(cover_px && cover.any) && !cut) || debug_channel || fb.addr == fb.depth_addr)
 		return false;
 	const uint32_t pixels = fb.width * fb.deduced_height;
 	const uint32_t bytes = fb.fmt == FBFormat::RGBA8888 ? 4 : fb.fmt == FBFormat::RGBA5551 || fb.fmt == FBFormat::IA88 ? 2 : 1;
@@ -4457,8 +4545,34 @@ bool Renderer::list_tile_hide()
 		return false;
 	const uint32_t w = (fb.width + 7) >> 3, h = (fb.deduced_height + 7) >> 3;
 	const uint32_t groups = (uint32_t(stream.triangle_setup.size()) + 31) >> 5, tiles = w * h;
-	hide_words.assign(tiles * (1 + groups), 0);
-	for (auto &d : hide.drops)
+	// Without drops of its own the masks are never read (the tile's word says 0), so they are neither cleared nor copied.
+	const size_t masks = size_t(tiles) * groups;
+	hide_words.resize(tiles + masks);
+	std::fill_n(hide_words.begin(), drops ? tiles + masks : tiles, 0u);
+	if (cover_px)
+	{
+		const uint32_t cw = (fb.width + cover_px - 1) >> cover.log2, ch = (fb.deduced_height + cover_px - 1) >> cover.log2;
+		size_t at = hide_words.size();
+		hide_words.resize(at + size_t(cw) * ch * 2);
+		std::fill(hide_words.begin() + at, hide_words.end(), 0u);
+		if (cut)
+			for (uint32_t y = 0; y < std::min(ch, 64u); y++)
+				for (uint32_t x = 0; x < cw; x++)
+					hide_words[at + (y * cw + x) * 2] = rg353_cut[y * 64 + x];
+		if (cover.any || cut)
+			cover_count[1]++;
+		if (cover.any)
+		{
+			for (uint32_t y = 0; y < ch; y++)
+				for (uint32_t x = 0; x < cw; x++, at += 2)
+					if (auto *q = cover.cell(x, y))
+					{
+						hide_words[at] = std::max<uint32_t>(q->sure, hide_words[at]) | uint32_t(q->check) << 16;
+						hide_words[at + 1] = q->need;
+					}
+		}
+	}
+	if (drops) for (auto &d : hide.drops)
 	{
 		const uint32_t tx = d.tile & 127, ty = d.tile >> 7;
 		if (tx >= w || ty >= h)
@@ -4482,7 +4596,14 @@ bool Renderer::list_tile_hide()
 	void *p = device->map_host_buffer(*buf, Vulkan::MEMORY_ACCESS_WRITE_BIT);
 	if (!p)
 		return false;
-	memcpy(p, hide_words.data(), size);
+	if (drops)
+		memcpy(p, hide_words.data(), size);
+	else
+	{
+		const size_t from = tiles + masks;
+		memcpy(p, hide_words.data(), tiles * sizeof(uint32_t));
+		memcpy(static_cast<uint32_t *>(p) + from, hide_words.data() + from, (hide_words.size() - from) * sizeof(uint32_t));
+	}
 	device->unmap_host_buffer(*buf, Vulkan::MEMORY_ACCESS_WRITE_BIT);
 	return true;
 }
@@ -4526,6 +4647,11 @@ bool Renderer::submit_tile_hide(Vulkan::CommandBuffer &cmd, bool upscale)
 		cmd.set_storage_buffer(0, 10, *rdram, rdram_offset, rdram_size);
 	const uint32_t depth_index = fb.depth_addr >> 1;
 	cmd.push_constants(&depth_index, 12, sizeof(depth_index));
+	if (cover_px)
+	{
+		const uint32_t cells = cover.log2;
+		cmd.push_constants(&cells, 16, sizeof(cells));
+	}
 	if (upscale)
 	{
 		if (!hide_upscaled++)
@@ -4622,9 +4748,13 @@ void Renderer::submit_tile_binning_combined(Vulkan::CommandBuffer &cmd, bool ups
 	}
 
 	cmd.set_specialization_constant(0, subgroup_size);
-    if (rg353_bin && !upscale && !recording_deferred && rg353_count)
+	// A resting or empty list leaves the little-core devices' own path as it is.
+	if (cover_on() && !recording_deferred)
+		cover.finish(fb.width);
+	const bool listed = cover_on() && cover.any && !upscale && rg353_bin && hide_program && submit_tile_hide(cmd, upscale);
+    if (rg353_bin && !upscale && !recording_deferred && rg353_count && !listed)
         rg353_union();
-    if (rg353_bin && rg353_tiles >= 64 && !upscale && !recording_deferred &&
+    if (!listed && rg353_bin && rg353_tiles >= 64 && !upscale && !recording_deferred &&
         !caps.subgroup_tile_binning && !debug_channel && !texpack_bank &&
         fb.fmt == FBFormat::RGBA5551 && fb.addr != fb.depth_addr)
     {
@@ -4650,8 +4780,16 @@ void Renderer::submit_tile_binning_combined(Vulkan::CommandBuffer &cmd, bool ups
     }
 	else if (hide_program)
 	{
-		if (!submit_tile_hide(cmd, upscale))
+		if (!listed && !submit_tile_hide(cmd, upscale))
 			cmd.set_program(lean_program ? lean_program : shader_bank->tile_binning_combined);
+		if (upscale && !caps.super_sample_readback)
+			;
+		else if (cover_px && (++cover_count[0] % 1000 == 0 || cover_count[0] == 25))
+			LOGI("tile cover: %llu passes, %llu with a list; of %llu cell jobs %.1f%% go surely, %.1f%% if the depth before was far; %.1f us of CPU a pass (%llu primitives)\n",
+			     (unsigned long long)cover_count[0], (unsigned long long)cover_count[1], (unsigned long long)cover.jobs,
+			     100.0 * double(cover.sure_jobs) / double(std::max<uint64_t>(cover.jobs, 1)),
+			     100.0 * double(cover.check_jobs) / double(std::max<uint64_t>(cover.jobs, 1)),
+			     double(cover_count[2]) / 1000.0 / double(cover_count[0]), (unsigned long long)cover_count[3]);
 		if (upscale && !caps.super_sample_readback)
 			;
 		else if (++hide_count[0] % 1000 == 0 || hide_count[0] == 250)
