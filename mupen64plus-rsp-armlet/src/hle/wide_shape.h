@@ -424,7 +424,7 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
                 if (cam && shcc && !s->shade && nv >= WIDE_SHADE_N && nv <= 32) {
                     double q[32][3];
                     for (int i = 0; i < nv; i++) for (int k = 0; k < 3; k++) q[i][k] = ws_h(rd, t, p + 16 * (uint32_t)i + 2 * (uint32_t)k);
-                    s->shade = wide_shade_grid((const double (*)[4])c, (const double (*)[3])q, (unsigned)nv);
+                    s->shade = wide_shade_grid((const double (*)[4])c, (const double (*)[3])q, (unsigned)nv, rd, t, (pc - 8) & 0x7ffff8, ex2 ? 2 : kind == WS_F3D ? 0 : 1);
                 }
                 for (int i = 0; i < nv; i++, p += 16) {
                     double x = ws_h(rd, t, p), y = ws_h(rd, t, p + 2), h = ws_h(rd, t, p + 4), w = x * c[0][3] + y * c[1][3] + h * c[2][3] + c[3][3];
