@@ -7978,14 +7978,15 @@ void complete_frame()
 		up2 = up2 << 1 | (Gap::new_up >= 2);
 		Itp::waiting = Itp::double_refresh && Gap::choice.hold && __builtin_popcount(up2) >= 16 ? Itp::waiting + 1 : 0;
 	}
-	const bool nohold = itp_on && itp_nohold();
+	const bool itp_can = itp_on && !Itp::unavailable(); // without the second processor: repeats and all as with it off
+	const bool nohold = itp_can && itp_nohold();
 	bool ahead_fresh = true;
 	if (nohold)
 	{
 		Itp::ensure_processor();
 		ahead_fresh = Itp::Ahead::tick();
 	}
-	const int itp_mode = nohold ? 4 : itp_on ? Itp::decide() : 0;
+	const int itp_mode = nohold ? 4 : itp_can ? Itp::decide() : 0;
 	const bool next_on = Next::offer && !itp_on;
 	const unsigned next_state = next_on ? Next::tick() : 0;
 	if (next_on && !(*GET_GFX_INFO(VI_STATUS_REG) & 0x40))      // (not interlaced: the fields share a picture)
@@ -8274,7 +8275,7 @@ void complete_frame()
 	retro_image_handles[index] = image;
 
 #ifdef JOEY64_INTERP_TRACE
-	const unsigned held = itp_on && !itp_nohold() ? 4u : 0u; // the real pictures wait for the generated ones: the app's delay count needs it
+	const unsigned held = itp_can && !itp_nohold() ? 4u : 0u; // the real pictures wait for the generated ones: the app's delay count needs it
 	if (Itp::stage_pair && itp_on)
 	{
 		if (second && second->get_width() == width && second->get_height() == height)
