@@ -854,6 +854,35 @@ static void append_stamp(size_t first, uint32_t start, uint32_t end, uint64_t st
 	}
 	locked_ranges.push_back({ start, end, stamp });
 }
+// The newest drawing that covers any of these bytes, in whole 32-bit words (RDRAM is kept word-swapped); 0: none, as for a
+// read that is only beside a drawing: that takes the page's wait.
+static uint64_t word_stamp(uint32_t offset, uint32_t bytes)
+{
+	uint64_t v = 0;
+	const uint32_t start = offset & ~3u, end = (offset + bytes + 3) & ~3u;
+	for (auto &r : locked_ranges)
+		if (start < r.end && end > r.start)
+			v = max(v, r.stamp);
+	return v;
+}
+// A page can hold several small pictures drawn one after another (Pokemon Snap's 32x8 tests): a load waits for the split
+// that finished its own bytes, not for the page's last picture, and the page stays locked. N64_RDP_SMART_RANGE=0: the page's.
+static bool range_wait;
+static const uint8_t range_loads = 16; // a page and SyncFull: then the page's wait, a game that reads it all would fault on every load
+static vector<uint8_t> range_left;
+static unsigned range_waited;
+// The size of a plain LDR/STR; anything else counts as 8 bytes.
+static uint32_t access_bytes(void *uc)
+{
+#if defined(__aarch64__)
+	const uint32_t insn = *reinterpret_cast<const uint32_t *>(static_cast<ucontext_t *>(uc)->uc_mcontext.pc);
+	if (((insn >> 27) & 7) == 7 && !((insn >> 26) & 1))
+		return 1u << (insn >> 30);
+#else
+	(void)uc;
+#endif
+	return 8;
+}
 // Does the faulting AArch64 load or store at the PC for [offset, offset + size) through the alias and steps past it.
 // Only LDR/STR (and LDRS*) with an unsigned immediate, a register offset or an unscaled immediate, general registers,
 // no writeback, and an access aligned to its size (so it can't run into the next page). Anything else: false.
@@ -885,9 +914,9 @@ static bool emulate_access(void *uc, uint32_t offset, const uint8_t *blk = nullp
 		return false; // PRFM and the like
 	if (size == 2 && opc == 3)
 		return false;
-	if (touches_locked_range(offset, offset + bytes))
+	if (!blk && touches_locked_range(offset, offset + bytes))
 		return false;
-	// blk (N64_PD_ZOLD): a load takes its bytes from this copy of the aligned 8 bytes holding offset; no stores.
+	// blk (N64_PD_ZOLD, a load that waited for its own picture): a load takes its bytes from this copy of the aligned 8 bytes holding offset; no stores.
 	if (blk && opc == 0)
 		return false;
 	uint8_t *mem = blk ? const_cast<uint8_t *>(blk) + (offset & 7) : static_cast<uint8_t *>(g_rdram_alias) + offset;
@@ -1333,6 +1362,9 @@ static void on_sync_full()
 			log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: smart precise: beside the drawn bytes %u found the GPU done, %u went through the alias, %u waited\n",
 			       precise_done, precise_emulated, precise_waited);
 			precise_done = precise_emulated = precise_waited = 0;
+			if (range_waited)
+				log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: smart sync: %u loads waited for their own picture, not the page's last (last 600 SyncFulls)\n", range_waited);
+			range_waited = 0;
 			if (maskcheck)
 			{
 				// Control: how much of RDRAM the mask marks GPU-written right now (a view that always reads 0 shows here).
@@ -1422,6 +1454,7 @@ static void on_sync_full()
 			page_full[p] = sync_signal;
 			split_stamp[p] = 0;
 			since_split[p] = 0;
+			range_left[p] = range_loads;
 			dirty[p] = 0;
 			any_locked = true;
 		}
@@ -1610,6 +1643,23 @@ static void handler(int sig, siginfo_t *info, void *uc)
 			}
 			if (split_on)
 				readback[offset >> page_shift] = 1;
+			if (range_wait && single && inside && range_left[offset >> page_shift] && !(locked[offset >> page_shift] & 4) && dynarec_load(uc))
+			{
+				const uint64_t own = word_stamp(offset, access_bytes(uc));
+				if (own && own < stamp && !frontend->timeline_reached(stamp))
+				{
+					frontend->wait_for_timeline(own);
+					if (emulate_access(uc, offset, static_cast<const uint8_t *>(g_rdram_alias) + (offset & ~7u)))
+					{
+						range_left[offset >> page_shift]--;
+						range_waited++;
+						faults++;
+						faults_total.fetch_add(1, std::memory_order_relaxed);
+						::RDP::native_first_flush_request.store(true, std::memory_order_relaxed);
+						return;
+					}
+				}
+			}
 			if (debug && stamp < sync_signal)
 				waits_earlier++;
 			frontend->wait_for_timeline(stamp);
@@ -1716,6 +1766,9 @@ static void init(void *rdram_ptr, size_t size, bool host_imported)
 	debug = dbg && dbg[0] == '1';
 	const char *pre = getenv("N64_RDP_SMART_PRECISE");
 	precise = !(pre && pre[0] == '0');
+	const char *rgs = getenv("N64_RDP_SMART_RANGE");
+	range_wait = g_rdram_alias && !(rgs && rgs[0] == '0');
+	range_waited = 0;
     stamp_high = 0;
     stamp_batches = 0;
     stamp_skipped = 0;
@@ -1750,6 +1803,7 @@ static void init(void *rdram_ptr, size_t size, bool host_imported)
 	rdram = static_cast<uint8_t *>(rdram_ptr);
 	rdram_size = size;
 	dirty.assign(size >> page_shift, 0);
+	range_left.assign(size >> page_shift, 0);
 	locked.assign(size >> page_shift, 0);
 	page_stamp.assign(size >> page_shift, 0);
 	readback.assign(size >> page_shift, 0);
