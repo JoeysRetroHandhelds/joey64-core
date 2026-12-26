@@ -533,7 +533,7 @@ void armlet_wide_start(void)
     e = getenv("N64_WIDE_EDGE");
     g_wide_edge = e && (*e == '1' || *e == '2') ? *e - '0' : 0;
     e = getenv("N64_WIDE_BAR");
-    g_wide_bar = e && *e == '1';
+    g_wide_bar = e && (*e == '1' || *e == '2') ? *e - '0' : 0;
     e = getenv("N64_WIDE_WALL");
     g_wide_wall = e && *e == '1';
     e = getenv("N64_WIDE_OWN");
@@ -546,6 +546,8 @@ void armlet_wide_start(void)
     g_wide_panel = e && *e == '1';
     e = getenv("N64_WIDE_LOAD");
     g_wide_load = e && *e == '1';
+    e = getenv("N64_WIDE_PART");
+    g_wide_part = e && *e == '1';
     g_keep_n = -1;
     wide_board_start();
     g_wide_down = g_wide_recheck = g_wide_dma16 = g_wide_dma_bal = g_prod = g_wide_seen = g_wide_norm = g_wide_turns = 0;
@@ -632,7 +634,7 @@ int armlet_wide_jit_take(const struct armlet_ctx *c)
     *c->rsp.DPC_START_REG = *c->rsp.DPC_CURRENT_REG = *c->rsp.DPC_END_REG;
     return 1;
 }
-void armlet_wide_jit_reset(void) { g_wj.on = g_wj.prev = 0; g_wj.n = g_wj.scan = g_wj.need = 0; g_wj.tasks = g_wj.rects = g_wj.tris = g_wj.tri_kept = g_wj.tri_other = 0; }
+void armlet_wide_jit_reset(void) { memset(g_wj.pan, 0, sizeof(g_wj.pan)); g_wj.tim = 0; g_wj.npan = 0; g_wj.own = 0; g_wj.on = g_wj.prev = 0; g_wj.n = g_wj.scan = g_wj.need = 0; g_wj.tasks = g_wj.rects = g_wj.tris = g_wj.tri_kept = g_wj.tri_other = 0; }
 void armlet_wide_jit_end(void)
 {
     if (!g_wj.on)

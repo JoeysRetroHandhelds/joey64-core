@@ -7,6 +7,7 @@
 #include "wide.h"
 #include "wide2d.h"
 #include "wide_shape.h"
+static int g_wide_load;                                  /* (f3d.c's) */
 #include "wide_jit.h"
 
 /* what wide_board.h needs of the core */
@@ -1509,6 +1510,37 @@ static void boards(void)
     wide_board_stop(); free(ram); free(cpu);
 }
 
+/* the rules set for a game: N64_WIDE_BAR=2 (a frame in low strips, a wipe in columns), N64_WIDE_PART (a player's part of the picture) */
+static void game_rules(void)
+{
+    const uint32_t step = 1024u << 16 | 1024u;
+    for (int on = 0; on < 2; on++) {
+        memset(&g_w2s, 0, sizeof(g_w2s));
+        g_wide_k = 49152; g_wide2d_cur = g_om_seen = 1; g_cc_seen = g_sq2d = g_ortho_pending = g_om_restore = 0; g_omh = 0xef000000u | 2u << 12;
+        wide2d_pass(0, capture, 0xff10013fu, 0x100000); wide2d_pass(0, capture, 0xed000000u, 0x005003c0u);
+        g_wide_bar = on ? 2 : 0; ncap = 0;
+        wide2d_rect(0, capture, 0xe4000000u | 1280u << 12 | 100u, 0u << 12 | 64u, 0, step, 0, 0, 0);            /* 0..320 wide, 9 lines high */
+        CHECK(ncap && ((cap[0][0] >> 12 & 0xfff) == 1280 && !(cap[0][1] >> 12 & 0xfff)) == !on, "a strip from side to side, rule %d: %u..%u", on, cap[0][1] >> 12 & 0xfff, cap[0][0] >> 12 & 0xfff);
+        ncap = 0;
+        wide2d_rect(0, capture, 0xe4000000u | 1280u << 12 | 960u, 0, 0, step, 0, 0, 0);                         /* all of the picture stays */
+        CHECK(ncap && (cap[0][0] >> 12 & 0xfff) == 1280 && !(cap[0][1] >> 12 & 0xfff), "a whole picture, rule %d: %u..%u", on, cap[0][1] >> 12 & 0xfff, cap[0][0] >> 12 & 0xfff);
+        ncap = 0;
+        uint32_t f0 = 0xf6000000u | 608u << 12 | 960u, f1 = 576u << 12; wide2d_fill(&f0, &f1);       /* a column 144..152, clear of the sides, top to bottom */
+        CHECK(((f1 >> 12 & 0xfff) == 576) == on, "a column of a wipe, rule %d: from %u", on, f1 >> 12 & 0xfff);
+    }
+    g_wide_bar = 0;
+    for (int on = 0; on < 2; on++) {
+        memset(&g_w2s, 0, sizeof(g_w2s)); g_wide2d_cur = 1;
+        wide2d_pass(0, capture, 0xff10013fu, 0x100000); wide2d_pass(0, capture, 0xed000000u | 640u << 12, 0x005001e0u);     /* the right upper quarter */
+        g_wide_part = on; ncap = 0;
+        wide2d_rect(0, capture, 0xe4000000u | 1000u << 12 | 200u, 920u << 12 | 120u, 0, step, 0, 0, 0);         /* 230..250, its centre 240 is the quarter's */
+        int at = 0;
+        while (at < ncap - 1 && cap[at][0] >> 24 != 0xe4) at++;
+        const int l = cap[at][1] >> 12 & 0xfff, r = cap[at][0] >> 12 & 0xfff;
+        CHECK(ncap && (abs(l + r - 1920) <= 4) == on && abs(r - l - 60) <= 2, "in the middle of a quarter, rule %d: %d..%d", on, l, r);
+    }
+    g_wide_part = 0;
+}
 int main(void)
 {
     /* words written over a squeezed product (gSPInsertMatrix), in any order: as if the game's whole product had been squeezed */
@@ -1789,6 +1821,7 @@ int main(void)
     shapes();
     jit_tests();
     boards();
+    game_rules();
     printf(fails ? "%d FAILED\n" : "all passed\n", fails);
     return fails != 0;
 }

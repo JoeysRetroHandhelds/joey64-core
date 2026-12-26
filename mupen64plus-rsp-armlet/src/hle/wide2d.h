@@ -168,7 +168,7 @@ extern struct wide2d_state g_w2s;
 extern int g_wide_bd;                   /* a painted board is shown (wide_board.h) */
 extern int g_wide_edge;                 /* N64_WIDE_EDGE=1 or 2, set for a game: wide2d_edge */
 extern int g_wide_panel;                /* N64_WIDE_PANEL=1, set for a game (wide_jit.h) */
-extern int g_wide_bar;                  /* N64_WIDE_BAR=1, set for a game: a low band from side to side is its status bar and moves as one item with what is on it (Goemon) */
+extern int g_wide_bar;                  /* N64_WIDE_BAR=1, set for a game: a low band from side to side is its status bar and moves as one item with what is on it (Goemon); 2: so does a frame drawn in low strips over the 3D (Excitebike 64) */
 extern int g_wide_ink;                  /* N64_WIDE_INK: letters drawn column by column at native 1x (wide2d_ink): 1 every one (set for a game), 2 (unset) those with strokes one pixel wide, 0 none */
 extern int g_wide_wall;                 /* N64_WIDE_WALL=1, set for a game: what is hung on a background behind the scene belongs to it (Fighters Destiny: wide2d_wall) */
 extern int g_wide_vt;                   /* added to the viewport's x translation as the vertex code reads it (a small viewport moved with the squeeze) */
@@ -215,6 +215,18 @@ static inline struct wide2d_win wide2d_window(void)
     if (abs(w.c - cw / 2) * 50 <= cw)                                    /* (a border drawn on one side only) */
         w.c = cw / 2;
     return w;
+}
+/* N64_WIDE_PART=1: the scissor in use is a player's part of a split picture, half as wide as it and at one side: the 2D drawn in it belongs to that
+ * part and is squeezed about its centre, as its 3D is (GoldenEye's pause texts and radars with 3 or 4 players) */
+static int g_wide_part;
+static inline void wide2d_part(struct wide2d_win *w)
+{
+    const int l = (int)(g_w2s.sc0 >> 12 & 0xfff), r = (int)(g_w2s.sc1 >> 12 & 0xfff), W = w->r - w->l;
+    if (!g_wide_part || !g_w2s.have_sc || (r - l) * 100 < W * 46 || (r - l) * 100 > W * 51)
+        return;
+    if ((l > w->l + W / 50 || abs(r - w->c) * 50 > W) && (r < w->r - W / 50 || abs(l - w->c) * 50 > W))
+        return;
+    w->l = l; w->r = r; w->c = (l + r) / 2;
 }
 /* a draw uses the scissor: it is part of the picture */
 static inline void wide2d_commit(void)
@@ -1544,9 +1556,12 @@ static inline void wide2d_fill0(uint32_t *w0, uint32_t *w1)
     if (!wide2d_on() || wide2d_offscreen() || !g_om_seen || cyc == 2 || xh < xl)
         return;
     w = wide2d_window();
+    wide2d_part(&w);
     W = w.r - w.l;
     if (fill)
         xh += 4;                                        /* (its right edge is inclusive) */
+    /* (N64_WIDE_BAR=2: columns as high as the picture side by side, darker from one to the next: a wipe over all of it, Excitebike 64) */
+    if (g_wide_bar == 2 && !fill && yl <= w.t + 4 && yh >= w.b - 4 && xh - xl <= 64) { g_w2.fill_kept++; return; }
     if (fill && g_w2s.za == (g_w2s.ca | 0x80000000u) && !xl && !yl && xh <= g_w2s.zs[0] + 4 && yh <= g_w2s.zs[1])     /* (the corner used as scratch memory, cleared) */
         return;
     if (fill && yl <= w.t + 16 + (w.b - w.t) / 12 && yh + 4 >= w.b - (w.b - w.t) / 12) {        /* (between bars over the top and bottom: Beetle Adventure Racing) */
@@ -2203,10 +2218,14 @@ static inline int wide2d_rect0(void *ctx, wide_emit_fn emit, uint32_t w0, uint32
     }
     layer = g_w2_keep || wide2d_layer(src, w0, w1, copy ? 4 : 0);
     w = wide2d_window();
+    wide2d_part(&w);
     c = w.c; W = w.r - w.l;                              /* the centre, 10.2 */
     if (w1 & 0x80000000u) { g_w2.rect_marked++; goto as_is; }
     /* (as wide as the picture but well inside one side and past the other: a line of text in a wide texture, Bomberman 64's pause page) */
-    if (fill || ((int)(xh - xl) + (copy ? 4 : 0) >= W * 9 / 10 && !((int)xl > w.l + W / 12 && (int)xh > w.r + W / 24))) { g_w2.rect_full++; goto as_is; }
+    /* (N64_WIDE_BAR=2: a low strip from side to side over the 3D is a piece of a frame drawn in strips, and the texts in it are squeezed: Excitebike 64's page before a race) */
+    const int strip = g_wide_bar == 2 && !fill && (int)(xh - xl) >= W * 9 / 10 && ((int)yh - (int)(w1 & 0xfff)) * 8 < w.b - w.t && (g_wide2d_cur || wide2d_over());
+    if (strip) layer = 0;
+    else if (fill || ((int)(xh - xl) + (copy ? 4 : 0) >= W * 9 / 10 && !((int)xl > w.l + W / 12 && (int)xh > w.r + W / 24))) { g_w2.rect_full++; goto as_is; }
     if (layer) { g_w2.rect_layer++; goto as_is; }
     if (wide2d_is_copy(w1, h1, copy ? dsdx / 4 : dsdx)) { g_w2.rect_frame++; goto as_is; }
     if (wide2d_is_side(&w, (int)xl, (int)(w1 & 0xfff), (int)xh, (int)yh)) { g_w2.rect_side++; goto as_is; }
