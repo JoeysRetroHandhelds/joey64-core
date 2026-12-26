@@ -109,18 +109,20 @@ static void trect(double l, double t, double r, double b, uint32_t st, unsigned 
 }
 struct tr { double l, t, r, b; };
 /* a list of rectangles as a game writes it (load, rectangle, halves), then each sent through in order; how many kept their place */
-static double sent[200][2];                         /* run: where each rectangle went */
+static uint32_t depth[2048];                        /* run: G_SETPRIMDEPTH before the rectangle (0: none) */
+static double sent[2048][2];                        /* run: where each rectangle went */
 static int run(const struct tr *q, int n, int gbi2, unsigned step, uint32_t tail)
 {
     int kept = 0, copy = step == 4096;
     ndl = 2;
     for (int i = 0; i < n; i++) {
-        put(0xfd100000u | 31u, 0x200000); put(0xf3000000u, 0x073ff100u);
+        put(0xfd100000u | 31u, 0x200000); put(depth[i] ? 0xee000000u : 0xf3000000u, depth[i] ? depth[i] : 0x073ff100u);
         put(W0(0xe4, q[i].r, q[i].b), W1(q[i].l, q[i].t)); put(gbi2 ? 0xe1000000u : 0xb4000000u, 0); put(gbi2 ? 0xf1000000u : 0xb3000000u, 0);
     }
     put(tail, 0); put(gbi2 ? 0xdf000000u : 0xb8000000u, 0);
     if (copy) mode(2);
     for (int i = 0; i < n; i++) {
+        if (depth[i]) wide2d_pass(0, capture, 0xee000000u, depth[i]);
         ncap = 0;
         trect(q[i].l, q[i].t, q[i].r, q[i].b, 0, step, (uint32_t)(2 + 10 * i + 10) * 4, gbi2);
         kept += ncap == 2 && CL(0) == q[i].l && CR(0) == q[i].r;
@@ -709,6 +711,22 @@ static void layout(void)
         game(320, 0, 0, 320, 240);
         for (int i = 0; i < 20; i++) { ncap = 0; trect(i % 2 * 160, i / 2 * 24, i % 2 * 160 + 160, i / 2 * 24 + 24, 0, 1024, i ? 4 : (uint32_t)pc * 4, gbi2); kept += CL(0) == i % 2 * 160; }
         CHECK(kept == 20, "a background in lists of its own (%s): %d of 20 kept", gbi2 ? "F3DEX2" : "F3DEX", kept);
+    }
+    /* two bars, then the sky behind them by the primitive's depth: the bars are squeezed, the sky is not (Road Rash 64) */
+    {
+        static const int cx[5][2] = { { 35, 115 }, { 0, 35 }, { 275, 355 }, { 115, 195 }, { 195, 275 } }, ry[5] = { 0, 0, 19, 83, 91 };
+        for (n = 0; n < 2; n++) { q[n].l = 24; q[n].r = 60; q[n].t = 24 + 9 * n; q[n].b = 27 + 9 * n; }
+        for (; n < 22; n++) { q[n].l = cx[(n - 2) / 4][0]; q[n].r = cx[(n - 2) / 4][1]; q[n].t = ry[(n - 2) % 4]; q[n].b = ry[(n - 2) % 4 + 1]; }
+        game(320, 0, 0, 320, 240); g_om_seen = 1; g_omh = 0xef002000u; g_oml = 0x00552234u; depth[0] = 0x01000000u; depth[2] = 0x7fff0000u;
+        d = run(q, n, 1, 1024, 0x05000000u); g_om_seen = 0; depth[0] = depth[2] = 0;
+        CHECK(d == 20 && sent[0][0] > 24, "bars in front of a sky drawn after them: %d of %d kept", d, n);
+    }
+    /* a strip of tiles that changes to a depth no further back in the middle is still one */
+    for (int z = 0; z < 2; z++) {
+        for (n = 0; n < 10; n++) { q[n].l = n * 32; q[n].r = q[n].l + 32; q[n].t = 100; q[n].b = 124; }
+        game(320, 0, 0, 320, 240); g_om_seen = 1; g_omh = 0xef002000u; g_oml = 0x00552234u; depth[0] = 0x01000000u; depth[5] = z ? 0x00800000u : 0x01000000u;
+        d = run(q, n, 1, 1024, 0x05000000u); g_om_seen = 0; depth[0] = depth[5] = 0;
+        CHECK(d == n, "a strip of tiles at %s depth: %d of %d kept", z ? "a nearer" : "the same", d, n);
     }
     /* a strip across the picture, low as it is; one cut by the picture's edge starts with a sliver */
     for (n = 0; n < 10; n++) { q[n].l = n * 32; q[n].r = q[n].l + 32; q[n].t = 100; q[n].b = 124; }

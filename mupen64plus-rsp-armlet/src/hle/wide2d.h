@@ -161,6 +161,7 @@ struct wide2d_state {
     int eb[4], edx;                     /* N64_WIDE_EDGE: the item at the picture's side, and how far it moves (0: none yet) */
     int bdl, bdr, bdw;                  /* the picture's sides while a painted board was last shown whole, and the image's width (0: not seen) */
     int mv_n, mv_keep;                  /* wide2d_modxy: corners left of the run read ahead, and whether it stays as it is */
+    int pz;                             /* the primitive's depth + 1 (0: not set yet) */
     struct wide2d_run rr, fr;           /* what was read ahead: rectangles, flat (orthographic) triangles by matrix */
 };
 extern struct wide2d_state g_w2s;
@@ -660,6 +661,7 @@ static inline int wide2d_layer(const struct wide2d_src *s, uint32_t w0, uint32_t
     for (sp = 0; sp < s->depth && sp < 18; sp++) st[sp] = s->ret[sp];
     memset(q->keep, 0, sizeof(q->keep));
     pc = s->pc;
+    const int deep = g_om_seen && (g_oml & 0x14) == 0x14 ? g_w2s.pz : 0;     /* (compared by the primitive's depth) */
     for (int i = 0; i < 20000 && q->n < W2_PIECES; i++) {
         uint32_t a = w0, b = w1;
         unsigned op;
@@ -669,8 +671,8 @@ static inline int wide2d_layer(const struct wide2d_src *s, uint32_t w0, uint32_t
             q->p[q->n] = wide2d_box(a, b, excl, q->n);
             q->n++;
             if (s->raw) pc += 8;
-        } else if (op == 0xf6 || op == 0xff || (op >= 0xc8 && op <= 0xcf))
-            break;
+        } else if (op == 0xf6 || op == 0xff || (op >= 0xc8 && op <= 0xcf) || (op == 0xee && deep && (int)(b >> 16 & 0x7fff) + 1 > deep))
+            break;                                                      /* (what lies further back is another layer, though it is drawn later: Road Rash 64's sky after its health bars) */
         else if (op == (ex2 ? 0xdeu : 0x06u)) {
             if (s->no_dl)
                 break;
@@ -1651,6 +1653,8 @@ static inline void wide2d_mix_load(uint32_t *w0, uint32_t *w1)
 static inline int wide2d_pass(void *ctx, wide_emit_fn emit, uint32_t w0, uint32_t w1)
 {
     unsigned op = w0 >> 24;
+    if (op == 0xee)
+        g_w2s.pz = (int)(w1 >> 16 & 0x7fff) + 1;
     if (op == 0xed) {
         g_w2s.sc0 = w0; g_w2s.sc1 = w1; g_w2s.have_sc = 1;
         wide2d_scratch();
