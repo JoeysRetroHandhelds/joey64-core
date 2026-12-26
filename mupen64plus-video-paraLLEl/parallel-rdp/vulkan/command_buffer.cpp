@@ -23,6 +23,7 @@
 #define NOMINMAX
 #include "command_buffer.hpp"
 #include "joey_gpu_note.hpp"
+#include "joey_adreno.hpp"
 #include <atomic>
 #define JOEY_CC_LOG(...) LOGI(__VA_ARGS__)
 #include <stdlib.h>
@@ -1851,13 +1852,14 @@ void CommandBuffer::bind_pipeline(VkPipelineBindPoint bind_point, VkPipeline pip
 // On the Adreno 710 and 722 a compute dispatch that is still running now and then reads the push constants of the next one (on
 // the 722 with Turnip and with Qualcomm's driver), although Vulkan asks for no barrier there: single pictures and memory come out
 // wrong. So on those GPUs a dispatch whose push constants differ from those of one that may still be running waits for it.
+// Apply the same precaution to the Adreno 720.
 // N64_PUSH_WAIT=1 does the same on any GPU, 0 on none.
 static bool push_wait_on(const VkPhysicalDeviceProperties &props)
 {
 	static const bool on = [&] {
 		const char *e = getenv("N64_PUSH_WAIT");
-		const bool v = e && *e ? *e == '1' : props.vendorID == VENDOR_ID_QCOM &&
-		                                               (strstr(props.deviceName, "710") || strstr(props.deviceName, "722"));
+		const bool v = e && *e ? *e == '1' :
+		               props.vendorID == VENDOR_ID_QCOM && RDP::joey_push_wait_gpu(props.deviceName);
 		LOGI("wait between dispatches with other push constants: %s (%s)\n", v ? "on" : "off", e && *e ? "N64_PUSH_WAIT" : props.deviceName);
 		return v;
 	}();

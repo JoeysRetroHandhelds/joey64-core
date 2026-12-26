@@ -12,6 +12,14 @@ static void fine(const char *name, bool want)
 	failed++;
 }
 
+static void push(const char *name, bool want)
+{
+	if (RDP::joey_push_wait_gpu(name) == want)
+		return;
+	printf("FAILED: push wait for %s should be %s\n", name ? name : "(no name)", want ? "on" : "off");
+	failed++;
+}
+
 int main()
 {
 	static const char *const makers[] = { "Adreno (TM) %d", "Turnip Adreno (TM) %d" };
@@ -26,6 +34,21 @@ int main()
 		for (int model : on)
 			snprintf(name, sizeof(name), maker, model), fine(name, true);
 	}
+	for (int model : on)
+	{
+		const bool wait = model == 710 || model == 720 || model == 722;
+		for (const char *maker : makers)
+			snprintf(name, sizeof(name), maker, model), push(name, wait);
+		snprintf(name, sizeof(name), "FD%d", model);
+		push(name, wait);
+	}
+	push("Turnip FD720 (Mesa)", true);
+	push("FD1720", false);
+	push("FD720X", false);
+	push("Adreno (TM) 7200", false);
+	push("Adreno (TM) 740 driver 720", false);
+	push("", false);
+	push(nullptr, false);
 	fine("Adreno (TM) 642L", true);
 	fine("Mali-G52", true);
 	fine("Mali-G610", true);

@@ -1,5 +1,6 @@
 // Joey64: rules by Adreno model. No Vulkan here, so joey/tests/adreno_rules_test.cpp runs them on a PC.
 #pragma once
+#include <ctype.h>
 #include <string.h>
 
 namespace RDP
@@ -18,6 +19,18 @@ static inline int joey_adreno_model(const char *name)
 	while (*p >= '0' && *p <= '9')
 		model = model * 10 + (*p++ - '0');
 	return model;
+}
+
+// Keep the existing 710 and 722 checks. For the 720, match the model at the first
+// number (FD720 or Adreno (TM) 720), never a longer number or a later driver version.
+static inline bool joey_push_wait_gpu(const char *name)
+{
+	if (!name)
+		return false;
+	if (strstr(name, "710") || strstr(name, "722"))
+		return true;
+	const char *model = name + strcspn(name, "0123456789");
+	return strncmp(model, "720", 3) == 0 && !isalnum(static_cast<unsigned char>(model[3]));
 }
 
 // Whether the depth blend of upscaled passes reads the dither of native-resolution primitives by sample. Off on the
