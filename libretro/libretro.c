@@ -3002,7 +3002,7 @@ void event_set_gameshark(int active)
  * with interrupts off says the CPU no longer takes interrupts. Returns how many values were written (at most n). */
 __attribute__((visibility("default"))) int joey64_cpu_probe(uint32_t *out, int n)
 {
-    uint32_t v[4];
+    uint32_t v[6];
     int i, k;
     if (!out || n <= 0)
         return 0;
@@ -3010,7 +3010,9 @@ __attribute__((visibility("default"))) int joey64_cpu_probe(uint32_t *out, int n
     v[1] = r4300_cp0_regs(&g_dev.r4300.cp0)[CP0_STATUS_REG];
     v[2] = g_dev.mi.regs[MI_INTR_REG];
     v[3] = g_dev.mi.regs[MI_INTR_MASK_REG];
-    k = n < 4 ? n : 4;
+    v[4] = (uint32_t)r4300_regs(&g_dev.r4300)[31];                  /* the return address */
+    v[5] = r4300_cp0_regs(&g_dev.r4300.cp0)[CP0_EPC_REG];
+    k = n < 6 ? n : 6;
     for (i = 0; i < k; ++i)
         out[i] = v[i];
     return k;
