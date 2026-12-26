@@ -28,9 +28,10 @@ static std::shared_ptr<ItpTexTask> real(ItpTexState &s, const std::vector<Cmd> &
 			const uint32_t v[4] = { 1, c.pack, 0x400040, 0x200020 };
 			memcpy(want[c.w[c.op == 0x24] >> (c.op == 0x24 ? 24 : 16) & 7], v, sizeof(v));
 		}
-		t->add(s.key(c.op, c.w), want);
+		t->add(s.key(c.op, c.w), s.draw(t->start.commands), want);
 	}
 	t->seq = seq;
+	t->end(s);
 	return t;
 }
 // every textured draw's replacement, as the second processor holds it then
@@ -89,6 +90,84 @@ int main()
 	std::vector<uint32_t> want = packs(a);
 	want[2] = 0;
 	assert(replay(r, a) == want && r.missing == 1);
+
+	// the same state twice with other replacements: the texture arrives between the two, or the game writes another one to
+	// the same address; also when the draws around it are culled, or the first of the two
+	ItpTexState s6;
+	const std::vector<Cmd> twice = { timg(0x1000), tile(7, 0), block(7), tile(0, 0), tri(0, 0), tri(0, 0), timg(0x2000), block(7), tri(0, 22), tri(0, 22),
+	                                 timg(0x1000), block(7), tri(0, 11), tri(0, 11), timg(0x3000), block(7), tri(0, 33), timg(0x1000), block(7), tri(0, 44) };
+	r.own = { real(s6, twice, 6) };
+	r.older.clear();
+	assert(replay(r, twice) == packs(twice) && !r.moved);
+	std::vector<Cmd> cut = twice;
+	cut.erase(cut.begin() + 8, cut.begin() + 10);           // nothing of 22 left between them
+	assert(replay(r, cut) == packs(cut) && !r.moved);
+	cut = twice;
+	cut.erase(cut.begin() + 4, cut.begin() + 6);
+	assert(replay(r, cut) == packs(cut) && !r.moved);
+	cut = twice;
+	cut.erase(cut.begin() + 12, cut.begin() + 14);          // the real picture had none of these: the nearest
+	ItpTexState s7;
+	r.own = { real(s7, cut, 6) };
+	want = packs(twice);
+	want[4] = want[5] = 44;
+	std::vector<uint32_t> g = replay(r, twice);
+	assert(g[4] == g[5] && (g[4] == 0 || g[4] == 44) && r.moved == 1);
+	g[4] = g[5] = 44;
+	assert(g == want);
+	// commands left out in the replay: right again from the second draw on
+	r.own = { real(s6 = ItpTexState(), twice, 6) };
+	cut = twice;
+	cut.erase(cut.begin() + 6, cut.begin() + 10);
+	g = replay(r, cut);
+	assert(g[0] == 0 && g[1] == 0 && g[4] == 33 && g[5] == 44);
+	// between two triangles of one mesh
+	const std::vector<Cmd> mid = { timg(0x1000), tile(0, 0), block(0), tri(0, 0), tri(0, 0), tri(0, 11), tri(0, 11), tri(0, 11) };
+	ItpTexState s8;
+	r.own = { real(s8, mid, 7) };
+	assert(replay(r, mid) == packs(mid));
+	// across two tasks of one picture
+	ItpTexState s9;
+	const std::vector<Cmd> one(twice.begin(), twice.begin() + 10), two(twice.begin() + 10, twice.end());
+	auto u = real(s9, one, 8), v = real(s9, two, 9);
+	r.own = { u, v };
+	assert(replay(r, twice) == packs(twice) && !r.moved);
+	// what it had last in the pictures before, not what it had first
+	r.own = { real(s9, { timg(0x7000), block(7), tri(0, 77) }, 10) };
+	r.older = { v, u };
+	const std::vector<Cmd> back = { timg(0x1000), block(7), tri(0, 44) };
+	assert(replay(r, back)[0] == 44 && r.from_older == 1);
+	r.older.clear();
+	assert(replay(r, back)[0] == 0 && r.missing == 1);       // never another state's
+
+	// made-up pictures of a few states that come up again and again, each time with any replacement, in one to three tasks:
+	// whatever draws a replay leaves out, the others get theirs
+	uint32_t seed = 1;
+	auto rnd = [&](unsigned n) { seed = seed * 1103515245 + 12345; return (seed >> 16) % n; };
+	ItpTexState now;
+	for (unsigned round = 0; round < 3000; round++)
+	{
+		std::vector<Cmd> all, kept;
+		r.own.clear();
+		r.older.clear();
+		for (unsigned t = 0, tasks = 1 + rnd(3); t < tasks; t++)
+		{
+			std::vector<Cmd> list = { tile(7, 0), tile(0, 0) };
+			for (unsigned i = 0, loads = rnd(12); i < loads; i++)
+			{
+				list.push_back(timg(0x1000 * (1 + rnd(4))));
+				list.push_back(block(7));
+				for (unsigned k = 0, n = rnd(4), pack = rnd(3); k < n; k++)
+					list.push_back(tri(0, pack));
+			}
+			r.own.push_back(real(now, list, 100 + t));
+			all.insert(all.end(), list.begin(), list.end());
+		}
+		for (auto &c : all)
+			if (!itp_textured(c.op) || rnd(3)) kept.push_back(c);
+		assert(replay(r, all) == packs(all) && !r.moved && !r.missing);
+		assert(replay(r, kept) == packs(kept) && !r.moved && !r.missing);
+	}
 
 	// palettes: the same texels through another palette are another texture; a palette of another bank changes nothing
 	ItpTexState s4;

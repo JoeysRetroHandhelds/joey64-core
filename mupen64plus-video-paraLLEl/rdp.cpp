@@ -6125,25 +6125,29 @@ static std::shared_ptr<ItpTexTask> tasks[32];
 static ItpTexHolds holds;
 static ItpTexState state;                      // emulation thread, as filling: the game's own texture commands so far
 static std::shared_ptr<ItpTexTask> filling, spare;
-static std::atomic<unsigned> st_found{0}, st_older{0}, st_missing{0}, st_refused{0};
+static std::atomic<unsigned> st_found{0}, st_moved{0}, st_older{0}, st_missing{0}, st_refused{0};
 
 static void command(unsigned op, const uint32_t *w)
 {
 	if (!itp_textured(op))
 		state.command(op, w);
 	else if (filling)
-		filling->add(state.key(op, w), TexPack::sent);
+		filling->add(state.key(op, w), state.draw(filling->start.commands), TexPack::sent);
 }
 static void hold_changed() { TexPack::held_from.store(holds.oldest()); }
 
 // The second processor, from the thread that holds Itp::mtx: the image as it is now. have: the serial it has.
-static void adopt(CommandProcessor &cp, unsigned &have)
+static void adopt_locked(CommandProcessor &cp, unsigned &have)
 {
-	std::lock_guard<std::mutex> l(mtx);
 	if (!pack || have == serial)
 		return;
 	cp.share_texpack(image, texels);
 	have = serial;
+}
+static void adopt(CommandProcessor &cp, unsigned &have)
+{
+	std::lock_guard<std::mutex> l(mtx);
+	adopt_locked(cp, have);
 }
 // The second processor is gone, and its GPU work with it.
 static void forget()
@@ -6170,13 +6174,18 @@ struct Use
 	uint32_t frame = 0;
 
 	// False: there is a pack and this picture's replacements aren't known or may be gone: it can't be drawn.
-	bool open(uint64_t first, uint64_t last)
+	// The image goes to the second processor under the same lock: a pack that ends here and starts again (another
+	// resolution) can't put these places into the new image.
+	bool open(uint64_t first, uint64_t last, CommandProcessor &cp, unsigned &have, ItpWant &sent)
 	{
 		std::lock_guard<std::mutex> l(mtx);
-		if (!pack)
-			return true;
 		replay.own.clear();
 		replay.older.clear();
+		if (!pack)
+		{
+			clear(cp, sent);                // none left from a pack that ended
+			return true;
+		}
 		for (uint64_t s = first; s <= last; s++)
 			if (auto &t = tasks[s % 32])
 				if (t->seq == s && t->pack == pack)
@@ -6200,13 +6209,22 @@ struct Use
 			hold_changed();
 			return refuse();
 		}
+		adopt_locked(cp, have);
 		replay.begin();
 		return on = true;
 	}
 	void command(CommandProcessor &cp, ItpWant &sent, const uint32_t *w)
 	{
-		if (!replay.command(w[0] >> 24 & 63, w, now))
-			return;
+		if (replay.command(w[0] >> 24 & 63, w, now))
+			send(cp, sent);
+	}
+	void clear(CommandProcessor &cp, ItpWant &sent)
+	{
+		memset(now, 0, sizeof(now));
+		send(cp, sent);
+	}
+	void send(CommandProcessor &cp, ItpWant &sent)
+	{
 		for (unsigned i = 0; i < 8; i++)
 			if (memcmp(now[i], sent[i], sizeof(now[i])))
 			{
@@ -6219,6 +6237,7 @@ struct Use
 		if (!on)
 			return;
 		st_found += replay.found;
+		st_moved += replay.moved;
 		st_older += replay.from_older;
 		st_missing += replay.missing;
 		std::lock_guard<std::mutex> l(mtx);
@@ -6278,6 +6297,7 @@ extern "C" void itp_tex_end(uint64_t seq)
 	if (seq)
 	{
 		done->seq = seq;
+		done->end(state);
 		std::lock_guard<std::mutex> l(mtx);
 		done.swap(tasks[seq % 32]);
 	}
@@ -6536,8 +6556,8 @@ static void log_stats()
 	}
 	if (TexPack::enabled)
 	{
-		snprintf(line, sizeof(line), "interp: texture pack: replacements as the real picture's %u, as the one's before %u, not known %u; pictures refused %u",
-		         ItpPack::st_found.exchange(0), ItpPack::st_older.exchange(0), ItpPack::st_missing.exchange(0), ItpPack::st_refused.exchange(0));
+		snprintf(line, sizeof(line), "interp: texture pack: replacements as the real picture's %u (%u from another place), as the one's before %u, not known %u; pictures refused %u",
+		         ItpPack::st_found.exchange(0), ItpPack::st_moved.exchange(0), ItpPack::st_older.exchange(0), ItpPack::st_missing.exchange(0), ItpPack::st_refused.exchange(0));
 		itp_note_stat(line);
 	}
 	st_vis = st_new = st_shown = st_forced = st_late = st_short = st_busy = st_repeat = 0;
@@ -7020,10 +7040,8 @@ static bool Itp::enqueue_point(const itp_stream &point)
 {
 	static ItpPack::Use pack; // under mtx, as cp
 	pack.on = false;
-	if (!pack.open(point.first, point.last))
+	if (!pack.open(point.first, point.last, *cp, cp_pack, cp_tiles))
 		return false;
-	if (pack.on)
-		ItpPack::adopt(*cp, cp_pack);
 	const bool whole = itp_replay(point, cmd_len_lut, [](unsigned n, const uint32_t *words) {
 		if (pack.on)
 			pack.command(*cp, cp_tiles, words);
