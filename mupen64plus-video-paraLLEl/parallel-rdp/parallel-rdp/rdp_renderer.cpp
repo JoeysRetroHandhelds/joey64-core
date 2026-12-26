@@ -205,6 +205,40 @@ static bool joey_named(Vulkan::Device &device, const Vulkan::BufferHandle &buffe
 	return true;
 }
 
+// The device's memory in bytes, 0 when it isn't known.
+static uint64_t device_ram()
+{
+#if defined(_SC_PHYS_PAGES) && defined(_SC_PAGESIZE)
+	const long phys_pages = sysconf(_SC_PHYS_PAGES), page_size = sysconf(_SC_PAGESIZE);
+	if (phys_pages > 0 && page_size > 0)
+		return uint64_t(phys_pages) * uint64_t(page_size);
+#endif
+	return 0;
+}
+
+// How many render passes can be on their way to the GPU before the next one waits for the oldest (bind_stream_instance).
+// Games that draw many small passes in a picture run out of 32 (Mario Tennis with four players on an Adreno 610 at 1x:
+// 49.6 to 55.2 fps with 64, for 25 MB). Upscaled with 3 GB of memory or less it stays at 32.
+// N64_RDP_PASS_SLOTS=<32 to 64> sets it; the staging readback ring is sized for 32, so nothing raises it there.
+const char *Renderer::init_pass_slots(const RendererOptions &options)
+{
+	num_sync_states = Limits::NumSyncStates;
+	if (incoherent.staging_readback)
+		return " (staging readback)";
+	const char *env = getenv("N64_RDP_PASS_SLOTS");
+	if (env && *env)
+	{
+		num_sync_states = std::min(std::max(unsigned(strtoul(env, nullptr, 0)), Limits::NumSyncStates), Limits::MaxSyncStates);
+		return " (N64_RDP_PASS_SLOTS)";
+	}
+	// A device sold with 3 GB reports less than that, one with 4 GB about 3.6 GB.
+	const uint64_t ram = device_ram();
+	if (options.upscaling.up() && ram && ram <= (uint64_t(3) << 30))
+		return " (little memory)";
+	num_sync_states = Limits::MaxSyncStates;
+	return "";
+}
+
 bool Renderer::init_renderer(const RendererOptions &options)
 {
 	{
@@ -275,17 +309,11 @@ bool Renderer::init_renderer(const RendererOptions &options)
 		return (!options.upscaling.up() || init_internal_upscaling_factor(options)) && init_caps();
 	}
 
-	// N64_RDP_PASS_SLOTS=<32 to 64>: how many render passes can be on their way to the GPU before the next one waits for
-	// the oldest (bind_stream_instance). Games that draw many small passes in a picture run out of 32.
-	if (const char *env = getenv("N64_RDP_PASS_SLOTS"))
-	{
-		const unsigned n = unsigned(strtoul(env, nullptr, 0));
-		num_sync_states = std::min(std::max(n, Limits::NumSyncStates), Limits::MaxSyncStates);
-	}
+	const char *slots_why = init_pass_slots(options);
 	VkDeviceSize slot_bytes = 0;
 	for (unsigned i = 0; i < num_sync_states; i++)
 		slot_bytes += buffer_instances[i].init(*device);
-	LOGI("Render pass slots: %u, %u KiB of buffers.\n", num_sync_states, unsigned(slot_bytes / 1024));
+	LOGI("Render pass slots: %u%s, %u KiB of buffers.\n", num_sync_states, slots_why, unsigned(slot_bytes / 1024));
 	bind_stream_instance();
 
 	if (const char *env = getenv("RDP_DEBUG"))
@@ -1057,14 +1085,7 @@ bool Renderer::init_internal_upscaling_factor(const RendererOptions &options)
 	const bool flat_fits = flat_color <= range && flat_hidden <= range;
 	const char *paged_env = getenv("N64_UPSCALE_PAGED");
 	const bool paged_forced = paged_env && *paged_env;
-	uint64_t ram = 0;
-#if defined(_SC_PHYS_PAGES) && defined(_SC_PAGESIZE)
-	{
-		const long phys_pages = sysconf(_SC_PHYS_PAGES), page_size = sysconf(_SC_PAGESIZE);
-		if (phys_pages > 0 && page_size > 0)
-			ram = uint64_t(phys_pages) * uint64_t(page_size);
-	}
-#endif
+	const uint64_t ram = device_ram();
 	joey_up_flat = paged_forced ? paged_env[0] == '0' : flat_fits && !(ram && flat_bytes > ram / 16);
 	if (options.shaders_only)
 		return true;
@@ -1318,8 +1339,7 @@ void Renderer::set_rdram(Vulkan::Buffer *buffer, uint8_t *host_rdram, size_t off
 			// If we cannot map RDRAM, we need a staging readback buffer.
 			Vulkan::BufferCreateInfo readback_info = {};
 			readback_info.domain = Vulkan::BufferDomain::CachedCoherentHostPreferCached;
-			// Sized for the default number of passes on their way: no more of them here.
-			num_sync_states = Limits::NumSyncStates;
+			// Sized for that many passes on their way: init_pass_slots, which runs after this, takes no more here.
 			readback_info.size = rdram_size * Limits::NumSyncStates;
 			readback_info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 			incoherent.staging_readback = device->create_buffer(readback_info);

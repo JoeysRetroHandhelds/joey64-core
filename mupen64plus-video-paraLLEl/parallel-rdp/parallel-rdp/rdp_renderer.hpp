@@ -577,6 +577,7 @@ private:
 	unsigned pass_max_prims() const;
 	PassSize pass_size; // joey/pass_size.h, for this renderer's scale
 	void init_pass_size(const RendererOptions &options);
+	const char *init_pass_slots(const RendererOptions &options);
 	unsigned max_span_setups() const;
 	size_t num_triangles() const { return recording_deferred ? recording_deferred->num_triangles : stream.triangle_setup.size(); }
 	size_t num_raster_states() const { return recording_deferred ? recording_deferred->raster_states.size() : stream.static_raster_state_cache.size(); }
