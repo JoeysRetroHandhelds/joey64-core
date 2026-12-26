@@ -8891,6 +8891,13 @@ extern "C" __attribute__((visibility("default"))) uint32_t joey64_rdp_picture_sc
 	return s.x | s.y << 4;
 }
 
+// Joey64: 1 while the game is still drawn at another resolution than the option's, as last read: what goes with the resolution
+// (the VI filters) changes when this ends. Emulation thread, between frames.
+extern "C" __attribute__((visibility("default"))) int joey64_rdp_switch_pending()
+{
+	return ::RDP::upscaling != ::RDP::drawn_upscaling();
+}
+
 // Joey64: 1: a new resolution waits for its shaders, with the picture going on at the one before (SwitchWait). 0: at once, for
 // fast-forward's own steps, which judge the speed right after. Off until the app says so.
 extern "C" __attribute__((visibility("default"))) void joey64_rdp_switch_wait(int on)
