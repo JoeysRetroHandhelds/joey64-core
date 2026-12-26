@@ -84,6 +84,20 @@ bool depth_test(int z, int dz, int dz_compressed,
 		int z_closest_possible = z - combined_dz;
 		bool nearer = coplanar || (z_closest_possible <= memory_z);
 
+#if NO_STORAGE_8BIT && !NO_STORAGE_16BIT && !SMALL_TYPES && !defined(TEXPACK) && !defined(SCALE_ANY)
+		// Interpenetration only changes coverage on a front-facing overflow
+		// inside the tolerance. The ordinary overflow test already passes it.
+		bool normal = max_z || (overflow ? front : nearer);
+		depth_pass = z_mode == Z_MODE_DECAL ? (farther && nearer && !max_z) :
+		             z_mode == Z_MODE_TRANSPARENT ? (front || max_z) :
+		             (z_mode == Z_MODE_OPAQUE || z_mode == Z_MODE_INTERPENETRATING) && normal;
+		if (z_mode == Z_MODE_INTERPENETRATING && front && farther && overflow)
+		{
+			int shift = dz_compress(combined_dz_interpenetrate & 0xffff);
+			int coeff = ((memory_z >> shift) - (z >> shift)) & 0xf;
+			coverage_count = min((coeff * coverage_count) >> 3, 8);
+		}
+#else
 		switch (z_mode)
 		{
 		case Z_MODE_OPAQUE:
@@ -129,6 +143,7 @@ bool depth_test(int z, int dz, int dz_compressed,
 			break;
 		}
 		}
+#endif
 	}
 	else
 	{
