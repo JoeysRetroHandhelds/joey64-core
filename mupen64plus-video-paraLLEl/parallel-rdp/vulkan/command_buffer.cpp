@@ -1171,7 +1171,10 @@ Pipeline CommandBuffer::build_compute_pipeline(Device *device, const DeferredPip
 		{
 			if (mode == CompileMode::AsyncThread)
 				return {};
+			const auto asked = Util::get_current_time_nsecs();
 			device->wait_compute_compile(compile.hash);
+			if (joey64_prepare_note)
+				joey64_prepare_note(1, uint64_t(Util::get_current_time_nsecs() - asked));
 			auto done = compile.program->get_pipeline(compile.hash);
 			if (done.pipeline != VK_NULL_HANDLE)
 			{

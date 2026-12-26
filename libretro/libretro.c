@@ -3017,8 +3017,9 @@ void event_set_gameshark(int active)
 }
 
 /* Joey64 (host's longest-freeze line): nanoseconds spent preparing code and shaders so far, counted only where the game
- * waits for it: [0] CPU and RSP code compiled on the emulation thread, [1] pipelines built on the emulation thread,
- * [2] pipelines built on another thread by a draw that needs them (never a build in the background). The thread that asks is
+ * waits for it: [0] CPU and RSP code compiled on the emulation thread, [1] pipelines built on the emulation thread, or
+ * waited for there while a worker builds them, [2] the same on another thread, for a draw that needs them (never a build in
+ * the background that no draw waits for). The thread that asks is
  * the emulation thread, from its first call on; what came before that is [2] or not counted. */
 static uint64_t joey_prepare_ns_total[3];
 static __thread int joey_prepare_reader;
