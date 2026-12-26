@@ -56,25 +56,31 @@ const int RDRAM_MASK_8 = RDRAM_SIZE - 1;
 const int RDRAM_MASK_16 = RDRAM_MASK_8 >> 1;
 const int RDRAM_MASK_32 = RDRAM_MASK_16 >> 1;
 layout(constant_id = 2) const int SCALING_LOG2 = 0;
+#if SCALE_ANY
+const int SCALE_X = SCALING_LOG2 & 15;
+const int SCALE_Y = (SCALING_LOG2 >> 4) & 15;
+#else
 const int SCALING_FACTOR = 1 << SCALING_LOG2;
+#endif
+#include "scale_math.h"
 
 // Joey64 (2026-12-13): upscaled RDRAM is paged; native RDRAM (SCALING_LOG2 0) is not.
 #define JOEY_UP_WORD(i) vram32.elems[i]
 layout(constant_id = 3) const bool JOEY_UP_FLAT = false;
-#define JOEY_LAYOUT_SAMPLES (1u << (2u * uint(SCALING_LOG2)))
+#define JOEY_LAYOUT_SAMPLES SCALE_SAMPLES
 #include "joey_upscale_pages.h"
 int joey_up(int e, uint k, int slice)
 {
-	return SCALING_LOG2 == 0 ? e : int(joey_paged(uint(e), k, uint(slice)));
+	return SCALE_NATIVE ? e : int(joey_paged(uint(e), k, uint(slice)));
 }
 
 #include "vi_status.h"
 
 uvec4 fetch_color(ivec2 coord)
 {
-	ivec2 slice2d = coord & (SCALING_FACTOR - 1);
-	coord >>= SCALING_LOG2;
-	int slice = slice2d.y * SCALING_FACTOR + slice2d.x;
+	ivec2 slice2d = SCALE_SUB(ivec2, coord);
+	coord = SCALE_PIXEL(ivec2, coord);
+	int slice = slice2d.y * SCALE_X + slice2d.x;
 
 	uvec4 color;
 	if (FMT_RGBA8888)

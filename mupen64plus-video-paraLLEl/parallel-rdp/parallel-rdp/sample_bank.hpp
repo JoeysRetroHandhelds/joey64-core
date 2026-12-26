@@ -13,24 +13,58 @@ struct ModulePair
 	const uint32_t *planes;
 	size_t plane_size;
 };
+struct AnyModule
+{
+	const uint32_t *current;
+	size_t current_size;
+	size_t word; // in the unpacked modules
+	size_t size;
+};
 #include "shaders/sample_major.inc"
+#include "shaders/any_scale.inc"
+
+static const uint32_t *any_code()
+{
+	static const std::vector<uint32_t> code = [] {
+		std::vector<uint32_t> c(any_size / 4);
+		if (ZSTD_decompress(c.data(), any_size, any_packed, any_packed_size) != any_size)
+		{
+			LOGE("The any-scale shader modules don't unpack.\n");
+			abort();
+		}
+		return c;
+	}();
+	return code.data();
+}
 
 struct BankDevice
 {
 	Vulkan::Device &dev;
 	bool use_planes;
+	bool use_any;
 
 	void select(const uint32_t *&code, size_t &size) const
 	{
-		if (!use_planes)
-			return;
-		for (const auto &m : sample_modules)
-			if (code == m.current && size == m.current_size)
-			{
-				code = m.planes;
-				size = m.plane_size;
-				return;
-			}
+		if (use_any)
+		{
+			for (const auto &m : any_modules)
+				if (code == m.current && size == m.current_size)
+				{
+					code = any_code() + m.word;
+					size = m.size;
+					return;
+				}
+		}
+		else if (use_planes)
+		{
+			for (const auto &m : sample_modules)
+				if (code == m.current && size == m.current_size)
+				{
+					code = m.planes;
+					size = m.plane_size;
+					return;
+				}
+		}
 	}
 
 	Vulkan::Shader *request_shader(const uint32_t *code, size_t size, const Vulkan::ResourceLayout *layout)
@@ -43,6 +77,30 @@ struct BankDevice
 		select(code, size);
 		return dev.request_program(code, size, layout);
 	}
+	// A program that takes a bank program's place.
+	Vulkan::Program *request_extra(AnyExtra extra, const uint32_t *code, size_t size, const Vulkan::ResourceLayout *layout)
+	{
+		if (use_any)
+		{
+			code = any_code() + any_extra[int(extra)].word;
+			size = any_extra[int(extra)].size;
+		}
+		return dev.request_program(code, size, layout);
+	}
 };
+}
+
+const uint32_t *any_hide_binning(bool subgroup, bool no_small_storage, size_t &size)
+{
+	const auto &m = any_extra[int(AnyExtra::HideBinning00) + (subgroup ? 2 : 0) + (no_small_storage ? 1 : 0)];
+	size = m.size;
+	return any_code() + m.word;
+}
+
+const uint32_t *any_vi_scale_one(size_t &size)
+{
+	const auto &m = any_extra[int(AnyExtra::ViScaleOne)];
+	size = m.size;
+	return any_code() + m.word;
 }
 }

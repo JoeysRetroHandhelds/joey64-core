@@ -87,7 +87,7 @@ class CommandProcessor;
 
 struct RendererOptions
 {
-	unsigned upscaling_factor = 1;
+	Upscale upscaling;
 	bool super_sampled_readback = false;
 	bool super_sampled_readback_dither = false;
 	// The device has no storageBuffer8BitAccess: use the NO_STORAGE_8BIT
@@ -154,6 +154,7 @@ public:
 	void enable_native_blend() { native_blend = true; }
 	// N64_RDP_NATIVE_BLEND=4: the bank keeps its programs; these run only for a pass with a primitive the blend shortcuts
 	// take, and for raster states marked for the strip shortcuts.
+	void init_group(Vulkan::Program *program);
 	void set_native_programs(Vulkan::Program *raster, Vulkan::Program *depth) { native_raster = raster; native_depth = depth; }
 	void set_shader_bank(const ShaderBank *bank);
 
@@ -237,7 +238,8 @@ public:
 	void forward_host_write(uint32_t addr, uint32_t len);
 	void submit_update_upscaled_domain_external(Vulkan::CommandBuffer &cmd,
 	                                            unsigned addr, unsigned pixels, unsigned pixel_size_log2);
-	unsigned get_scaling_factor() const;
+	unsigned get_scaling_factor() const; // the larger of across and down
+	Upscale get_upscale() const;
 
 	// Joey64 debug (N64_RDP_SMART_MASKCHECK=1): the GPU copy's byte write mask (rdram_size bytes), when RDRAM's GPU
 	// copy can be mapped (not host-imported); else nullptr. Read only.
@@ -558,7 +560,9 @@ private:
 		bool valid = false;
 		uint32_t primitive_index = 0;
 		Vulkan::BufferHandle hidden_rdram, tmem;
+		uint64_t work = 0; // stream_work when the copies and the RDP's own buffers were last the same
 	} ra_saved;
+	uint64_t stream_work = 1; // command buffers begun for the RDP's work: unchanged = nothing drawn, loaded or uploaded since
 	void ra_copy(Vulkan::Buffer &dst, Vulkan::Buffer &src);
 	unsigned pending_render_passes = 0;
 	// Joey64 draw numbers (N64_AGUARD_READ=3): draws in the passes recorded so far (taken at each flush_queues), and
@@ -647,6 +651,8 @@ private:
     void rg353_bind(Vulkan::CommandBuffer &cmd, unsigned selected, bool force_write_mask);
     int rg353_pick(Vulkan::CommandBuffer &cmd);
 	Vulkan::Program *quad_program = nullptr;
+	Vulkan::Program *group_r = nullptr; // joey/any_scale.py's GroupRasterizer: native-resolution states at any-scale steps
+	uint32_t group_tiles = 0;
     Vulkan::Program *snap_r = nullptr, *snap_d = nullptr, *snap_p = nullptr, *snap_count = nullptr;
     Vulkan::BufferHandle snap_args;
     uint32_t snap_slot = 0; // vec4s from one snap_args slot to the next (0: the packed old layout, N64_SNAP_SLOTS=0)
@@ -692,6 +698,9 @@ private:
 public:
 	void prewarm_native_draws();
 private:
+	uint32_t raster_scale_log2_bits(bool upscale) const;
+	uint32_t raster_scale_any_bits(bool upscale) const;
+	bool raster_at_scale(const uint32_t *constants) const;
 	void set_span_setup_constants(Vulkan::CommandBuffer &cmd, bool upscale);
 	void set_tile_binning_constants(Vulkan::CommandBuffer &cmd, bool upscale);
 	void set_depth_blend_constants(Vulkan::CommandBuffer &cmd, uint32_t fmt, bool same_addr,
@@ -744,7 +753,8 @@ private:
 		bool subgroup_depth_blend = false;
 		bool super_sample_readback = false;
 		bool super_sample_readback_dither = false;
-		unsigned upscaling = 1;
+		unsigned upscaling = 1; // the larger of scale's two
+		Upscale scale;
 		unsigned max_num_tile_instances = Limits::MaxTileInstances;
 		unsigned max_tiles_x = ImplementationConstants::MaxTilesX;
 		unsigned max_tiles_y = ImplementationConstants::MaxTilesY;

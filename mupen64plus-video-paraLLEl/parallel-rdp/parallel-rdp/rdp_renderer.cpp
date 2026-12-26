@@ -23,6 +23,7 @@
 #define NOMINMAX
 #include "rdp_renderer.hpp"
 #include "one_compile.hpp"
+#include "joey_gpu_note.hpp"
 #include "../../joey/rg353p_native.hpp"
 #include "rdp_device.hpp"
 #include "logging.hpp"
@@ -209,20 +210,20 @@ bool Renderer::init_renderer(const RendererOptions &options)
 		if (defer_upscaled)
 			LOGI("native-first: upscaled passes may wait behind later 1x passes.\n");
 	}
-	if (options.upscaling_factor == 0)
+	if (options.upscaling.samples() == 0)
 		return false;
-	if (options.upscaling_factor == 1 && options.super_sampled_readback)
+	if (!options.upscaling.up() && options.super_sampled_readback)
 		return false;
 
 	// Buffers are sized for it below, before init_caps.
 	caps.no_storage_8bit = options.no_storage_8bit || options.no_storage_16bit;
 	caps.no_storage_16bit = options.no_storage_16bit;
 
-	caps.max_width = options.upscaling_factor * Limits::MaxWidth;
-	caps.max_height = options.upscaling_factor * Limits::MaxHeight;
-	caps.max_tiles_x = options.upscaling_factor * ImplementationConstants::MaxTilesX;
-	caps.max_tiles_y = options.upscaling_factor * ImplementationConstants::MaxTilesY;
-	caps.max_num_tile_instances = options.upscaling_factor * options.upscaling_factor * Limits::MaxTileInstances;
+	caps.max_width = options.upscaling.x * Limits::MaxWidth;
+	caps.max_height = options.upscaling.y * Limits::MaxHeight;
+	caps.max_tiles_x = options.upscaling.x * ImplementationConstants::MaxTilesX;
+	caps.max_tiles_y = options.upscaling.y * ImplementationConstants::MaxTilesY;
+	caps.max_num_tile_instances = options.upscaling.samples() * Limits::MaxTileInstances;
 	// Joey64 N64_TILE_CAP_DIV=<n> (2026-12-14, memory cuts): the per-tile shaded buffers (colour, depth, coverage,
 	// shade alpha: 352 MB at 4x) and the tile work list are sized by this cap, worst case for every pass; 18 games at 4x
 	// peaked at 34% of it (tilepk-rp5). Divided by n, never below one full grid of tiles; the flush then keeps room for
@@ -232,7 +233,7 @@ bool Renderer::init_renderer(const RendererOptions &options)
 	// the old cap. 1x keeps the full cap: THPS2 at 1x ran 2.5% slower halved (more cap flushes) for about 11 MB.
 	{
 		const char *e = getenv("N64_TILE_CAP_DIV");
-		const unsigned div = e ? unsigned(std::max(1, atoi(e))) : (options.upscaling_factor >= 2 ? 2u : 1u);
+		const unsigned div = e ? unsigned(std::max(1, atoi(e))) : (options.upscaling.up() ? 2u : 1u);
 		const unsigned grid = caps.max_tiles_x * caps.max_tiles_y;
 		if (div > 1)
 		{
@@ -285,7 +286,7 @@ bool Renderer::init_renderer(const RendererOptions &options)
 
 	{
 		Vulkan::BufferCreateInfo info = {};
-		info.size = options.upscaling_factor * Limits::MaxSpanSetups * sizeof(SpanSetup);
+		info.size = options.upscaling.y * Limits::MaxSpanSetups * sizeof(SpanSetup);
 		info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
 		             (texel_data_wanted() ? VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT : 0);
 		info.domain = Vulkan::BufferDomain::Device;
@@ -312,9 +313,9 @@ bool Renderer::init_renderer(const RendererOptions &options)
 		if (!joey_named(*device, joey_write_mask, "write-mask")) return false;
 	}
 
-	if (options.upscaling_factor > 1 && !init_internal_upscaling_factor(options))
+	if (options.upscaling.up() && !init_internal_upscaling_factor(options))
 		return false;
-    if (!joey_rg353p_native(options.upscaling_factor))
+    if (!joey_rg353p_native(options.upscaling.larger()))
         return init_caps();
     if (!init_caps()) return false;
     if (caps.upscaling != 1) return true;
@@ -946,7 +947,7 @@ void Renderer::RenderBuffersUpdater::init(Vulkan::Device &device)
 
 bool Renderer::init_internal_upscaling_factor(const RendererOptions &options)
 {
-	unsigned factor = options.upscaling_factor;
+	const unsigned factor = options.upscaling.larger();
 	if (!device || !rdram || !hidden_rdram)
 	{
 		LOGE("Renderer is not initialized.\n");
@@ -954,7 +955,8 @@ bool Renderer::init_internal_upscaling_factor(const RendererOptions &options)
 	}
 
 	caps.upscaling = factor;
-	use_planes = factor > 1 && use_sample_planes(device->get_gpu_properties().deviceName);
+	caps.scale = options.upscaling;
+	use_planes = factor > 1 && !caps.scale.any() && use_sample_planes(device->get_gpu_properties().deviceName);
 	caps.super_sample_readback = options.super_sampled_readback;
 	caps.super_sample_readback_dither = options.super_sampled_readback_dither;
 
@@ -981,7 +983,7 @@ bool Renderer::init_internal_upscaling_factor(const RendererOptions &options)
 
 	// Paged (joey_upscale_pages.h): the colour and hidden buffers start with a pool of slots and grow as passes write
 	// new RDRAM pages (joey_upscale_map / joey_upscale_flush).
-	const unsigned samples = factor * factor;
+	const unsigned samples = caps.scale.samples();
 	joey_up_hidden_entry = uint32_t(hidden_rdram->get_create_info().size / (rdram_size / 2));
 	joey_up_pages = uint32_t(rdram_size / JoeyUpPage);
 	const VkDeviceSize range = device->get_gpu_properties().limits.maxStorageBufferRange;
@@ -1095,7 +1097,7 @@ VkDeviceSize Renderer::joey_up_hidden_offset(unsigned s, uint32_t slot) const
 // handles to copy from). The hidden buffer's contents are the caller's to set.
 bool Renderer::joey_up_create(uint32_t cap)
 {
-	const unsigned samples = caps.upscaling * caps.upscaling;
+	const unsigned samples = caps.scale.samples();
 	Vulkan::BufferCreateInfo info;
 	info.domain = Vulkan::BufferDomain::Device;
 	info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
@@ -1163,7 +1165,7 @@ void Renderer::joey_upscale_flush(Vulkan::CommandBuffer &cmd)
 
 	if (joey_up_used > joey_up_cap)
 	{
-		const unsigned samples = caps.upscaling * caps.upscaling;
+		const unsigned samples = caps.scale.samples();
 		const uint32_t old_cap = joey_up_cap;
 		Vulkan::BufferHandle old_color = upscaling_multisampled_rdram;
 		Vulkan::BufferHandle old_hidden = upscaling_multisampled_hidden_rdram;
@@ -1361,6 +1363,7 @@ void Renderer::ra_copy(Vulkan::Buffer &dst, Vulkan::Buffer &src)
 	             VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
 	             VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
 	cmd->copy_buffer(dst, src);
+	Vulkan::JoeyGpuNote::work().kept.fetch_add(1, std::memory_order_relaxed);
 	cmd->barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
 	             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT,
 	             VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
@@ -1376,6 +1379,13 @@ void Renderer::ra_state(bool restore)
 	{ joey_flush_tag = 4; flush_queues(); }
 	flush_deferred_upscaled();
 	submit_to_queue();
+
+	// Nothing drawn, loaded or uploaded since the last copy: both sides still hold the same (2026-12-25). It also must not
+	// copy then: a copy only goes to the GPU with the next real submit, so in a stretch without drawing (GoldenEye's black
+	// screens) four a frame piled up, and the first draw after it sent them all at once: 2446 in one submit, more than
+	// Android lets a GPU work on (Adreno 735 and 740: device lost). N64_RA_COPY_ALWAYS=1 (dev): as before.
+	static const bool always = getenv("N64_RA_COPY_ALWAYS") && atoi(getenv("N64_RA_COPY_ALWAYS")) == 1;
+	const bool same = !always && ra_saved.valid && ra_saved.work == stream_work;
 
 	auto make = [&](Vulkan::BufferHandle &h, const Vulkan::Buffer &like) {
 		if (!h || h->get_create_info().size != like.get_create_info().size)
@@ -1415,12 +1425,16 @@ void Renderer::ra_state(bool restore)
 			ra_saved.valid = false;
 			return;
 		}
-		ra_copy(*ra_saved.hidden_rdram, *hidden_rdram);
-		ra_copy(*ra_saved.tmem, *tmem);
+		if (!same)
+		{
+			ra_copy(*ra_saved.hidden_rdram, *hidden_rdram);
+			ra_copy(*ra_saved.tmem, *tmem);
+		}
 		// Not the upscaled copy (64 MB at 4x, two copies a frame cost a quarter of the frame rate on the Thor):
 		// it only feeds the picture, and update_upscaled_domain_pre rewrites its samples from the 1x RDRAM and
 		// hidden bits wherever the put-back RDRAM differs from what the extra frames left.
 		ra_saved.valid = true;
+		ra_saved.work = stream_work;
 	}
 	else
 	{
@@ -1432,8 +1446,12 @@ void Renderer::ra_state(bool restore)
 		stream.scissor_state = ra_saved_cpu.scissor_state;
 		stream.static_raster_state = ra_saved_cpu.static_raster_state;
 		stream.depth_blend_state = ra_saved_cpu.depth_blend_state;
-		ra_copy(*hidden_rdram, *ra_saved.hidden_rdram);
-		ra_copy(*tmem, *ra_saved.tmem);
+		if (!same)
+		{
+			ra_copy(*hidden_rdram, *ra_saved.hidden_rdram);
+			ra_copy(*tmem, *ra_saved.tmem);
+		}
+		ra_saved.work = stream_work;
 	}
 }
 
@@ -1475,9 +1493,9 @@ unsigned Renderer::joey_tile_reserve(const ScissorState &s) const
 		return 0; // the next primitive is checked against the cap before it is added
 	// The same clip as compute_conservative_max_num_tiles / joey_binned_tiles, one tile wider and taller each way for
 	// fill/copy rectangles' extra pixel and an X range clamped onto the scissor's edge.
-	const int scaling = int(caps.upscaling);
-	const int x0 = scaling * (int(s.xlo) >> 2), x1 = scaling * ((int(s.xhi) + 3) >> 2);
-	const int y0 = scaling * (int(s.ylo) >> 2), y1 = scaling * ((int(s.yhi) + 3) >> 2);
+	const int sx = int(caps.scale.x), sy = int(caps.scale.y);
+	const int x0 = sx * (int(s.xlo) >> 2), x1 = sx * ((int(s.xhi) + 3) >> 2);
+	const int y0 = sy * (int(s.ylo) >> 2), y1 = sy * ((int(s.yhi) + 3) >> 2);
 	const unsigned tx = unsigned(std::max(0, x1 / int(ImplementationConstants::TileWidth) - x0 / int(ImplementationConstants::TileWidth))) + 3;
 	const unsigned ty = unsigned(std::max(0, y1 / int(ImplementationConstants::TileHeight) - y0 / int(ImplementationConstants::TileHeight))) + 3;
 	return std::min(grid, std::min(tx, caps.max_tiles_x) * std::min(ty, caps.max_tiles_y));
@@ -1746,20 +1764,31 @@ static int32_t clamp_int32(int64_t v)
 		return int32_t(v);
 }
 
-static std::pair<int32_t, int32_t> interpolate_x(const TriangleSetup &setup, int y, bool flip, int scaling)
+// Edge X (in samples, 15 fraction bits) n sub-scanlines from its base. Across and down apart: as span_setup.comp's
+// edge_step, so a tile is binned exactly where a span reaches it.
+static int64_t edge_step(int64_t n, int64_t slope, Upscale scale)
+{
+	if (scale.x == scale.y)
+		return n * slope;
+	const auto floor_div = [](int64_t v, int64_t d) { return v >= 0 ? v / d : ~(~v / d); };
+	const int64_t lines = floor_div(n, scale.y);
+	return lines * (slope * scale.x) + (n - lines * scale.y) * floor_div(slope * scale.x, scale.y);
+}
+
+static std::pair<int32_t, int32_t> interpolate_x(const TriangleSetup &setup, int y, bool flip, Upscale scale)
 {
 	// Interpolate in 64-bit so we are guaranteed to catch any overflow scenario.
 	// Signed: through unsigned arithmetic a negative YH (top edge above the screen) became a large positive base line,
 	// so X came out wrong and the tile count could be 0 (libretro parallel-n64 5c3fd3b).
 	int64_t yh_interpolation_base = int(setup.yh) & ~int(SUBPIXELS_Y - 1);
 	int64_t ym_interpolation_base = setup.ym;
-	yh_interpolation_base *= scaling;
-	ym_interpolation_base *= scaling;
+	yh_interpolation_base *= scale.y;
+	ym_interpolation_base *= scale.y;
 
-	int64_t xh = scaling * setup.xh + int64_t(y - yh_interpolation_base) * setup.dxhdy;
-	int64_t xm = scaling * setup.xm + int64_t(y - yh_interpolation_base) * setup.dxmdy;
-	int64_t xl = scaling * setup.xl + int64_t(y - ym_interpolation_base) * setup.dxldy;
-	if (y < scaling * setup.ym)
+	int64_t xh = int(scale.x) * setup.xh + edge_step(y - yh_interpolation_base, setup.dxhdy, scale);
+	int64_t xm = int(scale.x) * setup.xm + edge_step(y - yh_interpolation_base, setup.dxmdy, scale);
+	int64_t xl = int(scale.x) * setup.xl + edge_step(y - ym_interpolation_base, setup.dxldy, scale);
+	if (y < int(scale.y) * setup.ym)
 		xl = xm;
 
 	int64_t xh_shifted = xh >> 15;
@@ -1780,19 +1809,28 @@ static std::pair<int32_t, int32_t> interpolate_x(const TriangleSetup &setup, int
 	return { clamp_int32(xleft), clamp_int32(xright) };
 }
 
+// A native-resolution primitive's range, widened to whole N64 pixels of n samples (or sub-lines): the tiles binning.h's
+// bin_primitive gives it when a pixel can lie across two of them.
+template <typename T>
+static void joey_whole_pixels(T &lo, T &hi, int n)
+{
+	lo = std::max<T>(lo, 0) / n * n;
+	hi = std::max<T>(hi, 0) / n * n + n - 1;
+}
+
 unsigned Renderer::compute_conservative_max_num_tiles(const TriangleSetup &setup) const
 {
 	if (setup.yl <= setup.yh)
 		return 0;
 
-	int scaling = int(caps.upscaling);
+	const int sx = int(caps.scale.x), sy = int(caps.scale.y);
 	int start_y = setup.yh & ~(SUBPIXELS_Y - 1);
 	int end_y = (setup.yl - 1) | (SUBPIXELS_Y - 1);
 
 	start_y = std::max(int(stream.scissor_state.ylo), start_y);
 	end_y = std::min(int(stream.scissor_state.yhi) - 1, end_y);
-	start_y *= scaling;
-	end_y *= scaling;
+	start_y *= sy;
+	end_y *= sy;
 
 	// Y is clipped out, exit early.
 	if (end_y < start_y)
@@ -1800,16 +1838,16 @@ unsigned Renderer::compute_conservative_max_num_tiles(const TriangleSetup &setup
 
 	bool flip = (setup.flags & TRIANGLE_SETUP_FLIP_BIT) != 0;
 
-	auto upper = interpolate_x(setup, start_y, flip, scaling);
-	auto lower = interpolate_x(setup, end_y, flip, scaling);
+	auto upper = interpolate_x(setup, start_y, flip, caps.scale);
+	auto lower = interpolate_x(setup, end_y, flip, caps.scale);
 	auto mid = upper;
 	auto mid1 = upper;
 
-	int ym = scaling * setup.ym;
+	int ym = sy * setup.ym;
 	if (ym > start_y && ym < end_y)
 	{
-		mid = interpolate_x(setup, ym, flip, scaling);
-		mid1 = interpolate_x(setup, ym - 1, flip, scaling);
+		mid = interpolate_x(setup, ym, flip, caps.scale);
+		mid1 = interpolate_x(setup, ym - 1, flip, caps.scale);
 	}
 
 	// Robustness, check if we overflow the X rasterizer precision.
@@ -1828,17 +1866,23 @@ unsigned Renderer::compute_conservative_max_num_tiles(const TriangleSetup &setup
 	// Effective X range is [-2048, 2047], but just make it [-2047, 2047] to match binning shader.
 	// If we interpolate X to something outside that range,
 	// we must assume the entire X range will be covered.
-	if (max_range_x > 2047 * scaling)
+	if (max_range_x > 2047 * sx)
 	{
 		start_x = 0;
 		end_x = 0x7fffffff;
 	}
 
-	start_x = std::max(start_x, scaling * (int(stream.scissor_state.xlo) >> 2));
-	end_x = std::min(end_x, scaling * ((int(stream.scissor_state.xhi) + 3) >> 2) - 1);
+	start_x = std::max(start_x, sx * (int(stream.scissor_state.xlo) >> 2));
+	end_x = std::min(end_x, sx * ((int(stream.scissor_state.xhi) + 3) >> 2) - 1);
 
 	if (end_x < start_x)
 		return 0;
+
+	if (caps.scale.any() && (setup.flags & TRIANGLE_SETUP_DISABLE_UPSCALING_BIT) != 0)
+	{
+		joey_whole_pixels(start_x, end_x, sx);
+		joey_whole_pixels(start_y, end_y, sy * int(SUBPIXELS_Y));
+	}
 
 	start_x /= ImplementationConstants::TileWidth;
 	end_x /= ImplementationConstants::TileWidth;
@@ -1855,28 +1899,28 @@ unsigned Renderer::compute_conservative_max_num_tiles(const TriangleSetup &setup
 // a state's slice is its bound, so an undercount spills into the next state (F-Zero X's HUD at 1x).
 unsigned Renderer::joey_binned_tiles(const TriangleSetup &setup) const
 {
-	const int scaling = int(caps.upscaling);
-	const int lo_y = scaling * (int(stream.scissor_state.ylo) >> 2);
-	const int hi_y = scaling * ((int(stream.scissor_state.yhi) + 3) >> 2) - 1;
-	int start_y = std::max(lo_y * int(SUBPIXELS_Y), scaling * int(setup.yh));
-	int end_y = std::min(hi_y * int(SUBPIXELS_Y) + int(SUBPIXELS_Y - 1), scaling * int(setup.yl) - 1);
+	const int sx = int(caps.scale.x), sy = int(caps.scale.y);
+	const int lo_y = sy * (int(stream.scissor_state.ylo) >> 2);
+	const int hi_y = sy * ((int(stream.scissor_state.yhi) + 3) >> 2) - 1;
+	int start_y = std::max(lo_y * int(SUBPIXELS_Y), sy * int(setup.yh));
+	int end_y = std::min(hi_y * int(SUBPIXELS_Y) + int(SUBPIXELS_Y - 1), sy * int(setup.yl) - 1);
 	if (end_y < start_y)
 		return 0;
 
 	const bool flip = (setup.flags & TRIANGLE_SETUP_FLIP_BIT) != 0;
-	const int ym0 = std::min(std::max(scaling * int(setup.ym) - 1, start_y), end_y);
-	const int ym1 = std::min(std::max(scaling * int(setup.ym), start_y), end_y);
-	auto a = interpolate_x(setup, start_y, flip, scaling);
-	auto b = interpolate_x(setup, end_y, flip, scaling);
-	auto c = interpolate_x(setup, ym0, flip, scaling);
-	auto d = interpolate_x(setup, ym1, flip, scaling);
+	const int ym0 = std::min(std::max(sy * int(setup.ym) - 1, start_y), end_y);
+	const int ym1 = std::min(std::max(sy * int(setup.ym), start_y), end_y);
+	auto a = interpolate_x(setup, start_y, flip, caps.scale);
+	auto b = interpolate_x(setup, end_y, flip, caps.scale);
+	auto c = interpolate_x(setup, ym0, flip, caps.scale);
+	auto d = interpolate_x(setup, ym1, flip, caps.scale);
 	int64_t x0 = std::min(std::min(a.first, b.first), std::min(c.first, d.first));
 	int64_t x1 = std::max(std::max(a.second, b.second), std::max(c.second, d.second));
 
 	const int x_bias = (setup.flags & TRIANGLE_SETUP_FILL_COPY_RASTER_BIT) != 0 ? 4 : 3;
-	const int64_t sx0 = scaling * (int(stream.scissor_state.xlo) >> 2);
-	const int64_t sx1 = scaling * ((int(stream.scissor_state.xhi) + x_bias) >> 2) - 1;
-	if (std::max(std::abs(x0), std::abs(x1)) > 2047 * scaling)
+	const int64_t sx0 = sx * (int(stream.scissor_state.xlo) >> 2);
+	const int64_t sx1 = sx * ((int(stream.scissor_state.xhi) + x_bias) >> 2) - 1;
+	if (std::max(std::abs(x0), std::abs(x1)) > 2047 * sx)
 	{
 		x0 = sx0;
 		x1 = sx1;
@@ -1885,6 +1929,11 @@ unsigned Renderer::joey_binned_tiles(const TriangleSetup &setup) const
 	x1 = std::min(std::max(x1, sx0), sx1);
 	if (x1 < x0)
 		return 0;
+	if (caps.scale.any() && (setup.flags & TRIANGLE_SETUP_DISABLE_UPSCALING_BIT) != 0)
+	{
+		joey_whole_pixels(x0, x1, sx);
+		joey_whole_pixels(start_y, end_y, sy * int(SUBPIXELS_Y));
+	}
 
 	const int64_t tx0 = std::max<int64_t>(x0, 0) / ImplementationConstants::TileWidth;
 	const int64_t tx1 = std::max<int64_t>(x1, 0) / ImplementationConstants::TileWidth;
@@ -1926,13 +1975,13 @@ static void joey_box_add(JoeyPass &joey_pass, const TriangleSetup &setup, const 
 	if (end_y < start_y)
 		return;
 	bool flip = (setup.flags & TRIANGLE_SETUP_FLIP_BIT) != 0;
-	auto upper = interpolate_x(setup, start_y, flip, 1);
-	auto lower = interpolate_x(setup, end_y, flip, 1);
+	auto upper = interpolate_x(setup, start_y, flip, Upscale());
+	auto lower = interpolate_x(setup, end_y, flip, Upscale());
 	auto mid = upper, mid1 = upper;
 	if (setup.ym > start_y && setup.ym < end_y)
 	{
-		mid = interpolate_x(setup, setup.ym, flip, 1);
-		mid1 = interpolate_x(setup, setup.ym - 1, flip, 1);
+		mid = interpolate_x(setup, setup.ym, flip, Upscale());
+		mid1 = interpolate_x(setup, setup.ym - 1, flip, Upscale());
 	}
 	int start_x = std::min(std::min(upper.first, lower.first), std::min(mid.first, mid1.first));
 	int end_x = std::max(std::max(upper.second, lower.second), std::max(mid.second, mid1.second));
@@ -1958,13 +2007,13 @@ static void joey_box_add(JoeyPass &joey_pass, const TriangleSetup &setup, const 
 	}
 }
 // The box in workgroups of a depth-blend dispatch at the given scale, clipped to its grid; false when empty.
-static bool joey_box_tiles(JoeyPass &joey_pass, unsigned scale, unsigned grid_w, unsigned grid_h, unsigned &tx0, unsigned &ty0, unsigned &tx1, unsigned &ty1)
+static bool joey_box_tiles(JoeyPass &joey_pass, Upscale scale, unsigned grid_w, unsigned grid_h, unsigned &tx0, unsigned &ty0, unsigned &tx1, unsigned &ty1)
 {
 	if (!joey_box_any)
 		return false;
-	int s = int(scale);
-	int ax0 = std::max(0, joey_box_x0) * s / 8, ay0 = std::max(0, joey_box_y0) * s / 8;
-	int ax1 = ((joey_box_x1 + 1) * s - 1) / 8, ay1 = ((joey_box_y1 + 1) * s - 1) / 8;
+	int sx = int(scale.x), sy = int(scale.y);
+	int ax0 = std::max(0, joey_box_x0) * sx / 8, ay0 = std::max(0, joey_box_y0) * sy / 8;
+	int ax1 = ((joey_box_x1 + 1) * sx - 1) / 8, ay1 = ((joey_box_y1 + 1) * sy - 1) / 8;
 	ax1 = std::min(ax1, int(grid_w) - 1);
 	ay1 = std::min(ay1, int(grid_h) - 1);
 	if (ax1 < ax0 || ay1 < ay0)
@@ -3362,8 +3411,11 @@ void Renderer::init_snap()
     snap_checked = true;
     // Indexed counts, adaptive grouping, original blend on single-cycle draws.
     constexpr const char *mode = "4";
+    // Dev: N64_SNAP=0 leaves it off, to time a scale without it.
+    if (const char *e = getenv("N64_SNAP"); e && e[0] == '0')
+        return;
     if (!mode || *mode < '1' || *mode > '5' || caps.ubershader || texpack_bank ||
-        debug_channel || (caps.upscaling != 2 && caps.upscaling != 4 && caps.upscaling != 8) ||
+        debug_channel || caps.scale.any() || (caps.upscaling != 2 && caps.upscaling != 4 && caps.upscaling != 8) ||
         ImplementationConstants::TileWidth != 8 || ImplementationConstants::TileHeight != 8)
         return;
     struct Blob { const uint32_t *data; size_t size; };
@@ -3441,6 +3493,44 @@ void Renderer::init_snap()
     LOGI("Snap active mode=%c scale=%u bank=%u subgroup=%u\n",*mode,unsigned(caps.upscaling),i,unsigned(caps.subgroup_depth_blend));
 }
 
+void Renderer::init_group(Vulkan::Program *program)
+{
+	group_r = nullptr;
+	const char *e = getenv("N64_SNAP");
+	if (!program || (e && e[0] == '0') || caps.ubershader || debug_channel || ImplementationConstants::TileWidth != 8 ||
+	    ImplementationConstants::TileHeight != 8)
+		return;
+	// With two samples a pixel there is too little to share: Perfect Dark at 1x2 on an Adreno 613 shades 17.6 ms a frame
+	// without it and 20.1 with. Dev: N64_GROUP_MIN=<samples>.
+	const char *least = getenv("N64_GROUP_MIN");
+	if (caps.scale.samples() < unsigned(least ? atoi(least) : 6))
+		return;
+	// The most N64 pixels an 8-sample tile touches in one direction (rasterizer.comp's GROUP_X / GROUP_Y).
+	auto pixels = [](unsigned f) { return 8 % f == 0 ? 8 / f : (f + 6) / f + 1; };
+	group_tiles = 64 / (pixels(caps.scale.x) * pixels(caps.scale.y));
+	Vulkan::ResourceLayout layout = {};
+	layout.sets[0].storage_buffer_mask = 3;
+	layout.sets[0].array_size[0] = layout.sets[0].array_size[1] = 1;
+	layout.push_constant_size = 12;
+	static const uint32_t code[] = {
+#include "../../joey/snap_slots.inc"
+	};
+	const VkDeviceSize align = device->get_gpu_properties().limits.minStorageBufferOffsetAlignment;
+	snap_slot = uint32_t(std::max<VkDeviceSize>(1, (align + 15) / 16));
+	snap_count = device->request_program(code, sizeof(code), &layout);
+	Vulkan::BufferCreateInfo info = {};
+	info.domain = Vulkan::BufferDomain::Device;
+	info.size = 16 * Limits::MaxStaticRasterizationStates * VkDeviceSize(2 * snap_slot);
+	info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+	snap_args = device->create_buffer(info);
+	if (!snap_count || !snap_args)
+		return;
+	group_r = program;
+	device->tag_program(group_r, "joey.group_r");
+	device->tag_program(snap_count, "joey.snap_count");
+	LOGI("grouped 2D: on at %ux%u, %u tiles a workgroup\n", caps.scale.x, caps.scale.y, group_tiles);
+}
+
 bool Renderer::quad_ready()
 {
 	// N64_RDP_QUAD=<n>: from n x upscaling up (1 means 4); unset or 0 off. Read once.
@@ -3449,7 +3539,7 @@ bool Renderer::quad_ready()
 		unsigned v = e ? unsigned(strtoul(e, nullptr, 0)) : 0u;
 		return v == 1 ? 4u : v;
 	}();
-	if (from == 0 || caps.upscaling < from || caps.upscaling < 2 || quad_failed)
+	if (from == 0 || caps.upscaling < from || caps.upscaling < 2 || caps.scale.any() || quad_failed)
 		return false;
 	if (texpack_bank || caps.no_storage_8bit || caps.no_storage_16bit || debug_channel ||
 	    ImplementationConstants::TileWidth != 8 || ImplementationConstants::TileHeight != 8)
@@ -3627,6 +3717,38 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
         buf = device->create_buffer(info,zero);
         cmd.set_storage_buffer(1,1,*buf);
     }
+	// Any-scale steps: states of native-resolution primitives alone are shaded once an N64 pixel, where a pass has enough of
+	// them to pay for the dispatch that counts their workgroups. Texture packs draw such primitives in full.
+	bool group = upscaling && group_r && !texpack_bank;
+	if (group)
+	{
+		const auto *tiles = recording_deferred ? recording_deferred->state_tiles : stream.state_tiles;
+		uint64_t total = 0, native = 0;
+		for (size_t i = 0; i < num_raster_states(); i++)
+		{
+			total += tiles[i];
+			if ((classes[i] & 3) == 1)
+				native += tiles[i];
+		}
+		group = native >= 256 && native * 8 >= total;
+		static unsigned passes, used;
+		used += group;
+		if (++passes % 300 == 0)
+			LOGI("grouped 2D: %u of %u upscaled passes\n", used, passes);
+	}
+	if (group)
+	{
+		cmd.set_program(snap_count);
+		cmd.set_storage_buffer(0, 0, *indirect_dispatch_buffer);
+		cmd.set_storage_buffer(0, 1, *snap_args);
+		cmd.set_specialization_constant_mask(0);
+		const uint32_t args[] = { uint32_t(num_raster_states()), group_tiles, snap_slot };
+		cmd.push_constants(args, 0, sizeof(args));
+		cmd.dispatch(1, 1, 1);
+		cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+		            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+		            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
+	}
 	if (quad)
 	{
 		cmd.set_program(quad_count_program);
@@ -3737,7 +3859,7 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 	if (caps.timestamp >= 2)
 		start_ts = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
-	uint32_t scale_log2_bit = (upscaling ? Util::trailing_zeroes(caps.upscaling) : 0u) << RASTERIZATION_UPSCALING_LOG2_BIT_OFFSET;
+	const uint32_t scale_log2_bit = raster_scale_log2_bits(upscaling), scale_any_bits = raster_scale_any_bits(upscaling);
 
 	for (size_t i = 0; i < num_raster_states(); i++)
 	{
@@ -3748,7 +3870,7 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 		if (quad)
 			cmd.set_storage_buffer(1, 1, *indirect_dispatch_buffer, 4 * sizeof(uint32_t) * i, 4 * sizeof(uint32_t));
 
-		const bool grouped = use_pack && (classes[i] & 3) == 1;
+		bool grouped = use_pack && (classes[i] & 3) == 1;
         if (use_pack) {
             cmd.set_program(grouped ? snap_p : snap_r);
             if (grouped) {
@@ -3775,8 +3897,15 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 
 		cmd.set_specialization_constant(7, state.dither |
 		                                   (state.texture_size << 8u) |
-		                                   (state.texture_fmt << 16u));
+		                                   (state.texture_fmt << 16u) | scale_any_bits);
 		cmd.set_specialization_constant_mask(0xff);
+		if (group && (classes[i] & 3) == 1)
+		{
+			cmd.set_storage_buffer(1, 1, *snap_args, VkDeviceSize(2 * i + 1) * snap_slot * 16, 16);
+			grouped = program_ready(cmd, group_r);
+			if (!grouped)
+				cmd.set_program(shader_bank->rasterizer);
+		}
 		bool use_native = false;
 		if (native_raster && !upscaling && !texpack_bank)
 		{
@@ -3790,7 +3919,8 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 					// The bank's program draws it: without the shortcut marks, so no extra pipeline is made for them.
 					cmd.set_program(shader_bank->rasterizer);
 					cmd.set_specialization_constant(7, (state.dither & ~((state.dither & 128u) ? 224u : 192u)) |
-					                                   (state.texture_size << 8u) | (state.texture_fmt << 16u));
+					                                   (state.texture_size << 8u) | (state.texture_fmt << 16u) |
+					                                   scale_any_bits);
 				}
 			}
 		}
@@ -3895,8 +4025,10 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 				else
 					pipeline_worker->push(std::move(compile));
 			}
-			cmd.set_specialization_constant_mask(7);
+			cmd.set_specialization_constant_mask(scale_any_bits ? 0x87 : 7);
 			cmd.set_specialization_constant(2, scale_log2_bit);
+			if (scale_any_bits)
+				cmd.set_specialization_constant(7, scale_any_bits);
             // Only a fallback dispatch with the very same hash needs this job.
             if (cbef_general_only && cbef_early_key.load(std::memory_order_acquire))
             {
@@ -3918,7 +4050,7 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 
 		cmd.dispatch_indirect(grouped ? *snap_args : quad ? *quad_indirect : *indirect_dispatch_buffer,
 		                      4 * sizeof(uint32_t) * i * (grouped && snap_slot ? 2 * snap_slot : 1));
-        if (use_texel || use_lod || use_native) cmd.set_program(shader_bank->rasterizer);
+        if (use_texel || use_lod || use_native || (group && grouped)) cmd.set_program(shader_bank->rasterizer);
 	}
 
 	if (caps.timestamp >= 2)
@@ -3951,6 +4083,13 @@ void Renderer::init_tile_hide()
 	// shader takes the default 0: an RDRAM size of 0, paged and interleaved, whatever the buffer is.
 	layout.spec_constant_mask |= 1u << 7;
 	const bool sg = caps.subgroup_tile_binning, ns = caps.no_storage_8bit || caps.no_storage_16bit;
+	if (caps.scale.any())
+	{
+		size_t size = 0;
+		const uint32_t *code = any_hide_binning(sg, ns, size);
+		hide_program = device->request_program(code, size, &layout);
+	}
+	else
 	hide_program = sg ? (ns ? device->request_program(th_binning_sg1_ns1, sizeof(th_binning_sg1_ns1), &layout)
 	                        : device->request_program(th_binning_sg1_ns0, sizeof(th_binning_sg1_ns0), &layout))
 	                  : (ns ? device->request_program(th_binning_sg0_ns1, sizeof(th_binning_sg0_ns1), &layout)
@@ -4122,8 +4261,8 @@ void Renderer::submit_tile_binning_combined(Vulkan::CommandBuffer &cmd, bool ups
 
 	if (upscale)
 	{
-		push.width *= caps.upscaling;
-		push.height *= caps.upscaling;
+		push.width *= caps.scale.x;
+		push.height *= caps.scale.y;
 	}
 
 	push.num_primitives = uint32_t(num_triangles());
@@ -4220,6 +4359,13 @@ void Renderer::submit_tile_binning_combined(Vulkan::CommandBuffer &cmd, bool ups
 	unsigned num_meta_tiles_y = (num_tiles_y + meta_tiles_y - 1) / meta_tiles_y;
 	cmd.dispatch(num_primitives_32, num_meta_tiles_x, num_meta_tiles_y);
 
+	{
+		auto &work = Vulkan::JoeyGpuNote::work();
+		(upscale ? work.passes_upscaled : work.passes).fetch_add(1, std::memory_order_relaxed);
+		work.triangles.fetch_add(push.num_primitives, std::memory_order_relaxed);
+		work.tiles.fetch_add(num_tiles_x * num_tiles_y, std::memory_order_relaxed);
+	}
+
 	if (caps.timestamp >= 2)
 	{
 		end_ts = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
@@ -4288,7 +4434,7 @@ void Renderer::submit_update_upscaled_domain(Vulkan::CommandBuffer &cmd, Resolve
 	cmd.set_specialization_constant(1, pixel_size_log2);
 	cmd.set_specialization_constant(2, int(addr == depth_addr));
 	cmd.set_specialization_constant(3, ImplementationConstants::DefaultWorkgroupSize);
-	cmd.set_specialization_constant(4, caps.upscaling * caps.upscaling);
+	cmd.set_specialization_constant(4, caps.scale.samples());
 	if (stage != ResolveStage::Post)
 	{
 		// The pre and resolve passes' JOEY_UP_FLAT (joey_upscale_pages.h).
@@ -4311,12 +4457,12 @@ void Renderer::submit_update_upscaled_domain(Vulkan::CommandBuffer &cmd, Resolve
 			resolve_vec_logged = true;
 			LOGI("N64_RESOLVE_VEC: SSAA resolve reads %s\n", resolve_vec ? "4 samples a load" : "1 sample a load");
 		}
-		const bool vec = resolve_vec && (caps.upscaling * caps.upscaling) % 4 == 0;
+		const bool vec = resolve_vec && caps.scale.samples() % 4 == 0;
 		static bool vec_used_logged;
 		if (vec && !vec_used_logged)
 		{
 			vec_used_logged = true;
-			LOGI("N64_RESOLVE_VEC: first vec resolve at %ux (%u samples)\n", caps.upscaling, caps.upscaling * caps.upscaling);
+			LOGI("N64_RESOLVE_VEC: first vec resolve at %ux (%u samples)\n", caps.upscaling, caps.scale.samples());
 		}
 		cmd.set_specialization_constant(5, uint32_t(caps.super_sample_readback_dither) | (uint32_t(vec) << 1u));
 	}
@@ -4465,8 +4611,8 @@ void Renderer::submit_depth_blend(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &tm
 
 	if (upscaled)
 	{
-		push.fb_width *= caps.upscaling;
-		push.fb_height *= caps.upscaling;
+		push.fb_width *= caps.scale.x;
+		push.fb_height *= caps.scale.y;
 	}
 
 	switch (fb.fmt)
@@ -4580,7 +4726,7 @@ void Renderer::submit_depth_blend(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &tm
 		if (upscaled)
 			joey_dbox_disp_up++;
 		joey_dbox_full += uint64_t(gw) * gh;
-		if (joey_box_tiles(joey_pass, upscaled ? caps.upscaling : 1u, gw, gh, tx0, ty0, tx1, ty1))
+		if (joey_box_tiles(joey_pass, upscaled ? caps.scale : Upscale(), gw, gh, tx0, ty0, tx1, ty1))
 			joey_dbox_box += uint64_t(tx1 - tx0 + 1) * (ty1 - ty0 + 1);
 		joey_dbox_states += caps.ubershader ? 0u : unsigned(num_raster_states());
 		joey_dbox_prims += num_triangles();
@@ -4600,7 +4746,7 @@ void Renderer::submit_depth_blend(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &tm
 	if (joey_dbox_on() && !caps.ubershader)
 	{
 		unsigned gw = (push.fb_width + 7) / 8, gh = (push.fb_height + 7) / 8, tx0, ty0, tx1, ty1;
-		if (joey_box_tiles(joey_pass, upscaled ? caps.upscaling : 1u, gw, gh, tx0, ty0, tx1, ty1))
+		if (joey_box_tiles(joey_pass, upscaled ? caps.scale : Upscale(), gw, gh, tx0, ty0, tx1, ty1))
 		{
 			GlobalState boxed = push;
 			boxed.fb_width |= tx0 << 16;
@@ -5302,6 +5448,11 @@ unsigned Renderer::get_scaling_factor() const
 	return caps.upscaling;
 }
 
+Upscale Renderer::get_upscale() const
+{
+	return caps.scale;
+}
+
 const uint8_t *Renderer::debug_write_mask()
 {
 	if (is_host_coherent || !rdram || !rdram->get_allocation().is_host_allocation())
@@ -5903,7 +6054,7 @@ void Renderer::submit_fill_fast(Vulkan::CommandBuffer &cmd, uint32_t y0, uint32_
 		// The reference matches RDRAM, so the next pass's upscaled-domain update copies nothing up here.
 		cmd.fill_buffer(*upscaling_reference_rdram, word, pix0 * 2, pixels * 2);
 		// Paged: each run of consecutive slots is one fill a plane (joey_upscale_flush ran before the first barrier).
-		const unsigned samples = caps.upscaling * caps.upscaling;
+		const unsigned samples = caps.scale.samples();
 		uint32_t byte = uint32_t(pix0 * 2);
 		const uint32_t end = uint32_t((pix0 + pixels) * 2);
 		while (byte < end)
@@ -6021,7 +6172,7 @@ void Renderer::submit_fill_rect(Vulkan::CommandBuffer &cmd, uint32_t x0, uint32_
 		// Paged: one binding per run of consecutive slots. Rows wholly in a run are one dispatch; a row that crosses
 		// from one run into the next (a row is far shorter than a page, so it crosses at most one boundary) is filled
 		// as its two pieces. Runs left on the scratch slot (the pool full) are not written.
-		const unsigned samples = caps.upscaling * caps.upscaling;
+		const unsigned samples = caps.scale.samples();
 		const uint32_t first_byte = pix0 * 2;
 		const uint32_t row_bytes = fb.width * 2, span_bytes = span * 2;
 		const uint32_t end_byte = first_byte + (rows - 1) * row_bytes + span_bytes;
@@ -6240,7 +6391,10 @@ bool Renderer::should_render_upscaled() const
 void Renderer::ensure_command_buffer()
 {
 	if (!stream.cmd)
+	{
 		stream.cmd = device->request_command_buffer(Vulkan::CommandBuffer::Type::AsyncCompute);
+		stream_work++;
+	}
 
 	if (!caps.ubershader && indirect_dispatch_buffer && !joey_indirect_cleared)
 	{
@@ -7026,11 +7180,33 @@ void Renderer::PipelineExecutor::notify_work_locked(const Vulkan::DeferredPipeli
 	done->fetch_add(1, std::memory_order_release);
 }
 
+// The rasterizer's scale: its log2 in constant 2, or with any_scale the factor in constant 7, across in bits 24-27 and
+// down in bits 28-31 (0 = not used: the bank's own modules).
+uint32_t Renderer::raster_scale_log2_bits(bool upscale) const
+{
+	return (upscale && !caps.scale.any() ? Util::trailing_zeroes(caps.upscaling) : 0u) << RASTERIZATION_UPSCALING_LOG2_BIT_OFFSET;
+}
+
+uint32_t Renderer::raster_scale_any_bits(bool upscale) const
+{
+	return caps.scale.any() ? caps.scale.bits(upscale) << 24 : 0u;
+}
+
+// A rasterizer pipeline's constants are for this renderer's upscaled passes (its native ones at 1x).
+bool Renderer::raster_at_scale(const uint32_t *constants) const
+{
+	return caps.scale.any() ? (constants[7] & 0xff000000u) == raster_scale_any_bits(true) :
+	       ((constants[2] >> RASTERIZATION_UPSCALING_LOG2_BIT_OFFSET) & 3u) == Util::trailing_zeroes(caps.upscaling);
+}
+
 void Renderer::set_span_setup_constants(Vulkan::CommandBuffer &cmd, bool upscale)
 {
 	cmd.set_specialization_constant_mask(3);
-	cmd.set_specialization_constant(0, (upscale ? caps.upscaling : 1) * ImplementationConstants::DefaultWorkgroupSize);
-	cmd.set_specialization_constant(1, upscale ? Util::trailing_zeroes(caps.upscaling) : 0u);
+	cmd.set_specialization_constant(0, (upscale ? caps.scale.y : 1) * ImplementationConstants::DefaultWorkgroupSize);
+	if (caps.scale.any())
+		cmd.set_specialization_constant(1, caps.scale.bits(upscale));
+	else
+		cmd.set_specialization_constant(1, upscale ? Util::trailing_zeroes(caps.upscaling) : 0u);
 }
 
 // Joey64 (2026-12-12): writes each raster state's work-list base at .x of the second run of indirect entries (the binning shader adds it
@@ -7110,7 +7286,7 @@ void Renderer::set_tile_binning_constants(Vulkan::CommandBuffer &cmd, bool upsca
 	cmd.set_specialization_constant(3, joey_max_prims());
 	cmd.set_specialization_constant(4, upscale ? caps.max_width : Limits::MaxWidth);
 	cmd.set_specialization_constant(5, caps.max_num_tile_instances);
-	cmd.set_specialization_constant(6, upscale ? caps.upscaling : 1u);
+	cmd.set_specialization_constant(6, caps.scale.any() ? caps.scale.bits(upscale) : upscale ? caps.upscaling : 1u);
 }
 
 // Joey64: the Adreno model number in a Vulkan device name ("Adreno (TM) 613" from Qualcomm's driver, "Turnip Adreno (TM) 740"
@@ -7156,8 +7332,10 @@ void Renderer::set_depth_blend_constants(Vulkan::CommandBuffer &cmd, uint32_t fm
 	cmd.set_specialization_constant(5, joey_max_prims());
 	cmd.set_specialization_constant(6, upscaled ? caps.max_width : Limits::MaxWidth);
 	// Bit 8: the flat upscaled RDRAM layout (memory_interfacing.h JOEY_UP_FLAT).
-	cmd.set_specialization_constant(7, uint32_t(force_write_mask || (!is_host_coherent && !upscaled)) |
-	                                   ((upscaled ? Util::trailing_zeroes(caps.upscaling) : 0u) << 1u) |
+	// Bits 1-7: the scale's log2, or with any_scale bits 9-12 across and 13-16 down.
+	const uint32_t scale_bits = caps.scale.any() ? caps.scale.bits(upscaled) << 9 :
+	                            (upscaled ? Util::trailing_zeroes(caps.upscaling) : 0u) << 1u;
+	cmd.set_specialization_constant(7, uint32_t(force_write_mask || (!is_host_coherent && !upscaled)) | scale_bits |
 	                                   (upscaled && joey_up_flat ? 0x100u : 0u));
 	// Joey64 DEV N64_DB_STRIP=1..11 (1-7: Tennis plan step 5 M2/M2b, timing only, pictures wrong; 8-11: register-cut candidates, pictures exact): depth_blend.comp's JOEY_STRIP,
 	// in bits 16+ of constant 6 (MAX_WIDTH stays in the low 16). Not for the ubershader, which reads constant 6 whole.
@@ -7280,11 +7458,13 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 		{
 			cmd.set_program(texpack_bank ? (texpack_image ? texpack_bank->rasterizer_img : texpack_bank->rasterizer) :
 			                shader_bank->rasterizer);
-			cmd.set_specialization_constant_mask(7);
+			const uint32_t scale_any_bits = raster_scale_any_bits(upscaled != 0);
+			cmd.set_specialization_constant_mask(scale_any_bits ? 0x87 : 7);
 			cmd.set_specialization_constant(0, ImplementationConstants::TileWidth);
 			cmd.set_specialization_constant(1, ImplementationConstants::TileHeight);
-			cmd.set_specialization_constant(2, (upscaled ? Util::trailing_zeroes(caps.upscaling) : 0u)
-			                                   << RASTERIZATION_UPSCALING_LOG2_BIT_OFFSET);
+			cmd.set_specialization_constant(2, raster_scale_log2_bits(upscaled != 0));
+			if (scale_any_bits)
+				cmd.set_specialization_constant(7, scale_any_bits);
 			add();
 		}
 
@@ -7352,7 +7532,7 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 					cmd.set_specialization_constant(1, pixel_size_log2);
 					cmd.set_specialization_constant(2, same_addr);
 					cmd.set_specialization_constant(3, ImplementationConstants::DefaultWorkgroupSize);
-					cmd.set_specialization_constant(4, caps.upscaling * caps.upscaling);
+					cmd.set_specialization_constant(4, caps.scale.samples());
 					if (stage != 1)
 					{
 						cmd.set_specialization_constant_mask(0xff);
@@ -7364,7 +7544,7 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 						// cd36fb8d; without it the warm-up built a resolve play never binds).
 						const char *resolve_vec_env = getenv("N64_RESOLVE_VEC");
 						const bool vec = !sample_major() && !(resolve_vec_env && *resolve_vec_env == '0') &&
-						                 (caps.upscaling * caps.upscaling) % 4 == 0;
+						                 caps.scale.samples() % 4 == 0;
 						cmd.set_specialization_constant(5, uint32_t(caps.super_sample_readback_dither) | (uint32_t(vec) << 1u));
 						cmd.set_specialization_constant(6, uint32_t(!is_host_coherent));
 					}
@@ -7425,6 +7605,13 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 				add();
 			}
 		}
+	}
+
+	if (group_r && !native_only && !texpack_bank)
+	{
+		cmd.set_program(snap_count);
+		cmd.set_specialization_constant_mask(0);
+		add();
 	}
 
 	// Joey64 (2026-12-19, S1 checkpoint): phase 2 of the warm-up queues the snap programs alone (rdp.cpp saves the cache
@@ -7567,8 +7754,7 @@ void Renderer::build_pipelines_ahead(const Vulkan::PipelineRecord *records, size
                     item.program->get_pipeline(item.hash).pipeline != VK_NULL_HANDLE)
                     continue;
                 if (item.program == shader_bank->rasterizer && item.potential_static_state.spec_constant_mask == 0xff &&
-                    ((item.potential_static_state.spec_constants[2] >> RASTERIZATION_UPSCALING_LOG2_BIT_OFFSET) & 3u)
-                        != Util::trailing_zeroes(caps.upscaling))
+                    !raster_at_scale(item.potential_static_state.spec_constants))
                     continue;
                 job->list.push_back(std::move(item));
             }
@@ -7630,8 +7816,7 @@ void Renderer::build_pipelines_ahead(const Vulkan::PipelineRecord *records, size
                 if (!device->resolve_pipeline_record(records[i], item) ||
                     item.program != shader_bank->rasterizer ||
                     item.potential_static_state.spec_constant_mask != 0xff ||
-                    ((item.potential_static_state.spec_constants[2] >> RASTERIZATION_UPSCALING_LOG2_BIT_OFFSET) & 3u)
-                       != Util::trailing_zeroes(caps.upscaling) ||
+                    !raster_at_scale(item.potential_static_state.spec_constants) ||
                     item.program->get_pipeline(item.hash).pipeline != VK_NULL_HANDLE)
                     continue;
                 LOGI("paraLLEl-RDP early: learned queued %016llx from %u\n", (unsigned long long)item.hash, unsigned(i));

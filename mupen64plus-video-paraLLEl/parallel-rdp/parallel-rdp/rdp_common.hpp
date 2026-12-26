@@ -22,6 +22,8 @@
 
 #pragma once
 
+#include <stdlib.h>
+
 namespace Vulkan
 {
 class Program;
@@ -30,6 +32,38 @@ class Shader;
 
 namespace RDP
 {
+// An upscale the shader banks' shifts can't do (3x, 5x, 6x, 7x, 9x): drawn with shaders/any_scale.inc's modules, whose
+// specialization constants hold the factor itself, across and down, instead of its log2. Dev: N64_SCALE_ANY=1 draws
+// 2x, 4x and 8x with them too, to check them against the banks' own.
+static inline bool any_scale(unsigned factor)
+{
+	static const bool all = [] { const char *e = getenv("N64_SCALE_ANY"); return e && e[0] == '1'; }();
+	return (factor & (factor - 1)) != 0 || (all && factor > 1);
+}
+
+// Edges are kept in 16 bits, an eighth of a sample each: 9 is the largest factor whose 640-pixel lines fit.
+static constexpr unsigned MaxUpscale = 9;
+
+// How many samples an N64 pixel has across and down. Packed: one factor for both as itself (1-9), or across | down << 4.
+struct Upscale
+{
+	unsigned x = 1, y = 1;
+	Upscale() = default;
+	explicit Upscale(unsigned packed) : x(packed & 15u), y(packed >> 4 ? packed >> 4 : packed & 15u) {}
+	bool up() const { return x * y > 1; }
+	unsigned samples() const { return x * y; }
+	unsigned larger() const { return x > y ? x : y; }
+	unsigned packed() const { return x == y ? x : x | y << 4; }
+	// The any-scale modules' constants: across | down << 4, for the upscaled passes and the native ones.
+	unsigned bits(bool upscaled = true) const { return upscaled ? x | y << 4 : 0x11u; }
+	bool any() const { return x != y || any_scale(x); }
+};
+
+// The any-scale version of tile_hide.inc's binning program (sample_bank.hpp).
+const uint32_t *any_hide_binning(bool subgroup, bool no_small_storage, size_t &size);
+// The same of joey/vi_scale_one.inc.
+const uint32_t *any_vi_scale_one(size_t &size);
+
 template <typename Program, typename Shader> struct Shaders;
 using ShaderBank = Shaders<Vulkan::Program *, Vulkan::Shader *>;
 // Joey64 texture packs: the TEXPACK variants of the ubershader and rasterizer (shaders/slangmosh_texpack.hpp).

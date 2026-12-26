@@ -8,6 +8,8 @@
 #include <condition_variable>
 #include "joey/texpack_ghq.h"
 #include "joey/fd_link.h"
+#include "wait_retry.hpp"
+#include "joey_gpu_note.hpp"
 #include "timeline_trace_file.hpp"
 #include "thread_id.hpp"
 #include "Gfx #1.3.h"
@@ -601,6 +603,28 @@ static vector<ImageHandle> retro_image_handles;
 unsigned width, height;
 unsigned overscan;
 unsigned upscaling = 1;
+
+static unsigned upscale_samples(unsigned packed) { return Upscale(packed).samples(); }
+
+static std::string upscale_name(unsigned packed)
+{
+	const Upscale s(packed);
+	return std::to_string(s.x) + (s.x == s.y ? "x" : "x" + std::to_string(s.y));
+}
+
+static CommandProcessorFlags upscale_flags(unsigned packed)
+{
+	switch (packed)
+	{
+		case 0:
+		case 1: return 0;
+		case 2: return COMMAND_PROCESSOR_FLAG_UPSCALING_2X_BIT;
+		case 4: return COMMAND_PROCESSOR_FLAG_UPSCALING_4X_BIT;
+		case 8: return COMMAND_PROCESSOR_FLAG_UPSCALING_8X_BIT;
+		default: return (packed << COMMAND_PROCESSOR_UPSCALING_FACTOR_SHIFT) & COMMAND_PROCESSOR_UPSCALING_FACTOR_MASK;
+	}
+}
+
 unsigned downscaling_steps = 0;
 bool native_texture_lod = false;
 bool native_tex_rect = true;
@@ -5942,13 +5966,7 @@ static unsigned st_held_us, st_held_n;
 
 static void create()
 {
-	CommandProcessorFlags flags = 0;
-	if (active_upscaling == 2)
-		flags |= COMMAND_PROCESSOR_FLAG_UPSCALING_2X_BIT;
-	else if (active_upscaling == 4)
-		flags |= COMMAND_PROCESSOR_FLAG_UPSCALING_4X_BIT;
-	else if (active_upscaling == 8)
-		flags |= COMMAND_PROCESSOR_FLAG_UPSCALING_8X_BIT;
+	CommandProcessorFlags flags = upscale_flags(active_upscaling);
 	if (active_upscaling > 1 && super_sampled_read_back)
 		flags |= COMMAND_PROCESSOR_FLAG_SUPER_SAMPLED_READ_BACK_BIT;
 	if (super_sampled_dither)
@@ -5976,7 +5994,7 @@ static void create()
 	for (auto &b : batches) b.release();
 	pending_count = pending_index = pending_due = pending_total = 0;
 	pending_seq = 0;
-	log_cb(RETRO_LOG_INFO, "interp: second parallel-RDP made (%ux).\n", active_upscaling);
+	log_cb(RETRO_LOG_INFO, "interp: second parallel-RDP made (%s).\n", upscale_name(active_upscaling).c_str());
 }
 
 static void log_stats()
@@ -7166,36 +7184,18 @@ bool init()
 
 // The biggest upscale that got its GPU buffers in this process (create_frontend steps down when one doesn't): a later
 // option change asking for more isn't tried again.
-static unsigned upscale_fit_cap = 8;
+static unsigned upscale_fit_cap = MaxUpscale;
 
 static bool create_frontend()
 {
-	if (upscaling > upscale_fit_cap)
+	if (upscale_samples(upscaling) > upscale_samples(upscale_fit_cap))
 	{
-		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: %ux upscaling didn't fit earlier, using %ux.\n", upscaling, upscale_fit_cap);
+		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: %s upscaling didn't fit earlier, using %ux.\n", upscale_name(upscaling).c_str(), upscale_fit_cap);
 		upscaling = upscale_fit_cap;
 	}
-	CommandProcessorFlags flags = 0;
-	switch (upscaling)
-	{
-		case 2:
-			flags |= COMMAND_PROCESSOR_FLAG_UPSCALING_2X_BIT;
-			log_cb(RETRO_LOG_INFO, "Using 2x upscaling!\n");
-			break;
-
-		case 4:
-			flags |= COMMAND_PROCESSOR_FLAG_UPSCALING_4X_BIT;
-			log_cb(RETRO_LOG_INFO, "Using 4x upscaling!\n");
-			break;
-
-		case 8:
-			flags |= COMMAND_PROCESSOR_FLAG_UPSCALING_8X_BIT;
-			log_cb(RETRO_LOG_INFO, "Using 8x upscaling!\n");
-			break;
-
-		default:
-			break;
-	}
+	CommandProcessorFlags flags = upscale_flags(upscaling);
+	if (upscaling > 1)
+		log_cb(RETRO_LOG_INFO, "Using %s upscaling!\n", upscale_name(upscaling).c_str());
 
 	if (upscaling > 1 && super_sampled_read_back)
 		flags |= COMMAND_PROCESSOR_FLAG_SUPER_SAMPLED_READ_BACK_BIT;
@@ -7221,8 +7221,9 @@ static bool create_frontend()
 			// The failed renderer's buffers go back to the driver only once the device is idle: before that a
 			// borderline smaller upscale could fail too (rc4 audit).
 			device->wait_idle();
-			log_cb(RETRO_LOG_WARN, "paraLLEl-RDP: %ux upscaling didn't fit in GPU memory, trying %ux.\n", upscaling, upscaling / 2);
-			upscaling /= 2;
+			const unsigned smaller = upscale_samples(upscaling) > 16 ? 4 : upscale_samples(upscaling) > 4 ? 2 : 1;
+			log_cb(RETRO_LOG_WARN, "paraLLEl-RDP: %s upscaling didn't fit in GPU memory, trying %ux.\n", upscale_name(upscaling).c_str(), smaller);
+			upscaling = smaller;
 			upscale_fit_cap = upscaling;
 			return create_frontend();
 		}
@@ -7249,7 +7250,7 @@ static bool create_frontend()
 // may show the previous picture until the game draws again.
 static void apply_upscaling_change()
 {
-	if (upscaling > upscale_fit_cap)
+	if (upscale_samples(upscaling) > upscale_samples(upscale_fit_cap))
 		upscaling = upscale_fit_cap;
 	if (!frontend || upscaling == active_upscaling)
 		return;
@@ -7263,13 +7264,13 @@ static void apply_upscaling_change()
 	frontend.reset();
 	if (!create_frontend())
 	{
-		log_cb(RETRO_LOG_ERROR, "paraLLEl-RDP: switching upscaling %ux -> %ux failed.\n", from, upscaling);
+		log_cb(RETRO_LOG_ERROR, "paraLLEl-RDP: switching upscaling %s -> %s failed.\n", upscale_name(from).c_str(), upscale_name(upscaling).c_str());
 		return;
 	}
 	AGuard::reset_after_drain();
 	timeline_value = 0;
 	pending_timeline_value = 0;
-	log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: upscaling %ux -> %ux while running.\n", from, upscaling);
+	log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: upscaling %s -> %s while running.\n", upscale_name(from).c_str(), upscale_name(upscaling).c_str());
 }
 
 void deinit()
@@ -8069,6 +8070,69 @@ extern "C" __attribute__((visibility("default"))) uint64_t joey64_rdp_wait_ns()
 	return RDP::joey_wait_total_ns.load(std::memory_order_relaxed);
 }
 
+// Joey64 (2026-12-25): 0 while the GPU answers, else why the core gave up on it (vulkan/wait_retry.hpp): 1 a submit was
+// refused, 2 a wait ran out. It draws nothing from then on, so the frontend should save and end the game.
+extern "C" __attribute__((visibility("default"))) int joey64_rdp_gpu_lost()
+{
+	return Vulkan::joey_gpu_lost().load(std::memory_order_relaxed);
+}
+
+// Joey64 (2026-12-25), for the log when the GPU was lost (vulkan/joey_gpu_note.hpp). The frontend gives the number of the
+// frame it runs and tells of its own submits on the same queue ('p' a picture to the screen, 's' a frame that isn't shown,
+// 'i' in-between pictures); after a loss it asks for the block of text. Returns its length.
+extern "C" __attribute__((visibility("default"))) void joey64_gpu_note_frame(uint32_t frame)
+{
+	Vulkan::JoeyGpuNote::ring().frame.store(frame, std::memory_order_relaxed);
+}
+
+extern "C" __attribute__((visibility("default"))) void joey64_gpu_note_submit(char kind, int result)
+{
+	Vulkan::JoeyGpuNote::submitted(kind, 1, VK_NULL_HANDLE, 0, result);
+}
+
+// device_lost: Vulkan itself said VK_ERROR_DEVICE_LOST, the only case the driver may be asked for its fault report in.
+extern "C" __attribute__((visibility("default"))) int joey64_gpu_note_write(char *out, int size, int device_lost)
+{
+	int length = Vulkan::JoeyGpuNote::write(out, size, [](VkSemaphore semaphore, uint64_t *value) {
+		if (!RDP::device)
+			return false;
+		const VkResult r = RDP::device->get_device_table().vkGetSemaphoreCounterValue(RDP::device->get_device(), semaphore, value);
+		return r == VK_SUCCESS;
+	});
+	if (!RDP::device || length >= size - 1)
+		return length;
+	Vulkan::JoeyGpuNote::Text text{out, size, length};
+	if (!RDP::device->get_device_features().fault_features.deviceFault)
+	{
+		text.put("driver's fault report: not offered\n");
+		return text.length;
+	}
+	if (!device_lost || getenv("N64_GPU_LOST_TEST"))
+	{
+		text.put("driver's fault report: offered, not asked (the driver didn't say the device was lost)\n");
+		return text.length;
+	}
+	VkDeviceFaultCountsEXT counts = { VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT };
+	VkDeviceFaultInfoEXT info = { VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_EXT };
+	VkDeviceFaultAddressInfoEXT addresses[4] = {};
+	VkDeviceFaultVendorInfoEXT vendor[4] = {};
+	counts.addressInfoCount = counts.vendorInfoCount = 4;
+	info.pAddressInfos = addresses;
+	info.pVendorInfos = vendor;
+	const VkResult r = RDP::device->get_device_table().vkGetDeviceFaultInfoEXT(RDP::device->get_device(), &counts, &info);
+	text.put("driver's fault report (%d): %.200s\n", int(r), info.description);
+	if (r >= 0)
+	{
+		for (uint32_t i = 0; i < counts.addressInfoCount && i < 4; i++)
+			text.put("fault address: type %d, 0x%llx, precision 0x%llx\n", int(addresses[i].addressType),
+			    (unsigned long long)addresses[i].reportedAddress, (unsigned long long)addresses[i].addressPrecision);
+		for (uint32_t i = 0; i < counts.vendorInfoCount && i < 4; i++)
+			text.put("fault detail: %.120s, code 0x%llx, data 0x%llx\n", vendor[i].description,
+			    (unsigned long long)vendor[i].vendorFaultCode, (unsigned long long)vendor[i].vendorFaultData);
+	}
+	return text.length;
+}
+
 // Joey64 DEV N64_GPU_TIME=1 (2026-12-05): nanoseconds the GPU has spent on the RDP's render passes since start, read
 // from timestamps 2-3 frames late; 0 while the switch is off (azahar-rf deep dive idea 2: the app's performance hint).
 extern "C" __attribute__((visibility("default"))) uint64_t joey64_rdp_gpu_ns()
@@ -8259,13 +8323,7 @@ extern "C" __attribute__((visibility("default"))) int joey64_rdp_warmup(PFN_vkGe
 			if (rdram)
 			{
 				memset(rdram, 0, rdram_size);
-				CommandProcessorFlags flags = 0;
-				if (scale == 2)
-					flags |= COMMAND_PROCESSOR_FLAG_UPSCALING_2X_BIT;
-				else if (scale == 4)
-					flags |= COMMAND_PROCESSOR_FLAG_UPSCALING_4X_BIT;
-				else if (scale == 8)
-					flags |= COMMAND_PROCESSOR_FLAG_UPSCALING_8X_BIT;
+				CommandProcessorFlags flags = upscale_flags(scale);
 				// Joey64 (rf1-1217): read back as Joey64 plays (the app sets super-sampled read back on for every game; this
 				// process never gets the core options), and the read-back passes in the known set. N64_WARM_SSRB=0: as before.
 				static const bool ssrb_as_app = !(getenv("N64_WARM_SSRB") && getenv("N64_WARM_SSRB")[0] == '0');

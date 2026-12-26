@@ -25,7 +25,15 @@
 
 layout(local_size_x_id = 0) in;
 layout(constant_id = 1) const int SCALING_LOG2 = 0;
+#if SCALE_ANY
+const int SCALE_X = SCALING_LOG2 & 15;
+const int SCALE_Y = (SCALING_LOG2 >> 4) & 15;
+#else
 const int SCALING_FACTOR = 1 << SCALING_LOG2;
+#endif
+#undef SCALE_EXACT
+#define SCALE_EXACT 1 // slopes and coordinates alike
+#include "scale_math.h"
 #include "data_structures.h"
 
 layout(std430, set = 0, binding = 0) readonly buffer TriangleSetupBuffer
@@ -79,17 +87,37 @@ int max4(ivec4 v)
 
 ivec4 interpolate_snapped(ivec4 dvalue, int dy)
 {
-    int dy_shifted = dy >> SCALING_LOG2;
-    int dy_masked = dy & (SCALING_FACTOR - 1);
-    return dy_shifted * dvalue + dy_masked * (dvalue >> SCALING_LOG2);
+    int dy_shifted = SDY(dy);
+    int dy_masked = SMY(dy);
+    return dy_shifted * dvalue + dy_masked * SDY(dvalue);
 }
+
+#if SCALE_ANY
+ivec4 interpolate_snapped_x(ivec4 dvalue, int dx)
+{
+    return SDX(dx) * dvalue + SMX(dx) * SDX(dvalue);
+}
+
+// Edge X after n sub-scanlines of the given slope: X counts SCALE_X samples a pixel, n counts SCALE_Y a line.
+ivec4 edge_step(int slope, ivec4 n)
+{
+    if (SCALE_X == SCALE_Y)
+        return n * slope;
+    // A sub-scanline's step rounds down; each whole line gives back what its steps lost.
+    int part = SDY(slope) * SCALE_X + SDY(SMY(slope) * SCALE_X);
+    return n * part + SDY(n) * (slope * SCALE_X - part * SCALE_Y);
+}
+#else
+#define interpolate_snapped_x(dvalue, dx) interpolate_snapped(dvalue, dx)
+#define edge_step(slope, n) ((n) * (slope))
+#endif
 
 void main()
 {
     ivec3 job_indices = ivec3(texelFetch(uInterpolationJobs, int(gl_WorkGroupID.x)).xyz);
     int primitive_index = job_indices.x;
-    int base_y = job_indices.y * SCALING_FACTOR;
-    int max_y = job_indices.z * SCALING_FACTOR + (SCALING_FACTOR - 1);
+    int base_y = job_indices.y * SCALE_Y;
+    int max_y = job_indices.z * SCALE_Y + (SCALE_Y - 1);
     int y = base_y + int(gl_LocalInvocationIndex);
     if (y > max_y)
         return;
@@ -109,13 +137,17 @@ void main()
         bool do_offset = (setup.flags & TRIANGLE_SETUP_DO_OFFSET_BIT) != 0;
         bool skip_xfrac = (setup.flags & TRIANGLE_SETUP_SKIP_XFRAC_BIT) != 0;
         int y_interpolation_base = int(setup.yh) >> 2;
-        y_interpolation_base *= SCALING_FACTOR;
+        y_interpolation_base *= SCALE_Y;
 
         // For high-resolution interpolation, make sure we snap interpolation correctly at whole pixels,
         // and quantize derivatives in-between pixels.
         int dy = y - y_interpolation_base;
 
+#if SCALE_ANY
+        int xh = setup.xh * SCALE_X + edge_step(setup.dxhdy, ivec4(dy << 2)).x;
+#else
         int xh = setup.xh * SCALING_FACTOR + dy * (setup.dxhdy << 2);
+#endif
 
         ivec4 drgba_diff = ivec4(0);
         ivec4 dstzw_diff = ivec4(0);
@@ -123,7 +155,7 @@ void main()
         // In do_offset mode, varyings are latched at last subpixel line instead of first (for some reason).
         if (do_offset)
         {
-            xh += (SCALING_FACTOR * 3) * setup.dxhdy;
+            xh += (SCALE_X * 3) * setup.dxhdy;
 
             ivec4 drgba_deh = attr.drgba_de & ~0x1ff;
             ivec4 drgba_dyh = attr.drgba_dy & ~0x1ff;
@@ -138,10 +170,10 @@ void main()
         int xfrac = skip_xfrac ? 0 : ((xh >> 7) & 0xff);
 
         ivec4 rgba = attr.rgba + interpolate_snapped(attr.drgba_de, dy);
-        rgba = ((rgba & ~0x1ff) + drgba_diff - interpolate_snapped((attr.drgba_dx >> 8) & ~1, xfrac)) & ~0x3ff;
+        rgba = ((rgba & ~0x1ff) + drgba_diff - interpolate_snapped_x((attr.drgba_dx >> 8) & ~1, xfrac)) & ~0x3ff;
 
         ivec4 stzw = attr.stzw + interpolate_snapped(attr.dstzw_de, dy);
-        stzw = ((stzw & ~0x1ff) + dstzw_diff - interpolate_snapped((attr.dstzw_dx >> 8) & ~1, xfrac)) & ~0x3ff;
+        stzw = ((stzw & ~0x1ff) + dstzw_diff - interpolate_snapped_x((attr.dstzw_dx >> 8) & ~1, xfrac)) & ~0x3ff;
 
         span_setup.rgba = rgba;
         span_setup.stzw = stzw;
@@ -151,30 +183,30 @@ void main()
     // Check Y dimension.
     int yh_interpolation_base = int(setup.yh) & ~(SUBPIXELS - 1);
     int ym_interpolation_base = int(setup.ym);
-    yh_interpolation_base *= SCALING_FACTOR;
-    ym_interpolation_base *= SCALING_FACTOR;
+    yh_interpolation_base *= SCALE_Y;
+    ym_interpolation_base *= SCALE_Y;
 
     int y_sub = int(y * SUBPIXELS);
     ivec4 y_subs = y_sub + ivec4(0, 1, 2, 3);
-    int ylo = max(setup.yh, scissor.ylo) * SCALING_FACTOR;
-    int yhi = min(setup.yl, scissor.yhi) * SCALING_FACTOR;
+    int ylo = max(setup.yh, scissor.ylo) * SCALE_Y;
+    int yhi = min(setup.yl, scissor.yhi) * SCALE_Y;
 
     bvec4 clip_lo_y = lessThan(y_subs, ivec4(ylo));
     bvec4 clip_hi_y = greaterThanEqual(y_subs, ivec4(yhi));
     uvec4 clip_y = uvec4(clip_lo_y) | uvec4(clip_hi_y);
 
     // Interpolate X at all 4 Y-subpixels.
-    ivec4 xh = setup.xh * SCALING_FACTOR + (y_subs - yh_interpolation_base) * setup.dxhdy;
-    ivec4 xm = setup.xm * SCALING_FACTOR + (y_subs - yh_interpolation_base) * setup.dxmdy;
-    ivec4 xl = setup.xl * SCALING_FACTOR + (y_subs - ym_interpolation_base) * setup.dxldy;
-    xl = mix(xl, xm, lessThan(y_subs, ivec4(SCALING_FACTOR * setup.ym)));
+    ivec4 xh = setup.xh * SCALE_X + edge_step(setup.dxhdy, y_subs - yh_interpolation_base);
+    ivec4 xm = setup.xm * SCALE_X + edge_step(setup.dxmdy, y_subs - yh_interpolation_base);
+    ivec4 xl = setup.xl * SCALE_X + edge_step(setup.dxldy, y_subs - ym_interpolation_base);
+    xl = mix(xl, xm, lessThan(y_subs, ivec4(SCALE_Y * setup.ym)));
 
     // If we have overflows, we can become sensitive to this in invalid_line check, where
     // checks that should pass fail, and vice versa.
     // Note that we shaved off one bit in triangle setup for upscaling purposes,
     // so this should be 28 bits normally.
-    xl = bitfieldExtract(xl, 0, 27 + SCALING_LOG2);
-    xh = bitfieldExtract(xh, 0, 27 + SCALING_LOG2);
+    xl = bitfieldExtract(xl, 0, 27 + SCALE_X_BITS);
+    xh = bitfieldExtract(xh, 0, 27 + SCALE_X_BITS);
 
     ivec4 xh_shifted = quantize_x(xh);
     ivec4 xl_shifted = quantize_x(xl);
@@ -193,8 +225,13 @@ void main()
 
     bvec4 invalid_line = greaterThan(xleft >> 1, xright >> 1);
 
-    ivec4 lo_scissor = ivec4(SCALING_FACTOR * (scissor.xlo << 1));
-    ivec4 hi_scissor = ivec4(SCALING_FACTOR * (scissor.xhi << 1));
+    ivec4 lo_scissor = ivec4(SCALE_X * (scissor.xlo << 1));
+    ivec4 hi_scissor = ivec4(SCALE_X * (scissor.xhi << 1));
+#if SCALE_ANY
+    // Past 8x, 1024 pixels don't fit xleft and xright's 16 bits (shading.h stops at the same sample).
+    if (SCALE_X > 8)
+        hi_scissor = min(hi_scissor, ivec4(0xfff8));
+#endif
 
     bool all_over = all(greaterThanEqual(min(xleft, xright), hi_scissor));
     bool all_under = all(lessThan(max(xleft, xright), lo_scissor));
@@ -219,7 +256,7 @@ void main()
     span_setup.valid_line = int(!all(invalid_line) && !all_over && !all_under);
 
     if (interlace_en)
-        if (((y >> SCALING_LOG2) & 1) != int(keep_odd_field))
+        if ((SDY(y) & 1) != int(keep_odd_field))
             span_setup.valid_line = U16_C(0);
 
     span_setup.lodlength = int(flip ? (end_x - span_setup.interpolation_base_x) : (span_setup.interpolation_base_x - start_x));

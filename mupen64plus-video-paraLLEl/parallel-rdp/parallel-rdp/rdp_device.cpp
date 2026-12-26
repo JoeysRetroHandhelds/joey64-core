@@ -21,6 +21,7 @@
  */
 
 #include "rdp_device.hpp"
+#include "joey_gpu_note.hpp"
 #include "rdp_common.hpp"
 #include <chrono>
 #include <algorithm>
@@ -39,6 +40,7 @@
 #ifndef PARALLEL_RDP_SHADER_DIR
 #include "shaders/slangmosh.hpp"
 #include "shaders/slangmosh_texpack.hpp"
+#include "../../joey/zstd/zstd.h"
 #include "sample_bank.hpp"
 #endif
 
@@ -236,7 +238,7 @@ void CommandProcessor::build_pipelines_ahead(const Vulkan::PipelineRecord *recor
 	// only). Cold starts on the 735/740/830 compiled the VI graphics pipeline e9e0ecce (8-12 ms) in play every time.
 	static const bool vi_in_game = [] { const char *e = getenv("N64_VI_KNOWN_GAME"); return !(e && e[0] == '0'); }();
 	if (joey_known_extended || known_full || vi_in_game)
-		vi.known_pipelines(renderer.joey_extra_known, renderer.get_scaling_factor());
+		vi.known_pipelines(renderer.joey_extra_known, renderer.get_upscale());
 	renderer.build_pipelines_ahead(records, count, num_urgent, num_background);
 	// The warm-up waits for every build itself (wait_all_pipelines, with its helper threads); a launch's bounded wait
 	// before that left the worker building alone for 1 s in each of its two phases. N64_WARM_AHEAD_WAIT=1: as before.
@@ -269,19 +271,23 @@ void CommandProcessor::init_renderer()
 	renderer.set_hidden_rdram(hidden_rdram.get());
 	renderer.set_tmem(tmem.get());
 
-	unsigned factor = 1;
+	Upscale factor;
 	if (flags & COMMAND_PROCESSOR_FLAG_UPSCALING_8X_BIT)
-		factor = 8;
+		factor = Upscale(8);
 	else if (flags & COMMAND_PROCESSOR_FLAG_UPSCALING_4X_BIT)
-		factor = 4;
+		factor = Upscale(4);
 	else if (flags & COMMAND_PROCESSOR_FLAG_UPSCALING_2X_BIT)
-		factor = 2;
+		factor = Upscale(2);
+	else if (flags & COMMAND_PROCESSOR_UPSCALING_FACTOR_MASK)
+		factor = Upscale(unsigned(flags & COMMAND_PROCESSOR_UPSCALING_FACTOR_MASK) >> COMMAND_PROCESSOR_UPSCALING_FACTOR_SHIFT);
 
-	if (factor != 1)
-		LOGI("Enabling upscaling: %ux.\n", factor);
+	factor.x = std::min(MaxUpscale, factor.x);
+	factor.y = std::min(MaxUpscale, factor.y);
+	if (factor.up())
+		LOGI("Enabling upscaling: %u across, %u down.\n", factor.x, factor.y);
 
 	RendererOptions opts;
-	opts.upscaling_factor = factor;
+	opts.upscaling = factor;
 	opts.super_sampled_readback = (flags & COMMAND_PROCESSOR_FLAG_SUPER_SAMPLED_READ_BACK_BIT) != 0;
 	opts.super_sampled_readback_dither = (flags & COMMAND_PROCESSOR_FLAG_SUPER_SAMPLED_DITHER_BIT) != 0;
 	opts.no_storage_8bit = no_storage_8bit;
@@ -296,12 +302,15 @@ void CommandProcessor::init_renderer()
 
 #ifndef PARALLEL_RDP_SHADER_DIR
 	Vulkan::ResourceLayout layout;
-	BankDevice bank_device{device, renderer.sample_major()};	shader_bank.reset(new ShaderBank(bank_device, layout, [&](const char *name, const char *define) -> int {
+	BankDevice bank_device{device, renderer.sample_major(), renderer.get_upscale().any()};
+	shader_bank.reset(new ShaderBank(bank_device, layout, [&](const char *name, const char *define) -> int {
 		if (strncmp(name, "vi_", 3) == 0)
 			return vi.resolve_shader_define(name, define);
 		else
 			return renderer.resolve_shader_define(name, define);
 	}));
+	// Which GroupRasterizer matches the rasterizer in use (joey/any_scale.py's order).
+	int group = no_storage_16bit ? 3 : no_storage_8bit ? 2 : renderer.resolve_shader_define("rasterizer", "SMALL_TYPES");
 	// Joey64 DEV N64_RDP_SMALL_ARITH=1 (2026-12-19): on a GPU without 8/16-bit
 	// storage buffers (the NO_STORAGE_16BIT fallback) that has shaderInt8 and shaderInt16, the rasterizer and
 	// depth_blend use 8/16-bit arithmetic over the same 32-bit buffers (joey/small_arith.inc), so the compiler can keep
@@ -320,11 +329,12 @@ void CommandProcessor::init_renderer()
 				auto rl = shader_bank->rasterizer->get_shader(Vulkan::ShaderStage::Compute)->get_layout();
 				auto dl = shader_bank->depth_blend->get_shader(Vulkan::ShaderStage::Compute)->get_layout();
 				const bool sg = renderer.resolve_shader_define("depth_blend", "SUBGROUP") != 0;
-				auto *r = device.request_program(sa_rasterizer_spirv, sizeof(sa_rasterizer_spirv), &rl);
-				auto *d = sg ? device.request_program(sa_depth_blend_spirv_sg1, sizeof(sa_depth_blend_spirv_sg1), &dl)
-				             : device.request_program(sa_depth_blend_spirv_sg0, sizeof(sa_depth_blend_spirv_sg0), &dl);
+				auto *r = bank_device.request_extra(AnyExtra::SmallRasterizer, sa_rasterizer_spirv, sizeof(sa_rasterizer_spirv), &rl);
+				auto *d = sg ? bank_device.request_extra(AnyExtra::SmallDepthBlend1, sa_depth_blend_spirv_sg1, sizeof(sa_depth_blend_spirv_sg1), &dl)
+				             : bank_device.request_extra(AnyExtra::SmallDepthBlend0, sa_depth_blend_spirv_sg0, sizeof(sa_depth_blend_spirv_sg0), &dl);
 				if (r && d)
 				{
+					group = 4;
 					shader_bank->rasterizer = r;
 					shader_bank->depth_blend = d;
 				}
@@ -338,7 +348,7 @@ void CommandProcessor::init_renderer()
 	const char *nb = getenv("N64_RDP_NATIVE_BLEND");
 	const int nb_mode = nb ? atoi(nb) : 0;
 	Vulkan::Program *native_d = nullptr;
-	if (nb_mode >= 1 && nb_mode <= 4 && factor == 1 && no_storage_16bit && no_storage_8bit)
+	if (nb_mode >= 1 && nb_mode <= 4 && !factor.up() && no_storage_16bit && no_storage_8bit)
 	{
 #include "../../joey/native_blend.inc"
 		auto dl = shader_bank->depth_blend->get_shader(Vulkan::ShaderStage::Compute)->get_layout();
@@ -382,11 +392,12 @@ void CommandProcessor::init_renderer()
 			auto tl = shader_bank->rasterizer->get_shader(Vulkan::ShaderStage::Compute)->get_layout();
 			tl.sets[0].storage_buffer_mask &= ~Renderer::TexelDataMask;
 			tl.sets[0].sampled_texel_buffer_mask |= Renderer::TexelDataMask;
-			auto *r = small ? device.request_program(td_rasterizer_spirv_st1, sizeof(td_rasterizer_spirv_st1), &tl)
-			                : device.request_program(td_rasterizer_spirv_st0, sizeof(td_rasterizer_spirv_st0), &tl);
+			auto *r = small ? bank_device.request_extra(AnyExtra::TexelRasterizer1, td_rasterizer_spirv_st1, sizeof(td_rasterizer_spirv_st1), &tl)
+			                : bank_device.request_extra(AnyExtra::TexelRasterizer0, td_rasterizer_spirv_st0, sizeof(td_rasterizer_spirv_st0), &tl);
 			if (r && renderer.init_texel_data())
 			{
 				shader_bank->rasterizer = r;
+				group = small ? 6 : 5;
 				on = true;
 				if (native_d)
 				{
@@ -401,6 +412,13 @@ void CommandProcessor::init_renderer()
 			LOGI("texel data: not used (the GPU has 16-bit storage)\n");
 	}
 	renderer.set_shader_bank(shader_bank.get());
+	if (factor.any())
+	{
+		auto gl = shader_bank->rasterizer->get_shader(Vulkan::ShaderStage::Compute)->get_layout();
+		gl.sets[1].storage_buffer_mask |= 2;
+		gl.sets[1].array_size[1] = 1;
+		renderer.init_group(bank_device.request_extra(AnyExtra(int(AnyExtra::GroupRasterizer0) + group), nullptr, 0, &gl));
+	}
 	renderer.init_tile_hide();
 	vi.set_shader_bank(shader_bank.get());
 	vi.joey_make_skip_programs(factor);
@@ -539,7 +557,7 @@ void *CommandProcessor::enable_texpack(size_t max_bytes, size_t &bytes, TexpackI
 		{
 			texpack_image = img;
 			Vulkan::ResourceLayout layout;
-			BankDevice bank_device{device, renderer.sample_major()};			texpack_bank.reset(new TexpackShaderBank(bank_device, layout, [&](const char *name, const char *define) -> int {
+			BankDevice bank_device{device, renderer.sample_major(), renderer.get_upscale().any()};			texpack_bank.reset(new TexpackShaderBank(bank_device, layout, [&](const char *name, const char *define) -> int {
 				return renderer.resolve_shader_define(name, define);
 			}));
 			renderer.set_texpack(texpack_bank.get(), {}, img);
@@ -574,7 +592,7 @@ void *CommandProcessor::enable_texpack(size_t max_bytes, size_t &bytes, TexpackI
 		return nullptr;
 
 	Vulkan::ResourceLayout layout;
-	BankDevice bank_device{device, renderer.sample_major()};	texpack_bank.reset(new TexpackShaderBank(bank_device, layout, [&](const char *name, const char *define) -> int {
+	BankDevice bank_device{device, renderer.sample_major(), renderer.get_upscale().any()};	texpack_bank.reset(new TexpackShaderBank(bank_device, layout, [&](const char *name, const char *define) -> int {
 		return renderer.resolve_shader_define(name, define);
 	}));
 	renderer.set_texpack(texpack_bank.get(), std::move(texels), {});
@@ -675,6 +693,7 @@ void CommandProcessor::texpack_grow_run()
 			if (copy_rows)
 			{
 				const VkImageSubresourceLayers sub = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+				Vulkan::JoeyGpuNote::work().textures.fetch_add(1, std::memory_order_relaxed);
 				cmd->copy_image(img->get_image(), old->get_image(), { 0, 0, 0 }, { 0, 0, 0 }, { w, copy_rows, 1 }, sub, sub);
 			}
 			cmd->barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
@@ -1538,8 +1557,8 @@ void CommandProcessor::op_texture_rectangle(const uint32_t *words)
 	// dashes after Paper Mario's HUD numbers, the glyph's left outline showing at the last digit's right (report 431).
 	// Shifting s and t back by that much centres the samples: the replacement is then read at exactly GLideN64's places
 	// (sub-pixel centres from 1/(2 SF) to N - 1/(2 SF) of an N-texel span), all inside the texture.
-	const unsigned sf = renderer.get_scaling_factor();
-	if (rect_replaced && sf > 1 && (static_state.flags & (RASTERIZATION_COPY_BIT | RASTERIZATION_FILL_BIT)) == 0)
+	const Upscale sf = renderer.get_upscale();
+	if (rect_replaced && sf.up() && (static_state.flags & (RASTERIZATION_COPY_BIT | RASTERIZATION_FILL_BIT)) == 0)
 	{
 		// Bilinear reads take a whole s as a texel's centre, point reads as its corner (floor): from the native sample,
 		// a sub-pixel's centre is (k + 1/2) / SF - 1/2 of a step away for the first, (k + 1/2) / SF for the second.
@@ -1548,13 +1567,13 @@ void CommandProcessor::op_texture_rectangle(const uint32_t *words)
 		// centred as bilinear, half an N64 texel up and left, their last replacement columns and rows never drawn).
 		const bool bil = (static_state.flags & RASTERIZATION_BILERP_0_BIT) != 0 &&
 		                 (static_state.flags & RASTERIZATION_SAMPLE_MODE_BIT) != 0;
-		attr.s += bil ? -int32_t((int64_t(attr.dsdx) * (sf - 1)) / int64_t(2 * sf)) : int32_t(int64_t(attr.dsdx) / int64_t(2 * sf));
-		attr.t += bil ? -int32_t((int64_t(attr.dtdy) * (sf - 1)) / int64_t(2 * sf)) : int32_t(int64_t(attr.dtdy) / int64_t(2 * sf));
+		attr.s += bil ? -int32_t((int64_t(attr.dsdx) * (sf.x - 1)) / int64_t(2 * sf.x)) : int32_t(int64_t(attr.dsdx) / int64_t(2 * sf.x));
+		attr.t += bil ? -int32_t((int64_t(attr.dtdy) * (sf.y - 1)) / int64_t(2 * sf.y)) : int32_t(int64_t(attr.dtdy) / int64_t(2 * sf.y));
 	}
 	else if (wide_fine && !rect_replaced)
 	{
-		attr.s += int32_t(int64_t(attr.dsdx) / int64_t(2 * sf));
-		attr.t += int32_t(int64_t(attr.dtdy) / int64_t(2 * sf));
+		attr.s += int32_t(int64_t(attr.dsdx) / int64_t(2 * sf.x));
+		attr.t += int32_t(int64_t(attr.dtdy) / int64_t(2 * sf.y));
 	}
 	// (copy mode: centred in shading.h, where the replacement is sampled, so the stock copy path keeps its rows)
 
@@ -1573,8 +1592,8 @@ void CommandProcessor::op_texture_rectangle(const uint32_t *words)
 		if ((setup.flags & TRIANGLE_SETUP_DISABLE_UPSCALING_BIT) == 0 && renderer.get_scaling_factor() > 1)
 		{
 			setup.yl = setup.yl + 1;
-			const int32_t sf_x = int32_t(renderer.get_scaling_factor());
-			setup.xl += ((sf_x - 1) << 15) / sf_x;
+			const int32_t sf_x = int32_t(renderer.get_upscale().x);
+			setup.xl += (((sf_x - 1) << 15) + sf_x - 1) / sf_x; // up: times sf_x it has to reach that sub-column
 			setup.xm = setup.xl;
 		}
 	}
@@ -1629,13 +1648,13 @@ void CommandProcessor::op_texture_rectangle_flip(const uint32_t *words)
 	attr.dsdy = dsdx << 11;
 
 	// flipped: t steps along x, s along y
-	const unsigned sf = renderer.get_scaling_factor();
-	if (rect_replaced && sf > 1 && (static_state.flags & (RASTERIZATION_COPY_BIT | RASTERIZATION_FILL_BIT)) == 0)
+	const Upscale sf = renderer.get_upscale();
+	if (rect_replaced && sf.up() && (static_state.flags & (RASTERIZATION_COPY_BIT | RASTERIZATION_FILL_BIT)) == 0)
 	{
 		const bool bil = (static_state.flags & RASTERIZATION_BILERP_0_BIT) != 0 &&
 		                 (static_state.flags & RASTERIZATION_SAMPLE_MODE_BIT) != 0; // as op_texture_rectangle
-		attr.t += bil ? -int32_t((int64_t(attr.dtdx) * (sf - 1)) / int64_t(2 * sf)) : int32_t(int64_t(attr.dtdx) / int64_t(2 * sf));
-		attr.s += bil ? -int32_t((int64_t(attr.dsdy) * (sf - 1)) / int64_t(2 * sf)) : int32_t(int64_t(attr.dsdy) / int64_t(2 * sf));
+		attr.t += bil ? -int32_t((int64_t(attr.dtdx) * (sf.x - 1)) / int64_t(2 * sf.x)) : int32_t(int64_t(attr.dtdx) / int64_t(2 * sf.x));
+		attr.s += bil ? -int32_t((int64_t(attr.dsdy) * (sf.y - 1)) / int64_t(2 * sf.y)) : int32_t(int64_t(attr.dsdy) / int64_t(2 * sf.y));
 	}
 
 	if ((static_state.flags & RASTERIZATION_COPY_BIT) != 0)
@@ -1653,8 +1672,8 @@ void CommandProcessor::op_texture_rectangle_flip(const uint32_t *words)
 		if ((setup.flags & TRIANGLE_SETUP_DISABLE_UPSCALING_BIT) == 0 && renderer.get_scaling_factor() > 1)
 		{
 			setup.yl = setup.yl + 1;
-			const int32_t sf_x = int32_t(renderer.get_scaling_factor());
-			setup.xl += ((sf_x - 1) << 15) / sf_x;
+			const int32_t sf_x = int32_t(renderer.get_upscale().x);
+			setup.xl += (((sf_x - 1) << 15) + sf_x - 1) / sf_x; // up: times sf_x it has to reach that sub-column
 			setup.xm = setup.xl;
 		}
 	}
@@ -2151,7 +2170,7 @@ Vulkan::ImageHandle CommandProcessor::scanout(const ScanoutOptions &opts, VkImag
 	}
 	renderer.unlock_command_processing();
 
-	auto scanout = vi.scanout(target_layout, opts, renderer.get_scaling_factor());
+	auto scanout = vi.scanout(target_layout, opts, renderer.get_upscale());
 	return scanout;
 }
 

@@ -83,7 +83,12 @@ void main()
     int x_shift = (registers.info_y_shift >> 8) & 3;
     ivec2 coord = ivec2(int(gl_FragCoord.x) << x_shift, int(gl_FragCoord.y)) + registers.frag_coord_offset;
 
+#if SCALE_ANY
+    // The low byte is the rows per line itself.
+    int info_index = coord.y / y_shift;
+#else
     int info_index = coord.y >> y_shift;
+#endif
     ivec4 horiz_info0 = texelFetch(uHorizontalInfo, 2 * info_index + 0);
     ivec4 horiz_info1 = texelFetch(uHorizontalInfo, 2 * info_index + 1);
 
