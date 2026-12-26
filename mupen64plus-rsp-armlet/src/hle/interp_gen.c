@@ -475,6 +475,13 @@ static inline void mark_blk(struct slot *s, uint32_t b)
     s->blocks[s->nblocks++] = b;
 }
 
+static const uint8_t *w_mark;   /* the replayed slot's marks (under the front-end lock) */
+int itp_shadow_has(uint32_t addr)
+{
+    const uint32_t b = (addr & 0x7fffff) / BLK;
+    return w_mark && w_mark[b >> 3] >> (b & 7) & 1;
+}
+
 static const uint8_t *g_live;   /* the live RDRAM (prsp_native_view) */
 
 void itp_mark(uint32_t addr, uint32_t len)
@@ -2768,6 +2775,7 @@ static int replay_point(struct slot *s, unsigned index, unsigned count)
         path_point = index;
         path_replay = s;
         itp_shadow_dx = &w_dx;
+        w_mark = s->mark;
         rc = armlet_hle_dx_run(&w_dx, s->uc, &s->s0);
         itp_shadow_dx = NULL;
         path_replay = NULL;
@@ -2887,6 +2895,7 @@ static int run_part(struct slot *q, unsigned upto)
     w_dx.st.plain = 1;
     armlet_hle_fe_lock();
     itp_shadow_dx = &w_dx;
+    w_mark = q->mark;
     rc = armlet_hle_dx_run(&w_dx, q->uc, &q->s0);
     itp_shadow_dx = NULL;
     armlet_hle_fe_unlock();

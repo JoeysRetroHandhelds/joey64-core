@@ -17,6 +17,7 @@ extern "C" {
 
 extern int itp_on;                      /* N64_INTERP=1 */
 extern __thread int itp_live;           /* the emulation thread is inside a recorded task (the real run) */
+int itp_shadow_has(uint32_t addr);      /* the task being replayed read this place (its block is in the copy) */
 extern void *itp_shadow_dx;             /* the detached context the worker is replaying a task on (NULL: none) */
 
 /* joey64_armlet.c: around every graphics task offered to the native front-end */

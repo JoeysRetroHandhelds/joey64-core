@@ -38,6 +38,15 @@ static struct wb_job {
 } g_wbj[2];
 static struct wb_set { uint32_t basep, slots, n;        /* a painting's place in the game */
     uint32_t base, cols, rows, tables, first; int have_first, looked; } g_wbset[2], *g_b = g_wbset;     /* the one in it; g_b: the set looked at */
+/* An in-between picture's replay (interp_gen.c) runs on a copy of what the real task read, after other real tasks may have run. It changes nothing here: it takes
+ * the tiles the real task had, and is given up when it can't. */
+#ifdef JOEY64_INTERP_TRACE
+#define WB_REPLAY(t) (itp_shadow_dx && (void *)(t)->dx == itp_shadow_dx)
+#define WB_COPIED(a) itp_shadow_has(a)
+#else
+#define WB_REPLAY(t) 0
+#define WB_COPIED(a) 0
+#endif
 static uint32_t wb_ram32(const void *ram, uint32_t a) { return *(const uint32_t *)((const uint8_t *)ram + (a & 0x7ffffc)); }
 /* The cartridge. Where a painting lies on it comes from the game's memory, which can hold anything (a state just loaded, a cheat): addresses are added up in 64 bits,
  * so none comes round into the cartridge again, and each is checked before it is read. */
@@ -237,6 +246,8 @@ static struct wb_job *wb_job(struct hle_task *t, const uint8_t *rom, uint32_t si
     struct wb_job *j = &g_wbj[g_b - g_wbset];
     if (j->base == g_b->base)
         return j;
+    if (WB_REPLAY(t))
+        return NULL;
     wb_stop(j);
     j->base = g_b->base; j->n = g_b->cols * g_b->rows; j->cols = g_b->cols; j->tables = g_b->tables; j->fn = g_wb.fn; j->rom = rom; j->size = size;
     j->c = (struct wide_cpu *)malloc(sizeof(*j->c)); j->px = malloc((j->n + 1) * sizeof(*j->px)); j->ram = (uint8_t *)calloc(2, 0x400000);
@@ -278,10 +289,17 @@ static uint32_t wb_own(struct hle_task *t, struct wb_job *j, uint32_t idx, int m
     const uint32_t id = idx | (mirror ? 0x10000u : 0), *from;
     const uint32_t at = j->own[mirror][idx];
     uint32_t best = 0, a;
+    if (WB_REPLAY(t)) {
+        for (uint32_t i = 0; i < WB_OWN; i++)
+            if (WB_COPIED(a = WB_MEM + i * WB_STEP) && hle_rd32(t, a) == WB_MAGIC && hle_rd32(t, a + 4) == j->base && hle_rd32(t, a + 8) == id)
+                return a + 16;
+        return 0;
+    }
     for (uint32_t k = at ? 0 : 1; k <= WB_OWN; k++) {
         const uint32_t i = k ? k - 1 : at - 1;
         a = WB_MEM + i * WB_STEP;
-        if (hle_rd32(t, a) == WB_MAGIC && hle_rd32(t, a + 4) == j->base && hle_rd32(t, a + 8) == id) {
+        if (wb_ram32(t->rdram, a) == WB_MAGIC && wb_ram32(t->rdram, a + 4) == j->base && wb_ram32(t->rdram, a + 8) == id) {
+            HLE_SEEN(t, a, 16);                         /* (only this one: the others' places aren't the replay's) */
             g_wbs.use[i] = g_wbs.tasks; j->own[mirror][idx] = (uint8_t)(i + 1);
             return a + 16;
         }
@@ -297,6 +315,7 @@ static uint32_t wb_own(struct hle_task *t, struct wb_job *j, uint32_t idx, int m
     }
     g_wbs.use[best] = g_wbs.tasks; j->own[mirror][idx] = (uint8_t)(best + 1);
     hle_rdram_write(t, WB_MEM + best * WB_STEP, px, sizeof(px));
+    HLE_SEEN(t, WB_MEM + best * WB_STEP, 16);
     return WB_MEM + best * WB_STEP + 16;
 }
 /* the unpacked tile's address: the game's own where it has it */
@@ -348,6 +367,7 @@ static int wb_rect(struct hle_task *t, void *ctx, wide_emit_fn emit, uint32_t w0
     int top;                                            /* the game draws a tile in two pieces: 24 and 24 lines, or in Mario Party 2 and 3 32 and 16 */
     if (wide2d_offscreen() || !(rom = wb_cart(&size, &ram)) || ram < 0x800000 || !wb_painting(t->rdram, rom, size))
         return -1;
+    HLE_SEEN(t, g_b->basep & 0x7ffffc, 4);
     top = g_b->tables ? 32 : 24;
     for (uint32_t i = 0; i < g_b->n && !idx; i++) {
         const uint32_t e = g_b->slots + 20 * i, p = hle_rd32(t, e + 4) & 0xffffff;
@@ -359,7 +379,8 @@ static int wb_rect(struct hle_task *t, void *ctx, wide_emit_fn emit, uint32_t w0
         return 0;                                       /* wholly off the picture: its corner is not where the tile lies */
     if (g_b->have_first && g_b->first != (idx << 1 | half))
         return 0;                                       /* drawn with the first one */
-    g_b->have_first = 1; g_b->first = idx << 1 | half; g_wbs.tasks++;
+    g_b->have_first = 1; g_b->first = idx << 1 | half;
+    if (!WB_REPLAY(t)) g_wbs.tasks++;
     tw = wb_side(64, step); th = wb_side(48, step);
     x = (int)(w0 >> 12 & 0xfff); y = (int)(w0 & 0xfff);  /* where this tile ends: its other end may be cut at the picture's edge */
     {
@@ -368,7 +389,9 @@ static int wb_rect(struct hle_task *t, void *ctx, wide_emit_fn emit, uint32_t w0
         const int l = (int)(w.c - ((int64_t)(w.c - w.l) << 16) / g_wide_k) - 4, r = (int)(w.c + ((int64_t)(w.r - w.c) << 16) / g_wide_k) + 4;
         const int soft = wide_soften() && (g_omh >> 12 & 3) != 2;
         struct wb_job *j = wb_job(t, rom, size);
-        {   /* the tile in the middle of the picture */
+        if (!j)
+            return 1;                                   /* (a replay, and the game has gone on to another painting) */
+        if (!WB_REPLAY(t)) {   /* the tile in the middle of the picture */
             const int co = col + (int)((((int64_t)w.c << 8) - ((int64_t)x << 8) + tw - 1) / tw), ro = row + (int)((((int64_t)(w.b / 2) - y) << 8) / th);
             const int cc = co < 0 ? 0 : co >= (int)g_b->cols ? (int)g_b->cols - 1 : co, rr = ro < 0 ? 0 : ro >= (int)g_b->rows ? (int)g_b->rows - 1 : ro;
             atomic_store_explicit(&j->view, ((int)g_b->rows - 1 - rr) * (int)g_b->cols + cc + 1, memory_order_relaxed);
