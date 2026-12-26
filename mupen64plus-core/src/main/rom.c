@@ -279,6 +279,70 @@ static void swap_copy_rom(void* dst, const void* src, size_t len, unsigned char*
     }
 }
 
+/* Joey64: per-game ROM word patches, in memory after the MD5 as fix_bad_setcombine does, so save states, hashes and the
+ * game list keep the file's own. A game is matched by its header CRCs and every word's original value; another dump
+ * is left alone. The header checksum stays as dumped (the boot code here doesn't check it). N64_WORD_FIX=0 off.
+ * The words come from gopher64 (GPL-3.0, github.com/gopher64/gopher64, src/device/cart/patches.rs, which lists the
+ * issue each fixes).
+ *
+ * Pro Mahjong Kiwame 64: gopher64 1452 (ares issue 2321): with a Controller Pak in, the Pak menu after the title builds
+ * display lists that overlap, and the game stops on a bare blue background (with no pak it plays and saves nothing).
+ * The patch lets the Pak thread run before the frame loop, then submits and waits for the RSP to finish reading before
+ * flipping buffers. It needs the CountPerOp 1 both revisions have in mupen64plus.ini: at 2 the next frame's list starts
+ * before the last one is drawn, the CPU never idles, and the thread that reads the buttons never runs. */
+struct rom_word { uint32_t offset, was, now; };
+static const struct rom_word kiwame_words[] = {        /* (Japan), MD5 7995D76F4CE236B0F0289F47AE523D32 */
+    { 0x0014A0, 0x11000005, 0x110067D4 }, { 0x0014A4, 0x00000000, 0x3C098005 }, { 0x0014CC, 0x0C002CBD, 0x06112A89 },
+    { 0x00C150, 0x00000000, 0xAD180004 }, { 0x01B3F4, 0x00000000, 0x8D29242C }, { 0x01B3F8, 0x00000000, 0x3C0A8016 },
+    { 0x01B3FC, 0x00000000, 0x354A18C0 }, { 0x01B400, 0x00000000, 0x152A982D }, { 0x01B404, 0x00000000, 0x00008025 },
+    { 0x01B414, 0x00000000, 0x0C002CBD }, { 0x01B418, 0x00000000, 0x2410FFFF }, { 0x01B41C, 0x00000000, 0x8C2A347C },
+    { 0x01B420, 0x00000000, 0x314A0002 }, { 0x01B424, 0x00000000, 0x1540FFFD }, { 0x01B42C, 0x00000000, 0x0800022E },
+    { 0x1F5A10, 0x2418003C, 0x24180051 }
+};
+static const struct rom_word kiwame_rev1_words[] = {   /* (Japan) (Rev 1), MD5 B42F62483F7CA2AAC5AF911175463DB8 */
+    { 0x0014A0, 0x11000005, 0x110067D4 }, { 0x0014A4, 0x00000000, 0x3C098005 }, { 0x0014CC, 0x0C002CBD, 0x06112A89 },
+    { 0x00C150, 0x00000000, 0xAD180004 }, { 0x01B3F4, 0x00000000, 0x8D29244C }, { 0x01B3F8, 0x00000000, 0x3C0A8016 },
+    { 0x01B3FC, 0x00000000, 0x354A30E0 }, { 0x01B400, 0x00000000, 0x152A982D }, { 0x01B404, 0x00000000, 0x00008025 },
+    { 0x01B414, 0x00000000, 0x0C002CBD }, { 0x01B418, 0x00000000, 0x2410FFFF }, { 0x01B41C, 0x00000000, 0x8C2A349C },
+    { 0x01B420, 0x00000000, 0x314A0002 }, { 0x01B424, 0x00000000, 0x1540FFFD }, { 0x01B42C, 0x00000000, 0x0800022E },
+    { 0x1F5B40, 0x2418003C, 0x24180051 }
+};
+static const struct { uint32_t crc1, crc2; const struct rom_word* words; size_t count; } word_fixes[] = {
+    { 0x9BA10C4E, 0x0408ABD3, kiwame_words, sizeof(kiwame_words) / sizeof(kiwame_words[0]) },
+    { 0x0AE2B37C, 0xFBC174F0, kiwame_rev1_words, sizeof(kiwame_rev1_words) / sizeof(kiwame_rev1_words[0]) }
+};
+
+static uint32_t rom_word_at(const uint8_t* rom, size_t at)
+{
+    return (uint32_t)rom[at] << 24 | (uint32_t)rom[at + 1] << 16 | (uint32_t)rom[at + 2] << 8 | rom[at + 3];
+}
+
+static void fix_words(uint8_t* rom, size_t len)
+{
+    const char* e = getenv("N64_WORD_FIX");
+    size_t g, i;
+    int k;
+    if ((e != NULL && !strcmp(e, "0")) || len < 0x40)
+        return;
+    for (g = 0; g < sizeof(word_fixes) / sizeof(word_fixes[0]); ++g)
+    {
+        const struct rom_word* w = word_fixes[g].words;
+        if (rom_word_at(rom, 0x10) != word_fixes[g].crc1 || rom_word_at(rom, 0x14) != word_fixes[g].crc2)
+            continue;
+        for (i = 0; i < word_fixes[g].count; ++i)
+            if ((size_t)w[i].offset + 4 > len || rom_word_at(rom, w[i].offset) != w[i].was)
+            {
+                DebugMessage(M64MSG_INFO, "Joey64: ROM words: the header matches but the word at 0x%X doesn't, left as it is", (unsigned)w[i].offset);
+                return;
+            }
+        for (i = 0; i < word_fixes[g].count; ++i)
+            for (k = 0; k < 4; ++k)
+                rom[w[i].offset + k] = (uint8_t)(w[i].now >> (24 - 8 * k));
+        DebugMessage(M64MSG_INFO, "Joey64: ROM words: %u put in", (unsigned)word_fixes[g].count);
+        return;
+    }
+}
+
 m64p_error open_rom(const unsigned char* romimage, unsigned int size)
 {
     md5_state_t state;
@@ -321,6 +385,7 @@ m64p_error open_rom(const unsigned char* romimage, unsigned int size)
     fix_bad_setcombine((uint8_t*)mem_base_u32(g_mem_base, MM_CART_ROM), g_rom_size);
     fix_intro_blackout((uint8_t*)mem_base_u32(g_mem_base, MM_CART_ROM), g_rom_size);
     fix_negative_far((uint8_t*)mem_base_u32(g_mem_base, MM_CART_ROM), g_rom_size);
+    fix_words((uint8_t*)mem_base_u32(g_mem_base, MM_CART_ROM), g_rom_size);
 
     /* add some useful properties to ROM_PARAMS */
     ROM_PARAMS.systemtype = rom_country_code_to_system_type(ROM_HEADER.Country_code);
