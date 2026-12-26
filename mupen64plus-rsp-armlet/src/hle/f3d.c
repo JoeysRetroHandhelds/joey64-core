@@ -252,6 +252,7 @@ static void wide_back_task(void)
 }
 /* N64_WIDE_OWN=<aspect> (set for a game): its own 4:3 camera has an aspect a widescreen code's would have in that viewport (Tarzan, 2.1833 in 1.6) */
 static double g_wide_own;
+static int g_wide_load;                          /* N64_WIDE_LOAD=1: this game's lists are not finished when the task starts, so they are not read: the cameras loaded tell */
 static enum wide_kind wide_kind_of(double a, int sx, int sy)
 {
     return g_wide_own > 0 && fabs(a - g_wide_own) <= 0.01 * g_wide_own ? WIDE_NORMAL : wide_classify(a, sx, sy);
@@ -273,6 +274,7 @@ void wide_trace(const char *f, ...)
     armlet_log(M64MSG_INFO, "wtr T%d %s", g_wide_tr, b);
 }
 #endif
+int g_wide_tiny;                                /* N64_WIDE_INK=3: digits up to 4 pixels wide keep their width */
 int g_wide_ink;                                 /* N64_WIDE_INK: letters drawn column by column at native 1x: 1 all (set for a game), 2 (unset) those with thin strokes, 0 none (wide2d_ink) */
 int g_wide_wall;                                /* N64_WIDE_WALL=1 (set for a game): panels on a background belong to it (wide2d_wall) */
 int g_wide_panel;                               /* N64_WIDE_PANEL=1 (set for a game): flat panels drawn with the texture's perspective on, on the recompiler (wide_jit.h) */
@@ -409,10 +411,15 @@ static int ws_keep(const void *rdram)
     }
     return 0;
 }
+void armlet_wide_task_jit(const struct armlet_ctx *c);
 /* before a fresh graphics task (under the front-end lock: the validator pauses N64_WIDE for its own) */
 void armlet_wide_task(const struct armlet_ctx *c, int own)
 {
     int w;
+    if (g_wide_load) {
+        armlet_wide_task_jit(c);
+        return;
+    }
     if (g_wide_on <= 0 || g_ws_off)
         return;
     wide_back_task();
@@ -446,7 +453,9 @@ void armlet_wide_task_jit(const struct armlet_ctx *c)
         ws_draw(g_ws.last);
         return;
     }
-    if (w) {
+    if (ws_keep(c->rsp.RDRAM))                          /* (Stunt Racer 64's menus) */
+        w = 0;
+    if (w && !g_wide_load) {
         g_ws_kind = ws_kind_at(ws_rdram, c->rsp.RDRAM, armlet_dmem32(c, ARMLET_TASK_UCODE_DATA));
         if (g_ws_kind != WS_NONE) {
             ws_scan(&g_ws.s, ws_rdram, c->rsp.RDRAM, armlet_dmem32(c, ARMLET_TASK_DATA_PTR), g_ws_kind, &g_ws.z);
@@ -510,8 +519,11 @@ __attribute__((visibility("default"))) void joey64_wide_shape_set(int shape)
     g_ws_load = g_ws_old = 0;
     g_ws_shown = g_ws.last = shape == 2;
     g_ws.hint = shape == 2;
+    g_ws_seen = shape == 2 ? 2 : 0;                     /* (cameras seen before the load say nothing; the state's last picture had one, or none) */
+    g_ws_cam = 0;
 }
 void armlet_wide_jit_reset(void);
+void armlet_wide_jit_loaded(void);
 /* A game starts (its N64_WIDE settings are read here: the process can have run another game with others), or is reset. */
 void armlet_wide_start(void)
 {
@@ -527,7 +539,7 @@ void armlet_wide_start(void)
     e = getenv("N64_WIDE_EDGE");
     g_wide_edge = e && (*e == '1' || *e == '2') ? *e - '0' : 0;
     e = getenv("N64_WIDE_BAR");
-    g_wide_bar = e && *e == '1';
+    g_wide_bar = e && (*e == '1' || *e == '2') ? *e - '0' : 0;
     e = getenv("N64_WIDE_WALL");
     g_wide_wall = e && *e == '1';
     e = getenv("N64_WIDE_OWN");
@@ -535,9 +547,14 @@ void armlet_wide_start(void)
     if (g_wide_own < 1 || g_wide_own > 4)
         g_wide_own = 0;
     e = getenv("N64_WIDE_INK");
-    g_wide_ink = !e || !*e ? 2 : *e == '1';
+    g_wide_ink = !e || !*e || *e == '3' ? 2 : *e == '1';
+    g_wide_tiny = e && *e == '3';
     e = getenv("N64_WIDE_PANEL");
     g_wide_panel = e && *e == '1';
+    e = getenv("N64_WIDE_LOAD");
+    g_wide_load = e && *e == '1';
+    e = getenv("N64_WIDE_PART");
+    g_wide_part = e && *e == '1';
     g_keep_n = -1;
     wide_board_start();
     g_wide_down = g_wide_recheck = g_wide_dma16 = g_wide_dma_bal = g_prod = g_wide_seen = g_wide_norm = g_wide_turns = 0;
@@ -556,6 +573,7 @@ void armlet_wide_loaded(void)
     g_ws.have = g_ws.late = g_ws.sig_ok = g_ws.hint = 0;
     g_ws_load = g_ws_old = 1;
     g_ws_quiet = g_ws_cpu = g_ws_viw = 0;
+    armlet_wide_jit_loaded();                           /* (g_ws_cam and g_ws_seen: joey64_wide_shape_set; Rewind loads one state for each picture and has no shape, so they stay) */
 }
 int armlet_wide_env(void) { return wide_parse_env(getenv("N64_WIDE")) > 0; }
 static void wide_note(void)
@@ -624,7 +642,8 @@ int armlet_wide_jit_take(const struct armlet_ctx *c)
     *c->rsp.DPC_START_REG = *c->rsp.DPC_CURRENT_REG = *c->rsp.DPC_END_REG;
     return 1;
 }
-void armlet_wide_jit_reset(void) { g_wj.on = g_wj.prev = 0; g_wj.n = g_wj.scan = g_wj.need = 0; g_wj.tasks = g_wj.rects = g_wj.tris = g_wj.tri_kept = g_wj.tri_other = 0; }
+void armlet_wide_jit_loaded(void) { wj_forget(); }
+void armlet_wide_jit_reset(void) { wj_forget(); g_wj.on = g_wj.prev = 0; g_wj.n = g_wj.scan = g_wj.need = 0; g_wj.tasks = g_wj.rects = g_wj.tris = g_wj.tri_kept = g_wj.tri_other = 0; }
 void armlet_wide_jit_end(void)
 {
     if (!g_wj.on)
@@ -635,6 +654,13 @@ void armlet_wide_jit_end(void)
     memcpy(g_wj.win, g_w2s.win[0], sizeof(g_wj.win));
     memcpy(g_wj.bar, g_w2s.bar[0], sizeof(g_wj.bar));
     g_wj.fw = g_w2s.fw[0];
+}
+
+/* a camera as it is loaded, the game's own aspect (N64_WIDE_OWN) too */
+static int wide_dma_squeeze(uint32_t *w, int32_t k)
+{
+    int r = g_wide_own > 0 ? wide_words_squeeze_in(w, k, 0.99 * g_wide_own, 1.01 * g_wide_own) : 0;
+    return r == 1 ? 1 : wide_words_squeeze(w, k);
 }
 
 /* the recompiler's 64-byte copies from RDRAM to DMEM, with N64_WIDE on (rsp_wide_dma, parallel-RSP's cp0.cpp): microcodes without a native
@@ -663,17 +689,17 @@ void armlet_wide_dma(uint32_t *w)
     if (g_wide_dma16) {                                 /* (a flyover's 16:9 cameras are over: this one's own come back) */
         uint32_t m[16];
         memcpy(m, w, sizeof(m));
-        if (wide_dma_vote(wide_words_squeeze(m, g_wide_on)))
+        if (wide_dma_vote(wide_dma_squeeze(m, g_wide_on)))
             return;
     }
     if (g_wide_k <= 0) {                                /* a picture drawn at 4:3: the next one is wide if this has a camera */
         uint32_t m[16];
         memcpy(m, w, sizeof(m));
-        if (g_ws_seen < 3 && wide_words_squeeze(m, g_wide_on) == 1)
+        if (g_ws_seen < 3 && wide_dma_squeeze(m, g_wide_on) == 1)
             g_ws_seen = 3;
         return;
     }
-    int r = wide_words_squeeze(w, g_wide_k);
+    int r = wide_dma_squeeze(w, g_wide_k);
     if (g_wide_panel && (r || wj_is_picture(w)))
         wj_mark(!r);
     if (r == 2) {

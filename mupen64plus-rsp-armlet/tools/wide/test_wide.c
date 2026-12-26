@@ -7,6 +7,7 @@
 #include "wide.h"
 #include "wide2d.h"
 #include "wide_shape.h"
+static int g_wide_load;                                  /* (f3d.c's) */
 #include "wide_jit.h"
 
 /* what wide_board.h needs of the core */
@@ -20,7 +21,7 @@ static void hle_rdram_write(struct hle_task *t, uint32_t a, const uint32_t *w, u
 
 /* wide2d.h's state (f3d.c's in the core) */
 int32_t g_wide_k = 49152;
-int g_wide2d_cur, g_ortho_pending, g_cc_seen, g_om_seen, g_sq2d, g_om_restore, g_wide_down, g_wide_edge, g_wide_panel, g_wide_bar, g_wide_wall, g_wide_ink;
+int g_wide2d_cur, g_ortho_pending, g_cc_seen, g_om_seen, g_sq2d, g_om_restore, g_wide_down, g_wide_edge, g_wide_panel, g_wide_bar, g_wide_wall, g_wide_ink, g_wide_tiny;
 uint32_t g_cc0, g_cc1, g_omh, g_oml;
 struct wide2d_counts g_w2;
 struct wide2d_state g_w2s;
@@ -1509,6 +1510,85 @@ static void boards(void)
     wide_board_stop(); free(ram); free(cpu);
 }
 
+/* the rules set for a game: N64_WIDE_BAR=2 (a frame in low strips, a wipe in columns), N64_WIDE_PART (a player's part of the picture) */
+/* a list for N64_WIDE_LOAD: a rectangle 160..200 drawn into the panel's image, then the panel copied over the whole width; the right side the rectangle went out with */
+static int panel_right(uint32_t panel, int copied)
+{
+    unsigned at;
+    memset(&g_w2s, 0, sizeof(g_w2s));
+    g_wide2d_cur = 0; nfd = 0;
+    wj_add(0xff10013fu, 0x100000); wj_add(0xed000000u, 0x005003c0u); wj_add(0xef000cf0u, 0x00504240u);
+    wj_add(0xff10013fu, panel);
+    wj_add(0x24000000u | 200u << 14 | 60u << 2, 160u << 14 | 40u << 2); wj_add(0, 1024u << 16 | 1024u);
+    wj_add(0xff10013fu, 0x100000);
+    if (copied) {
+        wj_add(0xfd10013fu, panel);
+        wj_add(0x24000000u | 320u << 14 | 240u << 2, 200u << 2); wj_add(0, 1024u << 16 | 1024u);
+    }
+    wj_add(0x29000000u, 0);
+    for (at = 0; at < nfd && (fd[at][0] >> 24 & 63) != 0x24; at++) { }
+    return at < nfd ? (int)(fd[at][0] >> 14 & 0x3ff) : -1;
+}
+/* A state is loaded whose panel is at another place: the old address says nothing, the new one counts from its first list, drawn to before it is copied. */
+static void panel_loads(void)
+{
+    int plain, in;
+    memset(&g_wj, 0, sizeof(g_wj)); g_wj.feed = jit_feed; g_wide_k = 49152; g_om_seen = g_cc_seen = g_sq2d = g_ortho_pending = g_om_restore = 0;
+    g_wide_load = 1;
+    plain = panel_right(0x200000, 0);
+    in = panel_right(0x200000, 1);
+    CHECK(in == 200 && plain == 190, "a piece of a panel ends at %d, one of an unknown image at %d", in, plain);
+    CHECK(wj_panel(0x200000) && panel_right(0x200000, 0) == in, "the panel is known in the next list");
+    wj_forget();
+    CHECK(!wj_panel(0x200000) && !g_wj.own && !g_wj.tim && panel_right(0x200000, 0) == plain, "after a load the old panel is forgotten");
+    CHECK(panel_right(0x300000, 1) == in, "after a load the new panel counts from its first list");
+    CHECK(!wj_panel(0x200000) && wj_panel(0x300000), "after a load only the new panel is known");
+    g_wide_load = 0; wj_forget();
+    panel_right(0x200000, 1);
+    CHECK(!wj_panel(0x200000), "without N64_WIDE_LOAD no panel is looked for");
+    memset(&g_wj, 0, sizeof(g_wj)); g_wide2d_cur = 0;
+}
+static void game_rules(void)
+{
+    const uint32_t step = 1024u << 16 | 1024u;
+    for (int on = 0; on < 2; on++) {
+        memset(&g_w2s, 0, sizeof(g_w2s));
+        g_wide_k = 49152; g_wide2d_cur = g_om_seen = 1; g_cc_seen = g_sq2d = g_ortho_pending = g_om_restore = 0; g_omh = 0xef000000u | 2u << 12;
+        wide2d_pass(0, capture, 0xff10013fu, 0x100000); wide2d_pass(0, capture, 0xed000000u, 0x005003c0u);
+        g_wide_bar = on ? 2 : 0; ncap = 0;
+        wide2d_rect(0, capture, 0xe4000000u | 1280u << 12 | 100u, 0u << 12 | 64u, 0, step, 0, 0, 0);            /* 0..320 wide, 9 lines high */
+        CHECK(ncap && ((cap[0][0] >> 12 & 0xfff) == 1280 && !(cap[0][1] >> 12 & 0xfff)) == !on, "a strip from side to side, rule %d: %u..%u", on, cap[0][1] >> 12 & 0xfff, cap[0][0] >> 12 & 0xfff);
+        ncap = 0;
+        wide2d_rect(0, capture, 0xe4000000u | 1280u << 12 | 960u, 0, 0, step, 0, 0, 0);                         /* all of the picture stays */
+        CHECK(ncap && (cap[0][0] >> 12 & 0xfff) == 1280 && !(cap[0][1] >> 12 & 0xfff), "a whole picture, rule %d: %u..%u", on, cap[0][1] >> 12 & 0xfff, cap[0][0] >> 12 & 0xfff);
+        ncap = 0;
+        uint32_t f0 = 0xf6000000u | 608u << 12 | 960u, f1 = 576u << 12; wide2d_fill(&f0, &f1);       /* a column 144..152, clear of the sides, top to bottom */
+        CHECK(((f1 >> 12 & 0xfff) == 576) == on, "a column of a wipe, rule %d: from %u", on, f1 >> 12 & 0xfff);
+    }
+    g_wide_bar = 0;
+    for (int on = 0; on < 2; on++) {
+        memset(&g_w2s, 0, sizeof(g_w2s)); g_wide2d_cur = 1;
+        wide2d_pass(0, capture, 0xff10013fu, 0x100000); wide2d_pass(0, capture, 0xed000000u | 640u << 12, 0x005001e0u);     /* the right upper quarter */
+        g_wide_part = on; ncap = 0;
+        wide2d_rect(0, capture, 0xe4000000u | 1000u << 12 | 200u, 920u << 12 | 120u, 0, step, 0, 0, 0);         /* 230..250, its centre 240 is the quarter's */
+        int at = 0;
+        while (at < ncap - 1 && cap[at][0] >> 24 != 0xe4) at++;
+        const int l = cap[at][1] >> 12 & 0xfff, r = cap[at][0] >> 12 & 0xfff;
+        CHECK(ncap && (abs(l + r - 1920) <= 4) == on && abs(r - l - 60) <= 2, "in the middle of a quarter, rule %d: %d..%d", on, l, r);
+    }
+    g_wide_part = 0;
+    for (int on = 0; on < 2; on++) {
+        memset(&g_w2s, 0, sizeof(g_w2s)); g_wide2d_cur = 1;
+        wide2d_pass(0, capture, 0xff10013fu, 0x100000); wide2d_pass(0, capture, 0xed000000u, 0x005003c0u);
+        g_wide_tiny = on; ncap = 0;
+        wide2d_rect(0, capture, 0xe4000000u | 1056u << 12 | 88u, 1044u << 12 | 64u, 0, step, 0, 0, 0);          /* a digit 261..264 */
+        int at = 0;
+        while (at < ncap - 1 && cap[at][0] >> 24 != 0xe4) at++;
+        const int l = cap[at][1] >> 12 & 0xfff, r = cap[at][0] >> 12 & 0xfff;
+        CHECK((r - l == 12 && !(l & 3) && abs(l + r - 1895) <= 4) == on, "a small digit, rule %d: %d..%d", on, l, r);
+    }
+    g_wide_tiny = 0;
+}
 int main(void)
 {
     /* words written over a squeezed product (gSPInsertMatrix), in any order: as if the game's whole product had been squeezed */
@@ -1789,6 +1869,8 @@ int main(void)
     shapes();
     jit_tests();
     boards();
+    game_rules();
+    panel_loads();
     printf(fails ? "%d FAILED\n" : "all passed\n", fails);
     return fails != 0;
 }
