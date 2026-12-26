@@ -2543,11 +2543,22 @@ static int ra_cow_allowed(void)
  * no RSP side copy (a state with an RSP task running is refused; the app goes back to an earlier one), the RDP's
  * drawing settled into RDRAM before the take and the put back. The RDP's own hidden state (registers, TMEM) isn't
  * kept: a known gap of the prototype, it changes the picture only. */
+#define KEPT_CONTEXT 0x6400
 static bool rb_context(void)
 {
    int ctx = 0;
-   return environ_cb(RETRO_ENVIRONMENT_GET_SAVESTATE_CONTEXT, &ctx) && ctx == RETRO_SAVESTATE_CONTEXT_ROLLBACK_NETPLAY;
+   return environ_cb(RETRO_ENVIRONMENT_GET_SAVESTATE_CONTEXT, &ctx) && (ctx == RETRO_SAVESTATE_CONTEXT_ROLLBACK_NETPLAY || (ctx & ~0xff) == KEPT_CONTEXT);
 }
+/* Run-ahead's kept states (preemptive frames): as rollback's, with the RDP's own state kept too. The app says which of its
+ * states this is (KEPT_CONTEXT + 0 to 7), so there are as many copies as states. The slot + 1; 0: another context. */
+static unsigned kept_slot(void)
+{
+   int ctx = 0;
+   if (current_rdp_type != RDP_PLUGIN_PARALLEL || !environ_cb(RETRO_ENVIRONMENT_GET_SAVESTATE_CONTEXT, &ctx) || (ctx & ~0xff) != KEPT_CONTEXT)
+      return 0;
+   return (ctx & 7) + 1;
+}
+static uint32_t kept_gen[8 + 1];
 static int rb_ra_context(void)
 {
    /* Joey64 (2026-11-24): with smart sync, mode 3: RDRAM copied by a worker after the take (savestates.c ss_cow).
@@ -2699,6 +2710,11 @@ bool retro_serialize(void *data, size_t size)
       }
       if (ok && rb)
          rb_side_save(savestates_ra_gen);
+      if (ok && rb && kept_slot())
+      {
+         parallel_ra_state_slot(0, kept_slot());
+         kept_gen[kept_slot()] = savestates_ra_gen;
+      }
       savestates_ra_gen = 0;
       if (current_rdp_type == RDP_PLUGIN_GLIDEN64)
          glsm_ctl(GLSM_CTL_STATE_UNBIND, NULL);
@@ -2791,6 +2807,8 @@ bool retro_unserialize(const void *data, size_t size)
          parallel_drop_pending_commands();
          if (gen && ra_side.valid && ra_side.gen == gen && ra_same_instance())
             parallel_ra_state(1);
+         else if (gen && kept_slot() && kept_gen[kept_slot()] == gen)
+            parallel_ra_state_slot(1, kept_slot());
       }
       if (current_rdp_type == RDP_PLUGIN_GLIDEN64)
          glsm_ctl(GLSM_CTL_STATE_UNBIND, NULL);

@@ -6021,7 +6021,7 @@ static int ra_wait_bits()
 	static const int b = getenv("N64_RA_PUTBACK_WAIT") ? atoi(getenv("N64_RA_PUTBACK_WAIT")) : 0;
 	return b;
 }
-void ra_state(bool restore)
+void ra_state(bool restore, unsigned slot)
 {
 	if (device && (ra_wait_bits() & (restore ? 1 : 2)))
 	{
@@ -6031,7 +6031,7 @@ void ra_state(bool restore)
 			fence->wait();
 	}
 	if (frontend)
-		frontend->ra_state(restore);
+		frontend->ra_state(restore, slot);
 }
 
 static const uint32_t *feed_words;

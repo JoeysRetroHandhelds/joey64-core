@@ -64,6 +64,8 @@ const uint32_t *any_hide_binning(bool subgroup, bool no_small_storage, size_t &s
 // The same of joey/vi_scale_one.inc.
 const uint32_t *any_vi_scale_one(size_t &size);
 
+// Joey64 run-ahead: how many RDP states can be kept (CommandProcessor::ra_state): 0 is the one-step state, 1 to 8 kept ones.
+static constexpr unsigned RaSlots = 9;
 template <typename Program, typename Shader> struct Shaders;
 using ShaderBank = Shaders<Vulkan::Program *, Vulkan::Shader *>;
 // Joey64 texture packs: the TEXPACK variants of the ubershader and rasterizer (shaders/slangmosh_texpack.hpp).
@@ -85,7 +87,7 @@ enum class Op
 	// Joey64 run-ahead: words[1] != 0 draws no upscaled pass until the next one (CommandProcessor::set_skip_upscaled);
 	// words[1] == 2 instead queues the native-size pipelines on the worker (CommandProcessor::prewarm_native_draws).
 	MetaSetSkipUpscaled = 6,
-	// Joey64 run-ahead: words[1] 0 keeps the RDP's own state, 1 puts it back (CommandProcessor::ra_state).
+	// Joey64 run-ahead: words[1] bit 0: 0 keeps the RDP's own state, 1 puts it back; the slot above it (CommandProcessor::ra_state).
 	MetaRaState = 7,
 
 	FillTriangle = 0x08,

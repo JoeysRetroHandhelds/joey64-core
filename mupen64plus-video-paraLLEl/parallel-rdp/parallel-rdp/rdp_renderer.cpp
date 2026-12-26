@@ -1366,9 +1366,11 @@ void Renderer::ra_copy(Vulkan::Buffer &dst, Vulkan::Buffer &src)
 	device->submit(cmd);
 }
 
-void Renderer::ra_state(bool restore)
+void Renderer::ra_state(bool restore, unsigned slot)
 {
-	if (restore && !ra_saved.valid)
+	RaSaved &saved = ra_saved[slot];
+	auto &saved_cpu = ra_saved_cpu[slot];
+	if (restore && !saved.valid)
 		return;
 	// Everything queued so far goes to the GPU first, so the copies see (or replace) all of it.
 	{ joey_flush_tag = 4; flush_queues(); }
@@ -1380,7 +1382,7 @@ void Renderer::ra_state(bool restore)
 	// screens) four a frame piled up, and the first draw after it sent them all at once: 2446 in one submit, more than
 	// Android lets a GPU work on (Adreno 735 and 740: device lost). N64_RA_COPY_ALWAYS=1 (dev): as before.
 	static const bool always = getenv("N64_RA_COPY_ALWAYS") && atoi(getenv("N64_RA_COPY_ALWAYS")) == 1;
-	const bool same = !always && ra_saved.valid && ra_saved.work == stream_work;
+	const bool same = !always && saved.valid && saved.work == stream_work;
 
 	auto make = [&](Vulkan::BufferHandle &h, const Vulkan::Buffer &like) {
 		if (!h || h->get_create_info().size != like.get_create_info().size)
@@ -1397,19 +1399,19 @@ void Renderer::ra_state(bool restore)
 	{
 		// A triangle's noise seed is base_primitive_index + its place in its pass, and each pass adds its count,
 		// so after the flush this is the count however passes are cut.
-		ra_saved.primitive_index = base_primitive_index;
-		ra_saved_cpu.constants = constants;
-		ra_saved_cpu.fb_state = fb;
-		memcpy(ra_saved_cpu.tiles, tiles, sizeof(tiles));
-		ra_saved_cpu.scissor_state = stream.scissor_state;
-		ra_saved_cpu.static_raster_state = stream.static_raster_state;
-		ra_saved_cpu.depth_blend_state = stream.depth_blend_state;
-		make(ra_saved.hidden_rdram, *hidden_rdram);
-		make(ra_saved.tmem, *tmem);
+		saved.primitive_index = base_primitive_index;
+		saved_cpu.constants = constants;
+		saved_cpu.fb_state = fb;
+		memcpy(saved_cpu.tiles, tiles, sizeof(tiles));
+		saved_cpu.scissor_state = stream.scissor_state;
+		saved_cpu.static_raster_state = stream.static_raster_state;
+		saved_cpu.depth_blend_state = stream.depth_blend_state;
+		make(saved.hidden_rdram, *hidden_rdram);
+		make(saved.tmem, *tmem);
 		// audit 3 part 6b L5 (2026-11-11): out of GPU memory: no copies, and the renderer puts nothing back for this
 		// state (it crashed on the empty handle). The CommandProcessor's registers still go back; what the extra
 		// frames left in the renderer (hidden bits, TMEM, noise seed, tiles) stays.
-		if (!ra_saved.hidden_rdram || !ra_saved.tmem)
+		if (!saved.hidden_rdram || !saved.tmem)
 		{
 			static bool logged;
 			if (!logged)
@@ -1417,36 +1419,38 @@ void Renderer::ra_state(bool restore)
 				logged = true;
 				LOGE("Run-ahead: no GPU memory for the RDP's run-ahead copies, the RDP's hidden bits and TMEM aren't put back.\n");
 			}
-			ra_saved.valid = false;
+			saved.valid = false;
 			return;
 		}
 		if (!same)
 		{
-			ra_copy(*ra_saved.hidden_rdram, *hidden_rdram);
-			ra_copy(*ra_saved.tmem, *tmem);
+			ra_copy(*saved.hidden_rdram, *hidden_rdram);
+			ra_copy(*saved.tmem, *tmem);
 		}
 		// Not the upscaled copy (64 MB at 4x, two copies a frame cost a quarter of the frame rate on the Thor):
 		// it only feeds the picture, and update_upscaled_domain_pre rewrites its samples from the 1x RDRAM and
 		// hidden bits wherever the put-back RDRAM differs from what the extra frames left.
-		ra_saved.valid = true;
-		ra_saved.work = stream_work;
+		saved.valid = true;
+		ra_any_valid = true;
+		saved.work = stream_work;
 	}
 	else
 	{
-		base_primitive_index = ra_saved.primitive_index;
-		constants = ra_saved_cpu.constants;
-		fb = ra_saved_cpu.fb_state;
-		memcpy(tiles, ra_saved_cpu.tiles, sizeof(tiles));
+		base_primitive_index = saved.primitive_index;
+		constants = saved_cpu.constants;
+		fb = saved_cpu.fb_state;
+		memcpy(tiles, saved_cpu.tiles, sizeof(tiles));
 	memo_dirty = 255;
-		stream.scissor_state = ra_saved_cpu.scissor_state;
-		stream.static_raster_state = ra_saved_cpu.static_raster_state;
-		stream.depth_blend_state = ra_saved_cpu.depth_blend_state;
+		stream.scissor_state = saved_cpu.scissor_state;
+		stream.static_raster_state = saved_cpu.static_raster_state;
+		stream.depth_blend_state = saved_cpu.depth_blend_state;
 		if (!same)
 		{
-			ra_copy(*hidden_rdram, *ra_saved.hidden_rdram);
-			ra_copy(*tmem, *ra_saved.tmem);
+			ra_copy(*hidden_rdram, *saved.hidden_rdram);
+			ra_copy(*tmem, *saved.tmem);
+			stream_work++; // the RDP's own buffers changed: no other slot holds the same any more
 		}
-		ra_saved.work = stream_work;
+		saved.work = stream_work;
 	}
 }
 
@@ -5542,7 +5546,7 @@ void Renderer::resolve_coherency_host_to_gpu(Vulkan::CommandBuffer &cmd)
 	// needed this.
 	// N64_RDP_ORDERED_UPLOAD=0: never (the old default: only after the first run-ahead state), 1 or unset: always.
 	static const int ordered_env = getenv("N64_RDP_ORDERED_UPLOAD") ? atoi(getenv("N64_RDP_ORDERED_UPLOAD")) : -1;
-	const bool ordered = ordered_env != 0 || ra_saved.valid;
+	const bool ordered = ordered_env != 0 || ra_any_valid;
 	Util::SmallVector<std::pair<unsigned, unsigned>, 64> ordered_copies; // first page, page count
 
 	// If we're able to map RDRAM directly, we can just memcpy straight into RDRAM if we have an unmasked copy.
