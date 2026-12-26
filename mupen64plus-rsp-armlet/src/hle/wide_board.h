@@ -295,7 +295,7 @@ static int wb_piece(void *ctx, wide_emit_fn emit, uint32_t img, int xl, int xh, 
         return 0;
     h1 = (uint16_t)tt;
     if (soft) h1 = wide2d_whole_px(h1, &nxl, nxh, nd, 256 * 1024);
-    else h1 = wide2d_fine_px(h1, &nxl, nxh, nd, 256 * 1024, joey64_rdp_upscaling() >= 4 ? 1 : 2);
+    else h1 = wide2d_fine_px(h1, &nxl, nxh, &nd, 256 * 1024, wide2d_up());
     if (nxl < 0) {                                      /* cut at the picture's edge, by whole pixels: it stays in line with the tiles beside it */
         const int n = (int)((-nxl + 3) >> 2);
         nxl += n * 4;
@@ -303,7 +303,7 @@ static int wb_piece(void *ctx, wide_emit_fn emit, uint32_t img, int xl, int xh, 
     }
     if (nxh <= nxl)
         return 0;
-    { const int64_t q = soft ? 4 : joey64_rdp_upscaling() < 4 ? 2 : 1; nxh = (nxh + q - 1) & ~(q - 1); }
+    { const int64_t q = soft ? 4 : wide2d_unit(wide2d_up()); nxh = (nxh + q - 1) & ~(q - 1); }
     return wide2d_pass(ctx, emit, 0xfd100000u, img) || wide2d_pass(ctx, emit, 0xf5100000u, 0x07080200u) || emit(ctx, 0xe6000000u, 0)
         || wide2d_pass(ctx, emit, 0xf3000000u, 0x07000080u | (uint32_t)(rows * 64 - 1) << 12) || emit(ctx, 0xe7000000u, 0) || wide2d_pass(ctx, emit, 0xf5102000u, 0x00080200u)
         || wide2d_pass(ctx, emit, 0xf2000000u, 0x000fc000u | (uint32_t)(rows - 1) << 2)

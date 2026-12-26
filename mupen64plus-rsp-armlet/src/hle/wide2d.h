@@ -81,16 +81,27 @@ static inline uint32_t wide2d_whole_px(uint32_t h1, int64_t *nxl, int64_t nxh, i
 
 /* Upscaled, texture rectangles are still sampled once per N64 pixel (the native-tex-rect option), so point sampling loses a texel in four
  * of a squeezed one. Those carry this bit of the second word, which the RDP ignores: rdp_device.cpp samples them once per upscaled pixel,
- * at its centre. Such a rectangle starts at a whole upscaled pixel (q quarters), S moved on with it, and its last centre stays in its own
- * texels. span: the texels it covers (quarters x 5.10). */
+ * at its centre. Such a rectangle starts at a whole upscaled pixel, S moved on with it, and its last centre stays in its own texels.
+ * span: the texels it covers (quarters x 5.10). u: the upscaled pixels in an N64 one, across (4 for 4 and 8). It starts and ends at multiples of
+ * wide2d_unit quarters. Where those are more than one upscaled pixel (3x, 5x, 6x, 7x, 9x) its step is made to fit: its texels fill exactly
+ * the pixels it has. */
 #define WIDE2D_FINE 0x40000000u
-static inline uint32_t wide2d_fine_px(uint32_t h1, int64_t *nxl, int64_t nxh, int64_t nd, int64_t span, int q)
+static inline int wide2d_up(void) { const int u = (int)joey64_rdp_upscaling(); return u > 4 && !(u & 3) ? 4 : u; }
+static inline int wide2d_unit(int u) { return u & 1 ? 4 : u == 4 ? 1 : 2; }
+static inline uint32_t wide2d_fine_px(uint32_t h1, int64_t *nxl, int64_t nxh, int64_t *ndp, int64_t span, int u)
 {
-    int64_t up = (*nxl + q - 1) & ~(int64_t)(q - 1), s = (up - *nxl) * nd, over;
+    const int q = wide2d_unit(u);
+    const int64_t nd = *ndp, up = (*nxl + q - 1) & ~(int64_t)(q - 1), end = (nxh + q - 1) & ~(int64_t)(q - 1);
+    int64_t s = (up - *nxl) * nd, over;
     if (nd <= 0 || up >= nxh)
         return h1;
-    over = ((((nxh + q - 1) & ~(int64_t)(q - 1)) - *nxl) * 2 - q) * nd / 2 - (span - 128);
-    if (over > 0) s -= over < s + q * nd / 2 ? over : s + q * nd / 2;
+    if (q * u != 4) {
+        if (span / (end - up) <= 0x7fff) *ndp = span / (end - up);
+        *nxl = up;
+        return h1;
+    }
+    over = ((end - *nxl) * 2 * u - 4) * nd / (2 * u) - (span - 128);
+    if (over > 0) s -= over < s + 2 * nd / u ? over : s + 2 * nd / u;
     *nxl = up;
     return wide2d_shift_s(h1, (int32_t)(s / 128));
 }
@@ -2162,11 +2173,11 @@ static inline int wide2d_rect0(void *ctx, wide_emit_fn emit, uint32_t w0, uint32
         if (!soft && !fine && (copy || point))
             h1 = wide2d_shift_s(h1, wide2d_s_shift((int32_t)xh, (int32_t)xl, dsdx, nxh, nxl, nd));
         if (fine)
-            h1 = wide2d_fine_px(h1, &nxl, nxh, nd, (int64_t)((int32_t)xh - (int32_t)xl) * dsdx, joey64_rdp_upscaling() >= 4 ? 1 : 2);
+            h1 = wide2d_fine_px(h1, &nxl, nxh, &nd, (int64_t)((int32_t)xh - (int32_t)xl) * dsdx, wide2d_up());
         else
             h1 = wide2d_whole_px(h1, &nxl, nxh, nd, (soft && (copy || relin)) || (!copy && !point) ? (int64_t)((int32_t)xh - (int32_t)xl) * dsdx : 0);
         {   /* it ends at a whole (upscaled) pixel too: that pixel is drawn anyway, but covered in part it let what is behind through between two pieces (Mario Kart 64's portraits) */
-            const int64_t q = fine && joey64_rdp_upscaling() < 4 ? 2 : fine ? 1 : 4, e = (nxh + q - 1) & ~(q - 1);
+            const int64_t q = fine ? wide2d_unit(wide2d_up()) : 4, e = (nxh + q - 1) & ~(q - 1);
             if (nxh != xh && nxh > nxl && e <= 0xfff) nxh = e;
         }
         nw0 = (w0 & 0xff000000u) | ((uint32_t)nxh << 12) | (yh & 0xfff);
