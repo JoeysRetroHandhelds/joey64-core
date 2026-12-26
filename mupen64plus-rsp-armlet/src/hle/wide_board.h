@@ -37,9 +37,31 @@ static struct wb_job {
     uint8_t own[2][WB_TILES + 1];                       /* where it was last among the tiles kept in the game's memory (+ 1), and its mirror */
 } g_wbj[2];
 static struct wb_set { uint32_t basep, slots, n;        /* a painting's place in the game */
-    uint32_t base, cols, rows, tables, first; int have_first; } g_wbset[2], *g_b = g_wbset;     /* the one in it; g_b: the set looked at */
+    uint32_t base, cols, rows, tables, first; int have_first, looked; } g_wbset[2], *g_b = g_wbset;     /* the one in it; g_b: the set looked at */
 static uint32_t wb_ram32(const void *ram, uint32_t a) { return *(const uint32_t *)((const uint8_t *)ram + (a & 0x7ffffc)); }
-static uint32_t wb_rom32(const uint8_t *rom, uint32_t size, uint32_t a) { return a + 4 <= size && !(a & 3) ? *(const uint32_t *)(rom + a) : 0; }
+/* The cartridge. Where a painting lies on it comes from the game's memory, which can hold anything (a state just loaded, a cheat): addresses are added up in 64 bits,
+ * so none comes round into the cartridge again, and each is checked before it is read. */
+static const uint8_t *wb_cart(uint32_t *size, uint32_t *ram)
+{
+    const uint8_t *rom = joey64_cart_rom ? joey64_cart_rom(size, ram) : NULL;
+    *size &= ~3u;                                       /* (read by whole words) */
+    return rom;
+}
+static int wb_has(uint32_t size, uint64_t a, uint32_t n) { return a <= size && size - a >= n; }
+static uint32_t wb_rom32(const uint8_t *rom, uint32_t size, uint64_t a) { return !(a & 3) && wb_has(size, a, 4) ? *(const uint32_t *)(rom + a) : 0; }
+/* piece i of a painting: len bytes at o; 0: it isn't on the cartridge */
+static int wb_where(const uint8_t *rom, uint32_t size, uint32_t base, uint32_t i, uint32_t *o, uint32_t *len)
+{
+    const uint64_t at = (uint64_t)base + 4 + 4 * (uint64_t)i;
+    uint32_t from, to;
+    if (at & 3 || !wb_has(size, at, 8))
+        return 0;
+    from = wb_rom32(rom, size, at); to = wb_rom32(rom, size, at + 4);
+    if (to < from || !wb_has(size, (uint64_t)base + from, to - from))
+        return 0;
+    *o = base + from; *len = to - from;
+    return 1;
+}
 
 static int wb_on(void)
 {
@@ -57,19 +79,25 @@ static int wb_on(void)
     }
     return g_wb.fn != 0;
 }
-/* the painting in use: its grid; 0 when there is none */
+/* the painting in use: its grid; 0 when there is none, or a piece of it isn't on the cartridge (looked at once: the cartridge stays the same) */
 static int wb_painting(const void *ram, const uint8_t *rom, uint32_t size)
 {
     const uint32_t base = wb_ram32(ram, g_b->basep);
-    if (base != g_b->base || !g_b->cols) {
-        const uint32_t h = base + wb_rom32(rom, size, base + 4), c = wb_rom32(rom, size, h + 8), r = wb_rom32(rom, size, h + 12);
-        g_b->base = base; g_b->cols = 0;
-        if (!base || wb_rom32(rom, size, h) != 64 || wb_rom32(rom, size, h + 4) != 48 || !c || !r || c > 32 || r > 32 || wb_rom32(rom, size, base) < c * r + 2)
+    if (base != g_b->base || !g_b->looked) {
+        uint32_t h, o, len, c, r;
+        g_b->base = base; g_b->cols = 0; g_b->looked = 1;
+        if (!base || !wb_where(rom, size, base, 0, &h, &len) || len < 16 || wb_rom32(rom, size, h) != 64 || wb_rom32(rom, size, (uint64_t)h + 4) != 48)
             return 0;
+        c = wb_rom32(rom, size, (uint64_t)h + 8); r = wb_rom32(rom, size, (uint64_t)h + 12);
+        if (!c || !r || c > 32 || r > 32 || wb_rom32(rom, size, base) < c * r + 2 || !wb_where(rom, size, base, 1, &o, &len))
+            return 0;
+        g_b->tables = wb_rom32(rom, size, o) == 0x4856512du;      /* "HVQ-" */
+        for (uint32_t i = 1; i <= c * r; i++)
+            if (!wb_where(rom, size, base, i + g_b->tables, &o, &len))
+                return 0;
         g_b->cols = c; g_b->rows = r;
-        g_b->tables = wb_rom32(rom, size, base + wb_rom32(rom, size, base + 8)) == 0x4856512du;      /* "HVQ-" */
     }
-    return 1;
+    return g_b->cols != 0;
 }
 /* before a task: a board (a painting larger than the picture) is shown, with tiles unpacked. A painting of one picture has nothing beyond its sides and stays at 4:3.
  * The word after the painting's address: flags (1 shown) */
@@ -77,7 +105,7 @@ static int wb_shown(const void *ram)
 {
     const uint8_t *rom;
     uint32_t size = 0, dram = 0;
-    if (!wb_on() || !joey64_cart_rom || !(rom = joey64_cart_rom(&size, &dram)) || dram < 0x800000)
+    if (!wb_on() || !(rom = wb_cart(&size, &dram)) || dram < 0x800000)
         return 0;
     for (g_b = g_wbset; g_b < g_wbset + g_wb.sets; g_b++) {
         if (!(wb_ram32(ram, g_b->basep + 8) >> 16 & 1) || !wb_painting(ram, rom, size) || g_b->cols * 64 <= 320)
@@ -159,10 +187,10 @@ static int wb_plain(uint32_t *px, const uint8_t *rom, uint32_t o, uint32_t len)
 /* a tile unpacked from the cartridge into px. stop: looked at now and then, may be NULL. 1: done */
 static int wb_unpack(struct wide_cpu *c, const uint8_t *ram, const uint8_t *rom, uint32_t size, uint32_t base, uint32_t tables, uint32_t fn, uint32_t idx, uint32_t *px, atomic_int *stop)
 {
-    const uint32_t src = 0x80700000u, len = wb_rom32(rom, size, base + 8 + 4 * (idx + tables)) - wb_rom32(rom, size, base + 4 + 4 * (idx + tables));
-    const uint32_t o = base + wb_rom32(rom, size, base + 4 + 4 * (idx + tables));
+    const uint32_t src = 0x80700000u;
+    uint32_t o, len;
     int r = 1;
-    if (len < 0x20 || len > 0x4000 || o + len > size)
+    if (!wb_where(rom, size, base, idx + tables, &o, &len) || len < 0x20 || len > 0x4000)
         return 0;
     if (tables && wb_rom32(rom, size, o) == 3)
         return wb_plain(px, rom, o + 8, len - 8);
@@ -318,7 +346,7 @@ static int wb_rect(struct hle_task *t, void *ctx, wide_emit_fn emit, uint32_t w0
     int64_t tw, th;                                     /* a tile as shown */
     int x, y, c, err = 0;
     int top;                                            /* the game draws a tile in two pieces: 24 and 24 lines, or in Mario Party 2 and 3 32 and 16 */
-    if (wide2d_offscreen() || !(rom = joey64_cart_rom(&size, &ram)) || ram < 0x800000 || !wb_painting(t->rdram, rom, size))
+    if (wide2d_offscreen() || !(rom = wb_cart(&size, &ram)) || ram < 0x800000 || !wb_painting(t->rdram, rom, size))
         return -1;
     top = g_b->tables ? 32 : 24;
     for (uint32_t i = 0; i < g_b->n && !idx; i++) {

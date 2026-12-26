@@ -1,5 +1,5 @@
 /* Joey64 - tests for src/hle/wide.h (automatic geometry widescreen, dev prototype). Build on the PC:
- *   cc -O1 -I src/hle -o /tmp/test_wide tools/wide/test_wide.c src/hle/f3d_vtx_fx.c -lm && /tmp/test_wide
+ *   cc -O1 -I src/hle -o /tmp/test_wide tools/wide/test_wide.c src/hle/f3d_vtx_fx.c -lm -lpthread && /tmp/test_wide
  * Matrices are made as libultra makes them (guPerspectiveF / guOrthoF, then guMtxF2L's s15.16 split). */
 #include <stdio.h>
 #include <string.h>
@@ -8,6 +8,15 @@
 #include "wide2d.h"
 #include "wide_shape.h"
 #include "wide_jit.h"
+
+/* what wide_board.h needs of the core */
+#define M64MSG_INFO 0
+#define M64MSG_WARNING 0
+#define armlet_log(level, ...) ((void)(level))
+struct hle_task { uint8_t *rdram; };
+static uint32_t hle_rd32(const struct hle_task *t, uint32_t a) { return *(const uint32_t *)(t->rdram + (a & 0x7ffffc)); }
+static void hle_rdram_write(struct hle_task *t, uint32_t a, const uint32_t *w, uint32_t n) { memcpy(t->rdram + a, w, n); }
+#include "wide_board.h"
 
 /* wide2d.h's state (f3d.c's in the core) */
 int32_t g_wide_k = 49152;
@@ -1341,6 +1350,60 @@ static void jit_tests(void)
     memset(&g_w2s, 0, sizeof(g_w2s)); g_om_seen = g_cc_seen = 0;
 }
 
+/* a painted board of 6 x 2 tiles packed the plain way, at 0x100 of a small cartridge; then the same with addresses that lead off it */
+static uint8_t *b_rom; static uint32_t b_size;
+const uint8_t *joey64_cart_rom(uint32_t *size, uint32_t *ram) { *size = b_size; *ram = 0x800000; return b_rom; }
+static void boards(void)
+{
+    enum { B = 0x100, N = 12, LEN = 8 + 0x1800 + 0x300, HEAD = 0x80, TILES = HEAD + 32 };
+    static uint32_t rom[(B + TILES + N * LEN) / 4], px[0x600];
+    uint32_t *ram = (uint32_t *)calloc(2, 0x400000), *q = rom + B / 4;
+    struct wide_cpu *cpu = (struct wide_cpu *)malloc(sizeof(*cpu));
+    b_rom = (uint8_t *)rom; b_size = sizeof(rom);
+    q[0] = N + 2; q[1] = HEAD; q[2] = HEAD + 16;
+    for (int i = 0; i <= N; i++) q[3 + i] = TILES + (uint32_t)i * LEN;
+    q[HEAD / 4] = 64; q[HEAD / 4 + 1] = 48; q[HEAD / 4 + 2] = 6; q[HEAD / 4 + 3] = 2; q[HEAD / 4 + 4] = 0x4856512du;
+    for (uint32_t i = 0; i < N; i++) {
+        uint32_t *w = q + (TILES + i * LEN) / 4;
+        *w++ = 3; *w++ = 0x1800;
+        for (uint32_t k = 0; k < 0x600; k++) { if (!(k & 7)) *w++ = ~0u; *w++ = (i + 1) << 16 | k; }
+    }
+    /* the game: the painting's address at 0x1000, shown, one tile unpacked */
+    putenv("N64_WIDE_BOARD=80000400/80001000/80002000/1");
+    ram[0x1008 / 4] = 0x10000; ram[0x2000 / 4] = 0x10001; ram[0x2004 / 4] = 0x80003000u;
+    #define SHOWN(base) (ram[0x1000 / 4] = (base), wide_board_start(), wide_board_now(ram))
+    #define TILE(base, n) wb_unpack(cpu, (uint8_t *)ram, b_rom, b_size, base, 1, 0x80000400u, n, px, NULL)
+    CHECK(SHOWN(B) == 1 && g_b->cols == 6 && g_b->rows == 2 && g_b->tables == 1, "a good board isn't taken");
+    for (uint32_t i = 1; i <= N; i++) {
+        int ok = TILE(B, i);
+        for (uint32_t k = 0; ok && k < 0x600; k++) ok = px[k] == (i << 16 | k);
+        CHECK(ok, "tile %u isn't right", i);
+    }
+    /* the painting's address */
+    { const uint32_t bad[] = { 0, 4, B + 1, B + 2, b_size - 8, b_size - 4, b_size - 1, b_size, b_size + 4, 0x7ffffffcu, 0x80000000u, 0xfffffff0u, 0xfffffff8u, 0xfffffffcu, 0xffffffffu };
+    for (unsigned i = 0; i < sizeof(bad) / sizeof(*bad); i++) {
+        CHECK(!SHOWN(bad[i]), "a board at %08x is taken", bad[i]);
+        for (uint32_t n = 1; n <= N; n++) CHECK(!TILE(bad[i], n), "a board at %08x: tile %u is unpacked", bad[i], n);
+        g_b = g_wbset; CHECK(!wb_painting(ram, b_rom, b_size), "a painting at %08x is taken", bad[i]);
+        ram[0x1000 / 4] = B; CHECK(wb_painting(ram, b_rom, b_size), "the board isn't taken again after %08x", bad[i]);
+        ram[0x1000 / 4] = bad[i]; CHECK(!wb_painting(ram, b_rom, b_size), "%08x is taken for the board before it", bad[i]);
+    } }
+    /* every offset of its table: past the end, and so far that 32 bits come round to the cartridge */
+    for (uint32_t i = 1; i <= N + 3; i++) {
+        const uint32_t was = q[i], v[] = { b_size - B + 4, 0x7fffff00u, 0xfffffff8u, 0u - B, 0u - B + 0x80 };
+        for (unsigned k = 0; k < sizeof(v) / sizeof(*v); k++) {
+            q[i] = v[k];
+            CHECK(!SHOWN(B), "offset %u as %08x: the board is taken", i, v[k]);
+            for (uint32_t n = 1; n <= N; n++) if (n + 2 == i || n + 3 == i) CHECK(!TILE(B, n), "offset %u as %08x: tile %u is unpacked", i, v[k], n);
+        }
+        q[i] = was;
+    }
+    /* a cartridge cut short: a board is taken only whole */
+    for (uint32_t s = b_size; s > 0; s -= s > 999 ? 997 : s) { b_size = s; CHECK(SHOWN(B) == (s == sizeof(rom)), "a cartridge of %u bytes", s); }
+    b_size = 0; CHECK(!SHOWN(0) && !SHOWN(B) && !SHOWN(0xfffffffcu), "no cartridge");
+    wide_board_stop(); free(ram); free(cpu);
+}
+
 int main(void)
 {
     /* words written over a squeezed product (gSPInsertMatrix), in any order: as if the game's whole product had been squeezed */
@@ -1620,6 +1683,7 @@ int main(void)
     layout();
     shapes();
     jit_tests();
+    boards();
     printf(fails ? "%d FAILED\n" : "all passed\n", fails);
     return fails != 0;
 }
