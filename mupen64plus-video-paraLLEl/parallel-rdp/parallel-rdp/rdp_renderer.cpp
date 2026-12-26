@@ -311,8 +311,31 @@ bool Renderer::init_renderer(const RendererOptions &options)
 
 	const char *slots_why = init_pass_slots(options);
 	VkDeviceSize slot_bytes = 0;
+	// Dev: N64_RDP_PASS_SLOTS_FAIL=<n>: slot number n gets no memory.
+	const char *fail_env = getenv("N64_RDP_PASS_SLOTS_FAIL");
+	const unsigned fail_at = fail_env ? unsigned(strtoul(fail_env, nullptr, 0)) : 0;
 	for (unsigned i = 0; i < num_sync_states; i++)
-		slot_bytes += buffer_instances[i].init(*device);
+	{
+		const VkDeviceSize bytes = i + 1 == fail_at ? 0 : buffer_instances[i].init(*device);
+		if (!bytes)
+		{
+			// No memory left. Past the fewest it needs it does without the extra ones, and gives those it got back for the
+			// buffers still to come; short of them this renderer can't run.
+			LOGW("Render pass slots: no memory for number %u of %u.\n", i + 1, num_sync_states);
+			if (i < Limits::NumSyncStates)
+				return false;
+			while (i > Limits::NumSyncStates)
+				buffer_instances[--i] = {};
+			device->wait_idle(); // only then does their memory go back to the driver
+			num_sync_states = Limits::NumSyncStates;
+			slots_why = " (out of memory)";
+			slot_bytes = 0;
+			for (unsigned n = 0; n < num_sync_states; n++)
+				slot_bytes += buffer_instances[n].bytes;
+			break;
+		}
+		slot_bytes += bytes;
+	}
 	LOGI("Render pass slots: %u%s, %u KiB of buffers.\n", num_sync_states, slots_why, unsigned(slot_bytes / 1024));
 	bind_stream_instance();
 
@@ -853,57 +876,78 @@ void Renderer::message(const std::string &tag, uint32_t code, uint32_t x, uint32
 	}
 }
 
-void Renderer::RenderBuffers::init(Vulkan::Device &device, Vulkan::BufferDomain domain,
+// False when the device has no memory left for one of them.
+bool Renderer::RenderBuffers::init(Vulkan::Device &device, Vulkan::BufferDomain domain,
                                    RenderBuffers *borrow)
 {
 	triangle_setup = create_buffer(device, domain,
 	                               sizeof(TriangleSetup) * Limits::MaxPrimitives,
 	                               borrow ? &borrow->triangle_setup : nullptr);
+	if (!triangle_setup.buffer)
+		return false;
 	device.set_name(*triangle_setup.buffer, "triangle-setup");
 
 	attribute_setup = create_buffer(device, domain,
 	                                sizeof(AttributeSetup) * Limits::MaxPrimitives,
 	                                borrow ? &borrow->attribute_setup: nullptr);
+	if (!attribute_setup.buffer)
+		return false;
 	device.set_name(*attribute_setup.buffer, "attribute-setup");
 
 	derived_setup = create_buffer(device, domain,
 	                              sizeof(DerivedSetup) * Limits::MaxPrimitives,
 	                              borrow ? &borrow->derived_setup : nullptr);
+	if (!derived_setup.buffer)
+		return false;
 	device.set_name(*derived_setup.buffer, "derived-setup");
 
 	scissor_setup = create_buffer(device, domain,
 	                              sizeof(ScissorState) * Limits::MaxPrimitives,
 	                              borrow ? &borrow->scissor_setup : nullptr);
+	if (!scissor_setup.buffer)
+		return false;
 	device.set_name(*scissor_setup.buffer, "scissor-state");
 
 	static_raster_state = create_buffer(device, domain,
 	                                    sizeof(StaticRasterizationState) * Limits::MaxStaticRasterizationStates,
 	                                    borrow ? &borrow->static_raster_state : nullptr);
+	if (!static_raster_state.buffer)
+		return false;
 	device.set_name(*static_raster_state.buffer, "static-raster-state");
 
 	depth_blend_state = create_buffer(device, domain,
 	                                  sizeof(DepthBlendState) * Limits::MaxDepthBlendStates,
 	                                  borrow ? &borrow->depth_blend_state : nullptr);
+	if (!depth_blend_state.buffer)
+		return false;
 	device.set_name(*depth_blend_state.buffer, "depth-blend-state");
 
 	tile_info_state = create_buffer(device, domain,
 	                                sizeof(TileInfo) * Limits::MaxTileInfoStates,
 	                                borrow ? &borrow->tile_info_state : nullptr);
+	if (!tile_info_state.buffer)
+		return false;
 	device.set_name(*tile_info_state.buffer, "tile-info-state");
 
 	state_indices = create_buffer(device, domain,
 	                              sizeof(InstanceIndices) * Limits::MaxPrimitives,
 	                              borrow ? &borrow->state_indices : nullptr);
+	if (!state_indices.buffer)
+		return false;
 	device.set_name(*state_indices.buffer, "state-indices");
 
 	span_info_offsets = create_buffer(device, domain,
 	                                  sizeof(SpanInfoOffsets) * Limits::MaxPrimitives,
 	                                  borrow ? &borrow->span_info_offsets : nullptr);
+	if (!span_info_offsets.buffer)
+		return false;
 	device.set_name(*span_info_offsets.buffer, "span-info-offsets");
 
 	span_info_jobs = create_buffer(device, domain,
 	                               sizeof(SpanInterpolationJob) * Limits::MaxSpanSetups,
 	                               borrow ? &borrow->span_info_jobs : nullptr);
+	if (!span_info_jobs.buffer)
+		return false;
 	device.set_name(*span_info_jobs.buffer, "span-info-jobs");
 
 	if (!borrow)
@@ -913,7 +957,10 @@ void Renderer::RenderBuffers::init(Vulkan::Device &device, Vulkan::BufferDomain 
 		info.format = VK_FORMAT_R16G16B16A16_UINT;
 		info.range = span_info_jobs.buffer->get_create_info().size;
 		span_info_jobs_view = device.create_buffer_view(info);
+		if (!span_info_jobs_view)
+			return false;
 	}
+	return true;
 }
 
 Renderer::MappedBuffer Renderer::RenderBuffers::create_buffer(
@@ -942,7 +989,7 @@ Renderer::MappedBuffer Renderer::RenderBuffers::create_buffer(
 	info.size = size;
 	Renderer::MappedBuffer buffer;
 	buffer.buffer = device.create_buffer(info);
-	buffer.is_host = device.map_host_buffer(*buffer.buffer, 0) != nullptr;
+	buffer.is_host = buffer.buffer && device.map_host_buffer(*buffer.buffer, 0) != nullptr;
 	return buffer;
 }
 
@@ -998,10 +1045,15 @@ bool Renderer::init_texel_data()
 
 VkDeviceSize Renderer::RenderBuffersUpdater::init(Vulkan::Device &device)
 {
-	gpu.init(device, Vulkan::BufferDomain::LinkedDeviceHostPreferDevice, nullptr);
-	cpu.init(device, Vulkan::BufferDomain::Host, &gpu);
+	if (!gpu.init(device, Vulkan::BufferDomain::LinkedDeviceHostPreferDevice, nullptr) ||
+	    !cpu.init(device, Vulkan::BufferDomain::Host, &gpu))
+	{
+		cpu = {};
+		gpu = {};
+		return 0;
+	}
 
-	VkDeviceSize bytes = 0;
+	bytes = 0;
 	auto add = [&](const MappedBuffer &g, const MappedBuffer &c) {
 		bytes += g.buffer->get_create_info().size;
 		if (c.buffer.get() != g.buffer.get())

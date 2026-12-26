@@ -457,7 +457,7 @@ private:
 
 	struct RenderBuffers
 	{
-		void init(Vulkan::Device &device, Vulkan::BufferDomain domain, RenderBuffers *borrow);
+		bool init(Vulkan::Device &device, Vulkan::BufferDomain domain, RenderBuffers *borrow);
 		static MappedBuffer create_buffer(Vulkan::Device &device, Vulkan::BufferDomain domain, VkDeviceSize size, MappedBuffer *borrow);
 
 		MappedBuffer triangle_setup;
@@ -479,7 +479,7 @@ private:
 
 	struct RenderBuffersUpdater
 	{
-		VkDeviceSize init(Vulkan::Device &device); // the bytes it took
+		VkDeviceSize init(Vulkan::Device &device); // the bytes it took, 0 with nothing kept when there was no memory
 		void upload(Vulkan::Device &device, const StreamCaches &caches, Vulkan::CommandBuffer &cmd);
 
 		template <typename Cache>
@@ -487,6 +487,7 @@ private:
 		            const MappedBuffer &gpu, const MappedBuffer &cpu, const Cache &cache, bool &did_upload);
 
 		RenderBuffers cpu, gpu;
+		VkDeviceSize bytes = 0;
 	};
 
 	struct InternalSynchronization
