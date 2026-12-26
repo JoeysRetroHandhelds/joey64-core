@@ -74,7 +74,10 @@ enum { GB_CART_FINGERPRINT_OFFSET = 0x134 };
 enum { DD_DISK_ID_OFFSET = 0x43670 };
 
 static const char* savestate_magic = "M64+SAVE";
-static const int savestate_latest_version = 0x00010B00;  /* 1.11 */
+static const int savestate_latest_version = 0x00010C00;  /* 1.12 */
+/* rsp_core.c: what the coming SP event does. Marked in the file: the field held 0 or 1 before. */
+extern int joey64_rsp_task_intr;
+#define RSP_EVENT_MARK 0x52530000u
 static const unsigned char pj64_magic[4] = { 0xC8, 0xA6, 0xD8, 0x23 };
 
 static savestates_job job = savestates_job_nothing;
@@ -323,6 +326,7 @@ void (*savestates_rdp_settle)(void);
  * changed after each. */
 void (*savestates_load_settle)(void);
 void (*savestates_rdp_scissor)(uint32_t *words, int restore);
+size_t (*savestates_rsp_regs)(void *buf, int restore);
 #ifdef SS_COW
 static struct
 {
@@ -712,6 +716,7 @@ int savestates_load_m64p(struct device* dev, const void *data)
     unsigned char using_tlb_data[4];
     unsigned char data_0001_0200[4096]; // 4k for extra state from v1.2
     uint32_t rdp_scissor[2] = { 0, 0 };
+    uint32_t rsp_event = 0;
 
     uint32_t* cp0_regs = r4300_cp0_regs(&dev->r4300.cp0);
 
@@ -1194,7 +1199,7 @@ int savestates_load_m64p(struct device* dev, const void *data)
         curr += 4; /* used to be cart_rom.rom_written */
 
         /* extra sp state */
-        curr += 4; /* here there used to be rsp_task_locked */
+        rsp_event = GETDATA(curr, uint32_t); /* here there used to be rsp_task_locked (0 or 1) */
 
         /* extra af-rtc state */
         dev->cart.af_rtc.control = GETDATA(curr, uint16_t);
@@ -1339,7 +1344,7 @@ int savestates_load_m64p(struct device* dev, const void *data)
         curr +=4; /* used to be cart_rom.rom_written */
 
         /* extra sp state */
-        curr += 4; /* here there used to be rsp_task_locked */
+        rsp_event = GETDATA(curr, uint32_t); /* here there used to be rsp_task_locked (0 or 1) */
 
         /* extra af-rtc state */
         dev->cart.af_rtc.control = GETDATA(curr, uint16_t);
@@ -1576,6 +1581,21 @@ int savestates_load_m64p(struct device* dev, const void *data)
             rdp_scissor[0] = GETDATA(curr, uint32_t);
             rdp_scissor[1] = GETDATA(curr, uint32_t);
         }
+
+        /* The RSP's registers. libdragon's queue keeps its place in them from one run to the next, so after a load
+         * into a fresh start it read commands from the wrong address and the game stopped with an RSP timeout.
+         * Skipped when the size isn't this build's (another RSP plugin, another layout). */
+        if (version >= 0x00010C00)
+        {
+            uint32_t rsp_size = GETDATA(curr, uint32_t);
+            if (rsp_size != 0 && rsp_size <= SAVESTATES_RSP_REGS_MAX && savestates_rsp_regs &&
+                savestates_rsp_regs(NULL, 0) == rsp_size)
+            {
+                unsigned char rsp_regs[SAVESTATES_RSP_REGS_MAX] __attribute__((aligned(64))); /* vector registers */
+                memcpy(rsp_regs, curr, rsp_size);
+                savestates_rsp_regs(rsp_regs, 1);
+            }
+        }
     }
     else
     {
@@ -1654,6 +1674,7 @@ int savestates_load_m64p(struct device* dev, const void *data)
     vi_refresh_after_state(&dev->vi);
 
     dev->sp.rsp_task_locked = 0;
+    joey64_rsp_task_intr = (rsp_event >> 16) == (RSP_EVENT_MARK >> 16) ? (int)(rsp_event & 0xffff) : 0;
     dev->r4300.cp0.interrupt_unsafe_state = 0;
 
     *r4300_cp0_last_addr(&dev->r4300.cp0) = *r4300_pc(&dev->r4300);
@@ -1985,6 +2006,7 @@ static int savestates_load_pj64(struct device* dev,
     poweron_flashram(&dev->cart.flashram);
 
     dev->sp.rsp_task_locked = 0;
+    joey64_rsp_task_intr = 0;
     dev->r4300.cp0.interrupt_unsafe_state = 0;
 
     /* extra fb state */
@@ -2636,7 +2658,8 @@ int savestates_save_m64p(const struct device* dev, void *data)
     PUTDATA(curr, uint32_t, dev->cart.cart_rom.last_write);
     PUTDATA(curr, uint32_t, 0); /* used to be cart_rom.rom_written */
 
-    PUTDATA(curr, uint32_t, 0); /* here there used to be rsp_task_locked */
+    /* What the coming SP event does (rsp_core.c). Here there used to be rsp_task_locked (0 or 1). */
+    PUTDATA(curr, uint32_t, joey64_rsp_task_intr ? RSP_EVENT_MARK | (uint32_t)joey64_rsp_task_intr : 0);
 
     PUTDATA(curr, uint16_t, dev->cart.af_rtc.control);
     PUTDATA(curr, uint16_t, 0); /* padding to keep things aligned */
@@ -2783,6 +2806,21 @@ int savestates_save_m64p(const struct device* dev, void *data)
         if (savestates_rdp_scissor)
             savestates_rdp_scissor(rdp_scissor, 0);
         PUTARRAY(rdp_scissor, curr, uint32_t, 2);
+    }
+
+    /* the RSP's registers, after their size (since 1.12); size 0 with an RSP plugin that doesn't give them */
+    {
+        unsigned char rsp_regs[SAVESTATES_RSP_REGS_MAX] __attribute__((aligned(64))); /* vector registers */
+        size_t rsp_size = savestates_rsp_regs ? savestates_rsp_regs(NULL, 0) : 0;
+        if (rsp_size > sizeof(rsp_regs))
+            rsp_size = 0;
+        PUTDATA(curr, uint32_t, (uint32_t)rsp_size);
+        if (rsp_size != 0)
+        {
+            memset(rsp_regs, 0, sizeof(rsp_regs));
+            savestates_rsp_regs(rsp_regs, 0);
+            PUTARRAY(rsp_regs, curr, unsigned char, rsp_size);
+        }
     }
 
     init_work(&save->work, savestates_save_m64p_work);

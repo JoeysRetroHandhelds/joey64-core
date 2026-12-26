@@ -231,7 +231,8 @@ void parallel_begin_frame()
 
 void parallel_set_synchronous_rdp(bool enable)
 {
-	RDP::synchronous = enable;
+	RDP::synchronous_wanted = enable;
+	RDP::apply_synchronous();
 }
 
 void parallel_set_divot_filter(bool enable)

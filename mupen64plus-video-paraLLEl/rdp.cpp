@@ -44,6 +44,7 @@ using namespace std;
 
 #include "api/m64p_types.h"
 extern "C" m64p_rom_header ROM_HEADER;
+extern "C" int ROM_LIBDRAGON;
 extern retro_log_printf_t log_cb;
 
 #if defined(ANDROID)
@@ -606,6 +607,20 @@ unsigned downscaling_steps = 0;
 bool native_texture_lod = false;
 bool native_tex_rect = true;
 bool synchronous = true, divot_filter = true, gamma_dither = true;
+bool synchronous_wanted = true;
+
+// Homebrew built with libdragon always runs synchronous: asynchronous, its CPU and RSP can read RDRAM before the RDP's
+// bytes have landed, and it checks what it reads. Half-Life 64 stopped with "Out of memory" while it loaded a picture and
+// BattleTryst stayed black in most starts (Mali; Adreno runs every game synchronous already). On a Mali-G52 at 1x it is
+// as fast as the async read guard, which cures both too. N64_LIBDRAGON_SYNC=0 keeps the option's value.
+void apply_synchronous()
+{
+	const char *e = getenv("N64_LIBDRAGON_SYNC");
+	const bool forced = !synchronous_wanted && ROM_LIBDRAGON && !(e && e[0] == '0');
+	if (forced && !synchronous && log_cb)
+		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: libdragon homebrew: synchronous.\n");
+	synchronous = synchronous_wanted || forced;
+}
 bool vi_aa = true, vi_scale = true, dither_filter = true;
 bool interlacing = true, super_sampled_read_back = false, super_sampled_dither = true;
 // Whether a new picture was scanned out since the frontend last asked (take_frame_valid). Sticky: with repeat
@@ -6241,6 +6256,7 @@ bool init()
 	// a pipeline cache save still running holds the old Device (audit 3 L5): deinit joins it, but an init without a
 	// deinit before it would free the Device under that thread
 	wait_pipeline_cache_saver();
+	apply_synchronous(); // the ROM is known now
 	for (auto &t : joey_vi_trim) t.store(0);
 	memset(joey_vi_seen, 0, sizeof(joey_vi_seen));
 	joey_vi_held = 0;
