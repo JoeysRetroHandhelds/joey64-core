@@ -298,7 +298,8 @@ static int panel(double x, double w, uint32_t at)
     return wide2d_batch(&mp, v, 20, &src) && g_ortho_pending == 4;
 }
 /* a grid of 16 corners under a camera, with depth, half pictures w wide and h high: whether it stays as it is. what: 1 a textured one, 2 one of 4 corners, 3 it leans away,
- * 4 its corners are four small patches in the picture's corners, 5 one square of it isn't drawn, 6 the combiner changes before its triangles */
+ * 4 its corners are four small patches in the picture's corners, 5 one square of it isn't drawn, 6 the combiner changes before its triangles,
+ * 7 two triangles from corner to corner */
 static int shade3d(double w, double h, int what)
 {
     struct f3d_mtx mp;
@@ -315,6 +316,7 @@ static int shade3d(double w, double h, int what)
     if (what == 6) put(0xfcffffffu, 0xfffcf87cu);
     for (int i = 0; i < (e - 1) * (e - 1); i++) {
         const uint32_t x = i % (e - 1), y = i / (e - 1), a = 2 * (y * e + x), d = 2 * e;
+        if (what == 7) { if (!i) put(0x06000000u | 0u << 16 | 6u << 8 | 24u, 6u << 16 | 30u << 8 | 24u); continue; }
         if ((what == 4 && (x == 1 || y == 1)) || (what == 5 && i == 4)) continue;
         put(0x06000000u | a << 16 | (a + 2) << 8 | (a + d), (a + 2) << 16 | (a + d + 2) << 8 | (a + d));
     }
@@ -367,7 +369,7 @@ static void layout(void)
         CHECK(a0 && a1 && !m && b0 && b1 && !c0 && !c1, "Star Fox 64's sky: %d %d, then %d %d; apart %d %d", a0, a1, b0, b1, c0, c1);
     }
     CHECK(shade3d(0.95, 0.95, 0) && shade3d(1.1, 1.2, 0), "Robotron 64's backdrop squeezed");
-    CHECK(!shade3d(0.8, 0.95, 0) && !shade3d(0.95, 0.8, 0) && !shade3d(1.6, 1.6, 0) && !shade3d(0.95, 0.95, 1) && !shade3d(0.95, 0.95, 2) && !shade3d(0.95, 0.95, 3) && !shade3d(0.95, 0.95, 4) && !shade3d(0.95, 0.95, 5) && !shade3d(0.95, 0.95, 6), "a panel that is no backdrop of shading kept as wide as the picture");
+    CHECK(!shade3d(0.8, 0.95, 0) && !shade3d(0.95, 0.8, 0) && !shade3d(1.6, 1.6, 0) && !shade3d(0.95, 0.95, 1) && !shade3d(0.95, 0.95, 2) && !shade3d(0.95, 0.95, 3) && !shade3d(0.95, 0.95, 4) && !shade3d(0.95, 0.95, 5) && !shade3d(0.95, 0.95, 6) && !shade3d(0.95, 0.95, 7), "a panel that is no backdrop of shading kept as wide as the picture");
     CHECK(used4(0) == 1 && used4(1) == 0, "F-Zero X's sky: %d %d", used4(0), used4(1)); g_ortho_pending = g_om_seen = 0;
     {
         const int c0 = cover4(0), c1 = cover4(1), c2 = cover4(2);
@@ -1286,19 +1288,20 @@ static void shapes(void)
         for (int k = 0; k < 4; k++) { const int z = 100 + 5 * (k >> 1); half(0x100300 + 16 * k, (int)((k & 1 ? 1 : -1) * z * (i ? 0.85 : 0.955) * 0.7698 + (k & 1 ? 0.5 : -0.5))); half(0x100304 + 16 * k, -z); }
         { const int w = task(); CHECK(w == i, "a sheet to %s: %d (%.3f..%.3f, relief %.3f, deep %d)", i ? "85%" : "the visible sides", w, ws.s.xl, ws.s.xr, ws.s.relief, ws.s.deep); }
     }
-    /* a backdrop of shading alone over the whole picture with a flat page on it (Robotron 64): wide, but 4:3 on a textured one, on the recompiler, on one with a hole, on corners alone and on one in another image */
-    for (int i = 0; i < 8; i++) {
+    /* a backdrop of shading alone over the whole picture with a flat page on it (Robotron 64): wide, but 4:3 on a textured one, on the recompiler, on one with a hole, on corners alone, on one in another image and on a card */
+    for (int i = 0; i < 10; i++) {
         memset(&ws, 0, sizeof(ws)); begin(A); page = 1; camera(0, 0, 320, 240); page = 0;
         for (int k = 0; k < 16; k++) { half(0x100400 + 16 * k, (int)lrint((k % 4 - 1.5) / 1.5 * 0.95 * 200 * 0.7698)); half(0x100402 + 16 * k, (int)lrint((k / 4 - 1.5) / 1.5 * 0.95 * 200 * 0.57735)); half(0x100404 + 16 * k, -200); }
         cmd(0xfcffffffu, i == 1 ? 0xfffcf87cu : 0xfffe793cu); cmd(0x01010020u, 0x100400);
         for (uint32_t k = 0; k < 9; k++) {
             const uint32_t q = 2 * (k / 3 * 4 + k % 3);
+            if (i == 8) { if (!k) cmd(0x06000000u | 0u << 16 | 6u << 8 | 24u, 6u << 16 | 30u << 8 | 24u); continue; }
             if ((i == 4 && k == 4) || (i == 5 && (k % 3 == 1 || k / 3 == 1))) continue;
             cmd(0x06000000u | q << 16 | (q + 2) << 8 | (q + 8), (q + 2) << 16 | (q + 10) << 8 | (q + 8));
         }
-        if (i >= 6) { cmd(0xff100000u | 319u, B); if (i == 7) cmd(0xff100000u | 319u, A); cmd(0xfcffffffu, 0xfffcf87cu); page = 1; camera(0, 0, 320, 240); page = 0; }     /* (7: and back) */
+        if (i >= 6 && i != 8) { cmd(0xff100000u | 319u, B); if (i == 9) { cmd(0x01010020u, 0x100400); cmd(0x06000208u, 0x00020a08u); } if (i != 6) cmd(0xff100000u | 319u, A); cmd(0xfcffffffu, 0xfffcf87cu); page = 1; camera(0, 0, 320, 240); page = 0; }     /* (7: and back, 9: with a piece of one there) */
         if (i == 3) { cmd(0xe3000a01u, 3u << 20); cmd(0xf6000000u | 320u << 14 | 240u << 2, 0); }     /* (filled over again: nothing of it is left) */
-        { const int w = i == 2 ? jit() : task(); CHECK(w == (i == 0 || i == 7), "a page on a backdrop of shading (%d) has shape %d (shade %d plane %d)", i, w, ws.s.shade, ws.s.plane); }
+        { const int w = i == 2 ? jit() : task(); CHECK(w == (i == 0 || i == 7 || i == 9), "a page on a backdrop of shading (%d) has shape %d (shade %d plane %d)", i, w, ws.s.shade, ws.s.plane); }
     }
     memset(&ws, 0, sizeof(ws));
     /* a scene under water (Quake): the wide picture read back in strips of three lines, each a little further along; not one from another image */

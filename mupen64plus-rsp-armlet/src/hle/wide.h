@@ -253,14 +253,15 @@ int wide_insert(struct f3d_mtx *mp, unsigned off, uint32_t w);          /* a wor
 
 /* the combiner gives the shade's colour alone, in both cycles */
 static inline int wide_shade_cc(uint32_t a, uint32_t b) { return (a & 0xffffff) == 0xffffff && b == 0xfffe793cu; }
-#define WIDE_SHADE_N 9                                  /* corners, at least: a grid, not a card */
+#define WIDE_SHADE_N 9                                  /* corners in use, at least: a grid, not a card */
 /* n corners through c (rows of clip X Y Z W, X as in the 4:3 picture) lie at one distance and end at the picture's sides, top and bottom, or just inside or past them,
  * and the triangles right after their load (at pc; gbi 0 F3D, 1 F3DEX, 2 F3DEX2), before any other command, leave no hole between those ends */
 static inline int wide_shade_grid(const double (*c)[4], const double (*v)[3], unsigned n, uint32_t (*rd)(void *t, uint32_t a), void *t, uint32_t pc, int gbi)
 {
     double q[32][2];
     unsigned char tr[96][3];
-    int nt = 0;
+    int nt = 0, nu = 0;
+    uint32_t used = 0;
     if (n < WIDE_SHADE_N || n > 32)
         return 0;
     double lo[2] = { 1e9, 1e9 }, hi[2] = { -1e9, -1e9 }, w0 = 0;
@@ -294,8 +295,11 @@ static inline int wide_shade_grid(const double (*c)[4], const double (*v)[3], un
                 if (x < 0 || x >= (int)n)
                     return 0;
                 tr[nt][k] = (unsigned char)x;
+                nu += !(used >> x & 1); used |= 1u << x;
             }
     }
+    if (nu < WIDE_SHADE_N)
+        return 0;
     for (int s = 0; s < 256; s++) {                     /* (16 x 16 places) */
         const double x = lo[0] + (hi[0] - lo[0]) * (s % 16 + 0.5) / 16, y = lo[1] + (hi[1] - lo[1]) * (s / 16 + 0.5) / 16;
         int in = 0;
