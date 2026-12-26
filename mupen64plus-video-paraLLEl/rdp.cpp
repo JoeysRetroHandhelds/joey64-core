@@ -5962,6 +5962,22 @@ int pending_commands()
 // sent after each colour image until the game sends its own.
 static uint32_t scissor_cmd[2];
 static bool scissor_sent, scissor_stand_in;
+// The one in effect (the stand-in too), both words in one, 0: none. Read on the interpolation's threads.
+static std::atomic<uint64_t> scissor_now{0};
+
+static void note_scissor(const uint32_t *words)
+{
+	scissor_now.store(uint64_t(words[0]) << 32 | words[1], std::memory_order_relaxed);
+}
+
+// Joey64: the options for textures above 1x, for every CommandProcessor: when it is made and with each frame.
+static void send_quirks(CommandProcessor &to)
+{
+	RDP::Quirks quirks;
+	quirks.set_native_texture_lod(native_texture_lod);
+	quirks.set_native_resolution_tex_rect(native_tex_rect);
+	to.set_quirks(quirks);
+}
 
 static void send_scissor(const uint32_t *words)
 {
@@ -5969,6 +5985,7 @@ static void send_scissor(const uint32_t *words)
 		return;
 	if (!AGuard::fwd_pending.empty())
 		AGuard::flush_forwards();
+	note_scissor(words);
 	frontend->enqueue_command(2, words);
 	if (Smart::enabled && synchronous)
 	{
@@ -6023,6 +6040,7 @@ void state_scissor_load(const uint32_t *words)
 void reset_scissor()
 {
 	scissor_sent = scissor_stand_in = false;
+	scissor_now.store(0, std::memory_order_relaxed);
 }
 
 void drop_pending_commands()
@@ -6253,6 +6271,16 @@ static bool enqueue_point(const itp_stream &point);
 static uint32_t last_origin;
 static unsigned run_now, run_prev;
 static bool create_failed;                     // not supported here: no generated frames, no retry every refresh
+static bool own_scissor;                       // a replayed task sent one since the processor was made
+// A texture pack's pictures are in the first processor only: generated frames would show the game's own textures.
+static bool unavailable()
+{
+	static bool logged;
+	if (TexPack::enabled && !logged)
+		log_cb(RETRO_LOG_INFO, "interp: a texture pack is on: no generated frames.\n");
+	logged = TexPack::enabled;
+	return create_failed || TexPack::enabled;
+}
 static unsigned st_vis, st_new, st_shown, st_forced, st_late, st_short, st_busy, st_repeat;
 namespace Ahead
 {
@@ -6284,6 +6312,8 @@ static void create()
 		log_cb(RETRO_LOG_WARN, "interp: the second parallel-RDP is not supported: no generated frames.\n");
 		return;
 	}
+	send_quirks(*cp);
+	own_scissor = false;
 	cp_upscale = active_upscaling;
 	last_tl = 0;
 	memset(drawn, 0, sizeof(drawn));
@@ -6512,7 +6542,7 @@ static void drop()
 
 static void ensure_processor()
 {
-	if (create_failed || (cp && cp_upscale == active_upscaling)) return;
+	if (unavailable() || (cp && cp_upscale == active_upscaling)) return;
 	std::lock_guard<std::mutex> lk(mtx);
 	ThreadIndex2 ti;
 	retire_spare();
@@ -6528,7 +6558,7 @@ static int decide()
 	uint32_t origin = *GET_GFX_INFO(VI_ORIGIN_REG) & 0xffffff;
 	bool newimg = origin != last_origin;
 	int mode = 0;
-	if (create_failed)
+	if (unavailable())
 		return 0;
 	if (!cp || cp_upscale != active_upscaling)
 	{
@@ -6691,12 +6721,14 @@ static int decide()
 
 // The main processor started a new frame context: the second VI's image pool counts frames by it (without this it
 // never reused an image and made one a generated scanout until the driver ran out: Turnip at about 12,000 frames).
+// It also gets the options for textures as the first one does then, so a change of theirs reaches both.
 static void follow_frame_context()
 {
 	std::lock_guard<std::mutex> lk(mtx);
 	if (cp)
 	{
 		ThreadIndex2 ti;
+		send_quirks(*cp);
 		cp->follow_frame_context();
 	}
 }
@@ -6788,6 +6820,14 @@ static bool Itp::enqueue_point(const itp_stream &point)
 	size_t n = point.size;
 	uint32_t words[44];
 	size_t i = 0;
+	// A game that sends its scissor once at boot (Space Invaders): the replayed tasks have none.
+	const uint64_t scissor = own_scissor ? 0 : scissor_now.load(std::memory_order_relaxed);
+	if (scissor)
+	{
+		words[0] = uint32_t(scissor >> 32);
+		words[1] = uint32_t(scissor);
+		cp->enqueue_command(2, words);
+	}
 	while (i + 8 <= n)
 	{
 		uint32_t w0 = uint32_t(be[i]) << 24 | uint32_t(be[i + 1]) << 16 | uint32_t(be[i + 2]) << 8 | be[i + 3];
@@ -6800,6 +6840,7 @@ static bool Itp::enqueue_point(const itp_stream &point)
 			words[k] = uint32_t(b[0]) << 24 | uint32_t(b[1]) << 16 | uint32_t(b[2]) << 8 | b[3];
 		}
 		cp->enqueue_command(len * 2, words);
+		own_scissor |= RDP::Op((w0 >> 24) & 63) == RDP::Op::SetScissor;
 		i += size_t(len) * 8;
 	}
 	last_tl = cp->signal_timeline();
@@ -7226,6 +7267,7 @@ void process_commands()
 			scissor_cmd[1] = cmd_data[2 * cmd_cur + 1];
 			scissor_sent = true;
 			scissor_stand_in = false;
+			note_scissor(scissor_cmd);
 		}
 
 #ifdef JOEY64_INTERP_TRACE
@@ -7528,15 +7570,12 @@ static bool create_frontend()
 		return false;
 	}
 
-	RDP::Quirks quirks;
-	quirks.set_native_texture_lod(native_texture_lod);
-	quirks.set_native_resolution_tex_rect(native_tex_rect);
     // Only switch paths after a successful frontend build. Scale changes drain first.
     rg353p_native_active = joey_rg353p_native(active_upscaling);
     Smart::stamp_high = 0;
     Smart::marked_end[1] = Smart::marked_end[2] = 0;
     AGuard::prefix_limit[0] = AGuard::prefix_limit[1] = 0;
-	frontend->set_quirks(quirks);
+	send_quirks(*frontend);
 	if (scissor_sent)
 		frontend->enqueue_command(2, scissor_cmd); // the trackers keep theirs
 	return true;
@@ -8107,7 +8146,7 @@ void complete_frame()
 	if (itp_mode == 1)
 		image = Itp::scanout(opts, &more);
 	bool generated = bool(image);
-	if (itp_mode == 4 && !Itp::create_failed)
+	if (itp_mode == 4 && !Itp::unavailable())
 	{
 		const unsigned m = Itp::double_refresh ? 2 : 1, slot = (Itp::run_now - 1) * m;
 		if (ahead_fresh)
@@ -8254,10 +8293,7 @@ void complete_frame()
 	begin_ts.reset();
 	end_ts.reset();
 
-	RDP::Quirks quirks;
-	quirks.set_native_texture_lod(native_texture_lod);
-	quirks.set_native_resolution_tex_rect(native_tex_rect);
-	frontend->set_quirks(quirks);
+	send_quirks(*frontend);
 
 	apply_upscaling_change();
 	if (frontend)
@@ -8636,10 +8672,7 @@ extern "C" __attribute__((visibility("default"))) int joey64_rdp_warmup(PFN_vkGe
 					       proc->forwarding_possible() ? "copied (not imported)" : "imported");
 					if (proc->device_is_supported())
 					{
-						RDP::Quirks quirks;
-						quirks.set_native_texture_lod(native_texture_lod);
-						quirks.set_native_resolution_tex_rect(native_tex_rect);
-						proc->set_quirks(quirks);
+						send_quirks(*proc);
 						// Joey64 (2026-12-19, launch handoff): the stop ask's save, while builds may still run (the game's
 						// own periodic save reads the cache the same way). The size can grow between the two calls: retried.
 						RDP::joey_warm_checkpoint = [&]() {
