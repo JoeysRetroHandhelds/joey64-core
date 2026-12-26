@@ -145,7 +145,16 @@ void main()
             binned &= ~uint(1 << i);
             uint primitive_index = uint(i + 32 * mask_index);
 
+#if SNAP
+            // Joey64: the grouped rasterizer (snap.inc) shades a native-resolution primitive once an N64 pixel and packs those
+            // from the tile's first slot on, rows of 8 >> SCALING_LOG2.
+            uint slot = gl_LocalInvocationIndex;
+            if ((uint(triangle_setup_flags(primitive_index)) & TRIANGLE_SETUP_DISABLE_UPSCALING_BIT) != 0u)
+                slot = (gl_LocalInvocationID.y >> SCALING_LOG2) * (8u >> SCALING_LOG2) + (gl_LocalInvocationID.x >> SCALING_LOG2);
+            uint index = tile_instance * 64u + slot;
+#else
             uint index = tile_instance * (gl_WorkGroupSize.x * gl_WorkGroupSize.y) + gl_LocalInvocationIndex;
+#endif
 #if NO_STORAGE_8BIT
             uint coverage_word = JOEY_STRIP == 3 ? (index & 0x7f07u) : uint(coverage_shade_alpha.elems[index]);
             int coverage = bitfieldExtract(int(coverage_word), 0, 8);

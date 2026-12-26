@@ -97,7 +97,14 @@ enum DepthBlendFlagBits
 	DEPTH_BLEND_COLOR_ON_COVERAGE_BIT = 1 << 5,
 	DEPTH_BLEND_MULTI_CYCLE_BIT = 1 << 6,
 	DEPTH_BLEND_AA_BIT = 1 << 7,
-	DEPTH_BLEND_DITHER_ENABLE_BIT = 1 << 8
+	DEPTH_BLEND_DITHER_ENABLE_BIT = 1 << 8,
+	// Joey64: only in the copies handed to the GPU, never in the stream's own state (Renderer::draw_shaded_primitive).
+	DEPTH_BLEND_FINE_COLOR_BIT = 1 << 9,
+	DEPTH_BLEND_FINE_MATRIX_BIT = 1 << 10,
+	DEPTH_BLEND_FINE_INTERLACE_BIT = 1 << 11,
+	DEPTH_BLEND_FINE_ALPHA_FIRST_BIT = 1 << 12,
+	DEPTH_BLEND_FINE_ALPHA_LAST_BIT = 1 << 13,
+	DEPTH_BLEND_FINE_INVERT_ALPHA_BIT = 1 << 14
 };
 using DepthBlendFlags = uint32_t;
 

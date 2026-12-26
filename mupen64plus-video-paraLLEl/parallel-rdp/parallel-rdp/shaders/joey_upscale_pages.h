@@ -51,6 +51,13 @@ uint joey_slot_of(uint page)
 uint joey_paged(uint e, uint k, uint slice)
 {
 	uint b = (e << k) & (uint(RDRAM_SIZE) - 1u);
+#if SAMPLE_MAJOR
+	// One plane a sample, for sm8250.hpp's GPUs: the layout of sample_major.inc's modules.
+	if (JOEY_UP_FLAT)
+		return (slice * uint(RDRAM_SIZE) + b) >> k;
+	uint slot = joey_slot_of(b >> JOEY_PAGE_SHIFT);
+	return (JOEY_HEADER_BYTES + (slice * joey_cap() + slot) * JOEY_PAGE_BYTES + (b & (JOEY_PAGE_BYTES - 1u))) >> k;
+#else
 	uint header = 0u;
     if (!JOEY_UP_FLAT) {
         uint slot = joey_slot_of(b >> JOEY_PAGE_SHIFT);
@@ -58,6 +65,7 @@ uint joey_paged(uint e, uint k, uint slice)
         header = JOEY_HEADER_BYTES;
     }
     return (header + (b & ~3u) * JOEY_LAYOUT_SAMPLES + slice * 4u + (b & 3u)) >> k;
+#endif
 }
 
 #endif
