@@ -320,7 +320,14 @@ VkDescriptorSet DescriptorSetAllocator::request_descriptor_set(unsigned thread_i
 		alloc.pSetLayouts = layouts;
 
 		if (table.vkAllocateDescriptorSets(device->get_device(), &alloc, pool->sets) != VK_SUCCESS)
+		{
+			// A pool without its sets isn't kept: the next request tries again.
 			LOGE("Failed to allocate descriptor sets.\n");
+			if (pool->pool != VK_NULL_HANDLE)
+				table.vkDestroyDescriptorPool(device->get_device(), pool->pool, nullptr);
+			state.object_pool.free(pool);
+			return VK_NULL_HANDLE;
+		}
 		state.pools.push_back(pool);
 	}
 

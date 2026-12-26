@@ -1909,7 +1909,8 @@ VkPipeline CommandBuffer::flush_compute_state(bool synchronous)
 	if (current_pipeline.pipeline == VK_NULL_HANDLE)
 		return VK_NULL_HANDLE;
 
-	flush_descriptor_sets();
+	if (!flush_descriptor_sets())
+		return VK_NULL_HANDLE;
 
 	if (get_and_clear(COMMAND_BUFFER_DIRTY_PUSH_CONSTANTS_BIT))
 	{
@@ -1960,7 +1961,8 @@ VkPipeline CommandBuffer::flush_render_state(bool synchronous)
 	if (current_pipeline.pipeline == VK_NULL_HANDLE)
 		return VK_NULL_HANDLE;
 
-	flush_descriptor_sets();
+	if (!flush_descriptor_sets())
+		return VK_NULL_HANDLE;
 
 	if (get_and_clear(COMMAND_BUFFER_DIRTY_PUSH_CONSTANTS_BIT))
 	{
@@ -2799,7 +2801,7 @@ void CommandBuffer::push_descriptor_set(uint32_t set)
 		pipeline_state.layout->get_layout(), set, bindings.bindings[set]);
 }
 
-void CommandBuffer::flush_descriptor_set(uint32_t set, VkDescriptorSet *sets,
+bool CommandBuffer::flush_descriptor_set(uint32_t set, VkDescriptorSet *sets,
                                          uint32_t &first_set, uint32_t &set_count,
                                          uint32_t *dynamic_offsets, uint32_t &num_dynamic_offsets)
 {
@@ -2816,7 +2818,7 @@ void CommandBuffer::flush_descriptor_set(uint32_t set, VkDescriptorSet *sets,
 	{
 		VK_ASSERT(bindless_sets[set]);
 		sets[set_count++] = bindless_sets[set];
-		return;
+		return true;
 	}
 
 	auto &set_layout = layout.sets[set];
@@ -2833,15 +2835,18 @@ void CommandBuffer::flush_descriptor_set(uint32_t set, VkDescriptorSet *sets,
 	});
 
 	auto vk_set = pipeline_state.layout->get_allocator(set)->request_descriptor_set(thread_index, device->frame_context_index);
+	if (vk_set == VK_NULL_HANDLE)
+		return false;
 
 	VkDescriptorUpdateTemplate update_template = pipeline_state.layout->get_update_template(set);
 	VK_ASSERT(update_template);
 	table.vkUpdateDescriptorSetWithTemplate(device->get_device(), vk_set, update_template, bindings.bindings[set]);
 	sets[set_count++] = vk_set;
 	allocated_sets[set] = vk_set;
+	return true;
 }
 
-void CommandBuffer::flush_descriptor_sets()
+bool CommandBuffer::flush_descriptor_sets()
 {
 	auto &layout = pipeline_state.layout->get_resource_layout();
 
@@ -2861,16 +2866,24 @@ void CommandBuffer::flush_descriptor_sets()
 		set_update_mask &= ~(1u << push_set_index);
 	}
 
+	bool complete = true;
 	for_each_bit(set_update_mask, [&](uint32_t set) {
+		if (!complete)
+			return;
 		if ((dirty_sets_realloc & (1u << set)) != 0)
-			flush_descriptor_set(set, sets, first_set, set_count, dynamic_offsets, num_dynamic_offsets);
+			complete = flush_descriptor_set(set, sets, first_set, set_count, dynamic_offsets, num_dynamic_offsets);
 		else
 			rebind_descriptor_set(set, sets, first_set, set_count, dynamic_offsets, num_dynamic_offsets);
 	});
 
+	// Without all of its sets the draw is dropped. They stay dirty, so the next one asks for them again.
+	if (!complete)
+		return false;
+
 	dirty_sets_realloc = 0;
 	dirty_sets_rebind = 0;
 	flush_descriptor_binds(sets, first_set, set_count, dynamic_offsets, num_dynamic_offsets);
+	return true;
 }
 
 void CommandBuffer::draw(uint32_t vertex_count, uint32_t instance_count, uint32_t first_vertex, uint32_t first_instance)
