@@ -385,14 +385,14 @@ private:
 	TileHide hide;
 	std::vector<uint32_t> hide_words;
 	bool hide_used = false; // the pass's drops reached a binning dispatch
-	Vulkan::BufferHandle hide_buffers[Limits::NumSyncStates];
+	Vulkan::BufferHandle hide_buffers[Limits::MaxSyncStates];
 	uint64_t hide_count[5] = {}; // passes, passes that used it, jobs offered in those, CPU ns, primitives
 	bool hide_time = false; // N64_RDP_TILE_HIDE=2: time the CPU side too
 	// A game that offers under 1 job per 20 primitives over 32 passes goes without for 256.
 	uint32_t hide_seen_passes = 0, hide_seen_prims = 0, hide_seen_drops = 0, hide_rest = 0, hide_pass_prims = 0;
 	uint32_t hide_look = 32, hide_next_rest = 256; // passes looked at before deciding, and how long the next rest is
 	// Each pass's list, made once: the native pass, the upscaled one and a held-back upscaled one all read it.
-	bool hide_listed[Limits::NumSyncStates] = {};
+	bool hide_listed[Limits::MaxSyncStates] = {};
 	bool hide_pass_listed = false;
 	uint64_t hide_upscaled = 0;
 	bool list_tile_hide();
@@ -479,7 +479,7 @@ private:
 
 	struct RenderBuffersUpdater
 	{
-		void init(Vulkan::Device &device);
+		VkDeviceSize init(Vulkan::Device &device); // the bytes it took
 		void upload(Vulkan::Device &device, const StreamCaches &caches, Vulkan::CommandBuffer &cmd);
 
 		template <typename Cache>
@@ -524,9 +524,11 @@ private:
 		DepthBlendState depth_blend_state;
 	} ra_saved_cpu[RaSlots];
 
-	RenderBuffersUpdater buffer_instances[Limits::NumSyncStates];
-	InternalSynchronization internal_sync[Limits::NumSyncStates];
-	uint32_t sync_indices_needs_flush = 0;
+	RenderBuffersUpdater buffer_instances[Limits::MaxSyncStates];
+	InternalSynchronization internal_sync[Limits::MaxSyncStates];
+	uint64_t sync_indices_needs_flush = 0;
+	// Render passes that can be on their way to the GPU at once: the instances in use of the arrays above.
+	unsigned num_sync_states = Limits::NumSyncStates;
 	unsigned buffer_instance = 0;
 	void bind_stream_instance();
 	uint32_t base_primitive_index = 0;
@@ -692,7 +694,7 @@ private:
     bool warm_ready[4][5][2] = {};
     unsigned warm_misses = 0, warm_hits = 0;
     unsigned pass_count = 0, used_snap = 0, used_single = 0;
-    Vulkan::BufferHandle census[Limits::NumSyncStates];
+    Vulkan::BufferHandle census[Limits::MaxSyncStates];
     bool snap_checked = false, snap_audit = false;
     void init_snap();
 	Vulkan::Program *quad_count_program = nullptr;

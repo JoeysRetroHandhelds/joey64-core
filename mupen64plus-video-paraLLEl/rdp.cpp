@@ -99,6 +99,7 @@ const struct retro_hw_render_interface_vulkan *vulkan;
 extern std::atomic<uint64_t> joey_drain_ns, joey_timeline_ns;
 extern std::atomic<uint32_t> joey_timeline_waits;
 extern std::atomic<uint64_t> joey_wait_total_ns;
+extern thread_local bool joey_emulation_thread;
 extern std::atomic<uint64_t> joey_gpu_total_ns;
 extern std::atomic<uint32_t> joey_flush_why[5], joey_submit_why[5];
 bool joey_waitstats_on();
@@ -7523,6 +7524,7 @@ void process_commands()
 	if (length <= 0)
 		return;
 
+	joey_emulation_thread = true;
 	length = unsigned(length) >> 3;
 	if ((cmd_ptr + length) & ~(0x0003FFFF >> 3))
 		return;

@@ -406,6 +406,7 @@ constexpr unsigned MaxStaticRasterizationStates = 64;
 constexpr unsigned MaxDepthBlendStates = 64;
 constexpr unsigned MaxTileInfoStates = 256;
 constexpr unsigned NumSyncStates = 32;
+constexpr unsigned MaxSyncStates = 64; // N64_RDP_PASS_SLOTS goes up to this
 constexpr unsigned MaxNumTiles = 8;
 constexpr unsigned MaxTMEMInstances = 256;
 constexpr unsigned MaxSpanSetups = JOEY_RDP_MAX_SPAN_SETUPS;

@@ -56,6 +56,8 @@ static constexpr uint32_t JoeyUpPage = 16384;
 static constexpr uint32_t JoeyUpHeader = 4096;
 
 bool joey_gpu_time_on(); // Joey64 N64_GPU_TIME (rdp_device.cpp)
+extern std::atomic<uint64_t> joey_wait_total_ns;
+extern thread_local bool joey_emulation_thread;
 extern std::atomic<uint32_t> joey_flush_why[5], joey_submit_why[5]; // ten ideas #1/#3 counters, defined at maintain_queues
 // Joey64 DEV N64_TILEMEM_LOG=1 (2026-12-12): the CPU-side upper bounds the tile buffers must hold per pass
 // (stream.max_shaded_tiles in total, and the same bound split per static raster state, the tile_work_list slice each
@@ -272,8 +274,17 @@ bool Renderer::init_renderer(const RendererOptions &options)
 		return (!options.upscaling.up() || init_internal_upscaling_factor(options)) && init_caps();
 	}
 
-	for (auto &buffer : buffer_instances)
-		buffer.init(*device);
+	// N64_RDP_PASS_SLOTS=<32 to 64>: how many render passes can be on their way to the GPU before the next one waits for
+	// the oldest (bind_stream_instance). Games that draw many small passes in a picture run out of 32.
+	if (const char *env = getenv("N64_RDP_PASS_SLOTS"))
+	{
+		const unsigned n = unsigned(strtoul(env, nullptr, 0));
+		num_sync_states = std::min(std::max(n, Limits::NumSyncStates), Limits::MaxSyncStates);
+	}
+	VkDeviceSize slot_bytes = 0;
+	for (unsigned i = 0; i < num_sync_states; i++)
+		slot_bytes += buffer_instances[i].init(*device);
+	LOGI("Render pass slots: %u, %u KiB of buffers.\n", num_sync_states, unsigned(slot_bytes / 1024));
 	bind_stream_instance();
 
 	if (const char *env = getenv("RDP_DEBUG"))
@@ -936,8 +947,9 @@ bool Renderer::init_texel_data()
 		ok = ok && v;
 		return v;
 	};
-	for (auto &b : buffer_instances)
+	for (unsigned i = 0; i < num_sync_states; i++)
 	{
+		auto &b = buffer_instances[i];
 		b.gpu.texel_triangle = view(b.gpu.triangle_setup.buffer, VK_FORMAT_R32G32B32A32_UINT);
 		b.gpu.texel_attribute = view(b.gpu.attribute_setup.buffer, VK_FORMAT_R32G32B32A32_SINT);
 		b.gpu.texel_derived = view(b.gpu.derived_setup.buffer, VK_FORMAT_R32G32B32A32_UINT);
@@ -955,10 +967,28 @@ bool Renderer::init_texel_data()
 	return texel_data;
 }
 
-void Renderer::RenderBuffersUpdater::init(Vulkan::Device &device)
+VkDeviceSize Renderer::RenderBuffersUpdater::init(Vulkan::Device &device)
 {
 	gpu.init(device, Vulkan::BufferDomain::LinkedDeviceHostPreferDevice, nullptr);
 	cpu.init(device, Vulkan::BufferDomain::Host, &gpu);
+
+	VkDeviceSize bytes = 0;
+	auto add = [&](const MappedBuffer &g, const MappedBuffer &c) {
+		bytes += g.buffer->get_create_info().size;
+		if (c.buffer.get() != g.buffer.get())
+			bytes += c.buffer->get_create_info().size;
+	};
+	add(gpu.triangle_setup, cpu.triangle_setup);
+	add(gpu.attribute_setup, cpu.attribute_setup);
+	add(gpu.derived_setup, cpu.derived_setup);
+	add(gpu.scissor_setup, cpu.scissor_setup);
+	add(gpu.static_raster_state, cpu.static_raster_state);
+	add(gpu.depth_blend_state, cpu.depth_blend_state);
+	add(gpu.tile_info_state, cpu.tile_info_state);
+	add(gpu.state_indices, cpu.state_indices);
+	add(gpu.span_info_offsets, cpu.span_info_offsets);
+	add(gpu.span_info_jobs, cpu.span_info_jobs);
+	return bytes;
 }
 
 bool Renderer::init_internal_upscaling_factor(const RendererOptions &options)
@@ -1287,6 +1317,8 @@ void Renderer::set_rdram(Vulkan::Buffer *buffer, uint8_t *host_rdram, size_t off
 			// If we cannot map RDRAM, we need a staging readback buffer.
 			Vulkan::BufferCreateInfo readback_info = {};
 			readback_info.domain = Vulkan::BufferDomain::CachedCoherentHostPreferCached;
+			// Sized for the default number of passes on their way: no more of them here.
+			num_sync_states = Limits::NumSyncStates;
 			readback_info.size = rdram_size * Limits::NumSyncStates;
 			readback_info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 			incoherent.staging_readback = device->create_buffer(readback_info);
@@ -5321,7 +5353,7 @@ void Renderer::submit_to_queue()
 		}
 	}
 
-	Util::for_each_bit(sync_indices_needs_flush, [&](unsigned bit) {
+	Util::for_each_bit64(sync_indices_needs_flush, [&](unsigned bit) {
 		auto &sync = internal_sync[bit];
 		sync.fence = fence;
 	});
@@ -5387,7 +5419,7 @@ void Renderer::reset_context()
 
 void Renderer::begin_new_context()
 {
-	buffer_instance = (buffer_instance + 1) % Limits::NumSyncStates;
+	buffer_instance = (buffer_instance + 1) % num_sync_states;
 	for (auto &d : deferred_upscaled)
 	{
 		if (d.instance == buffer_instance)
@@ -5408,7 +5440,7 @@ void Renderer::bind_stream_instance()
 	auto &instance = buffer_instances[buffer_instance];
 	auto &sync = internal_sync[buffer_instance];
 
-	if (sync_indices_needs_flush & (1u << buffer_instance))
+	if (sync_indices_needs_flush & (1ull << buffer_instance))
 		submit_to_queue();
 
 	if (sync.fence)
@@ -5416,7 +5448,17 @@ void Renderer::bind_stream_instance()
 		Vulkan::QueryPoolHandle start_ts, end_ts;
 		if (caps.timestamp)
 			start_ts = device->write_calibrated_timestamp();
+		const uint64_t wait_t0 = Util::get_current_time_nsecs();
 		sync.fence->wait();
+		const uint64_t waited = Util::get_current_time_nsecs() - wait_t0;
+		if (waited > 20000)
+		{
+			draw_window().add(DrawWindow::SlotWaits);
+			draw_window().add(DrawWindow::SlotWaitNs, waited);
+			// On the command ring's worker the emulation thread runs on, so it isn't a wait of that thread's.
+			if (joey_emulation_thread)
+				joey_wait_total_ns.fetch_add(waited, std::memory_order_relaxed);
+		}
 		if (caps.timestamp)
 		{
 			end_ts = device->write_calibrated_timestamp();
@@ -6072,7 +6114,7 @@ void Renderer::flush_queues(bool sync_full)
 
 	// bind_stream_instance already waited for this instance's last use.
 	auto &instance = buffer_instances[buffer_instance];
-	sync_indices_needs_flush |= 1u << buffer_instance;
+	sync_indices_needs_flush |= 1ull << buffer_instance;
 
 	ensure_command_buffer();
 
@@ -6119,7 +6161,7 @@ void Renderer::flush_queues(bool sync_full)
 
 			// We're going to keep reading the same data structures, so make sure
 			// we signal fence after upscaled render pass is submitted.
-			sync_indices_needs_flush |= 1u << buffer_instance;
+			sync_indices_needs_flush |= 1ull << buffer_instance;
 		}
 
 		submit_render_pass_upscaled(*stream.cmd);
@@ -6583,7 +6625,7 @@ void Renderer::flush_deferred_upscaled()
 		            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 		            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
 		recording_deferred = nullptr;
-		sync_indices_needs_flush |= 1u << d.instance;
+		sync_indices_needs_flush |= 1ull << d.instance;
 		pending_render_passes_upscaled++;
 		pending_primitives_upscaled += d.num_triangles;
 		deferred_tmem_pool.push_back(std::move(d.tmem_copy));
