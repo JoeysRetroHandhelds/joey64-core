@@ -7770,6 +7770,9 @@ bool init()
 // option change asking for more isn't tried again.
 static unsigned upscale_fit_cap = MaxUpscale;
 
+// Renderers made so far (joey64_rdp_renderers): each brings threads of its own, made on the emulation thread.
+static std::atomic<uint32_t> renderers_made{0};
+
 static bool create_frontend()
 {
 	if (upscale_samples(upscaling) > upscale_samples(upscale_fit_cap))
@@ -7791,6 +7794,7 @@ static bool create_frontend()
 	log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: Using RDRAM size of %u bytes.\n", frontend_rdram_size);
 	frontend.reset(new CommandProcessor(*device, reinterpret_cast<void *>(frontend_rdram),
 				frontend_offset, frontend_rdram_size, frontend_rdram_size / 2, flags));
+	renderers_made.fetch_add(1, std::memory_order_relaxed);
 	active_upscaling = upscaling;
 	TexKeys::init(DRAM, frontend_rdram_size);
 
@@ -8731,6 +8735,13 @@ extern "C" __attribute__((visibility("default"))) uint64_t joey64_rdp_compiling(
 {
 	uint64_t running = uint64_t(Vulkan::joey_compiles_running.load(std::memory_order_relaxed)) & 0xffff;
 	return (Vulkan::joey_compiles_done.load(std::memory_order_relaxed) << 16) | running;
+}
+
+// Joey64: renderers made so far. A change of resolution in play makes one, and its threads start on the emulation thread's
+// own core until the app moves them: seeing this go up, it does so at once.
+extern "C" __attribute__((visibility("default"))) uint32_t joey64_rdp_renderers()
+{
+	return ::RDP::renderers_made.load(std::memory_order_relaxed);
 }
 
 // Joey64: the black border the game leaves around its picture (VI H_START/V_START), for the app to trim:
