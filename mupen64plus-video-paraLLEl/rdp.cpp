@@ -877,6 +877,10 @@ static bool range_wait;
 static const uint8_t range_loads = 16; // a page and SyncFull: then the page's wait, a game that reads it all would fault on every load
 static vector<uint8_t> range_left;
 static unsigned range_waited;
+// Conker reads a word right in front of its depth buffer every frame (0x0e9d7c, the buffer starts at 0x0e9d80): taken as 8 bytes
+// it waited for the whole frame's drawing. N64_RDP_SMART_SIZE=0: 8 bytes for every access, as before 2026-12-26.
+static bool exact_size;
+static unsigned sized_through;
 // The size of a plain LDR/STR; anything else counts as 8 bytes.
 static uint32_t access_bytes(void *uc)
 {
@@ -1395,6 +1399,9 @@ static void on_sync_full()
 			if (range_waited)
 				log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: smart sync: %u loads waited for their own picture, not the page's last (last 600 SyncFulls)\n", range_waited);
 			range_waited = 0;
+			if (sized_through)
+				log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: smart sync: %u accesses next to a picture, not in it, didn't count as reads of it (last 600 SyncFulls)\n", sized_through);
+			sized_through = 0;
 			if (maskcheck)
 			{
 				// Control: how much of RDRAM the mask marks GPU-written right now (a view that always reads 0 shows here).
@@ -1536,6 +1543,13 @@ static void handler(int sig, siginfo_t *info, void *uc)
 		}
 		bool inside = !(precise || debug || emulate) || touches_locked_words(offset, 8);
 		bool single = (precise || debug || emulate) && from_dynarec(uc);
+		if (exact_size && single)
+		{
+			const bool sized = touches_locked_words(offset, access_bytes(uc));
+			if (inside && !sized)
+				sized_through++;
+			inside = sized;
+		}
 		if (cpucopy_answer_on && single && !(locked[offset >> page_shift] & 4) && dynarec_load(uc))
 		{
 			// Stage 2 (N64_RDP_CPUCOPY_ANSWER): foir's bytes for the page instead of the GPU's. The page turns read-only
@@ -1799,6 +1813,9 @@ static void init(void *rdram_ptr, size_t size, bool host_imported)
 	const char *rgs = getenv("N64_RDP_SMART_RANGE");
 	range_wait = g_rdram_alias && !(rgs && rgs[0] == '0');
 	range_waited = 0;
+	const char *szs = getenv("N64_RDP_SMART_SIZE");
+	exact_size = !(szs && szs[0] == '0');
+	sized_through = 0;
     stamp_high = 0;
     stamp_batches = 0;
     stamp_skipped = 0;
