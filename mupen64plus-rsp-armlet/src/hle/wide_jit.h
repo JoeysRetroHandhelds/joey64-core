@@ -31,6 +31,7 @@ static struct wide_jit {
     struct wide2d_run tr;
     struct wide2d_piece sq[WJ_SQ]; unsigned nsq;        /* the last pieces squeezed into this image, where they were */
     unsigned long tri_on;
+    struct { unsigned at; int flat; } mk[64]; unsigned nmk; int mk0;     /* N64_WIDE_PANEL: from which pair on the projection is the picture's flat one, or a camera; mk0: before the first */
 } g_wj;
 
 static const uint8_t wj_len[64] = {     /* pairs a command */
@@ -107,6 +108,42 @@ static void wj_squeeze(uint32_t *t, int c)
     }
 }
 static int wj_is_flat(uint32_t w0, uint32_t omh) { const unsigned op = w0 >> 24 & 63; return op >= 8 && op < 16 && !(op & 1) && (op & 2) && !(omh & 0x80000u) && (omh >> 20 & 3) < 2; }
+
+/* N64_WIDE_PANEL=1 (set for a game): panels and gauges drawn as triangles with the texture's perspective on, as the world's are. They are told
+ * by the projection the microcode loaded last: the picture's own flat one, 0..320 x 0..240 (Cruis'n Exotica's clock, time and rev counter). */
+static int wj_is_picture(const uint32_t w[16])
+{
+    const int32_t sx = (int32_t)((w[0] & 0xffff0000u) | w[8] >> 16), sy = (int32_t)(w[2] << 16 | (w[10] & 0xffff));
+    const int32_t tx = (int32_t)((w[6] & 0xffff0000u) | w[14] >> 16), ty = (int32_t)(w[6] << 16 | (w[14] & 0xffff));
+    if (((w[1] | w[3] | w[5] | w[9] | w[11] | w[13]) & 0xffff) || (w[7] & 0xffff) != 1 || (w[15] & 0xffff))
+        return 0;                                       /* (W is 1 all over) */
+    if (((w[0] | w[8]) & 0xffff) || ((w[2] | w[10]) >> 16))
+        return 0;
+    return abs(sx - 65536 / 160) <= 4 && abs(abs(sy) - 65536 / 120) <= 4 && abs(tx + 65536) <= 1024 && abs(abs(ty) - 65536) <= 1024;
+}
+/* a projection was loaded: flat 1 the picture's flat one, 0 a camera */
+static void wj_mark(int flat)
+{
+    if (!g_wj.on || (g_wj.nmk ? g_wj.mk[g_wj.nmk - 1].flat : g_wj.mk0) == flat)
+        return;
+    if (g_wj.nmk == 64) {                               /* (too many: the rest are taken for the world's) */
+        g_wj.mk[63].flat = 0;
+        return;
+    }
+    g_wj.mk[g_wj.nmk].at = g_wj.n; g_wj.mk[g_wj.nmk++].flat = flat;
+}
+static int wj_marked(unsigned i)
+{
+    int f = g_wj.mk0;
+    for (unsigned k = 0; k < g_wj.nmk && g_wj.mk[k].at <= i; k++) f = g_wj.mk[k].flat;
+    return f;
+}
+/* the triangle at pair i is one of a flat picture */
+static int wj_flat_at(unsigned i, uint32_t omh)
+{
+    const uint32_t w0 = g_wj.w[2 * i];
+    return wj_is_flat(w0, omh) || (g_wide_panel && wj_is_flat(w0, omh & ~0x80000u) && wj_marked(i));
+}
 
 /* Its corners are at different depths (the texture's W changes over it): a camera drew it, and that one is squeezed already (NBA Live 99's team
  * badges; with the perspective off, Indiana Jones' bubbles and spray). A flat picture's W is the same all over. */
@@ -229,7 +266,7 @@ static void wj_run(unsigned i, uint32_t omh)
             break;
         else if (op >= 8 && op < 16) {
             struct wide2d_piece *p = &q->p[q->np], *l = p - 1;
-            if (!wj_is_flat(t[0], omh) || wj_deep(t))
+            if (!wj_flat_at(i, omh) || wj_deep(t))
                 break;
             *p = wj_box(t);
             p->id = (uint16_t)q->n;
@@ -306,7 +343,7 @@ static void wj_flush(void)
             int sq = 0;
             memcpy(v, t, len * 8);
             wide2d_commit();
-            if (g_om_seen && wj_is_flat(t[0], g_omh) && !wj_deep(t) && !wide2d_offscreen()) {
+            if (g_om_seen && wj_flat_at(i, g_omh) && !wj_deep(t) && !wide2d_offscreen()) {
                 if (!run) {
                     wj_run(i, g_omh);
                     run = (unsigned)g_wj.tr.np;
@@ -370,6 +407,10 @@ static void wj_flush(void)
         wj_send(g_wj.o, g_wj.on_);
     memmove(g_wj.w, g_wj.w + 2 * g_wj.scan, (size_t)(g_wj.n - g_wj.scan) * 8);
     g_wj.n -= g_wj.scan;
+    { unsigned k = 0, m = 0;
+      for (; k < g_wj.nmk && g_wj.mk[k].at <= g_wj.scan; k++) g_wj.mk0 = g_wj.mk[k].flat;
+      for (; k < g_wj.nmk; k++, m++) { g_wj.mk[m] = g_wj.mk[k]; g_wj.mk[m].at -= g_wj.scan; }
+      g_wj.nmk = m; }
     g_wj.scan = 0;
     g_w2s.vp_sx = vp[0]; g_w2s.vp_tx = vp[1]; g_w2s.vp_sy = vp[2]; g_w2s.vp_ty = vp[3]; g_w2s.vw[2] = vp[4]; g_w2s.scr = vp[5]; g_sq2d = vp[6]; g_ortho_pending = vp[7];
 }

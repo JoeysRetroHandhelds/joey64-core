@@ -166,6 +166,7 @@ struct wide2d_state {
 extern struct wide2d_state g_w2s;
 extern int g_wide_bd;                   /* a painted board is shown (wide_board.h) */
 extern int g_wide_edge;                 /* N64_WIDE_EDGE=1 or 2, set for a game: wide2d_edge */
+extern int g_wide_panel;                /* N64_WIDE_PANEL=1, set for a game (wide_jit.h) */
 extern int g_wide_bar;                  /* N64_WIDE_BAR=1, set for a game: a low band from side to side is its status bar and moves as one item with what is on it (Goemon) */
 extern int g_wide_ink;                  /* N64_WIDE_INK: letters drawn column by column at native 1x (wide2d_ink): 1 every one (set for a game), 2 (unset) those with strokes one pixel wide, 0 none */
 extern int g_wide_wall;                 /* N64_WIDE_WALL=1, set for a game: what is hung on a background behind the scene belongs to it (Fighters Destiny: wide2d_wall) */

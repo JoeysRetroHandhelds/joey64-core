@@ -20,7 +20,7 @@ static void hle_rdram_write(struct hle_task *t, uint32_t a, const uint32_t *w, u
 
 /* wide2d.h's state (f3d.c's in the core) */
 int32_t g_wide_k = 49152;
-int g_wide2d_cur, g_ortho_pending, g_cc_seen, g_om_seen, g_sq2d, g_om_restore, g_wide_down, g_wide_edge, g_wide_bar, g_wide_wall, g_wide_ink;
+int g_wide2d_cur, g_ortho_pending, g_cc_seen, g_om_seen, g_sq2d, g_om_restore, g_wide_down, g_wide_edge, g_wide_panel, g_wide_bar, g_wide_wall, g_wide_ink;
 uint32_t g_cc0, g_cc1, g_omh, g_oml;
 struct wide2d_counts g_w2;
 struct wide2d_state g_w2s;
@@ -1319,6 +1319,25 @@ static void jit_tests(void)
         wj_add(0x29000000u, 0);
         for (at = 0; at < nfd && (fd[at][0] >> 24 & 63) != 0x0a; at++) { }
         CHECK(at < nfd && (!memcmp(fd[at], t, sizeof(t))) == deep, "a flat triangle, W %d", deep);
+    }
+    /* N64_WIDE_PANEL: with the perspective on, one drawn while the picture's flat projection is loaded is squeezed (Cruis'n Exotica's clock), the
+     * world's before it isn't, nor one a camera drew; it holds over a flush, and off nothing changes */
+    for (int on = 0; on < 2; on++) {
+        static const uint32_t flat[16] = { 0x00000000, 0, 0x0000ffff, 0, 0, 0xffff0000, 0xffff0001, 0x00000001, 0x01990000, 0, 0x0000fddf, 0, 0, 0xfae10000, 0, 0 };
+        uint32_t cam[16]; memcpy(cam, flat, sizeof(cam)); cam[5] = 0xffffffff;
+        CHECK(wj_is_picture(flat) && !wj_is_picture(cam), "the picture's flat projection: %d, a camera: %d", wj_is_picture(flat), wj_is_picture(cam));
+        nfd = 0; g_wide_panel = on; g_wj.on = 1; g_wj.nmk = 0; g_wj.mk0 = 0; g_wj.nsq = 0;
+        wj_add(0xef080cf0, 0x00504240);
+        for (int k = 0; k < 4; k++) {
+            if (k == 1 || k == 3) wj_mark(k == 1);
+            jit_tri(t, 170, 44 + 40 * k, 190, 56 + 40 * k, 1); t[8 + 1] = 0x7fff0000u;      /* (clear of the others: one on a squeezed piece follows it) */
+            for (int i = 0; i < 12; i++) wj_add(t[2 * i], t[2 * i + 1]);
+            if (k == 1) wj_flush();
+        }
+        wj_add(0x29000000u, 0);
+        for (int k = 0, n = 0; k < (int)nfd; k++)
+            if ((fd[k][0] >> 24 & 63) == 0x0a) { jit_tri(t, 170, 44 + 40 * n, 190, 56 + 40 * n, 1); t[8 + 1] = 0x7fff0000u; CHECK(!memcmp(fd[k], t, sizeof(t)) == !(on && (n == 1 || n == 2)), "panel %d, triangle %d", on, n); n++; k += 11; }
+        g_wide_panel = g_wj.on = 0;
     }
     wj_add(0xef080cf0, 0x00504240); wj_flush();
     /* a task that ends inside a command: its start goes out, the rest straight on */
