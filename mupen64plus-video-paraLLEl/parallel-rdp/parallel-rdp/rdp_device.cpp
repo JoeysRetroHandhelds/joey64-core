@@ -794,6 +794,93 @@ bool CommandProcessor::forward_register(uint32_t addr, uint32_t len, uint64_t va
 	return true;
 }
 
+// Joey64 kept pictures (the async guard's small pictures): see rdp_device.hpp. The worker writes a kept page's copy-backs into
+// keep_live as well (before the forwarded bytes are left out), and at the next timeline signal the pages it wrote go to
+// keep_done, so a reader only ever sees whole pictures, with their own mask: keep_mask already has the bytes of copy-backs
+// that aren't in keep_done yet. All under forward_lock; the buffers are RDRAM sized and only
+// their used pages are ever touched.
+namespace
+{
+constexpr uint32_t keep_bytes = 0x800000, keep_pages = keep_bytes >> 12;
+static std::atomic<uint8_t> keep_page[keep_pages]; // set by the emulation thread, read by the worker
+static std::atomic<bool> keep_on{false};
+static uint8_t *keep_live, *keep_mask; // mask: bytes the GPU has drawn since the page was first kept
+static uint8_t *keep_done, *keep_done_mask; // both as of the last signal
+static uint64_t keep_value[keep_pages]; // the timeline value whose picture is in keep_done, 0 = none
+static bool keep_dirty[keep_pages];
+static std::vector<uint32_t> keep_dirty_list;
+}
+
+void CommandProcessor::keep_reset(bool on)
+{
+	std::lock_guard<std::mutex> hold(forward_lock);
+	if (on && !keep_live)
+	{
+		keep_live = static_cast<uint8_t *>(calloc(keep_bytes, 1));
+		keep_done = static_cast<uint8_t *>(calloc(keep_bytes, 1));
+		keep_mask = static_cast<uint8_t *>(calloc(keep_bytes, 1));
+		keep_done_mask = static_cast<uint8_t *>(calloc(keep_bytes, 1));
+	}
+	for (uint32_t p = 0; p < keep_pages; p++)
+	{
+		if (keep_page[p].load(std::memory_order_relaxed))
+			for (uint8_t *mask : { keep_mask, keep_done_mask })
+				if (mask)
+					memset(mask + (size_t(p) << 12), 0, 0x1000);
+		keep_page[p].store(0, std::memory_order_relaxed);
+		keep_value[p] = 0;
+		keep_dirty[p] = false;
+	}
+	keep_dirty_list.clear();
+	keep_on = on && keep_live && keep_done && keep_mask && keep_done_mask;
+}
+
+void CommandProcessor::keep_picture(uint32_t page)
+{
+	if (page < keep_pages)
+		keep_page[page].store(1, std::memory_order_release);
+}
+
+bool CommandProcessor::keep_serve(uint8_t *rdram_base, KeepSpan *spans, size_t count)
+{
+	// Waits for a copy-back the worker is doing right now, so none is half done when the kept bytes go in, and holds off the
+	// next signal, so all spans come from the same pictures.
+	std::lock_guard<std::mutex> hold(forward_lock);
+	if (!forward_on || !keep_on)
+		return false;
+	uint64_t landed = 0; // the newest value found landed: the same answer for every span of it
+	for (size_t s = 0; s < count; s++)
+	{
+		KeepSpan &k = spans[s];
+		k.kept = 0;
+		if (!k.len || uint64_t(k.addr) + k.len > keep_bytes)
+			return false;
+		if (k.value <= landed || timeline_reached(k.value))
+		{
+			landed = std::max(landed, k.value);
+			continue;
+		}
+		k.kept = keep_value[k.addr >> 12];
+		if (!k.kept)
+			return false;
+		// Every byte, not only some of a block: one the kept picture doesn't have would come from RDRAM, before or after
+		// the late copy-back, and that copy-back leaves the whole span alone from here on.
+		if (memchr(keep_done_mask + k.addr, 0, k.len))
+			return false;
+	}
+	for (size_t s = 0; s < count; s++)
+	{
+		KeepSpan &k = spans[s];
+		if (k.value <= landed)
+			k.kept = 0; // it has landed after all: RDRAM is right as it is
+		if (!k.kept)
+			continue;
+		forward_list.push_back({ k.addr, k.len, k.value });
+		memcpy(rdram_base + k.addr, keep_done + k.addr, k.len);
+	}
+	return true;
+}
+
 // Joey64 depth snapshots (N64_PD_ZOLD, 2026-12-11): see rdp_device.hpp. The fence worker takes a requested
 // snapshot when it runs the timeline signal it belongs to: it runs copy-backs and signals in queue order, so at that
 // point every copy-back before the signal has landed and none after it has. Slots are a seqlock: tag 0 while one is
@@ -1833,23 +1920,25 @@ void CommandProcessor::enqueue_command_direct(unsigned, const uint32_t *words)
 
 	case Op::MetaRaState:
 	{
-		bool restore = words[1] != 0;
+		const bool restore = (words[1] & 1u) != 0;
+		const unsigned slot = std::min(words[1] >> 1, RaSlots - 1);
+		auto &saved = ra_saved[slot];
 		if (!restore)
 		{
-			ra_saved.scissor_state = scissor_state;
-			ra_saved.static_state = static_state;
-			ra_saved.depth_blend = depth_blend;
-			ra_saved.texture_image = texture_image;
-			ra_saved.valid = true;
+			saved.scissor_state = scissor_state;
+			saved.static_state = static_state;
+			saved.depth_blend = depth_blend;
+			saved.texture_image = texture_image;
+			saved.valid = true;
 		}
-		else if (ra_saved.valid)
+		else if (saved.valid)
 		{
-			scissor_state = ra_saved.scissor_state;
-			static_state = ra_saved.static_state;
-			depth_blend = ra_saved.depth_blend;
-			texture_image = ra_saved.texture_image;
+			scissor_state = saved.scissor_state;
+			static_state = saved.static_state;
+			depth_blend = saved.depth_blend;
+			texture_image = saved.texture_image;
 		}
-		renderer.ra_state(restore);
+		renderer.ra_state(restore, slot);
 		break;
 	}
 
@@ -1908,11 +1997,11 @@ void CommandProcessor::set_skip_upscaled(bool skip)
 	enqueue_command_inner(2, words);
 }
 
-void CommandProcessor::ra_state(bool restore)
+void CommandProcessor::ra_state(bool restore, unsigned slot)
 {
 	const uint32_t words[2] = {
 		uint32_t(Op::MetaRaState) << 24u,
-		restore ? 1u : 0u,
+		(restore ? 1u : 0u) | (slot << 1),
 	};
 	enqueue_command_inner(2, words);
 }
@@ -2345,6 +2434,23 @@ void CommandProcessor::FenceExecutor::perform_work(CoherencyOperation &work)
 		{
 			auto *mapped_data = static_cast<uint8_t *>(device->map_host_buffer(*work.src, MEMORY_ACCESS_READ_BIT, copy.src_offset, copy.size));
 			auto *mapped_mask = static_cast<uint8_t *>(device->map_host_buffer(*work.src, MEMORY_ACCESS_READ_BIT, copy.mask_offset, copy.size));
+			if (forwarding && keep_on)
+			{
+				for (size_t at = 0; at < copy.size; at += 0x1000)
+				{
+					const size_t p = (copy.dst_offset + at) >> 12;
+					if (p >= keep_pages || !keep_page[p].load(std::memory_order_acquire))
+						continue;
+					const size_t n = std::min<size_t>(0x1000, copy.size - at);
+					masked_memcpy(keep_live + copy.dst_offset + at, mapped_data + at, mapped_mask + at, n);
+					masked_memcpy(keep_mask + copy.dst_offset + at, mapped_mask + at, mapped_mask + at, n);
+					if (!keep_dirty[p])
+					{
+						keep_dirty[p] = true;
+						keep_dirty_list.push_back(uint32_t(p));
+					}
+				}
+			}
 			if (forwarding && !forward_list.empty())
 			{
 				const size_t lo = copy.dst_offset, hi = copy.dst_offset + copy.size;
@@ -2382,6 +2488,20 @@ void CommandProcessor::FenceExecutor::perform_work(CoherencyOperation &work)
 #ifdef __SSE2__
 		_mm_mfence();
 #endif
+	}
+
+	// Kept pictures: a signal means every draw before it has landed.
+	if (work.timeline_value && keep_on.load(std::memory_order_acquire))
+	{
+		std::lock_guard<std::mutex> hold(forward_lock);
+		for (uint32_t p : keep_dirty_list)
+		{
+			memcpy(keep_done + (size_t(p) << 12), keep_live + (size_t(p) << 12), 0x1000);
+			memcpy(keep_done_mask + (size_t(p) << 12), keep_mask + (size_t(p) << 12), 0x1000);
+			keep_value[p] = work.timeline_value;
+			keep_dirty[p] = false;
+		}
+		keep_dirty_list.clear();
 	}
 }
 

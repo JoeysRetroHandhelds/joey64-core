@@ -786,6 +786,15 @@ static int loop_reg(int i, int r, int hr)
 static int rsv_raises(int i);
 #endif
 
+/* BLTZAL/BGEZAL ("bal" too) whose delay slot reads or writes $ra: the link is there before the delay slot runs, so the
+ * branch must be assembled in order (link, test, delay slot). Out of order the delay slot read the old $ra and the link
+ * then overwrote its result. libdragon's aPLib decompressor returns through "bal; addiu $ra,$ra,-16" and never came back. */
+static int link_in_ds(int i)
+{
+  return itype[i]==SJUMP&&rt1[i]==31&&rs1[i]!=31&&
+         (rs1[i+1]==31||rs2[i+1]==31||rt1[i+1]==31||rt2[i+1]==31);
+}
+
 // Basic liveness analysis for MIPS registers
 static void unneeded_registers(int istart,int iend,int r)
 {
@@ -2814,6 +2823,18 @@ void dynarec_gen_interrupt(void);
 void *get_addr(u_int vaddr);
 void *get_addr_ht(u_int vaddr);
 static int drc_hot = -1, drc_force;
+
+/* Joey64 (2026-12-18, BattleTryst, report 2817): LL, LLD, SC and SCD have no dynarec code (type NI, and not among
+ * the opcodes rsv_assemble raises), so they compiled to nothing: LLD never loaded and SCD neither stored nor set its
+ * result. libdragon's atomics (its rand() state, lld/scd until scd succeeds) then spun for good with interrupts off
+ * after the first frame. They run in the pure interpreter instead (its LL bit; ERET clears it in both cores): a
+ * block ends before one (pass 1), the lookup of its address always comes here (drc_cold), and drc_interp_block runs
+ * it whatever the interrupt margin. One in a branch delay slot of a compiled block still compiles to nothing. */
+static int drc_is_llsc(u_int op)
+{
+  u_int p = op >> 26;
+  return p == 0x30 || p == 0x34 || p == 0x38 || p == 0x3C;
+}
 static unsigned char drc_heat[65536];
 
 static int drc_in_rdram(u_int a)
@@ -2825,9 +2846,18 @@ static int drc_thread_on(void);
 static int drc_thread_cold(u_int vaddr);
 static void drc_service(void);
 
+/* 1: vaddr holds an LL, LLD, SC or SCD, which has no compiled code: it always runs in the interpreter. */
+static int drc_llsc_at(u_int vaddr)
+{
+  if (drc_force || (vaddr & 3) || !drc_in_rdram(vaddr)) return 0;
+  uint32_t* op = fast_mem_access(&g_dev.r4300, vaddr);
+  return op && drc_is_llsc(*op);
+}
+
 /* 1: run vaddr in the interpreter this time; 0: compile it. */
 static int drc_cold(u_int vaddr)
 {
+  if (drc_llsc_at(vaddr)) return 1;
   if (drc_thread_on() > 0) return drc_thread_cold(vaddr);
   if (drc_hot < 0) {
     const char* e = getenv("N64_DRC_HOT");
@@ -2889,6 +2919,12 @@ static int drc_classify(struct r4300_core* r4300, u_int op)
     return drc_mem_ok(r4300, op) ? 3 : 0;
   case 0x31: case 0x35: case 0x39: case 0x3D:
     return drc_cu1(r4300) && drc_mem_ok(r4300, op) ? 3 : 0;
+  case 0x30: case 0x38: {                                        /* LL SC (drc_is_llsc): RDRAM's last word too */
+    u_int a = (u_int)r4300_regs(r4300)[(op >> 21) & 31] + (u_int)(int)(short)op;
+    return drc_in_rdram(a) ? 3 : 0;
+  }
+  case 0x34: case 0x3C:                                          /* LLD SCD */
+    return drc_mem_ok(r4300, op) ? 3 : 0;
   default:
     return 0;                                                     /* COP0, COP2, CACHE, LL/SC, reserved */
   }
@@ -2961,7 +2997,8 @@ void *drc_interp_block(void)
     if (k == 0) { why = drc_why(r4300, op); break; }
     if (k == 2 && !drc_branch_ok(r4300, at, op)) { why = 8; break; }
     /* the count this adds (up to the delay slot), plus a margin, must stay short of the next interrupt */
-    if ((int64_t)(((at + 8 - r4300->cp0.last_addr) >> 2) + 4) * cpo >= -(int64_t)*cc) { why = 9; break; }
+    if (!(n == 0 && drc_is_llsc(op)) &&
+        (int64_t)(((at + 8 - r4300->cp0.last_addr) >> 2) + 4) * cpo >= -(int64_t)*cc) { why = 9; break; }
     pure_interp_step(r4300);
     n++;
     if (k == 2 || r4300->interp_PC.addr != at + 4 || *cc >= 0) break; /* branched, an exception, or due */
@@ -2995,6 +3032,7 @@ void *drc_interp_block(void)
  * thread waits, as it did on its own. */
 #include <pthread.h>
 #include <time.h>
+#include <sys/resource.h>
 enum { DRC_T_IDLE, DRC_T_JOB, DRC_T_FRONT_DONE, DRC_T_GRANT };
 #define DRC_DROPPED 0x7777
 static int drc_thread = -1;
@@ -3028,6 +3066,16 @@ static void *drc_worker(void *arg)
 {
   (void)arg;
   { const char *joey_tn = getenv("N64_THREAD_NAMES"); if (joey_tn && *joey_tn == '1') pthread_setname_np(pthread_self(), "j64-drc"); }
+  /* Dev N64_DRC_NICE=<n>: the worker's own priority. It is started by the emulation thread and inherits its nice (-19
+   * in Joey64), so on a core they share (the fastest one parked, no split) neither gives way to the other. */
+  {
+    const char *e = getenv("N64_DRC_NICE");
+    if (e && *e) {
+      int n = atoi(e);
+      int r = setpriority(PRIO_PROCESS, 0, n);
+      DebugMessage(M64MSG_INFO, "dynarec: compile thread priority %d (%s)", n, r == 0 ? "ok" : "refused");
+    }
+  }
   drc_on_worker = 1;
   pthread_mutex_lock(&drc_mx);
   for (;;) {
@@ -3127,6 +3175,10 @@ static void drc_service(void)
     if (len > MAXBLOCK * 4) len = MAXBLOCK * 4;
     memcpy(drc_snap, (const char *)drc_rdram_ro() + off, len);
     memset((char *)drc_snap + len, 0, sizeof(drc_snap) - len);
+    /* Never a block that starts at an LL or SC (drc_llsc_at): a block list written before those ran in the interpreter
+     * holds such blocks, and once compiled the lookups find them, so the loop around the LL never ends (the FF7 demo
+     * after New Game, 801444c0). */
+    if (drc_is_llsc(drc_snap[0])) continue;
     drc_job_addr = a;
     drc_job_async = 1;
     drc_job_using_tlb = using_tlb;
@@ -3137,10 +3189,27 @@ static void drc_service(void)
   pthread_mutex_unlock(&drc_mx);
 }
 
+/* Dev N64_DRC_SETTLE_MS=<ms>: for that long after every block was thrown away (a state load) blocks are compiled at
+ * once, as without the thread. Nothing is compiled then, so the frame after a load ran almost all in the interpreter:
+ * Amped Up's first frames took 250 ms with the thread, 120 ms without it (Adreno 650 device, 2x). */
+static double drc_settle_until;
+static void drc_settle_start(void)
+{
+  static int ms = -1;
+  if (ms < 0) { const char *e = getenv("N64_DRC_SETTLE_MS"); ms = e && *e ? atoi(e) : 0; if (ms < 0) ms = 0; }
+  if (drc_thread <= 0 || !ms) return;
+  if (!drc_settle_until) DebugMessage(M64MSG_INFO, "dynarec: compiling at once for %d ms after a full invalidation", ms);
+  drc_settle_until = drc_ms() + ms;
+}
+
 /* 1: the block is queued (or already is): run it in the interpreter meanwhile. 0: compile it now. */
 static int drc_thread_cold(u_int vaddr)
 {
   if (drc_force || (vaddr & 3) || !drc_in_rdram(vaddr)) return 0;
+  if (drc_settle_until > 1) {
+    if (drc_ms() < drc_settle_until) return 0;
+    drc_settle_until = 1; /* over, and said once */
+  }
   unsigned char *q = &drc_queued[((vaddr >> 2) ^ (vaddr >> 18)) & 0xFFFF];
   if (*q == 2) return 0;          /* its queued compile bailed: compile it now */
   if (!*q) {
@@ -3333,6 +3402,13 @@ void new_dynarec_blocklist_tick(void)
       DebugMessage(M64MSG_INFO, "dynarec: block list: code cache half full (%d KB) after %u early compiles; no more early compiles this session",
         (int)(used >> 10), blk_queued);
     }
+  }
+  /* Not while blocks are compiled at once after a full invalidation (N64_DRC_SETTLE_MS): a compile the emulation thread
+   * waits for first waits for the early one in flight. N64_DRC_SETTLE_LIST=1: early compiles then too (dev, A/B). */
+  if (drc_settle_until > 1 && now < drc_settle_until) {
+    static int all = -1;
+    if (all < 0) { const char *l = getenv("N64_DRC_SETTLE_LIST"); all = l && *l == '1'; if (!all) DebugMessage(M64MSG_INFO, "dynarec: block list: no early compiles while blocks are compiled at once"); }
+    if (!all) return;
   }
   int checked, queued = 0;
   for (checked = 0; checked < 512 && blk_n > 0 && !blk_full && queued < 8 && ((drc_qt - drc_qh) & 4095) < 4; checked++) {
@@ -3626,6 +3702,10 @@ void *get_addr_32(u_int vaddr,u_int flags)
     return (void*)(((intptr_t)head->clean_addr-(intptr_t)base_addr)+(intptr_t)base_addr_rx);
   }
 
+#if NEW_DYNAREC == NEW_DYNAREC_ARM64
+  /* an ERET back to an LL or SC the interrupt came in front of */
+  if(drc_llsc_at(vaddr)) { r4300->new_dynarec_hot_state.pcaddr=vaddr; return (void*)drc_interp_stub; }
+#endif
   int r=new_recompile_block(vaddr);
   if(r==0) return get_addr(vaddr);
   // Execute in unmapped page, generate pagefault execption
@@ -3799,6 +3879,7 @@ static void invalidate_all_pages(void)
 {
 #if NEW_DYNAREC == NEW_DYNAREC_ARM64
   drc_drain();
+  drc_settle_start();
 #endif
   u_int page;
   drc_stat_inv_all++;
@@ -5940,6 +6021,10 @@ static void do_readstub(int n)
       if(rth>=0) emit_readword((intptr_t)&g_dev.r4300.new_dynarec_hot_state.rdword+4,rth);
     }
   }
+  // The read may have added an interrupt event (64DD status), which moves the cycle count: load it back, as after a write
+  if(cc>=0) {
+    emit_loadreg(CCREG,cc);
+  }
   emit_jmp(stubs[n][2]); // return address
 }
 
@@ -6051,6 +6136,9 @@ static void inline_readstub(int type, int i, u_int addr_const, char addr, struct
       emit_readword((intptr_t)&g_dev.r4300.new_dynarec_hot_state.rdword,rt);
       if(rth>=0) emit_readword((intptr_t)&g_dev.r4300.new_dynarec_hot_state.rdword+4,rth);
     }
+  }
+  if(cc>=0) {
+    emit_loadreg(CCREG,cc); // as in do_readstub
   }
 }
 
@@ -10672,6 +10760,8 @@ static int new_recompile_block_once(int addr)
 #if NEW_DYNAREC == NEW_DYNAREC_ARM64
     /* Joey64 (audit 3 part 6b L3): the shorter block of a retry (drc_cap), never between a branch and its delay slot */
     if (i>=drc_cap-1&&itype[i]!=UJUMP&&itype[i]!=CJUMP&&itype[i]!=SJUMP&&itype[i]!=RJUMP&&itype[i]!=FJUMP) done=1;
+    /* Joey64 (2026-12-18): LL/LLD/SC/SCD run in the interpreter (drc_is_llsc): end the block before one */
+    if (start+i*4+4<pagelimit&&drc_is_llsc(source[i+1])&&itype[i]!=UJUMP&&itype[i]!=CJUMP&&itype[i]!=SJUMP&&itype[i]!=RJUMP&&itype[i]!=FJUMP) done=1;
 #endif
     // Stop if we're compiling junk
     if(itype[i]==NI&&opcode[i]==0x11) {
@@ -11147,14 +11237,13 @@ static int new_recompile_block_once(int addr)
             if (rt1[i]==31) { // BLTZAL/BGEZAL
               alloc_reg(&current,i,31);
               dirty_reg(&current,31);
-              assert(rs1[i+1]!=31&&rs2[i+1]!=31);
               //#ifdef REG_PREFETCH
               //alloc_reg(&current,i,PTEMP);
               //#endif
               //current.is32|=1LL<<rt1[i];
             }
-            if(rs1[i]&&(rs1[i]==rt1[i+1]||rs1[i]==rt2[i+1])) {
-              // The delay slot overwrites the branch condition.
+            if((rs1[i]&&(rs1[i]==rt1[i+1]||rs1[i]==rt2[i+1]))||link_in_ds(i)) {
+              // The delay slot overwrites the branch condition, or uses the link.
               // Allocate the branch condition registers instead.
               current.isconst=0;
               current.wasconst=0;
@@ -11532,8 +11621,8 @@ static int new_recompile_block_once(int addr)
           {
             alloc_cc(&current,i-1);
             dirty_reg(&current,CCREG);
-            if(rs1[i-1]==rt1[i]||rs1[i-1]==rt2[i]) {
-              // The delay slot overwrote the branch condition
+            if(rs1[i-1]==rt1[i]||rs1[i-1]==rt2[i]||link_in_ds(i-1)) {
+              // The delay slot overwrote the branch condition, or uses the link
               // Delay slot goes after the test (in order)
               current.u=branch_unneeded_reg[i-1]&~((1LL<<rs1[i])|(1LL<<rs2[i]));
               current.uu=branch_unneeded_reg_upper[i-1]&~((1LL<<us1[i])|(1LL<<us2[i]));

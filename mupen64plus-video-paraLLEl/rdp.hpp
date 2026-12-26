@@ -32,7 +32,7 @@ void ra_settle(); // run-ahead's take and put back: smart_settle, or a wait for 
 void state_settle(); // before any other savestate, load or a hard reset: all queued work done and in RDRAM
 void set_hidden_frame(int av);
 void drop_pending_commands();
-void ra_state(bool restore);
+void ra_state(bool restore, unsigned slot = 0);
 void state_scissor_save(uint32_t *words); // the game's last SetScissor (2 words) for a savestate
 void state_scissor_load(const uint32_t *words); // null: a state from before 1.11
 void reset_scissor(); // a new game
@@ -43,6 +43,8 @@ extern unsigned height;
 extern unsigned upscaling;
 extern unsigned overscan;
 extern unsigned downscaling_steps;
+extern bool synchronous_wanted; // the option; synchronous is what runs (see apply_synchronous)
+void apply_synchronous();
 extern bool synchronous, divot_filter, gamma_dither, vi_aa, vi_scale, dither_filter, interlacing;
 extern bool native_texture_lod, native_tex_rect, super_sampled_read_back, super_sampled_dither;
 extern bool frame_valid;

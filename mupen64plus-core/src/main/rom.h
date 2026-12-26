@@ -56,6 +56,7 @@ typedef struct _rom_params
 extern m64p_rom_header   ROM_HEADER;
 extern rom_params        ROM_PARAMS;
 extern m64p_rom_settings ROM_SETTINGS;
+extern int               ROM_LIBDRAGON; /* 1: the ROM starts with libdragon's own boot code (homebrew) */
 
 /* Supported rom compressiontypes. */
 enum 
