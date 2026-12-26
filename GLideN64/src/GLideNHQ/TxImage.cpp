@@ -85,7 +85,7 @@ TxImage::readPNG(FILE* fp, int* width, int* height, ColorFormat *format)
 
 	png_structp png_ptr;
 	png_infop info_ptr;
-	uint8 *image = nullptr;
+	uint8 *volatile image = nullptr; /* set after setjmp, freed when an error comes back to it */
 	int bit_depth, color_type, interlace_type, compression_type, filter_type,
 			row_bytes, o_width, o_height, num_pas;
 
@@ -100,6 +100,14 @@ TxImage::readPNG(FILE* fp, int* width, int* height, ColorFormat *format)
 
 	if (!getPNGInfo(fp, &png_ptr, &info_ptr)) {
 		INFO(80, wst("error reading png file! png image is corrupt.\n"));
+		return nullptr;
+	}
+
+	/* getPNGInfo's own setjmp ended with that function: errors from here on (a cut-off or damaged file) come here */
+	if (setjmp(png_jmpbuf(png_ptr))) {
+		INFO(80, wst("error reading png file! png image is corrupt.\n"));
+		png_destroy_read_struct(&png_ptr, &info_ptr, nullptr);
+		free(image);
 		return nullptr;
 	}
 
@@ -219,8 +227,7 @@ TxImage::readPNG(FILE* fp, int* width, int* height, ColorFormat *format)
 			}
 		}
 
-		/* read rest of the info structure */
-		png_read_end(png_ptr, info_ptr);
+		/* the picture is whole: the chunks after it are not used, so damage there does not matter (no png_read_end) */
 
 		*width = (row_bytes >> 2);
 		*height = o_height;
