@@ -883,6 +883,26 @@ static uint32_t access_bytes(void *uc)
 #endif
 	return 8;
 }
+#if defined(__aarch64__)
+// The address a general-register LDR/STR (unsigned immediate, register offset or unscaled immediate) starts at.
+static uintptr_t access_address(const ucontext_t *uc, uint32_t insn)
+{
+	auto &mc = uc->uc_mcontext;
+	const uint32_t rn = (insn >> 5) & 31, rm = (insn >> 16) & 31, size = insn >> 30;
+	const uint64_t base = rn == 31 ? mc.sp : mc.regs[rn];
+	if (((insn >> 24) & 3) == 1)
+		return uintptr_t(base + (uint64_t((insn >> 10) & 0xfff) << size));
+	if (!((insn >> 21) & 1))
+		return uintptr_t(base + int64_t(int32_t(insn << 11) >> 23));
+	uint64_t index = rm == 31 ? 0 : mc.regs[rm];
+	const uint32_t option = (insn >> 13) & 7;
+	if (option == 2)
+		index = uint32_t(index);
+	else if (option == 6)
+		index = uint64_t(int64_t(int32_t(uint32_t(index))));
+	return uintptr_t(base + (index << (((insn >> 12) & 1) ? size : 0)));
+}
+#endif
 // Does the faulting AArch64 load or store at the PC for [offset, offset + size) through the alias and steps past it.
 // Only LDR/STR (and LDRS*) with an unsigned immediate, a register offset or an unscaled immediate, general registers,
 // no writeback, and an access aligned to its size (so it can't run into the next page). Anything else: false.
@@ -909,6 +929,10 @@ static bool emulate_access(void *uc, uint32_t offset, const uint8_t *blk = nullp
 	uint32_t size = insn >> 30, opc = (insn >> 22) & 3, rt = insn & 31;
 	uint32_t bytes = 1u << size;
 	if ((offset & (bytes - 1)) || offset + bytes > rdram_size)
+		return false;
+	// An unaligned access over a page edge can fault on its second page, with that page's first byte as the address: it
+	// started before it, so its bytes aren't the ones at offset. Wait and retry it instead.
+	if (bytes > 1 && !(offset & 0xfff) && access_address(static_cast<const ucontext_t *>(uc), insn) != reinterpret_cast<uintptr_t>(rdram) + offset)
 		return false;
 	if (size == 3 && opc >= 2)
 		return false; // PRFM and the like
