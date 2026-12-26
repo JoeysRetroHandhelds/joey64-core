@@ -16,6 +16,7 @@
 struct hle_task { uint8_t *rdram; };
 static uint32_t hle_rd32(const struct hle_task *t, uint32_t a) { return *(const uint32_t *)(t->rdram + (a & 0x7ffffc)); }
 static void hle_rdram_write(struct hle_task *t, uint32_t a, const uint32_t *w, uint32_t n) { memcpy(t->rdram + a, w, n); }
+#define HLE_SEEN(t, a, n) ((void)0) /* hle.h: what a task read, for interpolation */
 #include "wide_board.h"
 
 /* wide2d.h's state (f3d.c's in the core) */
