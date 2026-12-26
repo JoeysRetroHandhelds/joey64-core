@@ -2995,6 +2995,7 @@ void *drc_interp_block(void)
  * thread waits, as it did on its own. */
 #include <pthread.h>
 #include <time.h>
+#include <sys/resource.h>
 enum { DRC_T_IDLE, DRC_T_JOB, DRC_T_FRONT_DONE, DRC_T_GRANT };
 #define DRC_DROPPED 0x7777
 static int drc_thread = -1;
@@ -3028,6 +3029,16 @@ static void *drc_worker(void *arg)
 {
   (void)arg;
   { const char *joey_tn = getenv("N64_THREAD_NAMES"); if (joey_tn && *joey_tn == '1') pthread_setname_np(pthread_self(), "j64-drc"); }
+  /* Dev N64_DRC_NICE=<n>: the worker's own priority. It is started by the emulation thread and inherits its nice (-19
+   * in Joey64), so on a core they share (the fastest one parked, no split) neither gives way to the other. */
+  {
+    const char *e = getenv("N64_DRC_NICE");
+    if (e && *e) {
+      int n = atoi(e);
+      int r = setpriority(PRIO_PROCESS, 0, n);
+      DebugMessage(M64MSG_INFO, "dynarec: compile thread priority %d (%s)", n, r == 0 ? "ok" : "refused");
+    }
+  }
   drc_on_worker = 1;
   pthread_mutex_lock(&drc_mx);
   for (;;) {
@@ -3137,10 +3148,27 @@ static void drc_service(void)
   pthread_mutex_unlock(&drc_mx);
 }
 
+/* Dev N64_DRC_SETTLE_MS=<ms>: for that long after every block was thrown away (a state load) blocks are compiled at
+ * once, as without the thread. Nothing is compiled then, so the frame after a load ran almost all in the interpreter:
+ * Amped Up's first frames took 250 ms with the thread, 120 ms without it (Adreno 650 device, 2x). */
+static double drc_settle_until;
+static void drc_settle_start(void)
+{
+  static int ms = -1;
+  if (ms < 0) { const char *e = getenv("N64_DRC_SETTLE_MS"); ms = e && *e ? atoi(e) : 0; if (ms < 0) ms = 0; }
+  if (drc_thread <= 0 || !ms) return;
+  if (!drc_settle_until) DebugMessage(M64MSG_INFO, "dynarec: compiling at once for %d ms after a full invalidation", ms);
+  drc_settle_until = drc_ms() + ms;
+}
+
 /* 1: the block is queued (or already is): run it in the interpreter meanwhile. 0: compile it now. */
 static int drc_thread_cold(u_int vaddr)
 {
   if (drc_force || (vaddr & 3) || !drc_in_rdram(vaddr)) return 0;
+  if (drc_settle_until > 1) {
+    if (drc_ms() < drc_settle_until) return 0;
+    drc_settle_until = 1; /* over, and said once */
+  }
   unsigned char *q = &drc_queued[((vaddr >> 2) ^ (vaddr >> 18)) & 0xFFFF];
   if (*q == 2) return 0;          /* its queued compile bailed: compile it now */
   if (!*q) {
@@ -3333,6 +3361,13 @@ void new_dynarec_blocklist_tick(void)
       DebugMessage(M64MSG_INFO, "dynarec: block list: code cache half full (%d KB) after %u early compiles; no more early compiles this session",
         (int)(used >> 10), blk_queued);
     }
+  }
+  /* Not while blocks are compiled at once after a full invalidation (N64_DRC_SETTLE_MS): a compile the emulation thread
+   * waits for first waits for the early one in flight. N64_DRC_SETTLE_LIST=1: early compiles then too (dev, A/B). */
+  if (drc_settle_until > 1 && now < drc_settle_until) {
+    static int all = -1;
+    if (all < 0) { const char *l = getenv("N64_DRC_SETTLE_LIST"); all = l && *l == '1'; if (!all) DebugMessage(M64MSG_INFO, "dynarec: block list: no early compiles while blocks are compiled at once"); }
+    if (!all) return;
   }
   int checked, queued = 0;
   for (checked = 0; checked < 512 && blk_n > 0 && !blk_full && queued < 8 && ((drc_qt - drc_qh) & 4095) < 4; checked++) {
@@ -3799,6 +3834,7 @@ static void invalidate_all_pages(void)
 {
 #if NEW_DYNAREC == NEW_DYNAREC_ARM64
   drc_drain();
+  drc_settle_start();
 #endif
   u_int page;
   drc_stat_inv_all++;

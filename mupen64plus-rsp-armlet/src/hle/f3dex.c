@@ -1358,6 +1358,11 @@ static int f3dex_run(struct hle_task *t, const struct hle_ucode *u)
                     if (wide_force((struct f3d_mtx *)(void *)&mp, (int16_t)hle_dm16(t, L->viewport), (int16_t)hle_dm16(t, L->viewport + 2), (int16_t)hle_dm16(t, L->viewport + 8), (int16_t)hle_dm16(t, L->viewport + 10)))
                         f3dex_store_mtx(&mp, t->dmem, L->mvp);
                     wide_forced = 1;
+                } else if (g_wide_k > 0 && ii == 0 && wide_forced != 2) {       /* gSPInsertMatrix */
+                    struct f3dex_mtx mp;
+                    f3dex_load_mtx(&mp, t->dmem, L->mvp, 0);
+                    if (wide_insert((struct f3d_mtx *)(void *)&mp, (unsigned)((int16_t)hle_dm16(t, L->mw_tab) + (int)off - (int)L->mvp), w1))
+                        f3dex_store_mtx(&mp, t->dmem, L->mvp);
                 }
                 break;
             }

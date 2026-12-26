@@ -1,5 +1,5 @@
 /* Joey64 - tests for src/hle/wide.h (automatic geometry widescreen, dev prototype). Build on the PC:
- *   cc -O1 -I src/hle -o /tmp/test_wide tools/wide/test_wide.c src/hle/f3d_vtx_fx.c -lm && /tmp/test_wide
+ *   cc -O1 -I src/hle -o /tmp/test_wide tools/wide/test_wide.c src/hle/f3d_vtx_fx.c -lm -lpthread && /tmp/test_wide
  * Matrices are made as libultra makes them (guPerspectiveF / guOrthoF, then guMtxF2L's s15.16 split). */
 #include <stdio.h>
 #include <string.h>
@@ -9,6 +9,15 @@
 #include "wide_shape.h"
 #include "wide_jit.h"
 
+/* what wide_board.h needs of the core */
+#define M64MSG_INFO 0
+#define M64MSG_WARNING 0
+#define armlet_log(level, ...) ((void)(level))
+struct hle_task { uint8_t *rdram; };
+static uint32_t hle_rd32(const struct hle_task *t, uint32_t a) { return *(const uint32_t *)(t->rdram + (a & 0x7ffffc)); }
+static void hle_rdram_write(struct hle_task *t, uint32_t a, const uint32_t *w, uint32_t n) { memcpy(t->rdram + a, w, n); }
+#include "wide_board.h"
+
 /* wide2d.h's state (f3d.c's in the core) */
 int32_t g_wide_k = 49152;
 int g_wide2d_cur, g_ortho_pending, g_cc_seen, g_om_seen, g_sq2d, g_om_restore, g_wide_down, g_wide_edge, g_wide_bar, g_wide_wall, g_wide_ink;
@@ -16,6 +25,7 @@ uint32_t g_cc0, g_cc1, g_omh, g_oml;
 struct wide2d_counts g_w2;
 struct wide2d_state g_w2s;
 int g_wide_vt;
+int g_wide_bd;
 static uint32_t cap[4096][2];
 static int ncap;
 static int capture(void *c, uint32_t w0, uint32_t w1) { (void)c; cap[ncap][0] = w0; cap[ncap][1] = w1; ncap++; return 0; }
@@ -197,6 +207,47 @@ static int used4(int b)
     g_ortho_pending = 2; g_om_seen = 1; g_oml = 0;
     return wide2d_used4(&mp, (const double (*)[3])v, 28, &src, q);
 }
+/* the same sky under a turned camera, with a haze drawn from the same points: how far (thousandths of half a picture) its corners end from where the
+ * game had them, across and up; the haze's points must stay. what: 1 the sky reaches in to 0.9 only, 2 with depth; -1 when nothing is moved */
+static int cover4(int what)
+{
+    struct f3d_mtx mp;
+    double v[28][3], worst = 0;
+    int16_t in[28][3];
+    struct { int16_t x, y, z; } p[28];
+    const struct wide2d_src src = { 0, 0, 2, 0, dl_rd, dl_seg, 0, 0, 0, 0, { 0 } };
+    /* the camera turned by a, tilted by b, its picture 1.1 and 1.4 by the distance */
+    const double a = 0.7, b = 0.3, X[3] = { cos(a), 0, -sin(a) }, Y[3] = { sin(a) * sin(b), cos(b), cos(a) * sin(b) }, Z[3] = { sin(a) * cos(b), -sin(b), cos(a) * cos(b) };
+    double m[4][4] = { { 0 } }, half = what == 1 ? 0.9 : 0.996;
+    for (int r = 0; r < 3; r++) { m[r][0] = 0.75 * 1.1 * X[r]; m[r][1] = 1.4 * Y[r]; m[r][3] = Z[r]; }
+    m[3][3] = 100;
+    memset(&mp, 0, sizeof(mp));
+    for (int r = 0; r < 4; r++) for (int c = 0; c < 4; c++) { const int32_t q = (int32_t)lrint(m[r][c] * 65536); mp.i[r][c] = (int16_t)(q >> 16); mp.f[r][c] = (uint16_t)q; }
+    for (int i = 0; i < 28; i++) {
+        const int sky = i >= 8 && i < 12;
+        const double w = sky ? 5300 : 3000 + 40 * i, x = (i & 1 ? 1 : -1) * (sky ? half : 1.3) * w / 1.1, y = (i & 2 ? -1 : 1) * (sky ? 0.996 : 0.6) * w / 1.4, z = w - 100;
+        for (int r = 0; r < 3; r++) { in[i][r] = (int16_t)lrint(x * X[r] + y * Y[r] + z * Z[r]); v[i][r] = in[i][r]; }
+        p[i].x = in[i][0]; p[i].y = in[i][1]; p[i].z = in[i][2];
+    }
+    ndl = 0;
+    put(0x0101c038u, 0x5000);
+    put(0x06101612u, 0x00101416u);
+    put(0x06000602u, 0x00000406u);
+    put(0xdf000000u, 0);
+    memset(&g_w2s, 0, sizeof(g_w2s)); g_w2s.vp_sx = 640; g_w2s.vp_tx = 640; g_w2s.vp_sy = 480; g_w2s.vp_ty = 480;
+    g_ortho_pending = 2; g_om_seen = 1; g_oml = what == 2 ? 0x30 : 0;
+    if (wide2d_batch(&mp, (const double (*)[3])v, 28, &src) || !g_w2s.cov)
+        return -1;
+    wide2d_cover_in(&mp, p, 28);
+    for (int i = 0; i < 28; i++) {
+        const double q[3] = { p[i].x, p[i].y, p[i].z };
+        double o[4], g[4];
+        for (int c = 0; c < 4; c++) { o[c] = m[3][c]; g[c] = m[3][c]; for (int r = 0; r < 3; r++) { o[c] += q[r] * m[r][c]; g[c] += v[i][r] * m[r][c]; } }
+        const double k = i >= 8 && i < 12 ? 0.75 : 1;
+        worst = fmax(worst, fmax(fabs(o[0] / o[3] - g[0] / g[3] / k), fabs(o[1] / o[3] - g[1] / g[3])));
+    }
+    return g_w2s.cov ? -2 : (int)ceil(worst * 1000);
+}
 /* the first column (n corners at x, h high) of a grid through an orthographic projection whose list can't be read: whether it stays as it is */
 static int column(double x, double h, int n)
 {
@@ -252,6 +303,11 @@ static void layout(void)
         CHECK(!a0 && a1 && b0 && b1 && !c0 && !c1 && !c2, "Vigilante 8's sky: %d %d, then %d %d; panels apart %d %d %d", a0, a1, b0, b1, c0, c1, c2);
     }
     CHECK(used4(0) == 1 && used4(1) == 0, "F-Zero X's sky: %d %d", used4(0), used4(1)); g_ortho_pending = g_om_seen = 0;
+    {
+        const int c0 = cover4(0), c1 = cover4(1), c2 = cover4(2);
+        CHECK(c0 >= 0 && c0 <= 1 && c1 == -1 && c2 == -1, "a sky drawn from the same points as a haze: %d %d %d", c0, c1, c2);
+        g_ortho_pending = g_om_seen = 0; g_oml = 0;
+    }
     game(384, 0, 8, 304, 232); CHECK(wide2d_window().c == 608, "Mario Tennis: centre %d (want 152 px)", wide2d_window().c);
     game(320, 0, 12, 308, 228); CHECK(wide2d_window().c == 616 || wide2d_window().c == 640, "Paper Mario: centre %d", wide2d_window().c);
     game(320, 12, 8, 308, 232); CHECK(wide2d_window().c == 640, "Tsumi: centre %d", wide2d_window().c);
@@ -543,18 +599,20 @@ static void layout(void)
             CHECK((int16_t)(h >> 16) >= 0 && (int16_t)(h >> 16) / 32.0 <= want + 0.05, "bilinear start %d, %d wide: S %.3f", (int)l, wd, (int16_t)(h >> 16) / 32.0);
         }
     /* upscaled: every texel of a point sampled rectangle is drawn, none from beside it, and neighbours leave no gap */
-    for (int q = 1; q <= 2; q++)
+    for (int u = 2; u <= 9; u++)
         for (int64_t l = 400; l < 432; l++)
             for (int wd = 4; wd <= 64; wd++) {
-                int64_t nl = 640 + (((l - 640) * 49152) >> 16), nr = 640 + (((l + wd * 4 - 640) * 49152) >> 16), s0 = nl, e = (nr + q - 1) / q * q;
-                uint32_t h = wide2d_fine_px(0, &nl, nr, 1365, (int64_t)wd * 4096, q), seen[2] = { 0, 0 };
+                int64_t nl = 640 + (((l - 640) * 49152) >> 16), nr = 640 + (((l + wd * 4 - 640) * 49152) >> 16), s0 = nl, q = wide2d_unit(u == 8 ? 4 : u), e = (nr + q - 1) / q * q;
+                if ((s0 + q - 1) / q * q >= nr) continue;        /* (all of it in one pixel) */
+                int64_t nd = 1365; uint32_t h = wide2d_fine_px(0, &nl, nr, &nd, (int64_t)wd * 4096, u == 8 ? 4 : u), seen[2] = { 0, 0 };
                 CHECK(nl == (s0 + q - 1) / q * q, "fine start");
-                for (int64_t x = nl; x < e; x += q) {
-                    int t = (int)floor((int16_t)(h >> 16) / 32.0 + ((x - nl) + q / 2.0) / 4 * 1365 / 1024);
-                    CHECK(t >= 0 && t < wd, "q %d, start %d, %d wide: texel %d", q, (int)l, wd, t);
+                CHECK((e - nl) * u % 4 == 0 && nl * u % 4 == 0, "%dx: from %d to %d: not whole pixels", u, (int)nl, (int)e);
+                for (int x = 0; x < (e - nl) * u / 4; x++) {
+                    int t = (int)floor((int16_t)(h >> 16) / 32.0 + (x + .5) / u * nd / 1024);
+                    CHECK(t >= 0 && t < wd, "%dx, start %d, %d wide: texel %d", u, (int)l, wd, t);
                     if (t >= 0 && t < 64) seen[t >> 5] |= 1u << (t & 31);
                 }
-                for (int t = 0; t < wd; t++) CHECK(seen[t >> 5] >> (t & 31) & 1, "q %d, start %d, %d wide: texel %d not drawn", q, (int)l, wd, t);
+                for (int t = 0; t < wd; t++) CHECK(seen[t >> 5] >> (t & 31) & 1, "%dx, start %d, %d wide: texel %d not drawn", u, (int)l, wd, t);
             }
     /* its fade: a 3D rectangle that fills the 4:3 picture to its sides; a smaller one, a turned one and one of a skybox's size are scenery */
     { struct f3d_mtx p, m = { { { 0 } } }, mp0;
@@ -595,6 +653,25 @@ static void layout(void)
         game(320, 0, 0, 320, 220); wide_squeeze_x(&mp, g_wide_k); g_w2s.vp_sx = 640; g_w2s.vp_tx = 640; g_ortho_pending = 2;
         d = wide2d_pending(4) && wide2d_batch(&mp, v, 4, 0);
         CHECK(d == (i < 3), "Perfect Dark's backdrop, quad %d: %d", i, d);
+    }
+    /* Mario Party's rules page, the mist in front of the players: two see-through pictures with a depth test, off the bottom (they stay full). Then: off centre, solid, not off
+     * the bottom, narrower, and as wide but off the top and the bottom (a scene's own wall) */
+    for (int i = 0; i < 7; i++) {
+        static const struct { double s, y, z, h, dx; uint32_t om; int want; } o[7] = { { 2.2, -218.138, -2130, 100, 0, 0x504a50, 1 }, { 2.1, -234.761, -1943, 49, 0, 0x504a50, 1 },
+            { 2.2, -218.138, -2130, 100, 3, 0x504a50, 0 }, { 2.2, -218.138, -2130, 100, 0, 0x552078, 0 }, { 2.2, -100, -2130, 100, 0, 0x504a50, 0 },
+            { 1.9, -218.138, -2130, 100, 0, 0x504a50, 0 }, { 2.2, -218.138, -2130, 300, 0, 0x504a50, 0 } };
+        const double A[3] = { 8.573, 11.43, -1.02 }, k = 0.75;
+        struct f3d_mtx pp = { { { 0 } } }, mm = { { { 0 } } }, mp;
+        double v[4][3];
+        #define SETM(m, r, c, x) do { const int32_t q_ = (int32_t)lrint((x) * 65536); (m).i[r][c] = (int16_t)(q_ >> 16); (m).f[r][c] = (uint16_t)q_; } while (0)
+        SETM(pp, 0, 0, A[0]); SETM(pp, 1, 1, A[1]); SETM(pp, 2, 2, A[2]); SETM(pp, 2, 3, -1); SETM(pp, 3, 2, -161.616);
+        SETM(mm, 0, 0, o[i].s); SETM(mm, 1, 1, o[i].s); SETM(mm, 2, 2, o[i].s); SETM(mm, 3, 0, o[i].dx); SETM(mm, 3, 1, o[i].y); SETM(mm, 3, 2, o[i].z); SETM(mm, 3, 3, 1);
+        f3d_mtx_mul_scalar(&mm, &pp, &mp); (void)k;
+        for (int j = 0; j < 4; j++) { v[j][0] = j < 2 ? -108 : 108; v[j][1] = j == 0 || j == 3 ? o[i].h : 0; v[j][2] = 0; }
+        game(320, 0, 0, 320, 240); wide_squeeze_x(&mp, g_wide_k); g_w2s.vp_sx = 640; g_w2s.vp_tx = 640; g_ortho_pending = 2; g_om_seen = 1; g_oml = o[i].om;
+        d = wide2d_pending(4) && wide2d_batch(&mp, v, 4, 0);
+        CHECK(d == o[i].want && g_ortho_pending == (d ? 4 : 3), "a rules page's mist %d: %d, pending %d", i, d, g_ortho_pending);
+        #undef SETM
     }
     g_ortho_pending = 2; CHECK(!wide2d_pending(3) && g_ortho_pending == 2, "3 vertices looked at");
     g_ortho_pending = 4; CHECK(wide2d_pending(3), "3 vertices after a cover not looked at"); g_ortho_pending = 0; }
@@ -644,6 +721,18 @@ static void layout(void)
     game(320, 0, 0, 320, 240); run(q, n, 1, 1024, 0x05000000u); g_w2s.rr.i = g_w2s.rr.n = 0; d = 0;
     for (int i = 0; i < n; i++) { if (i == 7) continue; ncap = 0; trect(q[i].l, q[i].t, q[i].r, q[i].b, 0, 1024, (uint32_t)(2 + 10 * i + 10) * 4, 1); d += CL(0) == q[i].l && CR(0) == q[i].r; }
     CHECK(d == 19, "one of a layer's rectangles left out: %d kept (want 19)", d);
+    /* a counter's digits right before a shade of one-line strips (F-Zero X's retired screen): the strips stay, every digit is squeezed; the same
+     * over a tiled background in the run, which stays too */
+    for (int bg = 0; bg < 2; bg++) {
+        static const double x[5][4] = { { 118, 20, 146, 52 }, { 146, 20, 174, 52 }, { 172, 40, 180, 52 }, { 180, 40, 188, 52 }, { 187, 40, 195, 52 } };
+        for (n = 0; n < (bg ? 20 : 0); n++) { q[n].l = n & 1 ? 160 : 12; q[n].r = n & 1 ? 308 : 160; q[n].t = 16 + n / 2 * 20.75; q[n].b = q[n].t + 20.75; }
+        for (int i = 0; i < 5; i++, n++) { q[n].l = x[i][0]; q[n].t = x[i][1]; q[n].r = x[i][2]; q[n].b = x[i][3]; }
+        for (int y = 16; y < 224; y++, n++) { q[n].l = 12; q[n].r = 308; q[n].t = y; q[n].b = y + 1; }
+        game(320, 12, 16, 308, 224); d = run(q, n, 1, 1024, 0x05000000u); CHECK(d == n - 5, "digits under a shade of lines%s: %d kept (want %d)", bg ? " on tiles" : "", d, n - 5);
+    }
+    /* a picture in two columns, the wide one nearly from side to side: the narrow one stays with it (J.League Eleven Beat 1997's title) */
+    for (n = 0; n < 40; n++) { q[n].l = n < 20 ? 0 : 308.5; q[n].r = n < 20 ? 308.5 : 318.5; q[n].t = n % 20 * 12; q[n].b = q[n].t + 12; }
+    game(320, 0, 0, 320, 240); d = run(q, n, 1, 1024, 0x05000000u); CHECK(d == n, "a picture in two columns: %d of %d kept", d, n);
     /* flat tiles with a matrix each: Super Mario 64's title, 4 x 3 of 80; 9 x 6 of 64 that go on past the picture's sides; icons; a title over tiles */
     for (int gbi = 0; gbi < 3; gbi++) for (int push = 0; push < 2; push++) for (int fan = 0; fan < 2; fan++) {
         for (n = 0; n < 12; n++) { q[n].l = n % 4 * 80; q[n].r = q[n].l + 80; q[n].t = n / 4 * 80; q[n].b = q[n].t + 80; }
@@ -701,6 +790,42 @@ static void layout(void)
         CHECK(abs(e0 - 460) <= 4 && abs(e1 - 820) <= 4, "a scissor inside it %d..%d (want 460..820)", e0, e1);
         g_w2s.vp_sx = g_w2s.vp_sy = 200; { struct wide2d_win w = wide2d_window(); CHECK(!wide2d_inner(&w), "a square view in the middle taken for the whole one"); }
     }
+    /* a view three times as wide as the picture, scrolled by moving it (Mario Party's boards): the picture's scissors stay, its centre moves with the squeeze; a player's part keeps its own */
+    for (int i = 0; i < 4; i++) {
+        const int tx = (int[]){ 588, 630, 640, -196 }[i], want = (int[]){ 13, 2, 0, 209 }[i];
+        int d = 0, in;
+        game(320, 0, 0, 320, 240); g_w2s.vp_sx = 1920; g_w2s.vp_sy = 1440; g_w2s.vp_tx = tx; g_w2s.vp_ty = -296; ncap = 0;
+        scissor(0, 0, 320, 240); scissor(16, 12, 304, 228);
+        CHECK(SL(0) == 0 && SR(0) == 320 && SL(1) == 16 && SR(1) == 304, "view at %d: the scissors %.2f..%.2f, %.2f..%.2f", tx, SL(0), SR(0), SL(1), SR(1));
+        in = wide2d_inset(1920, tx, &d);
+        CHECK(in == (tx != 640) && abs((in ? d : 0) - want) <= 1, "view at %d: inset %d, moved %d (want %d)", tx, in, d, want);
+    }
+    /* two and four players' views, each scissor after its viewport and before the matrix: the sides of its own view stay (Tony Hawk's Pro Skater 3, Duke Nukem - Zero Hour) */
+    game(320, 0, 0, 320, 240); wide2d_view(0, capture, 320, 478, 320, 484); ncap = 0; scissor(8, 8, 160, 231); CHECK(ncap == 1 && SL(0) == 8 && SR(0) == 160, "the left player's scissor: %g..%g", SL(0), SR(0));
+    wide2d_view(0, capture, 320, 478, 960, 484); ncap = 0; scissor(160, 8, 311, 231); CHECK(ncap == 1 && SL(0) == 160 && SR(0) == 311, "the right player's scissor: %g..%g", SL(0), SR(0));
+    game(512, 0, 0, 512, 384); wide2d_view(0, capture, 512, 384, 550, 422); ncap = 0; scissor(19, 19, 255, 191); CHECK(ncap == 1 && SL(0) == 19 && SR(0) == 255, "the first of four players' scissors: %g..%g", SL(0), SR(0));
+    wide2d_view(0, capture, 512, 384, 1502, 422); ncap = 0; scissor(257, 19, 493, 191); CHECK(ncap == 1 && SL(0) == 257 && SR(0) == 493, "the second: %g..%g", SL(0), SR(0));
+    /* each player's scissor set before their view: judged by the view before it, and again when the view is loaded (Ridge Racer 64, side by side) */
+    game(320, 0, 0, 320, 240); wide2d_view(0, capture, 640, 480, 640, 480); scissor(8, 6, 159, 233); ncap = 0; wide2d_view(0, capture, 304, 456, 336, 480);
+    CHECK(ncap == 1 && SL(0) == 8 && SR(0) == 159, "the left player's scissor before their view: %d commands, %g..%g", ncap, SL(0), SR(0));
+    scissor(160, 6, 311, 233); ncap = 0; wide2d_view(0, capture, 304, 456, 944, 480); CHECK(ncap == 1 && SL(0) == 160 && SR(0) == 311, "the right player's: %d commands, %g..%g", ncap, SL(0), SR(0));
+    wide2d_view(0, capture, 640, 480, 640, 480); scissor(100, 6, 200, 233); ncap = 0; wide2d_view(0, capture, 640, 480, 640, 480); CHECK(!ncap, "a door in the whole picture's view judged again");
+    /* the board opens from the left, its scissor going across the picture: the view and the scissor move about the picture's centre all the way */
+    for (int seen = 0; seen < 3; seen++)
+        for (int r = 48; r <= 304; r += 32) {
+            int d = 0, in;
+            const double want = r == 304 ? 304 : 160 + (r - 160) * 0.75;
+            memset(&g_w2s, 0, sizeof(g_w2s)); g_wide_bd = 1;
+            cimg(320); mode(0);
+            if (seen) { if (seen == 2) scissor(0, 0, 320, 240); else scissor(16, 12, 304, 228); wide2d_commit(); (void)wide2d_window(); memset(g_w2s.win, 0, sizeof(g_w2s.win)); }
+            g_w2s.vp_sx = 1920; g_w2s.vp_sy = 1440; g_w2s.vp_tx = 900; g_w2s.vp_ty = -296; ncap = 0;
+            scissor(16, 12, r, 228); wide2d_commit();
+            in = wide2d_inset(1920, 900, &d); ncap = 0; scissor(16, 12, r, 228);
+            CHECK(in == 1 && abs(d + 65) <= 1, "a board open to %d: inset %d, moved %d (want -65)", r, in, d);
+            CHECK(fabs(SR(0) - want) <= 1 && fabs(SL(0) - 16) <= 1, "a board open to %d: scissor %.2f..%.2f (want ..%.2f)", r, SL(0), SR(0), want);
+        }
+    g_wide_bd = 0;
+    { int d = 0; game(320, 0, 0, 320, 240); scissor(0, 0, 160, 120); CHECK(!wide2d_inset(960, 320, &d), "player 1's wider view moved by %d", d); }
     /* corners the game places on the screen itself (G_MODIFYVTX): a gauge is squeezed about the centre, tiles over the whole picture stay */
     for (int ex2 = 0; ex2 < 2; ex2++) {
         struct wide2d_src src = { 0, 0x100, ex2 ? 2 : 1, 0, dl_rd, dl_seg, 0, 0, 0, 0, { 0 } };
@@ -850,6 +975,14 @@ static void layout(void)
     wide2d_view(0, capture, 640, 240, 640, 240); scissor(0, 0, 320, 120); CHECK(!wide2d_offscreen(), "the upper player's view taken for scratch memory");
     wide2d_view(0, capture, 640, 480, 640, 480); scissor(0, 0, 100, 80); CHECK(!wide2d_offscreen(), "a door at the corner taken for scratch memory");
     scissor(0, 0, 320, 240);
+    /* a picture smaller than its image, the view at its corner and cut on the left or at the top, is the picture (Castlevania - Legacy of Darkness, high resolution) */
+    for (int e = 0; e < 2; e++) {
+        const int l = e ? 0 : 24, t = e ? 16 : 48, r = e ? 448 : 472, y = e ? 352 : 330, h = e ? 898 : 994;
+        memset(&g_w2s, 0, sizeof(g_w2s)); wide2d_task_begin(); cimg(640); scissor(l, t, r, y);
+        wide2d_view(0, capture, h, 738, h, 738); CHECK(!wide2d_offscreen(), "a 640 image's %d..%d picture taken for scratch memory", l, r);
+        wide2d_commit(); CHECK(wide2d_inset(h, h, &d) == 0, "its view taken for a small one: %d..%d", l, r);
+    }
+    memset(&g_w2s, 0, sizeof(g_w2s)); game(320, 0, 0, 320, 240);
     /* an orthographic batch through a small view: all of it */
     { struct f3d_mtx o; double full[4][3] = { { 0, 0, 0 }, { 320, 0, 0 }, { 0, 240, 0 }, { 320, 240, 0 } };
       ortho(&o, 0, 320, 0, 240, -10, 10, 1);
@@ -914,6 +1047,19 @@ static void shapes(void)
     begin(B); camera(0, 0, 320, 240); half(0x100434, -2400); cmd(0x01004008u, 0x100400); cmd(0x05000204u, 0); CHECK(task() == 0 && ws_shown(&ws, B) == 0, "a page is wide for a corner that is loaded and not used");
     begin(A); camera(0, 0, 320, 240); cmd(0x01004008u, 0x100400); cmd(0x05000206u, 0); CHECK(task() == 1 && ws_shown(&ws, A) == 1, "the same corner in use is not 3D");
     page = 0; begin(C); camera(0, 0, 320, 240); CHECK(task() == 1 && ws_shown(&ws, C) == 1, "3D after a page is not wide");
+    /* two players' views, each against one side with a panel beside it (Quake): 4:3, also the first list of the next picture; one above the other, as wide as the picture: wide */
+    begin(A); camera(0, 0, 240, 120); (void)task(); camera(80, 120, 240, 120); CHECK(task() == 0 && ws_shown(&ws, A) == 0, "views beside panels are wide");
+    begin(B); camera(0, 0, 240, 120); CHECK(task() == 0, "the first view of the next picture is wide"); camera(80, 120, 240, 120); CHECK(task() == 0 && ws_shown(&ws, B) == 0, "the next picture is wide");
+    for (int i = 0; i < 4; i++) { begin(i & 1 ? B : A); camera(0, 0, 320, 120); (void)task(); camera(0, 120, 320, 120); (void)task(); (void)ws_shown(&ws, i & 1 ? B : A); }
+    CHECK(ws.last == 1, "views as wide as the picture are not wide");
+    memset(&ws, 0, sizeof(ws));                         /* (Buck Bumble's, set in by a border, and a view of the whole picture after them) */
+    begin(A); camera(10, 7, 200, 102); (void)task(); camera(110, 121, 200, 102); (void)task(); camera(0, 0, 320, 240); CHECK(task() == 0 && ws_shown(&ws, A) == 0, "views beside panels, a border further in, are wide");
+    memset(&ws, 0, sizeof(ws)); begin(A); camera(0, 0, 320, 240); CHECK(task() == 1 && ws_shown(&ws, A) == 1, "a view of the whole picture alone is not wide");
+    /* a part of the game that stays at 4:3 (N64_WIDE_KEEP), and the next one */
+    ws.keep = 1; begin(A); camera(0, 0, 320, 240); CHECK(task() == 0 && ws_shown(&ws, A) == 0, "a part that stays at 4:3 is wide");
+    begin(B); camera(0, 0, 320, 240); CHECK(task() == 0 && ws_shown(&ws, B) == 0, "its second picture is wide");
+    begin(B); fill(); CHECK(task() == 0 && ws_shown(&ws, B) == 0, "a cleared picture in it is wide");
+    ws.keep = 0; begin(C); camera(0, 0, 320, 240); CHECK(task() == 1 && ws_shown(&ws, C) == 1, "the part after it is not wide");
     /* each picture of a title begins with an empty list; the picture itself is no list's (Ken Griffey Jr.'s Slugfest) */
     paint(A, 4); paint(B, 4); paint(C, 5);
     for (int k = 0; k < 4; k++) {
@@ -932,6 +1078,19 @@ static void shapes(void)
     begin(A); fill(); CHECK(task() == 1 && ws_shown(&ws, A) == 1, "the blank picture after play");
     begin(B); image(P, 0, 0, 320, 240, 320); camera(0, 0, 320, 240); CHECK(task() == 0 && ws_shown(&ws, B) == 0, "a title after a blank picture is wide");
     far_ = -50; begin(C); image(P, 0, 0, 320, 240, 320); camera(0, 0, 320, 240); CHECK(task() == 1 && ws_shown(&ws, C) == 1, "play before a painted sky is not wide (2D %d%%, 3D %d%%)", ws.s.bgc, ws.s.geo); far_ = 0;
+    /* a planet page a ship flies past (Bomberman Hero): the background stays as it was, so it is still the page; one that moves is a scene's */
+    for (int moves = 0; moves < 2; moves++) {
+        int v[3] = { 0 };
+        memset(&ws, 0, sizeof(ws)); paint(A, 2); paint(B, 3);
+        for (int k = 0; k < 24; k++) {
+            const uint32_t I = k & 1 ? B : A;
+            far_ = k < 20 ? 400 : k < 23 ? -20 : -80;
+            begin(I); image(P + (moves ? 2 * k : 0), 0, 0, 320, 240, 320); camera(0, 0, 320, 240); v[k < 20 ? 0 : k < 23 ? 1 : 2] = task(); ws_shown(&ws, I);
+            if (k == 20) CHECK(ws.s.geo >= WS_GEO_OUT && ws.s.geo < WS_GEO_STOOD, "the ship covers %d%%", ws.s.geo);
+        }
+        CHECK(!v[0] && v[1] == moves && v[2], moves ? "a scene before a sky that moves: %d %d %d" : "a page something large passes over: %d %d %d", v[0], v[1], v[2]);
+    }
+    far_ = 0;
     /* a page in two tasks (Perfect Striker's team pages): its background and a flat box first, then the players in 3D. In play the same first task has none before it */
     memset(&ws, 0, sizeof(ws)); far_ = 300;
     for (int k = 0; k < 3; k++) {
@@ -1022,6 +1181,21 @@ static void shapes(void)
     for (uint32_t i = 0; i < 320 * 240; i++) { int v = (ram[(B + 2 * i) / 4] >> (i & 1 ? 1 : 17) & 31) / 2; half(P + 2 * i, v << 11 | v << 6 | v << 1 | 1); }
     for (int i = 0; i < 3; i++) { begin(i & 1 ? A : C); image(P, 0, 0, 320, 240, 320); CHECK(task() == 1 && ws_shown(&ws, i & 1 ? A : C) == 1, "frozen scene, picture %d: 4:3", i); }
     paint(P, 6); begin(B); image(P, 0, 0, 320, 240, 320); CHECK(task() == 0, "another background after the frozen scene is wide");
+    /* a painted sheet a little deeper than a plane, to the sides of what the scissor shows (Star Fox 64's last page): 4:3; one short of them is a scene */
+    for (int i = 0; i < 2; i++) {
+        memset(&ws, 0, sizeof(ws)); begin(A); cmd(0xed000000u | 8u << 14 | 8u << 2, 312u << 14 | 232u << 2); camera(0, 0, 320, 240);
+        for (int k = 0; k < 4; k++) { const int z = 100 + 5 * (k >> 1); half(0x100300 + 16 * k, (int)((k & 1 ? 1 : -1) * z * (i ? 0.85 : 0.955) * 0.7698 + (k & 1 ? 0.5 : -0.5))); half(0x100304 + 16 * k, -z); }
+        { const int w = task(); CHECK(w == i, "a sheet to %s: %d (%.3f..%.3f, relief %.3f, deep %d)", i ? "85%" : "the visible sides", w, ws.s.xl, ws.s.xr, ws.s.relief, ws.s.deep); }
+    }
+    memset(&ws, 0, sizeof(ws));
+    /* a scene under water (Quake): the wide picture read back in strips of three lines, each a little further along; not one from another image */
+    for (uint32_t i = 0, v = 1; i < 320 * 240; i++) { v = v * 1103515245u + 12345u; half(A + 2 * i, (int)(v >> 16 & 31) * 0x842 | 1); half(P + 2 * i, (int)(v >> 20 & 31) * 0x842 | 1); }
+    for (int i = 0; i < 6; i++) {
+        begin(A); camera(0, 0, 320, 240); CHECK(task() == 1, "the scene under water is 4:3");
+        begin(B); for (int y = 0; y < 240; y += 3) { image(i < 3 ? A : P, 0, y, 320, y + 3, 320); ram[dlp / 4 - 3] += (uint32_t)(3 + y / 3 % 5) << 21; }
+        { const int w = task(); CHECK(w == (i < 3), "%s in strips, picture %d: %d", i < 3 ? "that scene" : "another image", i, w); }
+        ws_shown(&ws, B);
+    }
     /* a loaded state: the shape saved with it, until a task says otherwise */
     memset(&ws, 0, sizeof(ws)); ws.last = 1; ws.hint = 1;
     CHECK(ws_shown(&ws, A) == 1, "a loaded wide picture is shown 4:3");
@@ -1104,6 +1278,32 @@ static void jit_tests(void)
     jit_tri(t, 200, 100, 240, 120, 1); for (int i = 0; i < 12; i++) wj_add(t[2 * i], t[2 * i + 1]);
     wj_flush();
     CHECK(nfd == 13 && !memcmp(fd[1], t, sizeof(t)) && g_wj.tris == 2, "a perspective triangle stays (%u out)", nfd);
+    /* a flat top, its long side upright on the right: the corner the short sides share is the far left (Ocarina's beating heart: one half moved, the other not) */
+    jit_tri(t, 44, 20, 56, 31, 1); t[4] = 56u << 16; t[5] = 0; t[2] = 44u << 16; t[3] = (uint32_t)(int32_t)(12.0 / 11 * 65536); t[6] = 56u << 16; t[7] = 0;
+    { const struct wide2d_piece p = wj_box(t); CHECK(p.l == 44 * 4 && abs(p.r - 56 * 4) <= 1 && p.t == 80 && p.b == 124, "a flat-topped triangle is %d..%d", p.l, p.r); }
+    /* on a rectangle that was squeezed: a needle follows it, but not what a camera drew (NBA Live 99's team badges): W changes over it, along x or y */
+    for (int deep = 0; deep < 5; deep++) {
+        nfd = 0;
+        wj_add(0x24000000u | 200u << 14 | 60u << 2, 160u << 14 | 40u << 2); wj_add(0, 1024u << 16 | 1024u);
+        jit_tri(t, 170, 44, 190, 56, 1); t[8 + 1] = 0x7fff0000u;
+        t[8 + 3] = deep == 1 ? 7u << 16 : deep == 2 ? 0xfff90000u : 0;
+        t[8 + 11] = deep == 3 ? 7u << 16 : 0; t[8 + 7] = deep == 4 ? 16u << 16 : 0;         /* (4: a rounding's trace) */
+        for (int i = 0; i < 12; i++) wj_add(t[2 * i], t[2 * i + 1]);
+        wj_add(0x29000000u, 0);
+        for (at = 0; at < nfd && (fd[at][0] >> 24 & 63) != 0x0a; at++) { }
+        CHECK(at < nfd && !memcmp(fd[at], t, sizeof(t)) == (deep > 0 && deep < 4), "a triangle on a squeezed rectangle, W %d", deep);
+    }
+    /* the same with the perspective off: a flat picture is squeezed, bubbles a camera drew are not (Indiana Jones) */
+    for (int deep = 0; deep < 2; deep++) {
+        nfd = 0;
+        wj_add(0xef000cf0, 0x00504240);
+        jit_tri(t, 170, 44, 190, 56, 1); t[8 + 1] = 0x7fff0000u; t[8 + 3] = deep ? 7u << 16 : 0;
+        for (int i = 0; i < 12; i++) wj_add(t[2 * i], t[2 * i + 1]);
+        wj_add(0x29000000u, 0);
+        for (at = 0; at < nfd && (fd[at][0] >> 24 & 63) != 0x0a; at++) { }
+        CHECK(at < nfd && (!memcmp(fd[at], t, sizeof(t))) == deep, "a flat triangle, W %d", deep);
+    }
+    wj_add(0xef080cf0, 0x00504240); wj_flush();
     /* a task that ends inside a command: its start goes out, the rest straight on */
     nfd = 0;
     for (int i = 0; i < 5; i++) wj_add(t[2 * i], t[2 * i + 1]);
@@ -1150,8 +1350,81 @@ static void jit_tests(void)
     memset(&g_w2s, 0, sizeof(g_w2s)); g_om_seen = g_cc_seen = 0;
 }
 
+/* a painted board of 6 x 2 tiles packed the plain way, at 0x100 of a small cartridge; then the same with addresses that lead off it */
+static uint8_t *b_rom; static uint32_t b_size;
+const uint8_t *joey64_cart_rom(uint32_t *size, uint32_t *ram) { *size = b_size; *ram = 0x800000; return b_rom; }
+static void boards(void)
+{
+    enum { B = 0x100, N = 12, LEN = 8 + 0x1800 + 0x300, HEAD = 0x80, TILES = HEAD + 32 };
+    static uint32_t rom[(B + TILES + N * LEN) / 4], px[0x600];
+    uint32_t *ram = (uint32_t *)calloc(2, 0x400000), *q = rom + B / 4;
+    struct wide_cpu *cpu = (struct wide_cpu *)malloc(sizeof(*cpu));
+    b_rom = (uint8_t *)rom; b_size = sizeof(rom);
+    q[0] = N + 2; q[1] = HEAD; q[2] = HEAD + 16;
+    for (int i = 0; i <= N; i++) q[3 + i] = TILES + (uint32_t)i * LEN;
+    q[HEAD / 4] = 64; q[HEAD / 4 + 1] = 48; q[HEAD / 4 + 2] = 6; q[HEAD / 4 + 3] = 2; q[HEAD / 4 + 4] = 0x4856512du;
+    for (uint32_t i = 0; i < N; i++) {
+        uint32_t *w = q + (TILES + i * LEN) / 4;
+        *w++ = 3; *w++ = 0x1800;
+        for (uint32_t k = 0; k < 0x600; k++) { if (!(k & 7)) *w++ = ~0u; *w++ = (i + 1) << 16 | k; }
+    }
+    /* the game: the painting's address at 0x1000, shown, one tile unpacked */
+    putenv("N64_WIDE_BOARD=80000400/80001000/80002000/1");
+    ram[0x1008 / 4] = 0x10000; ram[0x2000 / 4] = 0x10001; ram[0x2004 / 4] = 0x80003000u;
+    #define SHOWN(base) (ram[0x1000 / 4] = (base), wide_board_start(), wide_board_now(ram))
+    #define TILE(base, n) wb_unpack(cpu, (uint8_t *)ram, b_rom, b_size, base, 1, 0x80000400u, n, px, NULL)
+    CHECK(SHOWN(B) == 1 && g_b->cols == 6 && g_b->rows == 2 && g_b->tables == 1, "a good board isn't taken");
+    for (uint32_t i = 1; i <= N; i++) {
+        int ok = TILE(B, i);
+        for (uint32_t k = 0; ok && k < 0x600; k++) ok = px[k] == (i << 16 | k);
+        CHECK(ok, "tile %u isn't right", i);
+    }
+    /* the painting's address */
+    { const uint32_t bad[] = { 0, 4, B + 1, B + 2, b_size - 8, b_size - 4, b_size - 1, b_size, b_size + 4, 0x7ffffffcu, 0x80000000u, 0xfffffff0u, 0xfffffff8u, 0xfffffffcu, 0xffffffffu };
+    for (unsigned i = 0; i < sizeof(bad) / sizeof(*bad); i++) {
+        CHECK(!SHOWN(bad[i]), "a board at %08x is taken", bad[i]);
+        for (uint32_t n = 1; n <= N; n++) CHECK(!TILE(bad[i], n), "a board at %08x: tile %u is unpacked", bad[i], n);
+        g_b = g_wbset; CHECK(!wb_painting(ram, b_rom, b_size), "a painting at %08x is taken", bad[i]);
+        ram[0x1000 / 4] = B; CHECK(wb_painting(ram, b_rom, b_size), "the board isn't taken again after %08x", bad[i]);
+        ram[0x1000 / 4] = bad[i]; CHECK(!wb_painting(ram, b_rom, b_size), "%08x is taken for the board before it", bad[i]);
+    } }
+    /* every offset of its table: past the end, and so far that 32 bits come round to the cartridge */
+    for (uint32_t i = 1; i <= N + 3; i++) {
+        const uint32_t was = q[i], v[] = { b_size - B + 4, 0x7fffff00u, 0xfffffff8u, 0u - B, 0u - B + 0x80 };
+        for (unsigned k = 0; k < sizeof(v) / sizeof(*v); k++) {
+            q[i] = v[k];
+            CHECK(!SHOWN(B), "offset %u as %08x: the board is taken", i, v[k]);
+            for (uint32_t n = 1; n <= N; n++) if (n + 2 == i || n + 3 == i) CHECK(!TILE(B, n), "offset %u as %08x: tile %u is unpacked", i, v[k], n);
+        }
+        q[i] = was;
+    }
+    /* a cartridge cut short: a board is taken only whole */
+    for (uint32_t s = b_size; s > 0; s -= s > 999 ? 997 : s) { b_size = s; CHECK(SHOWN(B) == (s == sizeof(rom)), "a cartridge of %u bytes", s); }
+    b_size = 0; CHECK(!SHOWN(0) && !SHOWN(B) && !SHOWN(0xfffffffcu), "no cartridge");
+    wide_board_stop(); free(ram); free(cpu);
+}
+
 int main(void)
 {
+    /* words written over a squeezed product (gSPInsertMatrix), in any order: as if the game's whole product had been squeezed */
+    { static const int smash[12] = { 0, 4, 8, 12, 16, 20, 32, 36, 40, 44, 48, 52 };
+    uint32_t seed = 1;
+    for (int run = 0; run < 4000; run++) {
+        struct f3d_mtx a, b, mp, want; int32_t col[4]; int ord[16], nw = run & 1 ? 12 : 16;
+        for (int m = 0; m < 2; m++) for (int r = 0; r < 4; r++) for (int c = 0; c < 4; c++) { seed = seed * 1664525u + 1013904223u; wide_mtx_set(m ? &b : &a, r, c, (int32_t)seed >> (run % 3 * 6)); }
+        for (int i = 0; i < nw; i++) ord[i] = nw == 12 ? smash[i] : i * 4;
+        if (run & 2) for (int i = nw - 1; i > 0; i--) { seed = seed * 1664525u + 1013904223u; int j = (int)(seed >> 8) % (i + 1), x = ord[i]; ord[i] = ord[j]; ord[j] = x; }
+        want = b; if (nw == 12) for (int c = 0; c < 4; c++) wide_mtx_set(&want, 3, c, wide_mtx_get(&a, 3, c));
+        mp = a; wide_keep_x(&mp, col); wide_squeeze_x(&mp, 49152);
+        for (int i = 0; i < nw; i++) {
+            int o = ord[i], r = o / 8 % 4, c = o % 8 / 2; uint32_t w;
+            if (o < 32) { w = (uint32_t)(uint16_t)b.i[r][c] << 16 | (uint16_t)b.i[r][c + 1]; mp.i[r][c] = b.i[r][c]; mp.i[r][c + 1] = b.i[r][c + 1]; }
+            else { w = (uint32_t)b.f[r][c] << 16 | b.f[r][c + 1]; mp.f[r][c] = b.f[r][c]; mp.f[r][c + 1] = b.f[r][c + 1]; }
+            CHECK(wide_insert_x(&mp, col, (unsigned)o, w, 49152) == (c == 0), "word at %d", o);
+        }
+        wide_squeeze_x(&want, 49152);
+        CHECK(!memcmp(&mp, &want, sizeof mp), "inserted words, run %d", run);
+    } }
     struct f3d_mtx p, q, id, mp, mp2, s;
     int32_t k = wide_factor_q16(4.0 / 3.0, 16.0 / 9.0);
     CHECK(k == 49152, "16:9 factor %d", k);
@@ -1410,6 +1683,7 @@ int main(void)
     layout();
     shapes();
     jit_tests();
+    boards();
     printf(fails ? "%d FAILED\n" : "all passed\n", fails);
     return fails != 0;
 }
