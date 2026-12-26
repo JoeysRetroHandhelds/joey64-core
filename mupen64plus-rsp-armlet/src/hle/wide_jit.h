@@ -84,11 +84,11 @@ static struct wide2d_piece wj_box(const uint32_t *t)
     return p;
 }
 static int32_t wj_mul(int32_t v, int64_t k) { const int64_t r = ((int64_t)v * k) >> 16; return r > INT32_MAX ? INT32_MAX : r < INT32_MIN ? INT32_MIN : (int32_t)r; }
-/* the triangle t (its whole command) squeezed about c (10.2) */
-static void wj_squeeze(uint32_t *t, int c)
+/* the triangle t (its whole command) made k (16.16) as wide about c (10.2) */
+static void wj_scale(uint32_t *t, int c, int64_t k)
 {
     const unsigned op = t[0] >> 24 & 63;
-    const int64_t k = g_wide_k, inv = ((int64_t)1 << 32) / g_wide_k;
+    const int64_t inv = ((int64_t)1 << 32) / k;
     const int64_t cx = (int64_t)c << 14;
     unsigned at = 8;
     for (int i = 2; i < 8; i += 2) {
@@ -106,7 +106,10 @@ static void wj_squeeze(uint32_t *t, int c)
         }
         at += 16;
     }
+    if (op & 1)                                         /* depth: its step along x */
+        t[at + 1] = (uint32_t)wj_mul((int32_t)t[at + 1], inv);
 }
+static void wj_squeeze(uint32_t *t, int c) { wj_scale(t, c, g_wide_k); }
 static int wj_is_flat(uint32_t w0, uint32_t omh) { const unsigned op = w0 >> 24 & 63; return op >= 8 && op < 16 && !(op & 1) && (op & 2) && !(omh & 0x80000u) && (omh >> 20 & 3) < 2; }
 
 /* N64_WIDE_PANEL=1 (set for a game): panels and gauges drawn as triangles with the texture's perspective on, as the world's are. They are told
@@ -161,6 +164,19 @@ static int wj_deep(const uint32_t *t)
     return 0;
 }
 
+/* A shade in front of the camera that covered the 4:3 picture to its sides and, squeezed with the world, stops short of them: one colour (no
+ * texture), see-through, no depth written, over the whole height and as far from one side as from the other (Rogue Squadron's settings page). */
+static int wj_shade(const uint32_t *t, uint32_t omh, uint32_t oml)
+{
+    const struct wide2d_win w = wide2d_window();
+    struct wide2d_piece a;
+    int gap;
+    if ((t[0] >> 24 & 6) != 4 || (omh >> 20 & 3) >= 2 || (oml & 0x4020) != 0x4000)
+        return 0;
+    a = wj_box(t);
+    gap = a.l - w.l;
+    return gap > 0 && abs(gap - (w.r - a.r)) <= 8 && a.t <= w.t && a.b >= w.b && (int64_t)(a.r - a.l) * 65536 >= (int64_t)(w.r - w.l) * g_wide_k;
+}
 static void wj_moved(int l, int t, int r, int b)
 {
     struct wide2d_piece *p = &g_wj.sq[g_wj.nsq++ % WJ_SQ];
@@ -361,6 +377,8 @@ static void wj_flush(void)
                     sq = wj_on(&a);
                     g_wj.tri_on += (unsigned)sq;
                 }
+                if (g_om_seen && !sq && !wide2d_offscreen() && wj_shade(t, g_omh, g_oml))
+                    wj_scale(v, wide2d_window().c, ((int64_t)1 << 32) / g_wide_k);
             }
             WIDE_TR("jit tri deep %d flat %d W %08x %08x op %02x %d,%d..%d,%d om %08x %08x cc %08x sq %d", wj_deep(t), wj_is_flat(t[0], g_omh), t[(op & 4 ? 24 : 8) + 3], t[(op & 4 ? 24 : 8) + 7], op, wj_box(t).l / 4, wj_box(t).t / 4, wj_box(t).r / 4, wj_box(t).b / 4, g_omh, g_oml, g_cc0, sq);
             if (sq) {

@@ -1377,6 +1377,29 @@ static void jit_tests(void)
     at = (unsigned)g_wj.tri_on;
     wj_add(0x29000000u, 0);
     CHECK(g_wj.tri_on == at + 1, "a needle on its dial: %lu", g_wj.tri_on - at);
+    /* a shade a camera drew over the whole 4:3 picture (one colour, see-through, no depth written) stops short of the sides once squeezed: it is
+     * widened back to them, its depth's step with it; one that isn't in the middle, doesn't reach the top, or writes depth stays */
+    for (int k = 0; k < 4; k++) {
+        const double x0 = k == 1 ? 30 : 38, x1 = k == 1 ? 274 : 282, y0 = k == 2 ? 20 : -4;
+        nfd = 0;
+        wj_add(head[0][0], head[0][1]); wj_add(head[1][0], head[1][1]); wj_add(0xef080cf0u, k == 3 ? 0x00504260u : 0x00504240u);
+        jit_tri(t, x0, y0, x1, 244, 1); t[0] = (t[0] & 0xffffffu) | 0x0d000000u;
+        for (int i = 8; i < 24; i++) t[i] = 0;
+        wj_add(t[0], t[1]); wj_add(t[2], t[3]); wj_add(t[4], t[5]); wj_add(t[6], t[7]);
+        for (int i = 8; i < 24; i += 2) wj_add(0, 0);
+        wj_add(0x10000000u, 0x00040000u); wj_add(0, 0);
+        wj_add(0x29000000u, 0);
+        for (unsigned i = 0; i + 14 <= nfd; i++)
+            if ((fd[i][0] >> 24 & 63) == 0x0d) {
+                uint32_t v[28];
+                for (int j = 0; j < 14; j++) { v[2 * j] = fd[i + j][0]; v[2 * j + 1] = fd[i + j][1]; }
+                const struct wide2d_piece a = wj_box(v);
+                if (!k) CHECK(a.l <= 8 && a.r >= 1272 && v[25] == 0x00030000u, "a shade: %d..%d, depth step %08x", a.l, a.r, v[25]);
+                else CHECK(v[4] == t[4] && v[6] == t[6] && v[25] == 0x00040000u, "not a shade %d: %d..%d", k, a.l, a.r);
+                at = 0x5ade;
+            }
+        CHECK(at == 0x5ade, "the shade %d went out", k); at = 0;
+    }
     /* a message box cleared in fill mode, and letters in it */
     nfd = 0;
     wj_add(head[0][0], head[0][1]); wj_add(head[1][0], head[1][1]); wj_add(0xef300cf0u, 0);
