@@ -40,7 +40,16 @@ int main()
 	is("0 at 4x", at("0", "512", 4, 4), 512, 0, false);
 	is("no lean programs", at("4", "512", 4, 4, false), 512, 0, false);
 	is("a build of 512", RDP::joey_pass_size("4", "512", nullptr, nullptr, 4, 4, 512, true), 512, 0, false);
-	is("list not readable", at("x4", "512", 4, 4), 512, 0, false);
+	// A list with anything but whole factors and "_" in it is refused whole, also where a factor before or after it would fit.
+	const char *const malformed[] = { "x4", "4invalid", "4x", "4_", "_4", "4__2", "2_4x", "2x_4", "4_x", "2,4", "2 4", " 4", "4 ", "+4", "-4", "4.0",
+	                                  "0x4", "4_100", "4294967300", "18446744073709551620", "_", "x" };
+	for (const char *m : malformed)
+	{
+		is(m, at(m, "512", 4, 4), 512, 0, false);
+		is(m, at(m, "256", 2, 2), 256, 0, false);
+	}
+	is("three factors", at("1_2_4", "512", 2, 2), 992, 256, true);
+	is("another order", at("4_2", "512", 2, 2), 992, 256, true);
 	// Without a list the single switches count at every scale; with one they don't.
 	is("nothing set", at(nullptr, nullptr, 4, 4), 256, 0, false);
 	is("empty list", at("", "992", 1, 1), 992, 0, false);

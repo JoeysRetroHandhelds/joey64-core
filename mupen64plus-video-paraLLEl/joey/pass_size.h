@@ -15,24 +15,30 @@ struct PassSize
 	bool lean = false;    // the coarse masks are cleared first and the binning leaves early (tile_hide.inc's lean programs)
 };
 
-// Is [x]x[y] in [list]: whole factors by "_", "2_4" for 2x and 4x. A step with different factors across and down never is.
+// Is [x]x[y] in [list]: whole factors of one or two digits by "_", "2_4" for 2x and 4x. A step with different factors across
+// and down never is, and a list with anything else in it ("4x", "2_", " 4", "2,4") holds no scale at all.
 static inline bool joey_scale_listed(const char *list, unsigned x, unsigned y)
 {
 	if (!list || x != y || x == 0)
 		return false;
-	while (*list)
+	bool found = false;
+	for (;;)
 	{
-		char *end;
-		const unsigned long v = strtoul(list, &end, 10);
-		if (end == list)
+		unsigned v = 0, digits = 0;
+		for (; *list >= '0' && *list <= '9'; list++, digits++)
+		{
+			if (digits == 2)
+				return false;
+			v = v * 10 + unsigned(*list - '0');
+		}
+		if (!digits)
 			return false;
-		if (v == x)
-			return true;
-		if (*end != '_')
+		found |= v == x;
+		if (!*list)
+			return found;
+		if (*list++ != '_')
 			return false;
-		list = end + 1;
 	}
-	return false;
 }
 
 // The switches as they are set (null: not set). [most]: the largest pass the build holds. [can_lean]: the lean programs can
