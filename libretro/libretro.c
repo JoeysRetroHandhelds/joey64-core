@@ -3016,6 +3016,28 @@ void event_set_gameshark(int active)
     StateChanged(M64CORE_INPUT_GAMESHARK, GamesharkActive);
 }
 
+/* Joey64 (host's longest-freeze line): nanoseconds spent preparing code and shaders so far, counted only where the game
+ * waits for it: [0] CPU and RSP code compiled on the emulation thread, [1] pipelines built on the emulation thread,
+ * [2] pipelines built on another thread by a draw that needs them (never a build in the background). The thread that asks is
+ * the emulation thread, from its first call on; what came before that is [2] or not counted. */
+static uint64_t joey_prepare_ns_total[3];
+static __thread int joey_prepare_reader;
+
+void joey64_prepare_note(int shaders, uint64_t ns)
+{
+    if (!shaders && !joey_prepare_reader)
+        return;
+    __atomic_fetch_add(&joey_prepare_ns_total[!shaders ? 0 : joey_prepare_reader ? 1 : 2], ns, __ATOMIC_RELAXED);
+}
+
+__attribute__((visibility("default"))) void joey64_prepare_ns(uint64_t out[3])
+{
+    int i;
+    joey_prepare_reader = 1;
+    for (i = 0; i < 3; ++i)
+        out[i] = __atomic_load_n(&joey_prepare_ns_total[i], __ATOMIC_RELAXED);
+}
+
 /* Joey64 (host freeze check): the N64 CPU as it stands between frames, read by the host on the emulation thread after
  * retro_run. out[0] the PC (where the frame's last VI event found the CPU), out[1] CP0 Status, out[2] MI_INTR,
  * out[3] MI_INTR_MASK. A game locked in a loop shows the same few PCs frame after frame; a VI interrupt left pending

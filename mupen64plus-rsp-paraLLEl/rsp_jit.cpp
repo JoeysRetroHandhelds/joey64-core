@@ -4,6 +4,9 @@
 #include <stdio.h>
 #include <utility>
 #include <assert.h>
+#include <time.h>
+
+extern "C" __attribute__((weak)) void joey64_prepare_note(int shaders, uint64_t ns);
 #ifdef PRSP_VU_FAST
 #include "rsp/neon_enc.h"
 #endif
@@ -1325,7 +1328,16 @@ Func CPU::get_jit_block(uint32_t pc)
 			block = ptr;
 		else
 		{
+			// Joey64: how long the game waited for this code (libretro.c joey64_prepare_ns).
+			struct timespec a = {}, b = {};
+			if (joey64_prepare_note)
+				clock_gettime(CLOCK_MONOTONIC, &a);
 			block = ptr = jit_region(hash, word_pc, end - word_pc);
+			if (joey64_prepare_note)
+			{
+				clock_gettime(CLOCK_MONOTONIC, &b);
+				joey64_prepare_note(0, uint64_t(int64_t(b.tv_sec - a.tv_sec) * 1000000000 + (b.tv_nsec - a.tv_nsec)));
+			}
 		}
 	}
 	return block;

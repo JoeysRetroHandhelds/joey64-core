@@ -9987,7 +9987,28 @@ static double drc_now_ms(void)
 }
 #endif
 
+#ifndef _WIN32
+/* Joey64: how long the game waited for this block (libretro.c joey64_prepare_ns). */
+extern void joey64_prepare_note(int shaders, uint64_t ns) __attribute__((weak));
+#endif
+static int new_recompile_block_timed(int addr);
+
 int new_recompile_block(int addr)
+{
+#ifndef _WIN32
+  if (joey64_prepare_note) {
+    struct timespec a, b;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    int r = new_recompile_block_timed(addr);
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    joey64_prepare_note(0, (uint64_t)((int64_t)(b.tv_sec - a.tv_sec) * 1000000000 + (b.tv_nsec - a.tv_nsec)));
+    return r;
+  }
+#endif
+  return new_recompile_block_timed(addr);
+}
+
+static int new_recompile_block_timed(int addr)
 {
   /* Joey64 (dev, 2026-11-30, libdragon IPL3 boots): N64_DRC_TRACE=<n> logs the first n blocks compiled, with the
    * guest's ra, sp and a0-a3, to see where a boot leaves the path. */

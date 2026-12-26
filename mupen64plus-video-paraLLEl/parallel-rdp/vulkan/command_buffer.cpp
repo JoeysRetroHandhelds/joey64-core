@@ -1083,10 +1083,15 @@ static void joey_cc_count(bool tried, bool hit, int64_t ns)
 		     1e-3 * double(max_ns.load(std::memory_order_relaxed)));
 }
 
+// Joey64: libretro.c joey64_prepare_ns, missing in the renderer's own tests.
+extern "C" __attribute__((weak)) void joey64_prepare_note(int shaders, uint64_t ns);
+
 static void log_compile_time(const char *tag, Hash hash,
                              int64_t time_ns, VkResult result,
                              CommandBuffer::CompileMode mode, const Program *program = nullptr)
 {
+	if (joey64_prepare_note && mode != CommandBuffer::CompileMode::AsyncThread)
+		joey64_prepare_note(1, uint64_t(time_ns));
 	// Joey64 (rf1-1217, Azahar RF idea 1 census): N64_RDP_COMPILE_LOG=1 logs every pipeline build, any length: which
 	// program, which thread mode, how long, and when it ended (CLOCK_MONOTONIC ns, to set against the first picture).
 	static const bool census = [] { const char *e = getenv("N64_RDP_COMPILE_LOG"); return e && e[0] == '1'; }();
