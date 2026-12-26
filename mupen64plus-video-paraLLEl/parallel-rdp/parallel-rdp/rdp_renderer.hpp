@@ -186,11 +186,13 @@ public:
 	// Pre-build off (no launch wait): compile threads may go idle from load (N64_COMPILE_IDLE only).
 	void allow_idle_compiles();
 	// Joey64, a shaders-only renderer: the known pipelines go to the worker, first those a game that draws with [blends]
-	// (used_blends) needs at this scale. False when there is nothing to build. shaders_ready: the needed ones are built;
+	// (used_blends) needs at this scale. False when there is nothing to build. shaders_ready: the needed ones were tried;
 	// shaders_done: all of them, or what was in hand when drop_shaders came.
 	bool queue_shaders(uint32_t blends, unsigned &needed, unsigned &rest);
 	bool shaders_ready() const { return pipelines_done.load(std::memory_order_acquire) >= pipelines_known_target; }
 	bool shaders_done() const { return pipelines_done.load(std::memory_order_acquire) >= pipelines_pushed.load(std::memory_order_relaxed); }
+	// How many of the needed ones the driver gave no pipeline for (drawing with one tries it again).
+	unsigned shaders_failed() const { return pipelines_failed.load(std::memory_order_acquire); }
 	void drop_shaders() { pipeline_worker_stop.store(true, std::memory_order_release); }
 	// The depth blends drawn so far: bit (format * 2 + 1 with depth at the colour address).
 	uint32_t used_blends() const { return blends_used.load(std::memory_order_relaxed); }
@@ -806,6 +808,9 @@ private:
 		const std::atomic_bool *stop; // set at teardown: queued work is dropped
 		const std::atomic_bool *may_idle; // launch's own list is built: what's left is background (N64_COMPILE_IDLE)
 		std::atomic<uint64_t> *early_key;
+		// queue_shaders' only, else null: how many of the list's first *needed couldn't be built.
+		std::atomic_uint *failed;
+		const unsigned *needed;
         bool is_sentinel(const Vulkan::DeferredPipelineCompile &compile) const;
 		void perform_work(const Vulkan::DeferredPipelineCompile &compile) const;
 		void notify_work_locked(const Vulkan::DeferredPipelineCompile &compile) const;
@@ -814,6 +819,7 @@ private:
 	std::unique_ptr<WorkerThread<Vulkan::DeferredPipelineCompile, PipelineExecutor>> pipeline_worker;
 	std::atomic_uint pipelines_pushed{0};
 	std::atomic_uint pipelines_done{0};
+	std::atomic_uint pipelines_failed{0};
     std::atomic<uint64_t> cbef_early_key{0};
     bool cbef_general_only = false;
     unsigned cbef_probe_left = 16;

@@ -139,6 +139,7 @@ public:
 	bool queue_shaders(uint32_t blends, unsigned &needed, unsigned &rest);
 	bool shaders_ready() const { return renderer.shaders_ready(); }
 	bool shaders_done() const { return renderer.shaders_done(); }
+	unsigned shaders_failed() const { return renderer.shaders_failed(); }
 	void drop_shaders() { renderer.drop_shaders(); }
 	uint32_t used_blends() const { return renderer.used_blends(); }
 	bool has_texpack() const { return texpack_bank != nullptr; }

@@ -251,12 +251,13 @@ bool Renderer::init_renderer(const RendererOptions &options)
 		}
 	}
 
+	std::atomic_uint *failed = options.shaders_only ? &pipelines_failed : nullptr;
 #ifdef PARALLEL_RDP_SHADER_DIR
 	pipeline_worker.reset(new WorkerThread<Vulkan::DeferredPipelineCompile, PipelineExecutor>(
-			Granite::Global::create_thread_context(), { device, &pipelines_done, &pipeline_worker_stop, &pipeline_worker_may_idle, &cbef_early_key }));
+			Granite::Global::create_thread_context(), { device, &pipelines_done, &pipeline_worker_stop, &pipeline_worker_may_idle, &cbef_early_key, failed, &pipelines_known_target }));
 #else
 	pipeline_worker.reset(new WorkerThread<Vulkan::DeferredPipelineCompile, PipelineExecutor>(
-			{ device, &pipelines_done, &pipeline_worker_stop, &pipeline_worker_may_idle, &cbef_early_key }));
+			{ device, &pipelines_done, &pipeline_worker_stop, &pipeline_worker_may_idle, &cbef_early_key, failed, &pipelines_known_target }));
 #endif
 
 #ifdef PARALLEL_RDP_SHADER_DIR
@@ -7392,6 +7393,10 @@ void Renderer::PipelineExecutor::perform_work(const Vulkan::DeferredPipelineComp
 	else
 	Vulkan::CommandBuffer::build_compute_pipeline(device, compile, Vulkan::CommandBuffer::CompileMode::AsyncThread);
 	joey_note_worker_build(std::chrono::steady_clock::now() - joey_t0);
+	// One thread takes this list in order, so what is done so far is this one's place in it.
+	if (failed && done->load(std::memory_order_relaxed) < *needed &&
+	    compile.program->get_pipeline(compile.hash).pipeline == VK_NULL_HANDLE)
+		failed->fetch_add(1, std::memory_order_release);
 	auto end_ts = device->write_calibrated_timestamp();
 	device->register_time_interval("RDP Pipeline", std::move(start_ts), std::move(end_ts),
 	                               "pipeline-compilation");
@@ -8027,7 +8032,7 @@ void Renderer::build_pipelines_ahead(const Vulkan::PipelineRecord *records, size
             LOGI("paraLLEl-RDP early: %u known and %u learned on %u helper threads, helping demand for %ld ms\n",
                  job->num_known, unsigned(job->list.size()) - job->num_known, threads, help_ms);
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(help_ms);
-            PipelineExecutor exec = { device, &pipelines_done, &pipeline_worker_stop, nullptr, nullptr };
+            PipelineExecutor exec = { device, &pipelines_done, &pipeline_worker_stop, nullptr, nullptr, nullptr, nullptr };
             auto *worker = pipeline_worker.get();
             for (unsigned t = 0; t < threads; t++)
             {
@@ -8167,7 +8172,7 @@ void Renderer::build_pipelines_ahead(const Vulkan::PipelineRecord *records, size
 			num_background++;
 		}
 		unsigned threads = unsigned(strtoul(getenv("N64_RDP_PREBUILD_THREADS"), nullptr, 0));
-		PipelineExecutor exec = { device, &pipelines_done, &pipeline_worker_stop, nullptr, nullptr };
+		PipelineExecutor exec = { device, &pipelines_done, &pipeline_worker_stop, nullptr, nullptr, nullptr, nullptr };
 		for (unsigned t = 0; t < threads; t++)
 		{
 			prebuild_threads.emplace_back([job, exec]() {

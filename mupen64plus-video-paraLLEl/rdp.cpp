@@ -1,5 +1,6 @@
 #include "joey/rg353p_native.hpp"
 #include "rdp.hpp"
+#include "joey/switch_wait.h"
 #include "joey/thread_name.h"
 #include <chrono>
 #include <atomic>
@@ -7772,6 +7773,8 @@ static unsigned upscale_fit_cap = MaxUpscale;
 
 // Renderers made so far (joey64_rdp_renderers): each brings threads of its own, made on the emulation thread.
 static std::atomic<uint32_t> renderers_made{0};
+// Changes of resolution in play so far (joey64_rdp_switches): the RDP states kept before one went with its renderer.
+static std::atomic<uint32_t> switches_made{0};
 
 // The one the game is drawn at, which a change in play reaches later than the option (SwitchWait).
 unsigned drawn_upscaling()
@@ -7847,111 +7850,106 @@ static bool create_frontend()
 // N64_SWITCH_WAIT_MS (8000): after that long it changes anyway, and whatever is missing is built as before. 0: never wait.
 // 8 s: a Mali-G52 takes 3.9 s for one general rasterizer; at 3 s the change still stopped the picture for 1 to 1.4 s.
 // Everything here runs on the emulation thread, at the end of a frame. A pause just makes the wait longer, a state saved or
-// loaded meanwhile is the running renderer's, and deinit drops it all.
+// loaded meanwhile is the running renderer's, and deinit drops it all. The order of things is joey/switch_wait.h's: one
+// builder at a time, and the change itself never in a frame run ahead or one that shows the last picture again.
 namespace SwitchWait
 {
 struct Shaders
 {
 	unique_ptr<CommandProcessor> proc;
-	CommandProcessorFlags flags;
-	unsigned needed, rest;
-	std::chrono::steady_clock::time_point since;
+	bool ready() const { return proc->shaders_ready(); }
+	bool done() const { return proc->shaders_done(); }
+	unsigned failed() const { return proc->shaders_failed(); }
+	void stop() { proc->drop_shaders(); }
 };
 static std::atomic<bool> wanted{false};
-static unique_ptr<Shaders> next;                 // for the resolution asked for last
-static vector<unique_ptr<Shaders>> finishing;    // still building: ending one waits for the pipeline in hand
-static uint32_t blends = 0;                      // the depth blends this play has drawn, over every renderer
+static RDP::SwitchWaiter<Shaders, CommandProcessorFlags> waiter;
+static RDP::SwitchPoint point;
+static uint32_t blends = 0; // the depth blends this play has drawn, over every renderer
 
-static void sweep()
+static double now_ms()
 {
-	finishing.erase(std::remove_if(finishing.begin(), finishing.end(), [](const unique_ptr<Shaders> &s) { return s->proc->shaders_done(); }),
-	                finishing.end());
+	return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-static void drop(const char *why)
+static void note(RDP::SwitchNote what, double ms, unsigned failed)
 {
-	if (!next)
-		return;
-	log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: shaders for the next resolution dropped (%s).\n", why);
-	next->proc->drop_shaders();
-	finishing.push_back(std::move(next));
+	if (what == RDP::SwitchNote::Dropped)
+		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: shaders for the next resolution dropped after %.0f ms.\n", ms);
+	else
+		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: the next resolution's shaders %s after %.0f ms.\n",
+		       what == RDP::SwitchNote::Built ? "were built" : "weren't all built", ms);
+	if (failed)
+		log_cb(RETRO_LOG_WARN, "paraLLEl-RDP: %u of them couldn't be built.\n", failed);
 }
 
 static void clear()
 {
-	if (next)
-		next->proc->drop_shaders();
-	for (auto &s : finishing)
-		s->proc->drop_shaders();
-	next.reset();
-	finishing.clear();
+	waiter.clear();
+	point.reset();
 	blends = 0;
 }
 
-static double ms_since(std::chrono::steady_clock::time_point t)
+static unique_ptr<Shaders> make(CommandProcessorFlags flags)
 {
-	return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+	const double start = now_ms();
+	unique_ptr<Shaders> s(new Shaders);
+	s->proc.reset(new CommandProcessor(*frontend, flags));
+	renderers_made.fetch_add(1, std::memory_order_relaxed);
+	blends |= frontend->used_blends();
+	unsigned needed, rest;
+	const bool queued = s->proc->queue_shaders(blends, needed, rest);
+	log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: %s -> %s: %u shaders to build first, %u more after them (listed in %.1f ms).\n",
+	       upscale_name(active_upscaling).c_str(), upscale_name(upscaling).c_str(), needed, rest, now_ms() - start);
+	if (!queued)
+		s.reset();
+	return s;
 }
 
-// May the renderer for [upscaling] be made now?
+// Is the resolution another one than the game is drawn at, and may its renderer be made now? Asked at the end of every frame
+// the game keeps, also one that shows the last picture again: a choice taken back, the time limit and the end of the builds
+// count then too.
 static bool ready()
 {
 	static const long limit = [] { const char *e = getenv("N64_SWITCH_WAIT_MS"); return e && *e ? strtol(e, nullptr, 0) : 8000L; }();
+	if (upscale_samples(upscaling) > upscale_samples(upscale_fit_cap))
+		upscaling = upscale_fit_cap;
+	// A GPU that stopped answering gets no new renderer: the frontend sees it (joey64_rdp_gpu_lost) and ends the game.
+	if (!frontend || upscaling == active_upscaling || Vulkan::joey_gpu_lost().load(std::memory_order_relaxed))
+	{
+		waiter.cancel(now_ms(), note);
+		return false;
+	}
 	// A texture pack has shaders of its own, set after the renderer is made: at once, as before.
 	if (limit <= 0 || !wanted.load(std::memory_order_relaxed) || frontend->has_texpack())
 	{
-		drop("changing at once");
+		waiter.cancel(now_ms(), note);
 		return true;
 	}
-	const CommandProcessorFlags flags = frontend_flags();
-	if (next && next->flags != flags)
-		drop("another one was picked");
-	if (!next)
-	{
-		next.reset(new Shaders);
-		next->flags = flags;
-		next->since = std::chrono::steady_clock::now();
-		next->proc.reset(new CommandProcessor(*frontend, flags));
-		renderers_made.fetch_add(1, std::memory_order_relaxed);
-		blends |= frontend->used_blends();
-		const bool queued = next->proc->queue_shaders(blends, next->needed, next->rest);
-		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: %s -> %s: %u shaders to build first, %u more after them (listed in %.1f ms).\n",
-		       upscale_name(active_upscaling).c_str(), upscale_name(upscaling).c_str(), next->needed, next->rest, ms_since(next->since));
-		if (!queued)
-		{
-			next.reset();
-			return true;
-		}
-	}
-	const double ms = ms_since(next->since);
-	const bool built = next->proc->shaders_ready();
-	if (!built && ms < double(limit))
-		return false;
-	log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: the next resolution's shaders %s after %.0f ms.\n", built ? "were built" : "weren't all built", ms);
-	finishing.push_back(std::move(next)); // the rest go on
-	return true;
+	return waiter.poll(frontend_flags(), now_ms(), double(limit), make, note) &&
+	       !Vulkan::joey_gpu_lost().load(std::memory_order_relaxed);
 }
 }
 
 // The upscaling option changed while running (fast-forward drops to 1x): finish all GPU work so RDRAM holds the
 // latest results, then rebuild the CommandProcessor between frames. The first upscaled frames after a rebuild
 // may show the previous picture until the game draws again.
-static void apply_upscaling_change()
+// [new_picture]: this refresh showed one. True when there is another renderer (or, when none could be made, none) now.
+static bool apply_upscaling_change(bool new_picture)
 {
-	if (upscale_samples(upscaling) > upscale_samples(upscale_fit_cap))
-		upscaling = upscale_fit_cap;
-	SwitchWait::sweep();
-	if (!frontend || upscaling == active_upscaling)
-	{
-		SwitchWait::drop("back to the one it has");
-		return;
-	}
-	if (!SwitchWait::ready())
-		return;
+	// Bit 3: a frame run ahead of the game's own, which is taken back (set_hidden_frame's [av]).
+	const bool taken_back = (RaNative::cur_av & 8) != 0;
+	const bool here = SwitchWait::point.at(taken_back, new_picture);
+	if (taken_back || !SwitchWait::ready() || !here)
+		return false;
 	SwitchWait::blends |= frontend->used_blends();
 	if (!AGuard::fwd_pending.empty())
 		AGuard::flush_forwards();
 	frontend->wait_for_timeline(frontend->signal_timeline());
+	if (Vulkan::joey_gpu_lost().load(std::memory_order_relaxed))
+		return false;
+	SwitchWait::waiter.switched();
+	switches_made.fetch_add(1, std::memory_order_relaxed);
 	Smart::reset_after_drain();
 	unsigned from = active_upscaling;
 	TexPack::stop();
@@ -7960,12 +7958,28 @@ static void apply_upscaling_change()
 	if (!create_frontend())
 	{
 		log_cb(RETRO_LOG_ERROR, "paraLLEl-RDP: switching upscaling %s -> %s failed.\n", upscale_name(from).c_str(), upscale_name(upscaling).c_str());
-		return;
+		return true;
 	}
 	AGuard::reset_after_drain();
 	timeline_value = 0;
 	pending_timeline_value = 0;
+	RaNative::skip_set = RaNative::prewarmed = false; // the new renderer was told neither
+	RaNative::prewarm_frames = 0;
 	log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: upscaling %s -> %s while running.\n", upscale_name(from).c_str(), upscale_name(upscaling).c_str());
+	return true;
+}
+
+// The end of a refresh that shows the last picture again.
+static void end_repeat()
+{
+	if (!apply_upscaling_change(false) || !frontend)
+		return;
+	frontend->begin_frame_context();
+#ifdef JOEY64_INTERP_TRACE
+	Itp::follow_frame_context();
+#endif
+	syncs_since_frame_context = 0;
+	words_since_frame_context = 0;
 }
 
 void deinit()
@@ -8315,6 +8329,7 @@ void complete_frame()
 	if (FSkip::enabled && FSkip::skip_scanout(*GET_GFX_INFO(VI_ORIGIN_REG) & 0xffffff))
 	{
 		frame_valid = false; // the picture before it stays
+		end_repeat();
 		return;
 	}
 #ifdef JOEY64_INTERP_TRACE
@@ -8387,6 +8402,7 @@ void complete_frame()
 		if (vi_dp_held && origin == scanned && !nohold)
 		{
 			frame_valid = false;
+			end_repeat();
 			return;
 		}
 		scanned = origin;
@@ -8394,6 +8410,7 @@ void complete_frame()
 #else
 	const int itp_mode = 0;
 #endif
+	bool repeated = false; // the game's own picture is the last one again (a generated one may go out)
 	if (Dup::enabled)
 	{
 		bool same = Dup::same_as_last();
@@ -8467,8 +8484,12 @@ void complete_frame()
 			       Dup::skipped, Dup::why_vi, Dup::why_drew, Dup::why_overflow, Dup::why_hash);
 			Dup::skipped = Dup::scanned = Dup::why_vi = Dup::why_drew = Dup::why_overflow = Dup::why_hash = 0;
 		}
+		repeated = same;
 		if (same && !itp_mode)
+		{
+			end_repeat();
 			return;
+		}
 	}
 	frame_valid = true;
 	// N64_WIDE: is the picture in this image a wide one or a 4:3 one (arMLEt's wide_shape.h)
@@ -8662,7 +8683,7 @@ void complete_frame()
 
 	send_quirks(*frontend);
 
-	apply_upscaling_change();
+	apply_upscaling_change(!repeated);
 	if (frontend)
 		frontend->begin_frame_context();
 #ifdef JOEY64_INTERP_TRACE
@@ -8853,6 +8874,21 @@ extern "C" __attribute__((visibility("default"))) uint64_t joey64_rdp_compiling(
 extern "C" __attribute__((visibility("default"))) uint32_t joey64_rdp_renderers()
 {
 	return ::RDP::renderers_made.load(std::memory_order_relaxed);
+}
+
+// Joey64: changes of resolution in play so far. The states the frontend keeps for run-ahead have the RDP's own part in the
+// renderer (parallel_ra_state_slot), so those from before one are of no use.
+extern "C" __attribute__((visibility("default"))) uint32_t joey64_rdp_switches()
+{
+	return ::RDP::switches_made.load(std::memory_order_relaxed);
+}
+
+// Joey64: the scale the picture just handed over (set_image) was drawn at, across | down << 4. Right inside set_image only: the
+// option may already be another one (SwitchWait), and the change comes right after the last picture at the one before.
+extern "C" __attribute__((visibility("default"))) uint32_t joey64_rdp_picture_scale()
+{
+	const RDP::Upscale s(::RDP::drawn_upscaling());
+	return s.x | s.y << 4;
 }
 
 // Joey64: 1: a new resolution waits for its shaders, with the picture going on at the one before (SwitchWait). 0: at once, for

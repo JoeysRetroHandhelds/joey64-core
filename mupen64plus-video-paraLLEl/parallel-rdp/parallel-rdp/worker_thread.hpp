@@ -44,13 +44,14 @@ public:
 #ifdef PARALLEL_RDP_SHADER_DIR
 			Granite::Global::GlobalManagersHandle globals,
 #endif
-			Executor exec)
+			Executor exec, bool start = true) // start false: no thread, for a processor that never pushes
 		: executor(std::move(exec))
 #ifdef PARALLEL_RDP_SHADER_DIR
 		, handles(std::move(globals))
 #endif
 	{
-		thr = std::thread(&WorkerThread::main_loop, this);
+		if (start)
+			thr = std::thread(&WorkerThread::main_loop, this);
 	}
 
 	~WorkerThread()

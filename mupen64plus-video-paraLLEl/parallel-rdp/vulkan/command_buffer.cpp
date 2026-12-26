@@ -21,6 +21,7 @@
  */
 
 #define NOMINMAX
+#include "wait_retry.hpp"
 #include "command_buffer.hpp"
 #include "joey_gpu_note.hpp"
 #include "joey_adreno.hpp"
@@ -1281,6 +1282,8 @@ Pipeline CommandBuffer::build_compute_pipeline(Device *device, const DeferredPip
 	{
 		if (vr < 0)
 			LOGE("Failed to create compute pipeline!\n");
+		if (vr == VK_ERROR_DEVICE_LOST)
+			joey_note_gpu_lost(1, "a pipeline build said so", vr);
 		return {};
 	}
 
@@ -1688,6 +1691,8 @@ Pipeline CommandBuffer::build_graphics_pipeline(Device *device, const DeferredPi
 	{
 		if (res < 0)
 			LOGE("Failed to create graphics pipeline!\n");
+		if (res == VK_ERROR_DEVICE_LOST)
+			joey_note_gpu_lost(1, "a pipeline build said so", res);
 		return {};
 	}
 
