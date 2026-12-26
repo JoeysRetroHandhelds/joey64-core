@@ -288,6 +288,12 @@ unsigned CommandProcessor::wait_all_pipelines(unsigned helpers)
 	return is_supported ? renderer.wait_all_pipelines(helpers) : 0;
 }
 
+void CommandProcessor::build_generals_ahead()
+{
+	if (is_supported && renderer.build_generals_ahead())
+		renderer.wait_pipelines_ahead();
+}
+
 void CommandProcessor::allow_idle_compiles()
 {
 	if (is_supported)

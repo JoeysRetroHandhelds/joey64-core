@@ -382,7 +382,10 @@ static void build_pipelines_ahead()
 		// No launch wait to end, so wait_pipelines_ahead never marks the worker free to idle: N64_COMPILE_IDLE did
 		// nothing on Adreno alone (O2P rf1 arm I, 12-18: no idle line in 8 launches).
 		if (frontend)
+		{
+			frontend->build_generals_ahead();
 			frontend->allow_idle_compiles();
+		}
 		return;
 	}
 	static const bool all = [] { const char *e = getenv("N64_RDP_PREBUILD_LIST"); return e && strcmp(e, "all") == 0; }();

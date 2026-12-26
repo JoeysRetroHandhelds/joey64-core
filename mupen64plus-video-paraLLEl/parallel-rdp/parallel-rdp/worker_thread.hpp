@@ -100,7 +100,7 @@ public:
 	// Joey64 (2026-12-08, the Preparing graphics wait): another thread takes queued work too, the same work the worker
 	// does, until the queue is empty (or holds only the stop marker) or [stop] holds. Returns how many it did.
 	template <typename Stop>
-	unsigned help(Stop &&stop)
+	unsigned help(Stop &&stop, size_t keep = 0) // keep: the last ones pushed, left to the worker
 	{
 		Util::register_thread_index(0);
 		unsigned n = 0;
@@ -109,7 +109,7 @@ public:
 			T value;
 			{
 				std::lock_guard<std::mutex> holder{to_thread_mutex};
-				if (work_queue.empty() || executor.is_sentinel(work_queue.front()))
+				if (work_queue.size() <= keep || executor.is_sentinel(work_queue.front()))
 					break;
 				value = std::move(work_queue.front());
 				work_queue.pop_front();

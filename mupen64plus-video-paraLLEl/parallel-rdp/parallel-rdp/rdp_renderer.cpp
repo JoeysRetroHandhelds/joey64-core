@@ -8073,6 +8073,66 @@ bool Renderer::queue_shaders(uint32_t blends, unsigned &needed, unsigned &rest)
 	return !list.empty();
 }
 
+// Joey64 (2026-12-26): the general rasterizers (the plain one per pass, snap_r, snap_p) cost 0.2 to 2 s each with an empty
+// cache, all others together less, and the first draws need them. The one worker built them one after the other, so launch's
+// 1 s limit ended before the third and the draw built it: the picture stood still for 0.6 to 2 s in the first seconds
+// (Mali-G52, G57, G615, Adreno 710). Launch waits for these few, built side by side, and for nothing more than before
+// otherwise. With a warm cache each takes well under 1 ms. N64_GENERALS_WAIT_MS: the longest wait (5000; 0 = off).
+static long generals_wait_ms()
+{
+	static const long ms = [] { const char *e = getenv("N64_GENERALS_WAIT_MS"); return e && *e ? strtol(e, nullptr, 0) : 5000L; }();
+	return ms;
+}
+
+unsigned Renderer::find_generals(const std::vector<Vulkan::DeferredPipelineCompile> &known)
+{
+	generals.clear();
+#ifndef PARALLEL_RDP_SHADER_DIR
+	if (generals_wait_ms() <= 0 || caps.ubershader)
+		return 0;
+	const Vulkan::Program *plain = texpack_bank ? (texpack_image ? texpack_bank->rasterizer_img : texpack_bank->rasterizer) :
+	                               shader_bank->rasterizer;
+	for (auto &item : known)
+	{
+		const uint32_t mask = item.potential_static_state.spec_constant_mask;
+		if (item.program && (item.program == plain || item.program == snap_r || item.program == snap_p) &&
+		    (mask == 7 || mask == 0x87))
+			generals.push_back({ item.program, item.hash });
+	}
+#else
+	(void)known;
+#endif
+	return unsigned(generals.size());
+}
+
+unsigned Renderer::generals_built() const
+{
+	unsigned n = 0;
+	for (auto &g : generals)
+		if (g.first->get_pipeline(g.second).pipeline != VK_NULL_HANDLE)
+			n++;
+	return n;
+}
+
+bool Renderer::build_generals_ahead()
+{
+	if (!pipeline_worker)
+		return false;
+	std::vector<Vulkan::DeferredPipelineCompile> known = known_pipelines();
+	if (!find_generals(known))
+		return false;
+	for (auto &item : known)
+		for (auto &g : generals)
+			if (item.program == g.first && item.hash == g.second)
+			{
+				pipelines_pushed.fetch_add(1, std::memory_order_relaxed);
+				pipeline_worker->push(std::move(item));
+				break;
+			}
+	pipelines_ahead_target = pipelines_pushed.load(std::memory_order_relaxed);
+	return true;
+}
+
 void Renderer::build_pipelines_ahead(const Vulkan::PipelineRecord *records, size_t count,
                                      unsigned &num_urgent, unsigned &num_background)
 {
@@ -8209,6 +8269,7 @@ void Renderer::build_pipelines_ahead(const Vulkan::PipelineRecord *records, size
     }
 	if (!known.empty())
 		LOGI("paraLLEl-RDP: %u known pipelines to build at load.\n", unsigned(known.size()));
+	find_generals(known);
 
 	// EXPERIMENT: N64_RDP_PREBUILD_THREADS=<n> (n >= 2) builds the list on n threads of its own instead of on
 	// the worker; the worker keeps taking the draws' own requests and skips whatever is built already.
@@ -8436,6 +8497,72 @@ unsigned Renderer::wait_all_pipelines(unsigned helpers)
 	return pipelines_done.load(std::memory_order_acquire);
 }
 
+// The urgent list is done. The worker takes the queue in order and the helpers of [wait_generals] take urgent ones only,
+// so the count says so once no helper is at one: until then the worker may be at background ones already.
+bool Renderer::urgent_done() const
+{
+	return generals_helpers.load(std::memory_order_acquire) == 0 &&
+	       pipelines_done.load(std::memory_order_acquire) >= pipelines_ahead_target;
+}
+
+void Renderer::wait_generals()
+{
+	const unsigned total = unsigned(generals.size());
+	if (!total || !pipeline_worker)
+		return;
+	const auto t0 = std::chrono::steady_clock::now();
+	const auto limit = std::chrono::milliseconds(generals_wait_ms());
+	// From a warm cache the worker has them in well under this: no threads then.
+	auto built = [this, total]() { return generals_built() >= total; };
+	if (!pipeline_worker->wait_for(std::chrono::milliseconds(20), built))
+	{
+		auto helping = std::make_shared<std::atomic_bool>(true);
+		const unsigned cores = std::thread::hardware_concurrency();
+		const unsigned threads = joey_one_compile::on() || cores < 2 ? 0u : std::min(std::min(total, cores) - 1, 3u);
+		auto *worker = pipeline_worker.get();
+		// The background ones, pushed last, stay the worker's: one of them done must not count as an urgent one.
+		const size_t background = pipelines_pushed.load(std::memory_order_relaxed) - pipelines_ahead_target;
+		generals_helpers.store(threads, std::memory_order_release);
+		for (unsigned i = 0; i < threads; i++)
+			prebuild_threads.emplace_back([this, worker, helping, background]() {
+				joey_name_thread("j64-rdp-prep");
+				worker->help([this, &helping]() {
+					return !helping->load(std::memory_order_acquire) || pipeline_worker_stop.load(std::memory_order_acquire);
+				}, background);
+				generals_helpers.fetch_sub(1, std::memory_order_acq_rel);
+			});
+		joey_prep_skip.store(false, std::memory_order_relaxed);
+		bool shown = false, over = false;
+		while (!over && !joey_prep_skip.load(std::memory_order_acquire))
+		{
+			// One the driver refuses never shows up as built: with every urgent one done the wait ends too.
+			over = pipeline_worker->wait_for(std::chrono::milliseconds(50), [&]() { return built() || urgent_done(); });
+			const auto waited = std::chrono::steady_clock::now() - t0;
+			// A long one (over 2 s) reports itself as the Preparing graphics wait does, so the app can say so.
+			if (!over && waited >= std::chrono::seconds(2))
+			{
+				joey_prep_total.store(total, std::memory_order_relaxed);
+				joey_prep_done.store(generals_built(), std::memory_order_relaxed);
+				if (!shown)
+					joey_prep_state.store(2, std::memory_order_release);
+				shown = true;
+			}
+			if (waited >= limit)
+				break;
+		}
+		helping->store(false, std::memory_order_release);
+		if (shown)
+		{
+			joey_prep_done.store(generals_built(), std::memory_order_relaxed);
+			joey_prep_state.store(0, std::memory_order_release);
+		}
+		LOGI("paraLLEl-RDP: waited %ld ms for the general rasterizers: %u of %u built, %u threads beside the worker.\n",
+		     long(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count()),
+		     generals_built(), total, threads);
+	}
+	generals.clear();
+}
+
 void Renderer::wait_pipelines_ahead()
 {
     if (cbef_general_only)
@@ -8546,8 +8673,13 @@ void Renderer::wait_pipelines_ahead()
 		pipeline_worker_may_idle.store(true, std::memory_order_release);
 		return;
 	}
-	const auto limit = ahead_wait_limit();
-	const bool bounded = limit.count() > 0;
+	const auto wait_from = std::chrono::steady_clock::now();
+	if (!prebuild_job)
+		wait_generals();
+	const bool bounded = ahead_wait_limit().count() > 0;
+	// The time the general ones took counts for the rest's limit.
+	const auto limit = std::max(std::chrono::milliseconds(0), ahead_wait_limit() -
+	                            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - wait_from));
 	static const bool known_first = [] { const char *e = getenv("N64_KNOWN_FIRST"); return e && e[0] == '1'; }();
 	if (prebuild_job)
 	{
@@ -8572,8 +8704,16 @@ void Renderer::wait_pipelines_ahead()
 		pipeline_worker_may_idle.store(true, std::memory_order_release);
 		return;
 	}
-	unsigned target = pipelines_ahead_target;
-	auto done = [this, target]() { return pipelines_done.load(std::memory_order_acquire) >= target; };
+	const unsigned target = pipelines_ahead_target;
+	auto done = [this]() { return urgent_done(); };
+	// In steps: a helper's end wakes nobody.
+	auto wait_done = [&](std::chrono::milliseconds most) {
+		const auto until = std::chrono::steady_clock::now() + most;
+		while (!pipeline_worker->wait_for(std::chrono::milliseconds(5), done))
+			if (bounded && std::chrono::steady_clock::now() >= until)
+				return false;
+		return true;
+	};
 	// Joey64 (2026-12-07): the known pipelines (pushed first) are waited for in full before the limit starts: every
 	// draw needs them, so one not built yet is compiled by the draw itself. Pocket Block Banjo cold 2x with the 1 s
 	// limit: first frame at 1.5 s, then one 2.4 s stall in play compiling compute 07455c268d0ed781 (gb2h-h1def).
@@ -8588,9 +8728,7 @@ void Renderer::wait_pipelines_ahead()
 		if (ms >= 100)
 			LOGI("paraLLEl-RDP: the %u known pipelines took %ld ms before the limit started.\n", known, ms);
 	}
-	if (!bounded)
-		pipeline_worker->wait(done);
-	else if (!pipeline_worker->wait_for(limit, done))
+	if (!wait_done(limit))
 		LOGI("paraLLEl-RDP: stopped waiting for the urgent pipelines after %ld ms: %u of %u built, the rest build while the game runs.\n",
 		     long(limit.count()), pipelines_done.load(std::memory_order_acquire), target);
 	pipeline_worker_may_idle.store(true, std::memory_order_release);
