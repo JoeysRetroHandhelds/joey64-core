@@ -147,6 +147,7 @@ struct wide2d_state {
     int sky[3];                         /* the last thin line behind the 3D: its sides and bottom */
     int bd[2];                          /* the last band filled from side to side: its top and bottom */
     int vw[4], scr;                     /* the viewport as loaded: its sides (right 0: not seen in this task); it is scratch memory (wide2d_scratch) */
+    uint32_t fx;                        /* the picture an effect in that corner is mixed with (wide2d_mix; 0: none) */
     int vp_sx, vp_tx;                   /* the viewport's scale and translation, x (the last product's) */
     uint32_t ti_w0;                     /* the last G_SETTIMG's first word */
     uint32_t ti_w1, tl_a;               /* its address; the last palette loaded: its address, entries, and whether it is keyed (-1: not looked at yet) */
@@ -1009,6 +1010,7 @@ static inline void wide2d_task_begin(void)
     g_w2s.fw[0] = g_w2s.cw >= W2_FW_MIN && g_w2s.cw <= W2_FW_MAX ? g_w2s.cw : 0;
     g_w2s.rr.i = g_w2s.rr.n = g_w2s.fr.i = g_w2s.fr.n = g_w2s.mv_n = 0;
     g_w2s.edx = g_w2s.zs[0] = g_w2s.zs[1] = 0;
+    g_w2s.fx = 0;
     g_w2s.sm[2] = g_w2s.bx[2] = g_w2s.lr[2] = g_w2s.bd[1] = g_w2s.lt[0] = 0;
     if (g_w2s.pn.pair) g_w2s.pn.pair--;
     g_w2s.pn.age++;
@@ -1629,6 +1631,22 @@ static inline int wide2d_view(void *ctx, wide_emit_fn emit, int sx, int sy, int 
 }
 
 /* an RDP command passed through (not a texture rectangle) while N64_WIDE is set: tracked, and sent */
+/* (an effect mixed with the picture in the scratch corner: wide2d_mix) */
+static inline int wide2d_mix_w(int d) { return (int)(((int64_t)d * g_wide_k + 0x3ffff) >> 18) << 2; }     /* a width of it, squeezed: whole pixels, rounded up */
+static inline int wide2d_mix_x(int x) { return (wide2d_x(x, wide2d_window().c) + 2) & ~3; }
+/* a tile loaded for it: from the corner, or from the picture */
+static inline void wide2d_mix_load(uint32_t *w0, uint32_t *w1)
+{
+    const uint32_t at = g_w2s.ti_w1 & 0xffffff;
+    int l = (int)(*w0 >> 12 & 0xfff), r = (int)(*w1 >> 12 & 0xfff), n;
+    if (r < l || g_w2s.ca != g_w2s.fx || (at != g_w2s.fx && (at | 0x80000000u) != g_w2s.za))
+        return;
+    n = at == g_w2s.fx ? wide2d_mix_x(l) : (int)((int64_t)l * g_wide_k >> 18) << 2;
+    if (n < 0) n = 0;
+    r = n + wide2d_mix_w(r - l);
+    *w0 = (*w0 & 0xff000fffu) | (uint32_t)n << 12;
+    *w1 = (*w1 & 0xff000fffu) | (uint32_t)(r > 0xfff ? 0xfff : r) << 12;
+}
 static inline int wide2d_pass(void *ctx, wide_emit_fn emit, uint32_t w0, uint32_t w1)
 {
     unsigned op = w0 >> 24;
@@ -1680,7 +1698,10 @@ static inline int wide2d_pass(void *ctx, wide_emit_fn emit, uint32_t w0, uint32_
         g_w2s.tz[w1 >> 24 & 7] = w0;
     } else if (op == 0xf3 || op == 0xf4) {
         g_w2s.ld[0] = w0; g_w2s.ld[1] = w1; g_w2s.ld[2] = g_w2s.ti_w0; g_w2s.ld[3] = g_w2s.ti_w1; g_w2s.ld[4] = g_w2s.td[w1 >> 24 & 7][0];
-        if (op == 0xf4) g_w2s.tz[w1 >> 24 & 7] = w0;
+        if (op == 0xf4) {
+            if (g_w2s.fx) wide2d_mix_load(&w0, &w1);
+            g_w2s.tz[w1 >> 24 & 7] = w0;
+        }
     } else if (op == 0xf0) {
         g_w2s.tl_a = g_w2s.ti_w1; g_w2s.tl_n = (int)(w1 >> 14 & 0x3ff) + 1; g_w2s.tl_key = -1;
     }
@@ -2102,6 +2123,44 @@ static inline int wide2d_bgs(const struct wide2d_src *s, uint32_t a, unsigned o1
     g_w2_band.l = b[0]; g_w2_band.r = b[1]; g_w2_band.y = b[2]; g_w2_band.h = b[3]; g_w2_band.ca = g_w2s.ca;
     return 1;
 }
+/* An effect put together in the scratch corner and mixed with the picture (the fire on Mario Tennis's ball): one rectangle there, then the
+ * corner and the piece of the picture under the effect are loaded as two textures, and rectangles with both, one texel a pixel, go back
+ * into the picture. The two share their steps, so the effect is made narrower in the corner already, and the piece is taken from where the
+ * squeezed effect is. Returns the picture's address when that is what follows the rectangle at pc, 0 if not. */
+static inline uint32_t wide2d_mix(const struct wide2d_src *s)
+{
+    uint32_t st[18], pc, pic = 0;
+    int sp = 0, corner = 0, dl, end;
+    if (!s || s->raw || s->no_dl)
+        return 0;
+    dl = s->gbi == 2 ? 0xde : 0x06; end = s->gbi == 2 ? 0xdf : 0xb8;
+    pc = s->pc;
+    for (int i = 0; i < 64; i++) {
+        const uint32_t a = s->rd(s->t, pc), b = s->rd(s->t, pc + 4);
+        const int op = (int)(a >> 24);
+        pc += 8;
+        if (op == dl) {
+            if (!(a >> 16 & 0xff)) {
+                if (sp == 18) return 0;
+                st[sp++] = pc;
+            }
+            pc = s->seg(s->t, b);
+        } else if (op == end) {
+            if (!sp) return 0;
+            pc = st[--sp];
+        } else if (op == 0xff) {
+            if (pic) return 0;
+            pic = s->seg(s->t, b) & 0xffffff;
+            if (!pic || pic == g_w2s.ca) return 0;
+        } else if (op == 0xfd && pic) {
+            const uint32_t at = s->seg(s->t, b) & 0xffffff;
+            if (at == g_w2s.ca) corner = 1;
+            else if (at == pic && corner) return pic;
+        } else if (op == 0xe4 || op == 0xe5 || op == 0xf6)
+            return 0;
+    }
+    return 0;
+}
 static inline int wide2d_rect0(void *ctx, wide_emit_fn emit, uint32_t w0, uint32_t w1, uint32_t h1, uint32_t h2, uint32_t dm_omh, uint32_t dm_oml, const struct wide2d_src *src)
 {
     unsigned xh = (w0 >> 12) & 0xfff, yh = w0 & 0xfff, xl = (w1 >> 12) & 0xfff;
@@ -2111,7 +2170,18 @@ static inline int wide2d_rect0(void *ctx, wide_emit_fn emit, uint32_t w0, uint32
     struct wide2d_win w;
     int layer;
     wide2d_commit();
+    if (g_w2s.scr && !copy && !fill && !xl && !(w1 & 0xfff) && xh && dsdx > 0 && (w0 >> 24) == 0xe4 && (g_w2s.fx = wide2d_mix(src)) != 0) {
+        const int nd = (int)(((int64_t)dsdx << 16) / g_wide_k);
+        return emit(ctx, (w0 & 0xff000fffu) | (uint32_t)wide2d_mix_w((int)xh) << 12, w1) || emit(ctx, h1, (uint32_t)(nd > 32767 ? 32767 : nd) << 16 | (h2 & 0xffff));
+    }
     if (wide2d_offscreen()) { g_w2.rect_off++; goto as_is; }
+    if (g_w2s.fx && g_w2s.ca == g_w2s.fx && (g_w2s.ld[3] & 0xffffff) == g_w2s.fx && !copy && !fill && dsdx == 1024 && xh > xl && (w0 >> 24) == 0xe4) {
+        int nl = wide2d_mix_x((int)xl), nr;
+        if (nl < 0) nl = 0;
+        nr = nl + wide2d_mix_w((int)(xh - xl));
+        g_w2.rect_sq++;
+        return emit(ctx, (w0 & 0xff000fffu) | (uint32_t)(nr > 0xfff ? 0xfff : nr) << 12, (w1 & 0xff000fffu) | (uint32_t)nl << 12) || emit(ctx, h1, h2);
+    }
     layer = g_w2_keep || wide2d_layer(src, w0, w1, copy ? 4 : 0);
     w = wide2d_window();
     c = w.c; W = w.r - w.l;                              /* the centre, 10.2 */

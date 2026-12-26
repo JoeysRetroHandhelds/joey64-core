@@ -561,6 +561,23 @@ static void layout(void)
     ncap = 0; trect(0, 0, 58, 49, 0, 1024, 0, 1); CHECK(CL(0) == 0 && CR(0) == 58, "a rectangle in it: %g..%g", CL(0), CR(0));
     cimg(384); scissor(0, 0, 384, 224); ncap = 0; trect(32, 74, 88, 91, 0, 1024, 0, 1); CHECK(CL(0) == 72 && CR(0) == 114, "drawn from there: %g..%g", CL(0), CR(0));
     wide2d_pass(0, capture, 0xff100000u | 383u, 0x400); mode(3); ncap = 0; fillrect(0, 0, 57, 48); CHECK(CL(0) == 0 && CR(0) == 57, "the corner's clear: %g..%g", CL(0), CR(0));
+    /* one mixed with the picture under it (Mario Tennis's ball on fire): narrower in the corner already, and the picture's piece from where it is drawn */
+    { const uint32_t P = 0x200000;
+    game(384, 0, 0, 384, 224); wide2d_pass(0, capture, 0xff10017fu, P); scissor(0, 0, 384, 224); wide2d_commit(); wide2d_pass(0, capture, 0xfe000000u, 0x400);
+    for (int own = 0; own < 2; own++) {
+        wide2d_pass(0, capture, 0xff10017fu, 0x400); scissor(0, 0, 58, 49);
+        ndl = 2; put(0xe1000000u, 0); put(0xf1000000u, 0x023402aau); put(0xff10017fu, P); put(0xfd10017fu, 0x400); put(0xf4000000u, 0x070e4040u);
+        put(0xfd10017fu, own ? P : 0x300000u); put(0xf4078128u, 0x0615c168u); put(W0(0xe4, 87, 91), W1(30, 74)); put(0xdf000000u, 0);
+        ncap = 0; trect(0, 0, 58, 49, 0, 0x234, 24, 1);
+        CHECK(CL(0) == 0 && CR(0) == (own ? 44 : 58) && (cap[1][1] >> 16) == (own ? 0x2f0u : 0x234u), "own %d: the effect in the corner %g..%g step %x", own, CL(0), CR(0), cap[1][1] >> 16);
+        wide2d_pass(0, capture, 0xff10017fu, P); scissor(0, 0, 384, 224);
+        wide2d_pass(0, capture, 0xfd10017fu, 0x400); ncap = 0; wide2d_pass(0, capture, 0xf4000000u, 0x070e4040u);
+        CHECK((cap[0][0] >> 12 & 0xfff) == 0 && (cap[0][1] >> 12 & 0xfff) == (own ? 43 * 4 : 57 * 4), "own %d: the corner loaded to %u", own, cap[0][1] >> 14 & 0x3ff);
+        wide2d_pass(0, capture, 0xfd10017fu, P); ncap = 0; wide2d_pass(0, capture, 0xf4078128u, 0x0615c168u);
+        CHECK((cap[0][0] >> 14 & 0x3ff) == (own ? 71 : 30) && (cap[0][1] >> 14 & 0x3ff) == (own ? 114 : 87) && (cap[0][0] & 0xfff) == 0x128, "own %d: the picture's piece %u..%u", own, cap[0][0] >> 14 & 0x3ff, cap[0][1] >> 14 & 0x3ff);
+        if (own) { ncap = 0; trect(30, 74, 87, 91, 0, 1024, 0, 1); CHECK(CL(0) == 71 && CR(0) == 114 && cap[1][1] >> 16 == 1024, "drawn back: %g..%g step %u", CL(0), CR(0), cap[1][1] >> 16); }
+    }
+    wide2d_task_begin(); CHECK(!g_w2s.fx, "an effect of the last task"); }
     /* a map's box at one side: its top line, as wide as its scissor, moves with it */
     game(320, 0, 0, 320, 240); scissor(39, 159, 105, 221); mode(3); ncap = 0; fillrect(40, 159, 103, 159);
     CHECK(ncap == 1 && (cap[0][1] >> 14 & 0x3ff) == 70 && (cap[0][0] >> 14 & 0x3ff) == 117, "a box's top line under its own scissor: %u..%u", cap[0][1] >> 14 & 0x3ff, cap[0][0] >> 14 & 0x3ff);
