@@ -2129,7 +2129,8 @@ static inline int wide2d_bgs(const struct wide2d_src *s, uint32_t a, unsigned o1
  * squeezed effect is. Returns the picture's address when that is what follows the rectangle at pc, 0 if not. */
 static inline uint32_t wide2d_mix(const struct wide2d_src *s)
 {
-    uint32_t st[18], pc, pic = 0;
+    uint32_t st[18], pc, pic = 0, sg[16];               /* (sg: the segments set on the way: the picture's own is, just before it) */
+    unsigned set = 0;
     int sp = 0, corner = 0, dl, end;
     if (!s || s->raw || s->no_dl)
         return 0;
@@ -2137,25 +2138,28 @@ static inline uint32_t wide2d_mix(const struct wide2d_src *s)
     pc = s->pc;
     for (int i = 0; i < 64; i++) {
         const uint32_t a = s->rd(s->t, pc), b = s->rd(s->t, pc + 4);
-        const int op = (int)(a >> 24);
+        const int op = (int)(a >> 24), g = (int)(b >> 24 & 15);
+        const uint32_t to = set >> g & 1 ? (sg[g] + (b & 0xffffff)) & 0xffffff : s->seg(s->t, b) & 0xffffff;
         pc += 8;
         if (op == dl) {
             if (!(a >> 16 & 0xff)) {
                 if (sp == 18) return 0;
                 st[sp++] = pc;
             }
-            pc = s->seg(s->t, b);
+            pc = to;
         } else if (op == end) {
             if (!sp) return 0;
             pc = st[--sp];
         } else if (op == 0xff) {
             if (pic) return 0;
-            pic = s->seg(s->t, b) & 0xffffff;
+            pic = to;
             if (!pic || pic == g_w2s.ca) return 0;
         } else if (op == 0xfd && pic) {
-            const uint32_t at = s->seg(s->t, b) & 0xffffff;
-            if (at == g_w2s.ca) corner = 1;
-            else if (at == pic && corner) return pic;
+            if (to == g_w2s.ca) corner = 1;
+            else if (to == pic && corner) return pic;
+        } else if (s->gbi == 2 ? op == 0xdb && (a >> 16 & 0xff) == 6 : op == 0xbc && (a & 0xff) == 6) {
+            const int n = (int)((s->gbi == 2 ? a : a >> 8) >> 2 & 15);
+            sg[n] = b & 0xffffff; set |= 1u << n;
         } else if (op == 0xe4 || op == 0xe5 || op == 0xf6)
             return 0;
     }

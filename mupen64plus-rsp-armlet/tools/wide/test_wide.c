@@ -566,8 +566,8 @@ static void layout(void)
     game(384, 0, 0, 384, 224); wide2d_pass(0, capture, 0xff10017fu, P); scissor(0, 0, 384, 224); wide2d_commit(); wide2d_pass(0, capture, 0xfe000000u, 0x400);
     for (int own = 0; own < 2; own++) {
         wide2d_pass(0, capture, 0xff10017fu, 0x400); scissor(0, 0, 58, 49);
-        ndl = 2; put(0xe1000000u, 0); put(0xf1000000u, 0x023402aau); put(0xff10017fu, P); put(0xfd10017fu, 0x400); put(0xf4000000u, 0x070e4040u);
-        put(0xfd10017fu, own ? P : 0x300000u); put(0xf4078128u, 0x0615c168u); put(W0(0xe4, 87, 91), W1(30, 74)); put(0xdf000000u, 0);
+        ndl = 2; put(0xe1000000u, 0); put(0xf1000000u, 0x023402aau); put(0xdb060004u, 0x80000000u | P); put(0xff10017fu, 0x01000000u); put(0xfd10017fu, 0x400); put(0xf4000000u, 0x070e4040u);
+        put(0xfd10017fu, own ? 0x01000000u : 0x300000u); put(0xf4078128u, 0x0615c168u); put(W0(0xe4, 87, 91), W1(30, 74)); put(0xdf000000u, 0);
         ncap = 0; trect(0, 0, 58, 49, 0, 0x234, 24, 1);
         CHECK(CL(0) == 0 && CR(0) == (own ? 44 : 58) && (cap[1][1] >> 16) == (own ? 0x2f0u : 0x234u), "own %d: the effect in the corner %g..%g step %x", own, CL(0), CR(0), cap[1][1] >> 16);
         wide2d_pass(0, capture, 0xff10017fu, P); scissor(0, 0, 384, 224);
