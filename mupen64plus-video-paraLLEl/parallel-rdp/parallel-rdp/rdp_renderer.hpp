@@ -521,6 +521,7 @@ private:
 		// (joey_write_work_bases), not with the stream's, which a later pass has refilled or reset_context zeroed.
 		uint32_t state_tiles[Limits::MaxStaticRasterizationStates] = {};
         uint8_t snap_states[Limits::MaxStaticRasterizationStates] = {};
+		uint32_t fine_bits = 0; // pass_fine_bits() when the pass was held
 	};
 	std::vector<DeferredUpscaled> deferred_upscaled;
 	std::vector<Vulkan::BufferHandle> deferred_tmem_pool;

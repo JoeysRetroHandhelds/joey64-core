@@ -22,6 +22,7 @@
 
 #define NOMINMAX
 #include "rdp_renderer.hpp"
+#include "joey_adreno.hpp"
 #include "one_compile.hpp"
 #include "joey_gpu_note.hpp"
 #include "../../joey/rg353p_native.hpp"
@@ -3517,31 +3518,11 @@ void Renderer::init_snap()
     LOGI("Snap active mode=%c scale=%u bank=%u subgroup=%u\n",*mode,unsigned(caps.upscaling),i,unsigned(caps.subgroup_depth_blend));
 }
 
-// Joey64: the Adreno model number in a Vulkan device name ("Adreno (TM) 613" from Qualcomm's driver, "Turnip Adreno (TM) 740"
-// from Turnip): the first run of digits after "Adreno". 0 when the name has none.
-static int joey_adreno_model(const char *name)
-{
-	const char *p = name ? strstr(name, "Adreno") : nullptr;
-	if (!p)
-		return 0;
-	p += 6;
-	while (*p && (*p < '0' || *p > '9'))
-		p++;
-	int model = 0;
-	while (*p >= '0' && *p <= '9')
-		model = model * 10 + (*p++ - '0');
-	return model;
-}
-
-// Joey64: whether the depth blend of upscaled passes reads the dither of native-resolution primitives by sample
-// (N64_FINE_DITHER=0/1 forces it). Off on the Adreno 613, where it costs a fifth of the speed at 2x: the shader needs 28
-// registers instead of 16 and only 32 fit, so one thread group runs at a time instead of two. Off on the 610 too (three
-// groups to two).
+// Joey64: joey_adreno.hpp's rule for the dither of native-resolution primitives above 1x (N64_FINE_DITHER=0/1 forces it).
 static bool joey_fine_dither_for(Vulkan::Device *device)
 {
 	const char *name = device->get_gpu_properties().deviceName, *env = getenv("N64_FINE_DITHER");
-	const int model = joey_adreno_model(name);
-	const bool on = env && env[0] ? env[0] != '0' : model != 610 && model != 613;
+	const bool on = env && env[0] ? env[0] != '0' : joey_fine_dither_gpu(name);
 	LOGI("paraLLEl-RDP: dither by sample above 1x: %s on %s.\n", on ? "on" : "off", name);
 	return on;
 }
@@ -3569,6 +3550,8 @@ Vulkan::Program *Renderer::upscaled_blend() const
 // share one pattern.
 uint32_t Renderer::pass_fine_bits() const
 {
+	if (recording_deferred)
+		return recording_deferred->fine_bits;
 	const uint32_t alphas = DEPTH_BLEND_FINE_ALPHA_FIRST_BIT | DEPTH_BLEND_FINE_ALPHA_LAST_BIT;
 	const uint32_t pattern = DEPTH_BLEND_FINE_MATRIX_BIT | DEPTH_BLEND_FINE_INTERLACE_BIT, invert = DEPTH_BLEND_FINE_INVERT_ALPHA_BIT;
 	const auto &cache = stream.depth_blend_state_cache;
@@ -6401,6 +6384,7 @@ void Renderer::defer_upscaled_pass(bool need_tmem_upload)
 	d.box_any = joey_box_any;
 	memcpy(d.state_tiles, stream.state_tiles, sizeof(d.state_tiles));
     memcpy(d.snap_states,stream.snap_states,sizeof(d.snap_states));
+	d.fine_bits = pass_fine_bits();
 
 	if (!deferred_tmem_pool.empty())
 	{
