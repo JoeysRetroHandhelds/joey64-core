@@ -2495,12 +2495,23 @@ static bool state_context_normal(void)
  * state that has it, so a second buffer (rollback) never gets another state's RSP registers. */
 static uint32_t ra_gen_next;
 
+/* savestates_rsp_regs: parallel-RSP's registers for a state file, the same bytes ra_side keeps */
+static size_t state_rsp_regs(void *buf, int restore)
+{
+   if (buf && restore)
+      parallel_rsp_state_load(buf);
+   else if (buf)
+      parallel_rsp_state_save(buf);
+   return parallel_rsp_state_size();
+}
+
 /* Copy-on-write run-ahead states (savestates.c) need smart sync's record of what the RDP draws. Either way run-ahead's
  * take and put back wait for the RDP first (savestates_rdp_settle): smart sync's settle, or on async parallel-RDP
  * (Mali's default) a wait for all queued work, so no copy-back of what an extra frame drew lands in RDRAM after the
  * put back (audit 3 M2, 2026-11-11: async had no wait at all, and once set the settle stayed set). */
 static void state_hooks(void)
 {
+   savestates_rsp_regs = current_rsp_type == RSP_PLUGIN_PARALLEL ? state_rsp_regs : NULL;
    savestates_rdp_scissor = current_rdp_type == RDP_PLUGIN_PARALLEL ? parallel_state_scissor : NULL;
 #if !defined(_WIN32)
    savestates_load_settle = current_rdp_type == RDP_PLUGIN_PARALLEL ? parallel_state_settle : NULL;
