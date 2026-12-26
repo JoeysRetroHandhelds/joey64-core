@@ -432,8 +432,14 @@ uint8_t* scan_and_expand_disk_format(uint8_t* data, size_t size,
     int isValidDiskID = -1;
     unsigned int isDevelopment = 0;
 
-    for (int i = 0; i < 8; i++)
+    /* A disk whose cartridge does the starting has no load block (0): searched for only when no system data with one is
+     * found, in the first four blocks of full-size dumps, and with the constant bytes checked as well. */
+    for (int n = 0; n < 12; n++)
     {
+        const int i = n % 8;
+        const int no_load_block = n >= 8;
+        if (n == 8 && size != MAME_FORMAT_DUMP_SIZE && size != SDK_FORMAT_DUMP_SIZE) break;
+
         uint32_t offset = BLOCKSIZE(0) * blocks[i];
         const struct dd_sys_data* sys_data = (void*)(&data[offset]);
 
@@ -448,7 +454,9 @@ uint8_t* scan_and_expand_disk_format(uint8_t* data, size_t size,
 
         //IPL Load Block
         uint16_t ipl_load_blk = big16(sys_data->ipl_load_blk);
-        if (ipl_load_blk > (MAX_LBA - SYSTEM_LBAS) || ipl_load_blk == 0x0000) continue;
+        if (ipl_load_blk > (MAX_LBA - SYSTEM_LBAS) || (ipl_load_blk == 0x0000) != no_load_block) continue;
+        if (no_load_block && (sys_data->format != 0x10 || (sys_data->type & 0xF0) != 0x10
+            || memcmp(&data[offset + 0x18], "\xFF\xFF\xFF\xFF", 4) != 0)) continue;
 
         //IPL Load Address
         uint32_t ipl_load_addr = big32(sys_data->ipl_load_addr);

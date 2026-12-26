@@ -214,7 +214,7 @@ public:
 	// Joey64 run-ahead: no upscaled pass while set (the frame's picture is never shown); the native pass still runs.
 	void set_skip_upscaled(bool skip);
 	// Joey64 run-ahead: keep the RDP's own state (CommandProcessor::ra_state) or put it back.
-	void ra_state(bool restore);
+	void ra_state(bool restore, unsigned slot = 0);
 
 	int resolve_shader_define(const char *name, const char *define) const;
 
@@ -491,7 +491,7 @@ private:
 		ScissorState scissor_state;
 		StaticRasterizationState static_raster_state;
 		DepthBlendState depth_blend_state;
-	} ra_saved_cpu;
+	} ra_saved_cpu[RaSlots];
 
 	RenderBuffersUpdater buffer_instances[Limits::NumSyncStates];
 	InternalSynchronization internal_sync[Limits::NumSyncStates];
@@ -550,7 +550,8 @@ private:
 		uint32_t primitive_index = 0;
 		Vulkan::BufferHandle hidden_rdram, tmem;
 		uint64_t work = 0; // stream_work when the copies and the RDP's own buffers were last the same
-	} ra_saved;
+	} ra_saved[RaSlots];
+	bool ra_any_valid = false;
 	uint64_t stream_work = 1; // command buffers begun for the RDP's work: unchanged = nothing drawn, loaded or uploaded since
 	void ra_copy(Vulkan::Buffer &dst, Vulkan::Buffer &src);
 	unsigned pending_render_passes = 0;

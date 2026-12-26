@@ -121,6 +121,12 @@ extern "C" void parallel_ra_state(int restore)
 	RDP::ra_state(restore != 0);
 }
 
+// One of several kept states (libretro.c, kept_slot): slot 1 to RDP::RaSlots - 1; 0 is run-ahead's own.
+extern "C" void parallel_ra_state_slot(int restore, unsigned slot)
+{
+	RDP::ra_state(restore != 0, slot);
+}
+
 // savestates_rdp_scissor: a savestate's two words for the game's last SetScissor (null at a load: a state without them)
 extern "C" void parallel_state_scissor(uint32_t *words, int restore)
 {
@@ -231,7 +237,8 @@ void parallel_begin_frame()
 
 void parallel_set_synchronous_rdp(bool enable)
 {
-	RDP::synchronous = enable;
+	RDP::synchronous_wanted = enable;
+	RDP::apply_synchronous();
 }
 
 void parallel_set_divot_filter(bool enable)

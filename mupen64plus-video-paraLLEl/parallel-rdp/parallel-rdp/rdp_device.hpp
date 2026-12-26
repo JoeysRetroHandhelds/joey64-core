@@ -168,6 +168,18 @@ public:
 	bool forward_register(uint32_t addr, uint32_t len, uint64_t value); // false: already landed (or off), skip the upload
 	void forward_upload(uint32_t addr, uint32_t len);
 	uint64_t forward_masked_bytes() const;
+	// Joey64 kept pictures (the async guard's small pictures), with forwarding on: the last landed copy of small pictures the game's
+	// CPU reads back, so a read that comes before the newest one's copy-back can have the one before instead of a
+	// wait. keep_reset(on): before any command, or to forget them. keep_picture(page): keep what the GPU draws into
+	// this 4 KB page from now on. keep_serve: all of [spans] at once, so they come from the same pictures. False, and
+	// nothing done, when a span's page has no whole picture yet or that picture doesn't have every byte of the span.
+	// Else each span (in one page) gets the kept bytes put into rdram_base, and every copy-back up to
+	// its timeline value [value] leaves it alone (forward_upload it before the next command, as a forwarded write);
+	// [kept]: the kept picture's timeline value, or 0 when [value] has landed and nothing was done for the span.
+	struct KeepSpan { uint32_t addr, len; uint64_t value, kept; };
+	void keep_reset(bool on);
+	void keep_picture(uint32_t page);
+	bool keep_serve(uint8_t *rdram_base, KeepSpan *spans, size_t count);
 	// Joey64 depth snapshots (N64_PD_ZOLD, 2026-12-11), so a CPU load of depth the GPU is still drawing can read the
 	// previous frame's depth instead of waiting. signal_timeline_snapshot (emulation thread): signal_timeline, and when
 	// the fence worker reaches that value (every copy-back queued before it has landed, so RDRAM holds the frame as
@@ -205,7 +217,7 @@ public:
 	// hidden RDRAM bits (coverage) and the primitive count that seeds the dither noise. The extra frames change
 	// them; a rollback that left them there gave the real frame other pixels than a run without run-ahead (Snap's
 	// RDRAM differed, Thor 2026-11-09).
-	void ra_state(bool restore);
+	void ra_state(bool restore, unsigned slot = 0);
 
 	// Joey64 texture packs. enable_texpack: call once before any command; makes a host-visible replacement texel
 	// buffer of up to max_bytes (capped at the device's storage buffer range) and switches every draw to the TEXPACK
@@ -373,7 +385,7 @@ private:
 		StaticRasterizationState static_state;
 		DepthBlendState depth_blend;
 		decltype(texture_image) texture_image;
-	} ra_saved;
+	} ra_saved[RaSlots];
 
 	uint64_t timeline_value = 0;
 	uint64_t thread_timeline_value = 0;

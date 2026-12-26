@@ -136,9 +136,9 @@ extern "C"
 			unsigned j = 0;
 			do
 			{
-				uint32_t source_addr = (source + j) & 0x7FFFFC;
-				uint32_t dest_addr = (dest + j) & 0x1FFC;
-				uint32_t word = rsp->rdram[source_addr >> 2];
+				uint32_t source_addr = (source + j) & 0xFFFFFC;
+				uint32_t dest_addr = (dest & 0x1000) | ((dest + j) & 0xFFC); // wraps within DMEM or IMEM
+				uint32_t word = source_addr < 0x800000 ? rsp->rdram[source_addr >> 2] : 0; // past RDRAM: zeros
 
 				if (dest_addr & 0x1000)
 				{
@@ -157,7 +157,7 @@ extern "C"
 			} while (j < length);
 
 			source += length + skip;
-			dest += length;
+			dest = (dest & 0x1000) | ((dest + length) & 0xFFF);
 		} while (++i <= count);
 
 		*rsp->cp0.cr[CP0_REGISTER_DMA_DRAM] = source;
@@ -201,16 +201,17 @@ extern "C"
 
 			do
 			{
-				uint32_t source_addr = (source + j) & 0x1FFC;
-				uint32_t dest_addr = (dest + j) & 0x7FFFFC;
+				uint32_t source_addr = (source & 0x1000) | ((source + j) & 0xFFC);
+				uint32_t dest_addr = (dest + j) & 0xFFFFFC;
 
-				rsp->rdram[dest_addr >> 2] =
-				    (source_addr & 0x1000) ? rsp->imem[(source_addr & 0xfff) >> 2] : rsp->dmem[source_addr >> 2];
+				if (dest_addr < 0x800000) // past RDRAM: nothing is written
+					rsp->rdram[dest_addr >> 2] =
+					    (source_addr & 0x1000) ? rsp->imem[(source_addr & 0xfff) >> 2] : rsp->dmem[source_addr >> 2];
 
 				j += 4;
 			} while (j < length);
 
-			source += length;
+			source = (source & 0x1000) | ((source + length) & 0xFFF);
 			dest += length + skip;
 		} while (++i <= count);
 

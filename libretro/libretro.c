@@ -2502,12 +2502,23 @@ static bool state_context_normal(void)
  * state that has it, so a second buffer (rollback) never gets another state's RSP registers. */
 static uint32_t ra_gen_next;
 
+/* savestates_rsp_regs: parallel-RSP's registers for a state file, the same bytes ra_side keeps */
+static size_t state_rsp_regs(void *buf, int restore)
+{
+   if (buf && restore)
+      parallel_rsp_state_load(buf);
+   else if (buf)
+      parallel_rsp_state_save(buf);
+   return parallel_rsp_state_size();
+}
+
 /* Copy-on-write run-ahead states (savestates.c) need smart sync's record of what the RDP draws. Either way run-ahead's
  * take and put back wait for the RDP first (savestates_rdp_settle): smart sync's settle, or on async parallel-RDP
  * (Mali's default) a wait for all queued work, so no copy-back of what an extra frame drew lands in RDRAM after the
  * put back (audit 3 M2, 2026-11-11: async had no wait at all, and once set the settle stayed set). */
 static void state_hooks(void)
 {
+   savestates_rsp_regs = current_rsp_type == RSP_PLUGIN_PARALLEL ? state_rsp_regs : NULL;
    savestates_rdp_scissor = current_rdp_type == RDP_PLUGIN_PARALLEL ? parallel_state_scissor : NULL;
 #if !defined(_WIN32)
    savestates_load_settle = current_rdp_type == RDP_PLUGIN_PARALLEL ? parallel_state_settle : NULL;
@@ -2532,11 +2543,22 @@ static int ra_cow_allowed(void)
  * no RSP side copy (a state with an RSP task running is refused; the app goes back to an earlier one), the RDP's
  * drawing settled into RDRAM before the take and the put back. The RDP's own hidden state (registers, TMEM) isn't
  * kept: a known gap of the prototype, it changes the picture only. */
+#define KEPT_CONTEXT 0x6400
 static bool rb_context(void)
 {
    int ctx = 0;
-   return environ_cb(RETRO_ENVIRONMENT_GET_SAVESTATE_CONTEXT, &ctx) && ctx == RETRO_SAVESTATE_CONTEXT_ROLLBACK_NETPLAY;
+   return environ_cb(RETRO_ENVIRONMENT_GET_SAVESTATE_CONTEXT, &ctx) && (ctx == RETRO_SAVESTATE_CONTEXT_ROLLBACK_NETPLAY || (ctx & ~0xff) == KEPT_CONTEXT);
 }
+/* Run-ahead's kept states (preemptive frames): as rollback's, with the RDP's own state kept too. The app says which of its
+ * states this is (KEPT_CONTEXT + 0 to 7), so there are as many copies as states. The slot + 1; 0: another context. */
+static unsigned kept_slot(void)
+{
+   int ctx = 0;
+   if (current_rdp_type != RDP_PLUGIN_PARALLEL || !environ_cb(RETRO_ENVIRONMENT_GET_SAVESTATE_CONTEXT, &ctx) || (ctx & ~0xff) != KEPT_CONTEXT)
+      return 0;
+   return (ctx & 7) + 1;
+}
+static uint32_t kept_gen[8 + 1];
 static int rb_ra_context(void)
 {
    /* Joey64 (2026-11-24): with smart sync, mode 3: RDRAM copied by a worker after the take (savestates.c ss_cow).
@@ -2688,6 +2710,11 @@ bool retro_serialize(void *data, size_t size)
       }
       if (ok && rb)
          rb_side_save(savestates_ra_gen);
+      if (ok && rb && kept_slot())
+      {
+         parallel_ra_state_slot(0, kept_slot());
+         kept_gen[kept_slot()] = savestates_ra_gen;
+      }
       savestates_ra_gen = 0;
       if (current_rdp_type == RDP_PLUGIN_GLIDEN64)
          glsm_ctl(GLSM_CTL_STATE_UNBIND, NULL);
@@ -2780,6 +2807,8 @@ bool retro_unserialize(const void *data, size_t size)
          parallel_drop_pending_commands();
          if (gen && ra_side.valid && ra_side.gen == gen && ra_same_instance())
             parallel_ra_state(1);
+         else if (gen && kept_slot() && kept_gen[kept_slot()] == gen)
+            parallel_ra_state_slot(1, kept_slot());
       }
       if (current_rdp_type == RDP_PLUGIN_GLIDEN64)
          glsm_ctl(GLSM_CTL_STATE_UNBIND, NULL);

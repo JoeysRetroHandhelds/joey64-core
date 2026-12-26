@@ -64,6 +64,10 @@ void savestates_ra_release(void);
 extern int savestates_ra_context; /* 1: run-ahead's own state, 2: and copy-on-write (smart sync on), 3: netplay rollback's, RDRAM copied by a worker */
 /* set by libretro.c: parallel-RDP's scissor, two words read (restore 0) or put back; null words: a state without them */
 extern void (*savestates_rdp_scissor)(uint32_t *words, int restore);
+/* What the RSP plugin keeps between two runs (registers, vector unit, delay slot), in states since 1.12: returns the
+ * size in bytes and, with a buffer, copies it out (restore 0) or puts it back (1). NULL with a plugin without it. */
+#define SAVESTATES_RSP_REGS_MAX 1536
+extern size_t (*savestates_rsp_regs)(void *buf, int restore);
 extern void (*savestates_rdp_settle)(void); /* set by libretro.c: parallel-RDP's settle for run-ahead */
 extern void (*savestates_load_settle)(void); /* the same before any other load */
 extern int savestates_rewind_save; /* set by libretro.c: this save is a moment of the frontend's rewind recording */

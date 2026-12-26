@@ -464,6 +464,7 @@ void read_dd_regs(void* opaque, uint32_t address, uint32_t* value)
             /* acknowledge BM interrupt */
             if (dd->regs[DD_ASIC_CMD_STATUS] & DD_STATUS_BM_INT) {
                 clear_dd_interrupt(dd, DD_STATUS_BM_INT);
+                cp0_update_count(dd->r4300);
                 add_interrupt_event(&dd->r4300->cp0, DD_BM_INT, 8020 + (((dd->regs[DD_ASIC_CUR_TK] & 0x0fff0000) >> 16) / 56));
             }
         } break;
