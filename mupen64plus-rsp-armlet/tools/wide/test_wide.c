@@ -20,7 +20,7 @@ static void hle_rdram_write(struct hle_task *t, uint32_t a, const uint32_t *w, u
 
 /* wide2d.h's state (f3d.c's in the core) */
 int32_t g_wide_k = 49152;
-int g_wide2d_cur, g_ortho_pending, g_cc_seen, g_om_seen, g_sq2d, g_om_restore, g_wide_down, g_wide_edge, g_wide_bar, g_wide_wall, g_wide_ink;
+int g_wide2d_cur, g_ortho_pending, g_cc_seen, g_om_seen, g_sq2d, g_om_restore, g_wide_down, g_wide_edge, g_wide_panel, g_wide_bar, g_wide_wall, g_wide_ink;
 uint32_t g_cc0, g_cc1, g_omh, g_oml;
 struct wide2d_counts g_w2;
 struct wide2d_state g_w2s;
@@ -109,18 +109,20 @@ static void trect(double l, double t, double r, double b, uint32_t st, unsigned 
 }
 struct tr { double l, t, r, b; };
 /* a list of rectangles as a game writes it (load, rectangle, halves), then each sent through in order; how many kept their place */
-static double sent[200][2];                         /* run: where each rectangle went */
+static uint32_t depth[2048];                        /* run: G_SETPRIMDEPTH before the rectangle (0: none) */
+static double sent[2048][2];                        /* run: where each rectangle went */
 static int run(const struct tr *q, int n, int gbi2, unsigned step, uint32_t tail)
 {
     int kept = 0, copy = step == 4096;
     ndl = 2;
     for (int i = 0; i < n; i++) {
-        put(0xfd100000u | 31u, 0x200000); put(0xf3000000u, 0x073ff100u);
+        put(0xfd100000u | 31u, 0x200000); put(depth[i] ? 0xee000000u : 0xf3000000u, depth[i] ? depth[i] : 0x073ff100u);
         put(W0(0xe4, q[i].r, q[i].b), W1(q[i].l, q[i].t)); put(gbi2 ? 0xe1000000u : 0xb4000000u, 0); put(gbi2 ? 0xf1000000u : 0xb3000000u, 0);
     }
     put(tail, 0); put(gbi2 ? 0xdf000000u : 0xb8000000u, 0);
     if (copy) mode(2);
     for (int i = 0; i < n; i++) {
+        if (depth[i]) wide2d_pass(0, capture, 0xee000000u, depth[i]);
         ncap = 0;
         trect(q[i].l, q[i].t, q[i].r, q[i].b, 0, step, (uint32_t)(2 + 10 * i + 10) * 4, gbi2);
         kept += ncap == 2 && CL(0) == q[i].l && CR(0) == q[i].r;
@@ -261,6 +263,20 @@ static int column(double x, double h, int n)
     return !wide2d_batch(&mp, (const double (*)[3])v, (unsigned)n, NULL);
 }
 /* a flat panel w wide at x (half pictures) under a camera, 20 points at the address at: whether it stays as it is */
+static double lean;
+static int panel4(double x, double w, uint32_t at)      /* the same in 4 vertices, past the top and the bottom */
+{
+    struct f3d_mtx mp;
+    double v[4][3];
+    const struct wide2d_src src = { 0, 0, 2, 0, dl_rd, dl_seg, 0, 0, 0, 0, { 0 } };
+    memset(&mp, 0, sizeof(mp));
+    for (int k = 0; k < 4; k++) mp.i[k][k] = 1;
+    for (int i = 0; i < 4; i++) { v[i][0] = 0.75 * (x + (i & 1 ? w : 0)); v[i][1] = (i & 2 ? 2.7 : -0.7) + lean * (x + (i & 1 ? w : 0)); v[i][2] = 0; }
+    ndl = 0;
+    put(0x01004008u, at); put(0xdf000000u, 0);
+    g_ortho_pending = 2; g_om_seen = 1; g_oml = 0;
+    return wide2d_batch(&mp, v, 4, &src) && g_ortho_pending == 4;
+}
 static int panel(double x, double w, uint32_t at)
 {
     struct f3d_mtx mp;
@@ -301,6 +317,20 @@ static void layout(void)
         game(320, 0, 0, 320, 240);
         const int c0 = panel(-1.9, 1.5, 0x5000), c1 = panel(-0.2, 1.5, 0x5000), c2 = panel(1.3, 1.5, 0x6000);
         CHECK(!a0 && a1 && b0 && b1 && !c0 && !c1 && !c2, "Vigilante 8's sky: %d %d, then %d %d; panels apart %d %d %d", a0, a1, b0, b1, c0, c1, c2);
+    }
+    game(320, 0, 0, 320, 240);
+    {   /* Star Fox 64's: its first covers the picture, the second begins at the first one's side (it was squeezed over it); both stay as the view turns */
+        const int a0 = panel4(-1.1, 2.2, 0x5000), a1 = panel4(1.1, 2.2, 0x5000);
+        wide2d_task_begin();
+        const int m = panel(-1.9, 1.5, 0x7000);         /* (another panel, in many vertices, between them) */
+        const int b0 = panel4(-0.7, 2.2, 0x5000), b1 = panel4(-2.9, 2.2, 0x5000);
+        game(320, 0, 0, 320, 240);
+        const int c0 = panel4(-0.7, 2.2, 0x5000), c1 = panel4(1.8, 2.2, 0x5000);
+        game(320, 0, 0, 320, 240); lean = 0.1;          /* (the view leans) */
+        const int d0 = panel4(-0.7, 2.2, 0x5000), d1 = panel4(-2.9, 2.2, 0x5000);
+        lean = 0;
+        CHECK(!d0 && d1, "Star Fox 64's sky, leaning: %d %d", d0, d1);
+        CHECK(a0 && a1 && !m && b0 && b1 && !c0 && !c1, "Star Fox 64's sky: %d %d, then %d %d; apart %d %d", a0, a1, b0, b1, c0, c1);
     }
     CHECK(used4(0) == 1 && used4(1) == 0, "F-Zero X's sky: %d %d", used4(0), used4(1)); g_ortho_pending = g_om_seen = 0;
     {
@@ -561,6 +591,23 @@ static void layout(void)
     ncap = 0; trect(0, 0, 58, 49, 0, 1024, 0, 1); CHECK(CL(0) == 0 && CR(0) == 58, "a rectangle in it: %g..%g", CL(0), CR(0));
     cimg(384); scissor(0, 0, 384, 224); ncap = 0; trect(32, 74, 88, 91, 0, 1024, 0, 1); CHECK(CL(0) == 72 && CR(0) == 114, "drawn from there: %g..%g", CL(0), CR(0));
     wide2d_pass(0, capture, 0xff100000u | 383u, 0x400); mode(3); ncap = 0; fillrect(0, 0, 57, 48); CHECK(CL(0) == 0 && CR(0) == 57, "the corner's clear: %g..%g", CL(0), CR(0));
+    /* one mixed with the picture under it (Mario Tennis's ball on fire): narrower in the corner already, and the picture's piece from where it is drawn */
+    { const uint32_t P = 0x200000;
+    game(384, 0, 0, 384, 224); wide2d_pass(0, capture, 0xff10017fu, P); scissor(0, 0, 384, 224); wide2d_commit(); wide2d_pass(0, capture, 0xfe000000u, 0x400);
+    for (int own = 0; own < 2; own++) {
+        wide2d_pass(0, capture, 0xff10017fu, 0x400); scissor(0, 0, 58, 49);
+        ndl = 2; put(0xe1000000u, 0); put(0xf1000000u, 0x023402aau); put(0xdb060004u, 0x80000000u | P); put(0xff10017fu, 0x01000000u); put(0xfd10017fu, 0x400); put(0xf4000000u, 0x070e4040u);
+        put(0xfd10017fu, own ? 0x01000000u : 0x300000u); put(0xf4078128u, 0x0615c168u); put(W0(0xe4, 87, 91), W1(30, 74)); put(0xdf000000u, 0);
+        ncap = 0; trect(0, 0, 58, 49, 0, 0x234, 24, 1);
+        CHECK(CL(0) == 0 && CR(0) == (own ? 44 : 58) && (cap[1][1] >> 16) == (own ? 0x2f0u : 0x234u), "own %d: the effect in the corner %g..%g step %x", own, CL(0), CR(0), cap[1][1] >> 16);
+        wide2d_pass(0, capture, 0xff10017fu, P); scissor(0, 0, 384, 224);
+        wide2d_pass(0, capture, 0xfd10017fu, 0x400); ncap = 0; wide2d_pass(0, capture, 0xf4000000u, 0x070e4040u);
+        CHECK((cap[0][0] >> 12 & 0xfff) == 0 && (cap[0][1] >> 12 & 0xfff) == (own ? 43 * 4 : 57 * 4), "own %d: the corner loaded to %u", own, cap[0][1] >> 14 & 0x3ff);
+        wide2d_pass(0, capture, 0xfd10017fu, P); ncap = 0; wide2d_pass(0, capture, 0xf4078128u, 0x0615c168u);
+        CHECK((cap[0][0] >> 14 & 0x3ff) == (own ? 71 : 30) && (cap[0][1] >> 14 & 0x3ff) == (own ? 114 : 87) && (cap[0][0] & 0xfff) == 0x128, "own %d: the picture's piece %u..%u", own, cap[0][0] >> 14 & 0x3ff, cap[0][1] >> 14 & 0x3ff);
+        if (own) { ncap = 0; trect(30, 74, 87, 91, 0, 1024, 0, 1); CHECK(CL(0) == 71 && CR(0) == 114 && cap[1][1] >> 16 == 1024, "drawn back: %g..%g step %u", CL(0), CR(0), cap[1][1] >> 16); }
+    }
+    wide2d_task_begin(); CHECK(!g_w2s.fx, "an effect of the last task"); }
     /* a map's box at one side: its top line, as wide as its scissor, moves with it */
     game(320, 0, 0, 320, 240); scissor(39, 159, 105, 221); mode(3); ncap = 0; fillrect(40, 159, 103, 159);
     CHECK(ncap == 1 && (cap[0][1] >> 14 & 0x3ff) == 70 && (cap[0][0] >> 14 & 0x3ff) == 117, "a box's top line under its own scissor: %u..%u", cap[0][1] >> 14 & 0x3ff, cap[0][0] >> 14 & 0x3ff);
@@ -692,6 +739,22 @@ static void layout(void)
         game(320, 0, 0, 320, 240);
         for (int i = 0; i < 20; i++) { ncap = 0; trect(i % 2 * 160, i / 2 * 24, i % 2 * 160 + 160, i / 2 * 24 + 24, 0, 1024, i ? 4 : (uint32_t)pc * 4, gbi2); kept += CL(0) == i % 2 * 160; }
         CHECK(kept == 20, "a background in lists of its own (%s): %d of 20 kept", gbi2 ? "F3DEX2" : "F3DEX", kept);
+    }
+    /* two bars, then the sky behind them by the primitive's depth: the bars are squeezed, the sky is not (Road Rash 64) */
+    {
+        static const int cx[5][2] = { { 35, 115 }, { 0, 35 }, { 275, 355 }, { 115, 195 }, { 195, 275 } }, ry[5] = { 0, 0, 19, 83, 91 };
+        for (n = 0; n < 2; n++) { q[n].l = 24; q[n].r = 60; q[n].t = 24 + 9 * n; q[n].b = 27 + 9 * n; }
+        for (; n < 22; n++) { q[n].l = cx[(n - 2) / 4][0]; q[n].r = cx[(n - 2) / 4][1]; q[n].t = ry[(n - 2) % 4]; q[n].b = ry[(n - 2) % 4 + 1]; }
+        game(320, 0, 0, 320, 240); g_om_seen = 1; g_omh = 0xef002000u; g_oml = 0x00552234u; depth[0] = 0x01000000u; depth[2] = 0x7fff0000u;
+        d = run(q, n, 1, 1024, 0x05000000u); g_om_seen = 0; depth[0] = depth[2] = 0;
+        CHECK(d == 20 && sent[0][0] > 24, "bars in front of a sky drawn after them: %d of %d kept", d, n);
+    }
+    /* a strip of tiles that changes to a depth no further back in the middle is still one */
+    for (int z = 0; z < 2; z++) {
+        for (n = 0; n < 10; n++) { q[n].l = n * 32; q[n].r = q[n].l + 32; q[n].t = 100; q[n].b = 124; }
+        game(320, 0, 0, 320, 240); g_om_seen = 1; g_omh = 0xef002000u; g_oml = 0x00552234u; depth[0] = 0x01000000u; depth[5] = z ? 0x00800000u : 0x01000000u;
+        d = run(q, n, 1, 1024, 0x05000000u); g_om_seen = 0; depth[0] = depth[5] = 0;
+        CHECK(d == n, "a strip of tiles at %s depth: %d of %d kept", z ? "a nearer" : "the same", d, n);
     }
     /* a strip across the picture, low as it is; one cut by the picture's edge starts with a sliver */
     for (n = 0; n < 10; n++) { q[n].l = n * 32; q[n].r = q[n].l + 32; q[n].t = 100; q[n].b = 124; }
@@ -1303,6 +1366,25 @@ static void jit_tests(void)
         for (at = 0; at < nfd && (fd[at][0] >> 24 & 63) != 0x0a; at++) { }
         CHECK(at < nfd && (!memcmp(fd[at], t, sizeof(t))) == deep, "a flat triangle, W %d", deep);
     }
+    /* N64_WIDE_PANEL: with the perspective on, one drawn while the picture's flat projection is loaded is squeezed (Cruis'n Exotica's clock), the
+     * world's before it isn't, nor one a camera drew; it holds over a flush, and off nothing changes */
+    for (int on = 0; on < 2; on++) {
+        static const uint32_t flat[16] = { 0x00000000, 0, 0x0000ffff, 0, 0, 0xffff0000, 0xffff0001, 0x00000001, 0x01990000, 0, 0x0000fddf, 0, 0, 0xfae10000, 0, 0 };
+        uint32_t cam[16]; memcpy(cam, flat, sizeof(cam)); cam[5] = 0xffffffff;
+        CHECK(wj_is_picture(flat) && !wj_is_picture(cam), "the picture's flat projection: %d, a camera: %d", wj_is_picture(flat), wj_is_picture(cam));
+        nfd = 0; g_wide_panel = on; g_wj.on = 1; g_wj.nmk = 0; g_wj.mk0 = 0; g_wj.nsq = 0;
+        wj_add(0xef080cf0, 0x00504240);
+        for (int k = 0; k < 4; k++) {
+            if (k == 1 || k == 3) wj_mark(k == 1);
+            jit_tri(t, 170, 44 + 40 * k, 190, 56 + 40 * k, 1); t[8 + 1] = 0x7fff0000u;      /* (clear of the others: one on a squeezed piece follows it) */
+            for (int i = 0; i < 12; i++) wj_add(t[2 * i], t[2 * i + 1]);
+            if (k == 1) wj_flush();
+        }
+        wj_add(0x29000000u, 0);
+        for (int k = 0, n = 0; k < (int)nfd; k++)
+            if ((fd[k][0] >> 24 & 63) == 0x0a) { jit_tri(t, 170, 44 + 40 * n, 190, 56 + 40 * n, 1); t[8 + 1] = 0x7fff0000u; CHECK(!memcmp(fd[k], t, sizeof(t)) == !(on && (n == 1 || n == 2)), "panel %d, triangle %d", on, n); n++; k += 11; }
+        g_wide_panel = g_wj.on = 0;
+    }
     wj_add(0xef080cf0, 0x00504240); wj_flush();
     /* a task that ends inside a command: its start goes out, the rest straight on */
     nfd = 0;
@@ -1323,6 +1405,29 @@ static void jit_tests(void)
     at = (unsigned)g_wj.tri_on;
     wj_add(0x29000000u, 0);
     CHECK(g_wj.tri_on == at + 1, "a needle on its dial: %lu", g_wj.tri_on - at);
+    /* a shade a camera drew over the whole 4:3 picture (one colour, see-through, no depth written) stops short of the sides once squeezed: it is
+     * widened back to them, its depth's step with it; one that isn't in the middle, doesn't reach the top, or writes depth stays */
+    for (int k = 0; k < 4; k++) {
+        const double x0 = k == 1 ? 30 : 38, x1 = k == 1 ? 274 : 282, y0 = k == 2 ? 20 : -4;
+        nfd = 0;
+        wj_add(head[0][0], head[0][1]); wj_add(head[1][0], head[1][1]); wj_add(0xef080cf0u, k == 3 ? 0x00504260u : 0x00504240u);
+        jit_tri(t, x0, y0, x1, 244, 1); t[0] = (t[0] & 0xffffffu) | 0x0d000000u;
+        for (int i = 8; i < 24; i++) t[i] = 0;
+        wj_add(t[0], t[1]); wj_add(t[2], t[3]); wj_add(t[4], t[5]); wj_add(t[6], t[7]);
+        for (int i = 8; i < 24; i += 2) wj_add(0, 0);
+        wj_add(0x10000000u, 0x00040000u); wj_add(0, 0);
+        wj_add(0x29000000u, 0);
+        for (unsigned i = 0; i + 14 <= nfd; i++)
+            if ((fd[i][0] >> 24 & 63) == 0x0d) {
+                uint32_t v[28];
+                for (int j = 0; j < 14; j++) { v[2 * j] = fd[i + j][0]; v[2 * j + 1] = fd[i + j][1]; }
+                const struct wide2d_piece a = wj_box(v);
+                if (!k) CHECK(a.l <= 8 && a.r >= 1272 && v[25] == 0x00030000u, "a shade: %d..%d, depth step %08x", a.l, a.r, v[25]);
+                else CHECK(v[4] == t[4] && v[6] == t[6] && v[25] == 0x00040000u, "not a shade %d: %d..%d", k, a.l, a.r);
+                at = 0x5ade;
+            }
+        CHECK(at == 0x5ade, "the shade %d went out", k); at = 0;
+    }
     /* a message box cleared in fill mode, and letters in it */
     nfd = 0;
     wj_add(head[0][0], head[0][1]); wj_add(head[1][0], head[1][1]); wj_add(0xef300cf0u, 0);

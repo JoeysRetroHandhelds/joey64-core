@@ -138,7 +138,7 @@ struct wide2d_state {
     int bar[2][2];                      /* the game's own bars at the sides (fills as high as the picture): the left one's right edge, the right one's left edge (0: none), this task and the last */
     uint32_t sc0, sc1, se0, se1;        /* the game's scissor, and the one the RDP has */
     int have_sc;
-    struct { uint32_t at; float x0, x1, y0, y1, w; int age, pair; } pn;     /* the last panel of a sky (wide2d_panel); pair: tasks left in which two of it count as side by side */
+    struct { uint32_t at; float x0, x1, y0, y1, w, q[4][2]; int age, pair; } pn[2];  /* the last panel of a sky (wide2d_panel), in many vertices and in 4; pair: tasks left in which two of it count as side by side */
     int sm[4], bx[4];                   /* this task's last squeezed scissor clear of both sides, and its last squeezed box of a fill (right 0: none) */
     uint32_t bdo;                       /* the othermode bd was drawn with */
     int lr[4];                          /* this task's last squeezed rectangle over the picture's middle column (right 0: none) */
@@ -147,6 +147,7 @@ struct wide2d_state {
     int sky[3];                         /* the last thin line behind the 3D: its sides and bottom */
     int bd[2];                          /* the last band filled from side to side: its top and bottom */
     int vw[4], scr;                     /* the viewport as loaded: its sides (right 0: not seen in this task); it is scratch memory (wide2d_scratch) */
+    uint32_t fx;                        /* the picture an effect in that corner is mixed with (wide2d_mix; 0: none) */
     int vp_sx, vp_tx;                   /* the viewport's scale and translation, x (the last product's) */
     uint32_t ti_w0;                     /* the last G_SETTIMG's first word */
     uint32_t ti_w1, tl_a;               /* its address; the last palette loaded: its address, entries, and whether it is keyed (-1: not looked at yet) */
@@ -160,11 +161,13 @@ struct wide2d_state {
     int eb[4], edx;                     /* N64_WIDE_EDGE: the item at the picture's side, and how far it moves (0: none yet) */
     int bdl, bdr, bdw;                  /* the picture's sides while a painted board was last shown whole, and the image's width (0: not seen) */
     int mv_n, mv_keep;                  /* wide2d_modxy: corners left of the run read ahead, and whether it stays as it is */
+    int pz;                             /* the primitive's depth + 1 (0: not set yet) */
     struct wide2d_run rr, fr;           /* what was read ahead: rectangles, flat (orthographic) triangles by matrix */
 };
 extern struct wide2d_state g_w2s;
 extern int g_wide_bd;                   /* a painted board is shown (wide_board.h) */
 extern int g_wide_edge;                 /* N64_WIDE_EDGE=1 or 2, set for a game: wide2d_edge */
+extern int g_wide_panel;                /* N64_WIDE_PANEL=1, set for a game (wide_jit.h) */
 extern int g_wide_bar;                  /* N64_WIDE_BAR=1, set for a game: a low band from side to side is its status bar and moves as one item with what is on it (Goemon) */
 extern int g_wide_ink;                  /* N64_WIDE_INK: letters drawn column by column at native 1x (wide2d_ink): 1 every one (set for a game), 2 (unset) those with strokes one pixel wide, 0 none */
 extern int g_wide_wall;                 /* N64_WIDE_WALL=1, set for a game: what is hung on a background behind the scene belongs to it (Fighters Destiny: wide2d_wall) */
@@ -658,6 +661,7 @@ static inline int wide2d_layer(const struct wide2d_src *s, uint32_t w0, uint32_t
     for (sp = 0; sp < s->depth && sp < 18; sp++) st[sp] = s->ret[sp];
     memset(q->keep, 0, sizeof(q->keep));
     pc = s->pc;
+    const int deep = g_om_seen && (g_oml & 0x14) == 0x14 ? g_w2s.pz : 0;     /* (compared by the primitive's depth) */
     for (int i = 0; i < 20000 && q->n < W2_PIECES; i++) {
         uint32_t a = w0, b = w1;
         unsigned op;
@@ -667,8 +671,8 @@ static inline int wide2d_layer(const struct wide2d_src *s, uint32_t w0, uint32_t
             q->p[q->n] = wide2d_box(a, b, excl, q->n);
             q->n++;
             if (s->raw) pc += 8;
-        } else if (op == 0xf6 || op == 0xff || (op >= 0xc8 && op <= 0xcf))
-            break;
+        } else if (op == 0xf6 || op == 0xff || (op >= 0xc8 && op <= 0xcf) || (op == 0xee && deep && (int)(b >> 16 & 0x7fff) + 1 > deep))
+            break;                                                      /* (what lies further back is another layer, though it is drawn later: Road Rash 64's sky after its health bars) */
         else if (op == (ex2 ? 0xdeu : 0x06u)) {
             if (s->no_dl)
                 break;
@@ -1009,9 +1013,12 @@ static inline void wide2d_task_begin(void)
     g_w2s.fw[0] = g_w2s.cw >= W2_FW_MIN && g_w2s.cw <= W2_FW_MAX ? g_w2s.cw : 0;
     g_w2s.rr.i = g_w2s.rr.n = g_w2s.fr.i = g_w2s.fr.n = g_w2s.mv_n = 0;
     g_w2s.edx = g_w2s.zs[0] = g_w2s.zs[1] = 0;
+    g_w2s.fx = 0;
     g_w2s.sm[2] = g_w2s.bx[2] = g_w2s.lr[2] = g_w2s.bd[1] = g_w2s.lt[0] = 0;
-    if (g_w2s.pn.pair) g_w2s.pn.pair--;
-    g_w2s.pn.age++;
+    for (int i = 0; i < 2; i++) {
+        if (g_w2s.pn[i].pair) g_w2s.pn[i].pair--;
+        g_w2s.pn[i].age++;
+    }
     if (g_sq2d) {
         g_sq2d = 0;
         g_om_restore = 1;
@@ -1257,15 +1264,19 @@ static inline int wide2d_mist(const struct f3d_mtx *mp, const double (*v)[3], un
     return seen == 3 && x1 >= 0.95 && x1 <= 1.05 && (y0 <= -0.97) != (y1 >= 0.97) && y1 - y0 > 0.3;
 }
 
-/* A sky of one flat panel drawn twice, edge to edge, and moved along as the view turns (Vigilante 8): the two just cover the 4:3 picture, so
- * they stay as wide as it. The same vertices at the same distance, without depth, 1.2 to 2.5 half pictures wide; known from the second of
+/* A sky of one flat panel drawn twice, edge to edge, and moved along as the view turns (Vigilante 8, Star Fox 64): the two just cover the 4:3 picture, so
+ * they stay as wide as it. The same vertices at the same distance, without depth, 1.2 to 2.5 half pictures wide (one in 4
+ * vertices by the two corners they share: the view may lean); known from the second of
  * them on, and in the next pictures from the first. */
 static inline int wide2d_panel(const struct f3d_mtx *mp, const double (*v)[3], unsigned n, const struct wide2d_src *s)
 {
     const double k = g_ortho_pending == 4 ? 1 : g_wide_k / 65536.0;
     double w0 = 0, x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9;
     uint32_t a;
-    if (!s || s->no_dl || n < 12 || !g_om_seen || (g_oml & 0x30) || s->rd(s->t, s->pc) >> 24 != (s->gbi == 2 ? 0x01u : 0x04u))
+    const int four = n == 4;
+    float p[4][2];
+    int same = 0;
+    if (!s || s->no_dl || (n < 12 && n != 4) || !g_om_seen || (g_oml & 0x30) || s->rd(s->t, s->pc) >> 24 != (s->gbi == 2 ? 0x01u : 0x04u))
         return 0;
     for (unsigned i = 0; i < n; i++) {
         double o[4];
@@ -1277,6 +1288,7 @@ static inline int wide2d_panel(const struct f3d_mtx *mp, const double (*v)[3], u
             return 0;
         w0 = o[3];
         o[0] /= o[3] * k; o[1] /= o[3];
+        if (four) { p[i][0] = (float)o[0]; p[i][1] = (float)o[1]; }
         if (o[0] < x0) x0 = o[0];
         if (o[0] > x1) x1 = o[0];
         if (o[1] < y0) y0 = o[1];
@@ -1285,14 +1297,17 @@ static inline int wide2d_panel(const struct f3d_mtx *mp, const double (*v)[3], u
     if (x1 - x0 < 1.2 || x1 - x0 > 2.5 || y1 - y0 < 0.5)
         return 0;
     a = s->rd(s->t, s->pc + 4);
-    if (g_w2s.pn.at == a && !g_w2s.pn.age && fabs(g_w2s.pn.w - w0) <= 0.005 * w0 && fabs(g_w2s.pn.y0 - y0) < 0.02 && fabs(g_w2s.pn.y1 - y1) < 0.02
-        && (fabs(g_w2s.pn.x1 - x0) < 0.02 || fabs(g_w2s.pn.x0 - x1) < 0.02))
-        g_w2s.pn.pair = 8;
-    else if (g_w2s.pn.at != a)
-        g_w2s.pn.pair = 0;
-    g_w2s.pn.at = a; g_w2s.pn.age = 0; g_w2s.pn.w = (float)w0;
-    g_w2s.pn.x0 = (float)x0; g_w2s.pn.x1 = (float)x1; g_w2s.pn.y0 = (float)y0; g_w2s.pn.y1 = (float)y1;
-    return g_w2s.pn.pair > 0;
+    for (int i = 0; four && i < 16; i++)
+        same += fabsf(p[i >> 2][0] - g_w2s.pn[1].q[i & 3][0]) < 0.02f && fabsf(p[i >> 2][1] - g_w2s.pn[1].q[i & 3][1]) < 0.02f;
+    if (g_w2s.pn[four].at == a && !g_w2s.pn[four].age && fabs(g_w2s.pn[four].w - w0) <= 0.005 * w0 && (four ? same == 2
+        : fabs(g_w2s.pn[0].y0 - y0) < 0.02 && fabs(g_w2s.pn[0].y1 - y1) < 0.02 && (fabs(g_w2s.pn[0].x1 - x0) < 0.02 || fabs(g_w2s.pn[0].x0 - x1) < 0.02)))
+        g_w2s.pn[four].pair = 8;
+    else if (g_w2s.pn[four].at != a)
+        g_w2s.pn[four].pair = 0;
+    g_w2s.pn[four].at = a; g_w2s.pn[four].age = 0; g_w2s.pn[four].w = (float)w0;
+    g_w2s.pn[four].x0 = (float)x0; g_w2s.pn[four].x1 = (float)x1; g_w2s.pn[four].y0 = (float)y0; g_w2s.pn[four].y1 = (float)y1;
+    if (four) memcpy(g_w2s.pn[1].q, p, sizeof(p));
+    return g_w2s.pn[four].pair > 0;
 }
 
 /* the first batch after an orthographic recompute: 1 when the product mp is to be squeezed (then g_sq2d is set); v = model x y z */
@@ -1308,7 +1323,7 @@ static inline int wide2d_batch0(const struct f3d_mtx *mp, const double (*v)[3], 
     if (g_ortho_pending >= 2) {
         double q[4][3];
         if (!g_wide_vt && wide2d_used4(mp, v, n, src, q)) { v = (const double (*)[3])q; n = 4; }
-        const int band = g_wide_vt ? -1 : wide2d_band3d(mp, v, n), full = band >= 0 && (band || wide2d_cover3d(mp, v, n) || wide2d_panel(mp, v, n, src) || wide2d_mist(mp, v, n)), was = g_ortho_pending;
+        const int band = g_wide_vt ? -1 : wide2d_band3d(mp, v, n), full = band >= 0 && (wide2d_panel(mp, v, n, src) || band || wide2d_cover3d(mp, v, n) || wide2d_mist(mp, v, n)), was = g_ortho_pending;
         if (!full && !g_wide_vt && (g_w2s.cov = wide2d_cover4(mp, v, n, src)) != 0)
             g_w2.cover3d++;
         g_ortho_pending = full ? 4 : band < 0 ? 0 : 3;
@@ -1629,9 +1644,27 @@ static inline int wide2d_view(void *ctx, wide_emit_fn emit, int sx, int sy, int 
 }
 
 /* an RDP command passed through (not a texture rectangle) while N64_WIDE is set: tracked, and sent */
+/* (an effect mixed with the picture in the scratch corner: wide2d_mix) */
+static inline int wide2d_mix_w(int d) { return (int)(((int64_t)d * g_wide_k + 0x3ffff) >> 18) << 2; }     /* a width of it, squeezed: whole pixels, rounded up */
+static inline int wide2d_mix_x(int x) { return (wide2d_x(x, wide2d_window().c) + 2) & ~3; }
+/* a tile loaded for it: from the corner, or from the picture */
+static inline void wide2d_mix_load(uint32_t *w0, uint32_t *w1)
+{
+    const uint32_t at = g_w2s.ti_w1 & 0xffffff;
+    int l = (int)(*w0 >> 12 & 0xfff), r = (int)(*w1 >> 12 & 0xfff), n;
+    if (r < l || g_w2s.ca != g_w2s.fx || (at != g_w2s.fx && (at | 0x80000000u) != g_w2s.za))
+        return;
+    n = at == g_w2s.fx ? wide2d_mix_x(l) : (int)((int64_t)l * g_wide_k >> 18) << 2;
+    if (n < 0) n = 0;
+    r = n + wide2d_mix_w(r - l);
+    *w0 = (*w0 & 0xff000fffu) | (uint32_t)n << 12;
+    *w1 = (*w1 & 0xff000fffu) | (uint32_t)(r > 0xfff ? 0xfff : r) << 12;
+}
 static inline int wide2d_pass(void *ctx, wide_emit_fn emit, uint32_t w0, uint32_t w1)
 {
     unsigned op = w0 >> 24;
+    if (op == 0xee)
+        g_w2s.pz = (int)(w1 >> 16 & 0x7fff) + 1;
     if (op == 0xed) {
         g_w2s.sc0 = w0; g_w2s.sc1 = w1; g_w2s.have_sc = 1;
         wide2d_scratch();
@@ -1680,7 +1713,10 @@ static inline int wide2d_pass(void *ctx, wide_emit_fn emit, uint32_t w0, uint32_
         g_w2s.tz[w1 >> 24 & 7] = w0;
     } else if (op == 0xf3 || op == 0xf4) {
         g_w2s.ld[0] = w0; g_w2s.ld[1] = w1; g_w2s.ld[2] = g_w2s.ti_w0; g_w2s.ld[3] = g_w2s.ti_w1; g_w2s.ld[4] = g_w2s.td[w1 >> 24 & 7][0];
-        if (op == 0xf4) g_w2s.tz[w1 >> 24 & 7] = w0;
+        if (op == 0xf4) {
+            if (g_w2s.fx) wide2d_mix_load(&w0, &w1);
+            g_w2s.tz[w1 >> 24 & 7] = w0;
+        }
     } else if (op == 0xf0) {
         g_w2s.tl_a = g_w2s.ti_w1; g_w2s.tl_n = (int)(w1 >> 14 & 0x3ff) + 1; g_w2s.tl_key = -1;
     }
@@ -2102,6 +2138,48 @@ static inline int wide2d_bgs(const struct wide2d_src *s, uint32_t a, unsigned o1
     g_w2_band.l = b[0]; g_w2_band.r = b[1]; g_w2_band.y = b[2]; g_w2_band.h = b[3]; g_w2_band.ca = g_w2s.ca;
     return 1;
 }
+/* An effect put together in the scratch corner and mixed with the picture (the fire on Mario Tennis's ball): one rectangle there, then the
+ * corner and the piece of the picture under the effect are loaded as two textures, and rectangles with both, one texel a pixel, go back
+ * into the picture. The two share their steps, so the effect is made narrower in the corner already, and the piece is taken from where the
+ * squeezed effect is. Returns the picture's address when that is what follows the rectangle at pc, 0 if not. */
+static inline uint32_t wide2d_mix(const struct wide2d_src *s)
+{
+    uint32_t st[18], pc, pic = 0, sg[16];               /* (sg: the segments set on the way: the picture's own is, just before it) */
+    unsigned set = 0;
+    int sp = 0, corner = 0, dl, end;
+    if (!s || s->raw || s->no_dl)
+        return 0;
+    dl = s->gbi == 2 ? 0xde : 0x06; end = s->gbi == 2 ? 0xdf : 0xb8;
+    pc = s->pc;
+    for (int i = 0; i < 64; i++) {
+        const uint32_t a = s->rd(s->t, pc), b = s->rd(s->t, pc + 4);
+        const int op = (int)(a >> 24), g = (int)(b >> 24 & 15);
+        const uint32_t to = set >> g & 1 ? (sg[g] + (b & 0xffffff)) & 0xffffff : s->seg(s->t, b) & 0xffffff;
+        pc += 8;
+        if (op == dl) {
+            if (!(a >> 16 & 0xff)) {
+                if (sp == 18) return 0;
+                st[sp++] = pc;
+            }
+            pc = to;
+        } else if (op == end) {
+            if (!sp) return 0;
+            pc = st[--sp];
+        } else if (op == 0xff) {
+            if (pic) return 0;
+            pic = to;
+            if (!pic || pic == g_w2s.ca) return 0;
+        } else if (op == 0xfd && pic) {
+            if (to == g_w2s.ca) corner = 1;
+            else if (to == pic && corner) return pic;
+        } else if (s->gbi == 2 ? op == 0xdb && (a >> 16 & 0xff) == 6 : op == 0xbc && (a & 0xff) == 6) {
+            const int n = (int)((s->gbi == 2 ? a : a >> 8) >> 2 & 15);
+            sg[n] = b & 0xffffff; set |= 1u << n;
+        } else if (op == 0xe4 || op == 0xe5 || op == 0xf6)
+            return 0;
+    }
+    return 0;
+}
 static inline int wide2d_rect0(void *ctx, wide_emit_fn emit, uint32_t w0, uint32_t w1, uint32_t h1, uint32_t h2, uint32_t dm_omh, uint32_t dm_oml, const struct wide2d_src *src)
 {
     unsigned xh = (w0 >> 12) & 0xfff, yh = w0 & 0xfff, xl = (w1 >> 12) & 0xfff;
@@ -2111,7 +2189,18 @@ static inline int wide2d_rect0(void *ctx, wide_emit_fn emit, uint32_t w0, uint32
     struct wide2d_win w;
     int layer;
     wide2d_commit();
+    if (g_w2s.scr && !copy && !fill && !xl && !(w1 & 0xfff) && xh && dsdx > 0 && (w0 >> 24) == 0xe4 && (g_w2s.fx = wide2d_mix(src)) != 0) {
+        const int nd = (int)(((int64_t)dsdx << 16) / g_wide_k);
+        return emit(ctx, (w0 & 0xff000fffu) | (uint32_t)wide2d_mix_w((int)xh) << 12, w1) || emit(ctx, h1, (uint32_t)(nd > 32767 ? 32767 : nd) << 16 | (h2 & 0xffff));
+    }
     if (wide2d_offscreen()) { g_w2.rect_off++; goto as_is; }
+    if (g_w2s.fx && g_w2s.ca == g_w2s.fx && (g_w2s.ld[3] & 0xffffff) == g_w2s.fx && !copy && !fill && dsdx == 1024 && xh > xl && (w0 >> 24) == 0xe4) {
+        int nl = wide2d_mix_x((int)xl), nr;
+        if (nl < 0) nl = 0;
+        nr = nl + wide2d_mix_w((int)(xh - xl));
+        g_w2.rect_sq++;
+        return emit(ctx, (w0 & 0xff000fffu) | (uint32_t)(nr > 0xfff ? 0xfff : nr) << 12, (w1 & 0xff000fffu) | (uint32_t)nl << 12) || emit(ctx, h1, h2);
+    }
     layer = g_w2_keep || wide2d_layer(src, w0, w1, copy ? 4 : 0);
     w = wide2d_window();
     c = w.c; W = w.r - w.l;                              /* the centre, 10.2 */

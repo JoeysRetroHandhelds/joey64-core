@@ -275,6 +275,7 @@ void wide_trace(const char *f, ...)
 #endif
 int g_wide_ink;                                 /* N64_WIDE_INK: letters drawn column by column at native 1x: 1 all (set for a game), 2 (unset) those with thin strokes, 0 none (wide2d_ink) */
 int g_wide_wall;                                /* N64_WIDE_WALL=1 (set for a game): panels on a background belong to it (wide2d_wall) */
+int g_wide_panel;                               /* N64_WIDE_PANEL=1 (set for a game): flat panels drawn with the texture's perspective on, on the recompiler (wide_jit.h) */
 int g_wide_bar;                                 /* N64_WIDE_BAR=1 (set for a game): its status bar moves as one item (wide2d_whole) */
 int g_wide_edge;                                /* N64_WIDE_EDGE=1 or 2 (set for a game): an item at the picture's side goes on to the wide picture's (wide2d_edge) */
 /* While a squeezed orthographic matrix is in use, point sampling is drawn bilinear: SM64's menu text is textured quads through it,
@@ -535,6 +536,8 @@ void armlet_wide_start(void)
         g_wide_own = 0;
     e = getenv("N64_WIDE_INK");
     g_wide_ink = !e || !*e ? 2 : *e == '1';
+    e = getenv("N64_WIDE_PANEL");
+    g_wide_panel = e && *e == '1';
     g_keep_n = -1;
     wide_board_start();
     g_wide_down = g_wide_recheck = g_wide_dma16 = g_wide_dma_bal = g_prod = g_wide_seen = g_wide_norm = g_wide_turns = 0;
@@ -591,6 +594,7 @@ void armlet_wide_jit_begin(const struct armlet_ctx *c, int fresh, wj_feed_fn fee
         memcpy(g_w2s.bar[0], g_wj.bar, sizeof(g_wj.bar));
         g_w2s.fw[0] = g_wj.fw;
     }
+    g_wj.nmk = 0; g_wj.mk0 = 0;
     wide2d_task_begin();
     if (g_wj.tasks++ % 1024 == 0)
         armlet_log(M64MSG_INFO, "wide: 2D of tasks on the recompiler: %lu tasks, %lu rectangles, %lu flat triangles squeezed, %lu kept, %lu not flat; since the start %lu rectangles squeezed, as they are: %lu background, %lu full, %lu at the side, %lu off screen, %lu copies of the picture, %lu before a combiner",
@@ -670,6 +674,8 @@ void armlet_wide_dma(uint32_t *w)
         return;
     }
     int r = wide_words_squeeze(w, g_wide_k);
+    if (g_wide_panel && (r || wj_is_picture(w)))
+        wj_mark(!r);
     if (r == 2) {
         for (int i = 0; i < 32; i++)
             if (!memcmp(g_wide_ours.w[i], w, sizeof(g_wide_ours.w[i]))) {
