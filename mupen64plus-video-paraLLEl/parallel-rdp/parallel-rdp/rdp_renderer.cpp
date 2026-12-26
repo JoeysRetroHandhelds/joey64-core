@@ -5800,6 +5800,11 @@ void Renderer::resolve_coherency_host_to_gpu(Vulkan::CommandBuffer &cmd)
 	// Could use FillBuffer here, but would need to use TRANSFER stage, and introduce more barriers than needed.
 	if (!to_clear_write_mask.empty())
 	{
+		// The masked resolve reads the same mask binding the clear writes. Order the
+		// two compute dispatch groups (WAR) only when both are present.
+		if (!masked_page_copies.empty())
+			cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0);
+
 #ifdef PARALLEL_RDP_SHADER_DIR
 		cmd.set_program("rdp://clear_write_mask.comp");
 #else
