@@ -252,6 +252,7 @@ static void wide_back_task(void)
 }
 /* N64_WIDE_OWN=<aspect> (set for a game): its own 4:3 camera has an aspect a widescreen code's would have in that viewport (Tarzan, 2.1833 in 1.6) */
 static double g_wide_own;
+static int g_wide_load;                          /* N64_WIDE_LOAD=1: this game's lists are not finished when the task starts, so they are not read: the cameras loaded tell */
 static enum wide_kind wide_kind_of(double a, int sx, int sy)
 {
     return g_wide_own > 0 && fabs(a - g_wide_own) <= 0.01 * g_wide_own ? WIDE_NORMAL : wide_classify(a, sx, sy);
@@ -409,10 +410,15 @@ static int ws_keep(const void *rdram)
     }
     return 0;
 }
+void armlet_wide_task_jit(const struct armlet_ctx *c);
 /* before a fresh graphics task (under the front-end lock: the validator pauses N64_WIDE for its own) */
 void armlet_wide_task(const struct armlet_ctx *c, int own)
 {
     int w;
+    if (g_wide_load) {
+        armlet_wide_task_jit(c);
+        return;
+    }
     if (g_wide_on <= 0 || g_ws_off)
         return;
     wide_back_task();
@@ -446,7 +452,7 @@ void armlet_wide_task_jit(const struct armlet_ctx *c)
         ws_draw(g_ws.last);
         return;
     }
-    if (w) {
+    if (w && !g_wide_load) {
         g_ws_kind = ws_kind_at(ws_rdram, c->rsp.RDRAM, armlet_dmem32(c, ARMLET_TASK_UCODE_DATA));
         if (g_ws_kind != WS_NONE) {
             ws_scan(&g_ws.s, ws_rdram, c->rsp.RDRAM, armlet_dmem32(c, ARMLET_TASK_DATA_PTR), g_ws_kind, &g_ws.z);
@@ -538,6 +544,8 @@ void armlet_wide_start(void)
     g_wide_ink = !e || !*e ? 2 : *e == '1';
     e = getenv("N64_WIDE_PANEL");
     g_wide_panel = e && *e == '1';
+    e = getenv("N64_WIDE_LOAD");
+    g_wide_load = e && *e == '1';
     g_keep_n = -1;
     wide_board_start();
     g_wide_down = g_wide_recheck = g_wide_dma16 = g_wide_dma_bal = g_prod = g_wide_seen = g_wide_norm = g_wide_turns = 0;
@@ -637,6 +645,13 @@ void armlet_wide_jit_end(void)
     g_wj.fw = g_w2s.fw[0];
 }
 
+/* a camera as it is loaded, the game's own aspect (N64_WIDE_OWN) too */
+static int wide_dma_squeeze(uint32_t *w, int32_t k)
+{
+    int r = g_wide_own > 0 ? wide_words_squeeze_in(w, k, 0.99 * g_wide_own, 1.01 * g_wide_own) : 0;
+    return r == 1 ? 1 : wide_words_squeeze(w, k);
+}
+
 /* the recompiler's 64-byte copies from RDRAM to DMEM, with N64_WIDE on (rsp_wide_dma, parallel-RSP's cp0.cpp): microcodes without a native
  * build. Their 2D isn't corrected. Once a 16:9 camera was seen here the picture is a widescreen code's, and nothing more is squeezed. */
 static unsigned long g_wide_dma_n;
@@ -663,17 +678,17 @@ void armlet_wide_dma(uint32_t *w)
     if (g_wide_dma16) {                                 /* (a flyover's 16:9 cameras are over: this one's own come back) */
         uint32_t m[16];
         memcpy(m, w, sizeof(m));
-        if (wide_dma_vote(wide_words_squeeze(m, g_wide_on)))
+        if (wide_dma_vote(wide_dma_squeeze(m, g_wide_on)))
             return;
     }
     if (g_wide_k <= 0) {                                /* a picture drawn at 4:3: the next one is wide if this has a camera */
         uint32_t m[16];
         memcpy(m, w, sizeof(m));
-        if (g_ws_seen < 3 && wide_words_squeeze(m, g_wide_on) == 1)
+        if (g_ws_seen < 3 && wide_dma_squeeze(m, g_wide_on) == 1)
             g_ws_seen = 3;
         return;
     }
-    int r = wide_words_squeeze(w, g_wide_k);
+    int r = wide_dma_squeeze(w, g_wide_k);
     if (g_wide_panel && (r || wj_is_picture(w)))
         wj_mark(!r);
     if (r == 2) {

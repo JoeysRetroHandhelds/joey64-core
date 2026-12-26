@@ -190,7 +190,7 @@ static inline int wide_insert_x(struct f3d_mtx *mp, int32_t col[4], unsigned off
  * (a widescreen code's), 0: anything else (model matrices have no perspective column, vertices don't fit the shape). */
 #define WIDE_DMA_LO 1.25
 #define WIDE_DMA_HI 1.50
-static inline int wide_words_squeeze(uint32_t w[16], int32_t k_q16)
+static inline int wide_words_squeeze_in(uint32_t w[16], int32_t k_q16, double lo, double hi)
 {
     struct f3d_mtx m;
     double a;
@@ -204,9 +204,9 @@ static inline int wide_words_squeeze(uint32_t w[16], int32_t k_q16)
     }
     if (!wide_persp_aspect(&m, &a))
         return 0;
-    if (a >= 1.70 && a <= 1.85)
+    if (a >= 1.70 && a <= 1.85 && !(a >= lo && a <= hi))
         return 2;
-    if (a < WIDE_DMA_LO || a > WIDE_DMA_HI)
+    if (a < lo || a > hi)
         return 0;
     wide_squeeze_x(&m, k_q16);
     for (int i = 0; i < 8; i += 2) {
@@ -215,6 +215,8 @@ static inline int wide_words_squeeze(uint32_t w[16], int32_t k_q16)
     }
     return 1;
 }
+
+static inline int wide_words_squeeze(uint32_t w[16], int32_t k_q16) { return wide_words_squeeze_in(w, k_q16, WIDE_DMA_LO, WIDE_DMA_HI); }
 
 /* N64_WIDE: unset, empty or "0" = off; "1" = 16:9; "W:H" = that aspect (W/H > 4/3, at most 4:1). Returns the 0.16 factor, or 0 when off. */
 static inline int32_t wide_parse_env(const char *e)
