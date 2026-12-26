@@ -41,6 +41,7 @@ extern const struct retro_hw_render_interface_vulkan *vulkan;
 extern unsigned width;
 extern unsigned height;
 extern unsigned upscaling;
+unsigned drawn_upscaling();
 extern unsigned overscan;
 extern unsigned downscaling_steps;
 extern bool synchronous_wanted; // the option; synchronous is what runs (see apply_synchronous)

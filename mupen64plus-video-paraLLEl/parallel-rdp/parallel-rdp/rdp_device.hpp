@@ -132,6 +132,17 @@ public:
 	                 size_t hidden_rdram_size,
 	                 CommandProcessorFlags flags);
 
+	// Joey64: only the shaders [flags]' scale takes, for the device [running] draws on. Queues nothing, draws nothing and has
+	// no picture memory; [running]'s buffers are borrowed until queue_shaders returns. Then shaders_ready, shaders_done and
+	// drop_shaders are the only calls. Its end waits for the pipeline in hand, so it goes once shaders_done says so.
+	CommandProcessor(CommandProcessor &running, CommandProcessorFlags flags);
+	bool queue_shaders(uint32_t blends, unsigned &needed, unsigned &rest);
+	bool shaders_ready() const { return renderer.shaders_ready(); }
+	bool shaders_done() const { return renderer.shaders_done(); }
+	void drop_shaders() { renderer.drop_shaders(); }
+	uint32_t used_blends() const { return renderer.used_blends(); }
+	bool has_texpack() const { return texpack_bank != nullptr; }
+
 	~CommandProcessor();
 
 	void set_validation_interface(ValidationInterface *iface);
@@ -437,6 +448,7 @@ private:
 	bool measure_stall_time = false;
 	bool single_threaded_processing = false;
 	bool is_supported = false;
+	bool shaders_only = false;
 	// Hidden RDRAM is 16 bits per entry (see RendererOptions::no_storage_8bit).
 	bool no_storage_8bit = false;
 	// 32 bits per entry (RendererOptions::no_storage_16bit); implies no_storage_8bit.

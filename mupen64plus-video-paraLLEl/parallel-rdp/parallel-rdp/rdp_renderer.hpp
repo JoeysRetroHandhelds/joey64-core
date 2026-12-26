@@ -97,6 +97,8 @@ struct RendererOptions
 	// No storageBuffer16BitAccess either: NO_STORAGE_16BIT variants, hidden
 	// RDRAM and coverage 32 bits per entry. Implies no_storage_8bit.
 	bool no_storage_16bit = false;
+	// Joey64: only what naming this scale's pipelines takes (CommandProcessor's shaders-only constructor): none of the buffers.
+	bool shaders_only = false;
 };
 
 enum class ValidationError
@@ -183,6 +185,15 @@ public:
 	void wait_pipelines_ahead();
 	// Pre-build off (no launch wait): compile threads may go idle from load (N64_COMPILE_IDLE only).
 	void allow_idle_compiles();
+	// Joey64, a shaders-only renderer: the known pipelines go to the worker, first those a game that draws with [blends]
+	// (used_blends) needs at this scale. False when there is nothing to build. shaders_ready: the needed ones are built;
+	// shaders_done: all of them, or what was in hand when drop_shaders came.
+	bool queue_shaders(uint32_t blends, unsigned &needed, unsigned &rest);
+	bool shaders_ready() const { return pipelines_done.load(std::memory_order_acquire) >= pipelines_known_target; }
+	bool shaders_done() const { return pipelines_done.load(std::memory_order_acquire) >= pipelines_pushed.load(std::memory_order_relaxed); }
+	void drop_shaders() { pipeline_worker_stop.store(true, std::memory_order_release); }
+	// The depth blends drawn so far: bit (format * 2 + 1 with depth at the colour address).
+	uint32_t used_blends() const { return blends_used.load(std::memory_order_relaxed); }
 	// Joey64 (2026-12-17, pipeline warm-up without a game): waits for every queued build, with [helpers] more threads.
 	unsigned wait_all_pipelines(unsigned helpers);
 
@@ -706,6 +717,10 @@ private:
 	// from the renderer's own options, built at load even on a first run. Each draw sets its specialisation
 	// constants through the same setter, so the two cannot differ.
 	std::vector<Vulkan::DeferredPipelineCompile> known_pipelines(bool native_only = false);
+	std::atomic<uint32_t> blends_used{0};
+	// queue_shaders: the blends to put first, and the hashes known_pipelines finds a game can wait for.
+	const uint32_t *wanted_blends = nullptr;
+	std::unordered_set<Util::Hash> later_pipelines;
 public:
 	// Joey64 (shader-prep 1221, idea 2): more known pipelines from outside the renderer (the scan-out's), taken by the
 	// next known_pipelines() that is not native_only.

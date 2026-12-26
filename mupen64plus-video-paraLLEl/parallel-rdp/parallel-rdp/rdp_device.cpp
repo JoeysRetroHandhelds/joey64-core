@@ -205,9 +205,44 @@ CommandProcessor::CommandProcessor(Vulkan::Device &device_, void *rdram_ptr,
 		timestamp = strtol(env, nullptr, 0) > 0;
 }
 
+CommandProcessor::CommandProcessor(CommandProcessor &running, CommandProcessorFlags flags_)
+	: device(running.device), rdram_offset(running.rdram_offset), rdram_size(running.rdram_size), flags(flags_), renderer(*this),
+#ifdef PARALLEL_RDP_SHADER_DIR
+	  timeline_worker(Granite::Global::create_thread_context(), FenceExecutor{&device, &thread_timeline_value, &thread_landed_draws})
+#else
+	  timeline_worker(FenceExecutor{&device, &thread_timeline_value, &thread_landed_draws})
+#endif
+{
+	shaders_only = single_threaded_processing = true;
+	rdram = running.rdram;
+	hidden_rdram = running.hidden_rdram;
+	tmem = running.tmem;
+	host_rdram = running.host_rdram;
+	is_host_coherent = running.is_host_coherent;
+	no_storage_8bit = running.no_storage_8bit;
+	no_storage_16bit = running.no_storage_16bit;
+	init_renderer();
+}
+
+bool CommandProcessor::queue_shaders(uint32_t blends, unsigned &needed, unsigned &rest)
+{
+	needed = rest = 0;
+	bool queued = false;
+	if (is_supported)
+	{
+		vi.known_pipelines(renderer.joey_extra_known, renderer.get_upscale());
+		queued = renderer.queue_shaders(blends, needed, rest);
+	}
+	rdram.reset();
+	hidden_rdram.reset();
+	tmem.reset();
+	return queued;
+}
+
 CommandProcessor::~CommandProcessor()
 {
-	idle();
+	if (!shaders_only)
+		idle();
 }
 
 void CommandProcessor::begin_frame_context()
@@ -294,7 +329,10 @@ void CommandProcessor::init_renderer()
 	opts.no_storage_8bit = no_storage_8bit;
 	opts.no_storage_16bit = no_storage_16bit;
 
+	opts.shaders_only = shaders_only;
 	is_supported = renderer.init_renderer(opts);
+	if (shaders_only && !is_supported)
+		return;
 
 	vi.set_device(&device);
 	vi.set_rdram(rdram.get(), rdram_offset, rdram_size);

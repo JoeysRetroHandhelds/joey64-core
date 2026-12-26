@@ -239,9 +239,12 @@ bool Renderer::init_renderer(const RendererOptions &options)
 		const unsigned grid = caps.max_tiles_x * caps.max_tiles_y;
 		if (div > 1)
 		{
-			joey_tile_cap_div = div;
-			const char *f = getenv("N64_TILE_FIT");
-			joey_tile_fit = !(f && f[0] == '0');
+			if (!options.shaders_only) // these two belong to the renderer that draws
+			{
+				joey_tile_cap_div = div;
+				const char *f = getenv("N64_TILE_FIT");
+				joey_tile_fit = !(f && f[0] == '0');
+			}
 			caps.max_num_tile_instances = std::max(grid, caps.max_num_tile_instances / div);
 			LOGI("tile cap: %u tile instances a pass (divided by %u, grid %u)%s.\n", caps.max_num_tile_instances, div, grid,
 			     joey_tile_fit ? ", flush when the next primitive won't fit" : "");
@@ -261,6 +264,12 @@ bool Renderer::init_renderer(const RendererOptions &options)
 		GRANITE_FILESYSTEM()->register_protocol("rdp", std::make_unique<Granite::OSFilesystem>(PARALLEL_RDP_SHADER_DIR));
 	device->get_shader_manager().add_include_directory("builtin://shaders/inc");
 #endif
+
+	if (options.shaders_only)
+	{
+		init_pass_size(options);
+		return (!options.upscaling.up() || init_internal_upscaling_factor(options)) && init_caps();
+	}
 
 	for (auto &buffer : buffer_instances)
 		buffer.init(*device);
@@ -905,11 +914,14 @@ bool Renderer::texel_data_wanted()
 bool Renderer::init_texel_data()
 {
 	texel_data = false;
+	const bool shaders_only = !span_setups; // no buffers to view: the answer alone
 	// Above native only with N64_RDP_TEXEL_DATA_UP=1 (dev, 2026-12-22): the native pass and the upscaled passes that keep
 	// the bank's rasterizer; the grouped upscaled ones (init_snap) keep storage buffers.
 	const char *up = getenv("N64_RDP_TEXEL_DATA_UP");
 	if (caps.upscaling != 1 && !(up && up[0] == '1'))
 		return false;
+	if (shaders_only)
+		return texel_data = true;
 	bool ok = true;
 	const VkDeviceSize most = device->get_gpu_properties().limits.maxTexelBufferElements;
 	auto view = [&](const Vulkan::BufferHandle &buffer, VkFormat format) {
@@ -981,8 +993,11 @@ bool Renderer::init_internal_upscaling_factor(const RendererOptions &options)
 	info.misc = Vulkan::BUFFER_MISC_ZERO_INITIALIZE_BIT;
 
 	info.size = rdram_size;
-	upscaling_reference_rdram = device->create_buffer(info);
-	if (!joey_named(*device, upscaling_reference_rdram, "reference-rdram")) return false;
+	if (!options.shaders_only)
+	{
+		upscaling_reference_rdram = device->create_buffer(info);
+		if (!joey_named(*device, upscaling_reference_rdram, "reference-rdram")) return false;
+	}
 
 	// Paged (joey_upscale_pages.h): the colour and hidden buffers start with a pool of slots and grow as passes write
 	// new RDRAM pages (joey_upscale_map / joey_upscale_flush).
@@ -1019,6 +1034,8 @@ bool Renderer::init_internal_upscaling_factor(const RendererOptions &options)
 	}
 #endif
 	joey_up_flat = paged_forced ? paged_env[0] == '0' : flat_fits && !(ram && flat_bytes > ram / 16);
+	if (options.shaders_only)
+		return true;
 	const uint32_t paged_cap_max = joey_up_cap_max;
 	for (;;)
 	{
@@ -4750,6 +4767,9 @@ void Renderer::submit_depth_blend(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &tm
 	cmd.begin_region("render-pass");
 	auto &instance = buffer_instances[buffer_instance];
 
+	const uint32_t blend = 1u << (uint32_t(fb.fmt) * 2 + uint32_t(fb.addr == fb.depth_addr));
+	if (!(blends_used.load(std::memory_order_relaxed) & blend))
+		blends_used.fetch_or(blend, std::memory_order_relaxed);
 	set_depth_blend_constants(cmd, uint32_t(fb.fmt), fb.addr == fb.depth_addr, upscaled, force_write_mask);
 
 	if (upscaled)
@@ -7593,12 +7613,18 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 	std::unordered_set<Util::Hash> seen;
 	auto cmd_handle = device->request_command_buffer(Vulkan::CommandBuffer::Type::AsyncCompute);
 	auto &cmd = *cmd_handle;
+	bool later = false; // queue_shaders: what add() takes can wait
+	const auto blend_later = [this](uint32_t fmt, unsigned same_addr) {
+		return wanted_blends && !(*wanted_blends & (1u << (fmt * 2 + same_addr)));
+	};
 	const auto add = [&]() {
 		Vulkan::DeferredPipelineCompile compile;
 		cmd.extract_pipeline_state(compile);
 		if (!compile.program || compile.program->get_pipeline(compile.hash).pipeline != VK_NULL_HANDLE ||
 		    !seen.insert(compile.hash).second)
 			return;
+		if (later)
+			later_pipelines.insert(compile.hash);
 		list.push_back(std::move(compile));
 	};
 
@@ -7623,6 +7649,9 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 	for (unsigned pass = 0; pass < passes; pass++)
 	{
 		const unsigned upscaled = passes == 2 && upscaled_first ? 1u - pass : pass;
+		// Above 1x the 1x passes draw only without the super-sampled read back.
+		const bool pass_later = wanted_blends && passes == 2 && !upscaled && caps.super_sample_readback;
+		later = pass_later;
 		cmd.set_program(shader_bank->span_setup);
 		set_span_setup_constants(cmd, upscaled != 0);
 		add();
@@ -7683,8 +7712,10 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 			{
 				set_depth_blend_constants(cmd, fmt, same_addr != 0, upscaled != 0,
 				                          upscaled != 0 && caps.super_sample_readback);
+				later = pass_later || blend_later(fmt, same_addr);
 				add();
 			}
+		later = pass_later;
 		// N64_RDP_NATIVE_BLEND=4: its depth blend draws native passes into RGBA5551 with depth elsewhere. Its rasterizer
 		// only draws specialised states, which the learned list has (joey.native_rasterizer).
 		if (native_depth && !upscaled && !native_only && !texpack_bank)
@@ -7694,6 +7725,7 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 			add();
 		}
 	}
+	later = false;
 
 	if (!is_host_coherent && !native_only)
 	{
@@ -7716,7 +7748,7 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 	// are listed whenever upscaled; the clear and the SSAA resolve only with read back. N64_KNOWN_FULL=1: also at a game's
 	// own load, not only in the warm-up (as parallel-n64).
 	static const bool known_full = [] { const char *e = getenv("N64_KNOWN_FULL"); return e && e[0] == '1'; }();
-	if ((joey_known_extended || known_full) && !native_only && caps.upscaling > 1)
+	if ((joey_known_extended || known_full || wanted_blends) && !native_only && caps.upscaling > 1)
 	{
 		if (caps.super_sample_readback)
 		{
@@ -7789,8 +7821,10 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 					{
 						cmd.set_program(snap_d);
 						set_depth_blend_constants(cmd, fmt, same_addr != 0, true, caps.super_sample_readback);
+						later = blend_later(fmt, same_addr);
 						add();
 					}
+			later = false;
 			if (snap_count)
 			{
 				cmd.set_program(snap_count);
@@ -7896,6 +7930,24 @@ bool Renderer::program_unused_this_run(const Vulkan::Program *program) const
 	(void)program;
 #endif
 	return false;
+}
+
+bool Renderer::queue_shaders(uint32_t blends, unsigned &needed, unsigned &rest)
+{
+	needed = rest = 0;
+	if (!pipeline_worker)
+		return false;
+	wanted_blends = &blends;
+	std::vector<Vulkan::DeferredPipelineCompile> list = known_pipelines();
+	wanted_blends = nullptr;
+	const auto wait_for = [this](const Vulkan::DeferredPipelineCompile &c) { return later_pipelines.count(c.hash) == 0; };
+	needed = unsigned(std::stable_partition(list.begin(), list.end(), wait_for) - list.begin());
+	rest = unsigned(list.size()) - needed;
+	pipelines_known_target = needed;
+	pipelines_pushed.store(unsigned(list.size()), std::memory_order_relaxed);
+	for (auto &compile : list)
+		pipeline_worker->push(std::move(compile));
+	return !list.empty();
 }
 
 void Renderer::build_pipelines_ahead(const Vulkan::PipelineRecord *records, size_t count,

@@ -3658,7 +3658,7 @@ static bool same_as_last()
 	const uint32_t vi[10] = { *GET_GFX_INFO(VI_STATUS_REG), *GET_GFX_INFO(VI_ORIGIN_REG), *GET_GFX_INFO(VI_WIDTH_REG),
 	                          *GET_GFX_INFO(VI_X_SCALE_REG), *GET_GFX_INFO(VI_Y_SCALE_REG), *GET_GFX_INFO(VI_H_START_REG),
 	                          *GET_GFX_INFO(VI_V_START_REG), *GET_GFX_INFO(VI_V_SYNC_REG), *GET_GFX_INFO(VI_H_SYNC_REG),
-	                          upscaling };
+	                          active_upscaling };
 	// Rows the VI reads: from the origin, the active lines stepped by the Y scale (2.10 fixed point, plus its
 	// subpixel start offset), and the next row when it interpolates between two. Exact, because games keep their
 	// frame buffers back to back (SM64): a margin made drawing the next frame look like drawing into this one.
@@ -7773,6 +7773,24 @@ static unsigned upscale_fit_cap = MaxUpscale;
 // Renderers made so far (joey64_rdp_renderers): each brings threads of its own, made on the emulation thread.
 static std::atomic<uint32_t> renderers_made{0};
 
+// The one the game is drawn at, which a change in play reaches later than the option (SwitchWait).
+unsigned drawn_upscaling()
+{
+	return frontend ? active_upscaling : upscaling;
+}
+
+static CommandProcessorFlags frontend_flags()
+{
+	CommandProcessorFlags flags = upscale_flags(upscaling);
+	if (upscaling > 1 && super_sampled_read_back)
+		flags |= COMMAND_PROCESSOR_FLAG_SUPER_SAMPLED_READ_BACK_BIT;
+	if (super_sampled_dither)
+		flags |= COMMAND_PROCESSOR_FLAG_SUPER_SAMPLED_DITHER_BIT;
+	if (!host_import)
+		flags |= COMMAND_PROCESSOR_FLAG_NO_HOST_IMPORT_BIT;
+	return flags;
+}
+
 static bool create_frontend()
 {
 	if (upscale_samples(upscaling) > upscale_samples(upscale_fit_cap))
@@ -7780,16 +7798,9 @@ static bool create_frontend()
 		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: %s upscaling didn't fit earlier, using %ux.\n", upscale_name(upscaling).c_str(), upscale_fit_cap);
 		upscaling = upscale_fit_cap;
 	}
-	CommandProcessorFlags flags = upscale_flags(upscaling);
+	const CommandProcessorFlags flags = frontend_flags();
 	if (upscaling > 1)
 		log_cb(RETRO_LOG_INFO, "Using %s upscaling!\n", upscale_name(upscaling).c_str());
-
-	if (upscaling > 1 && super_sampled_read_back)
-		flags |= COMMAND_PROCESSOR_FLAG_SUPER_SAMPLED_READ_BACK_BIT;
-	if (super_sampled_dither)
-		flags |= COMMAND_PROCESSOR_FLAG_SUPER_SAMPLED_DITHER_BIT;
-	if (!host_import)
-		flags |= COMMAND_PROCESSOR_FLAG_NO_HOST_IMPORT_BIT;
 
 	log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: Using RDRAM size of %u bytes.\n", frontend_rdram_size);
 	frontend.reset(new CommandProcessor(*device, reinterpret_cast<void *>(frontend_rdram),
@@ -7830,6 +7841,97 @@ static bool create_frontend()
 	return true;
 }
 
+// A resolution changed in play compiled its shaders as the first frame needed them: 0.2 to 1.2 s with the picture still, the
+// first time a play went there. With the app's joey64_rdp_switch_wait on, the game goes on at the resolution it has while a
+// shaders-only CommandProcessor builds them on its own thread, and changes over once those the game draws with are there.
+// N64_SWITCH_WAIT_MS (3000): after that long it changes anyway, and whatever is missing is built as before. 0: never wait.
+// Everything here runs on the emulation thread, at the end of a frame. A pause just makes the wait longer, a state saved or
+// loaded meanwhile is the running renderer's, and deinit drops it all.
+namespace SwitchWait
+{
+struct Shaders
+{
+	unique_ptr<CommandProcessor> proc;
+	CommandProcessorFlags flags;
+	unsigned needed, rest;
+	std::chrono::steady_clock::time_point since;
+};
+static std::atomic<bool> wanted{false};
+static unique_ptr<Shaders> next;                 // for the resolution asked for last
+static vector<unique_ptr<Shaders>> finishing;    // still building: ending one waits for the pipeline in hand
+static uint32_t blends = 0;                      // the depth blends this play has drawn, over every renderer
+
+static void sweep()
+{
+	finishing.erase(std::remove_if(finishing.begin(), finishing.end(), [](const unique_ptr<Shaders> &s) { return s->proc->shaders_done(); }),
+	                finishing.end());
+}
+
+static void drop(const char *why)
+{
+	if (!next)
+		return;
+	log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: shaders for the next resolution dropped (%s).\n", why);
+	next->proc->drop_shaders();
+	finishing.push_back(std::move(next));
+}
+
+static void clear()
+{
+	if (next)
+		next->proc->drop_shaders();
+	for (auto &s : finishing)
+		s->proc->drop_shaders();
+	next.reset();
+	finishing.clear();
+	blends = 0;
+}
+
+static double ms_since(std::chrono::steady_clock::time_point t)
+{
+	return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+}
+
+// May the renderer for [upscaling] be made now?
+static bool ready()
+{
+	static const long limit = [] { const char *e = getenv("N64_SWITCH_WAIT_MS"); return e && *e ? strtol(e, nullptr, 0) : 3000L; }();
+	// A texture pack has shaders of its own, set after the renderer is made: at once, as before.
+	if (limit <= 0 || !wanted.load(std::memory_order_relaxed) || frontend->has_texpack())
+	{
+		drop("changing at once");
+		return true;
+	}
+	const CommandProcessorFlags flags = frontend_flags();
+	if (next && next->flags != flags)
+		drop("another one was picked");
+	if (!next)
+	{
+		next.reset(new Shaders);
+		next->flags = flags;
+		next->since = std::chrono::steady_clock::now();
+		next->proc.reset(new CommandProcessor(*frontend, flags));
+		renderers_made.fetch_add(1, std::memory_order_relaxed);
+		blends |= frontend->used_blends();
+		const bool queued = next->proc->queue_shaders(blends, next->needed, next->rest);
+		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: %s -> %s: %u shaders to build first, %u more after them (listed in %.1f ms).\n",
+		       upscale_name(active_upscaling).c_str(), upscale_name(upscaling).c_str(), next->needed, next->rest, ms_since(next->since));
+		if (!queued)
+		{
+			next.reset();
+			return true;
+		}
+	}
+	const double ms = ms_since(next->since);
+	const bool built = next->proc->shaders_ready();
+	if (!built && ms < double(limit))
+		return false;
+	log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: the next resolution's shaders %s after %.0f ms.\n", built ? "were built" : "weren't all built", ms);
+	finishing.push_back(std::move(next)); // the rest go on
+	return true;
+}
+}
+
 // The upscaling option changed while running (fast-forward drops to 1x): finish all GPU work so RDRAM holds the
 // latest results, then rebuild the CommandProcessor between frames. The first upscaled frames after a rebuild
 // may show the previous picture until the game draws again.
@@ -7837,8 +7939,15 @@ static void apply_upscaling_change()
 {
 	if (upscale_samples(upscaling) > upscale_samples(upscale_fit_cap))
 		upscaling = upscale_fit_cap;
+	SwitchWait::sweep();
 	if (!frontend || upscaling == active_upscaling)
+	{
+		SwitchWait::drop("back to the one it has");
 		return;
+	}
+	if (!SwitchWait::ready())
+		return;
+	SwitchWait::blends |= frontend->used_blends();
 	if (!AGuard::fwd_pending.empty())
 		AGuard::flush_forwards();
 	frontend->wait_for_timeline(frontend->signal_timeline());
@@ -7869,6 +7978,7 @@ void deinit()
 	retro_images.clear();
 	TexPack::stop();
 	texpack_ghq_shutdown(); // the worker is gone; the next ROM opens its own pack
+	SwitchWait::clear();
 #ifdef JOEY64_INTERP_TRACE
 	{
 		std::lock_guard<std::mutex> lk(Itp::mtx);
@@ -8742,6 +8852,13 @@ extern "C" __attribute__((visibility("default"))) uint64_t joey64_rdp_compiling(
 extern "C" __attribute__((visibility("default"))) uint32_t joey64_rdp_renderers()
 {
 	return ::RDP::renderers_made.load(std::memory_order_relaxed);
+}
+
+// Joey64: 1: a new resolution waits for its shaders, with the picture going on at the one before (SwitchWait). 0: at once, for
+// fast-forward's own steps, which judge the speed right after. Off until the app says so.
+extern "C" __attribute__((visibility("default"))) void joey64_rdp_switch_wait(int on)
+{
+	::RDP::SwitchWait::wanted.store(on != 0, std::memory_order_relaxed);
 }
 
 // Joey64: the black border the game leaves around its picture (VI H_START/V_START), for the app to trim:
