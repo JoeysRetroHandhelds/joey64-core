@@ -1,6 +1,7 @@
 #include "joey/rg353p_native.hpp"
 #include "rdp.hpp"
 #include "joey/switch_wait.h"
+#include "joey/smart_words.h"
 #include "joey/thread_name.h"
 #include <chrono>
 #include <atomic>
@@ -828,6 +829,11 @@ static bool touches_locked_range(uint32_t start, uint32_t end)
 			return true;
 	return false;
 }
+// The same for a CPU access, in whole words (smart_words.h).
+static bool touches_locked_words(uint32_t offset, uint32_t bytes)
+{
+	return touches_locked_range(::RDP::smart_word_start(offset), ::RDP::smart_word_end(offset + bytes));
+}
 
 static void add_locked_range(uint32_t start, uint32_t end, uint64_t stamp)
 {
@@ -859,7 +865,7 @@ static void append_stamp(size_t first, uint32_t start, uint32_t end, uint64_t st
 static uint64_t word_stamp(uint32_t offset, uint32_t bytes)
 {
 	uint64_t v = 0;
-	const uint32_t start = offset & ~3u, end = (offset + bytes + 3) & ~3u;
+	const uint32_t start = ::RDP::smart_word_start(offset), end = ::RDP::smart_word_end(offset + bytes);
 	for (auto &r : locked_ranges)
 		if (start < r.end && end > r.start)
 			v = max(v, r.stamp);
@@ -938,7 +944,7 @@ static bool emulate_access(void *uc, uint32_t offset, const uint8_t *blk = nullp
 		return false; // PRFM and the like
 	if (size == 2 && opc == 3)
 		return false;
-	if (!blk && touches_locked_range(offset, offset + bytes))
+	if (!blk && touches_locked_words(offset, bytes))
 		return false;
 	// blk (N64_PD_ZOLD, a load that waited for its own picture): a load takes its bytes from this copy of the aligned 8 bytes holding offset; no stores.
 	if (blk && opc == 0)
@@ -1528,7 +1534,7 @@ static void handler(int sig, siginfo_t *info, void *uc)
 			faults_total.fetch_add(1, std::memory_order_relaxed);
 			return;
 		}
-		bool inside = !(precise || debug || emulate) || touches_locked_range(offset, offset + 8);
+		bool inside = !(precise || debug || emulate) || touches_locked_words(offset, 8);
 		bool single = (precise || debug || emulate) && from_dynarec(uc);
 		if (cpucopy_answer_on && single && !(locked[offset >> page_shift] & 4) && dynarec_load(uc))
 		{
