@@ -2919,7 +2919,11 @@ static int drc_classify(struct r4300_core* r4300, u_int op)
     return drc_mem_ok(r4300, op) ? 3 : 0;
   case 0x31: case 0x35: case 0x39: case 0x3D:
     return drc_cu1(r4300) && drc_mem_ok(r4300, op) ? 3 : 0;
-  case 0x30: case 0x34: case 0x38: case 0x3C:                    /* LL LLD SC SCD (drc_is_llsc) */
+  case 0x30: case 0x38: {                                        /* LL SC (drc_is_llsc): RDRAM's last word too */
+    u_int a = (u_int)r4300_regs(r4300)[(op >> 21) & 31] + (u_int)(int)(short)op;
+    return drc_in_rdram(a) ? 3 : 0;
+  }
+  case 0x34: case 0x3C:                                          /* LLD SCD */
     return drc_mem_ok(r4300, op) ? 3 : 0;
   default:
     return 0;                                                     /* COP0, COP2, CACHE, LL/SC, reserved */
