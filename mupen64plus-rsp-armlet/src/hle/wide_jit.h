@@ -49,6 +49,25 @@ static int wj_panel(uint32_t at)
     return 0;
 }
 
+/* What is known of the panel is over: a game starts, or a state was loaded, whose panel can be at another place. */
+static void wj_forget(void)
+{
+    memset(g_wj.pan, 0, sizeof(g_wj.pan));
+    g_wj.npan = 0; g_wj.tim = 0; g_wj.own = 0;
+}
+/* A command of the kept list, before any of it is judged: the panel can be drawn to before it is copied. fw: the picture's width so far. */
+static void wj_learn(unsigned op, const uint32_t *t, int *fw)
+{
+    const int n = (int)(t[0] & 0x3ff) + 1;
+    if (op == 0x3f) {
+        if (n >= W2_FW_MIN && n <= W2_FW_MAX && n > *fw)
+            *fw = n;
+    } else if (op == 0x3d)                              /* (a texture as wide as the picture, or none) */
+        g_wj.tim = n >= *fw ? t[1] & 0xffffff : 0;
+    else if ((op == 0x24 || op == 0x25) && g_wj.tim && *fw && (t[1] >> 12 & 0xfff) <= 16 && (int)(t[0] >> 12 & 0xfff) >= *fw * 4 - 48 && !wj_panel(g_wj.tim))
+        g_wj.pan[g_wj.npan++ & 3] = g_wj.tim;
+}
+
 static int wj_put(uint32_t **p, unsigned *n, unsigned *cap, uint32_t a, uint32_t b)
 {
     if (*n == *cap) {
@@ -329,6 +348,7 @@ static void wj_flush(void)
     const int vp[8] = { g_w2s.vp_sx, g_w2s.vp_tx, g_w2s.vp_sy, g_w2s.vp_ty, g_w2s.vw[2], g_w2s.scr, g_sq2d, g_ortho_pending };
     unsigned i, gi = 0, run = 0;        /* run: flat triangles left of the ones judged */
     int bad = 0, soft = 0;              /* soft: the RDP has a bilinear othermode of ours */
+    int fw = g_w2s.fw[0];
     unsigned band = 0; int in = 0;      /* wj_band's answer for the rectangles before this pair */
     if (!g_wj.scan)
         return;
@@ -339,6 +359,8 @@ static void wj_flush(void)
     for (i = 0; i < g_wj.scan && !bad; i += wj_len[g_wj.w[2 * i] >> 24 & 63]) {
         const uint32_t *t = g_wj.w + 2 * i;
         const unsigned op = t[0] >> 24 & 63;
+        if (g_wide_load)
+            wj_learn(op, t, &fw);
         if (op >= 8 && op < 16)
             bad = wj_put(&g_wj.g, &g_wj.gn, &g_wj.gcap, 0x05000000u, 0);
         else {
@@ -366,8 +388,6 @@ static void wj_flush(void)
                 wj_moved((int)(t[1] >> 12 & 0xfff), (int)(t[1] & 0xfff), (int)(t[0] >> 12 & 0xfff), (int)(t[0] & 0xfff));
             run = 0;
             g_wj.rects++;
-            if (g_wide_load && g_wj.tim && g_w2s.fw[0] && (t[1] >> 12 & 0xfff) <= 16 && (int)(t[0] >> 12 & 0xfff) >= g_w2s.fw[0] * 4 - 48 && !wj_panel(g_wj.tim))
-                g_wj.pan[g_wj.npan++ & 3] = g_wj.tim;
         } else if (op >= 8 && op < 16) {
             uint32_t v[44];
             int sq = 0;
@@ -425,8 +445,6 @@ static void wj_flush(void)
                 bad = wj_emit(NULL, 0xe7000000u, 0) || wj_emit(NULL, g_omh, g_oml);
                 soft = 0;
             }
-            if (op == 0x3d)                             /* (a texture as wide as the picture, or none) */
-                g_wj.tim = (int)(t[0] & 0x3ff) + 1 >= g_w2s.fw[0] ? t[1] & 0xffffff : 0;
             if (op == 0x3f)
                 g_wj.own = wj_panel(t[1] & 0xffffff);
             bad = bad || wide2d_pass(NULL, wj_emit, w0, t[1]);

@@ -1511,6 +1511,43 @@ static void boards(void)
 }
 
 /* the rules set for a game: N64_WIDE_BAR=2 (a frame in low strips, a wipe in columns), N64_WIDE_PART (a player's part of the picture) */
+/* a list for N64_WIDE_LOAD: a rectangle 160..200 drawn into the panel's image, then the panel copied over the whole width; the right side the rectangle went out with */
+static int panel_right(uint32_t panel, int copied)
+{
+    unsigned at;
+    memset(&g_w2s, 0, sizeof(g_w2s));
+    g_wide2d_cur = 0; nfd = 0;
+    wj_add(0xff10013fu, 0x100000); wj_add(0xed000000u, 0x005003c0u); wj_add(0xef000cf0u, 0x00504240u);
+    wj_add(0xff10013fu, panel);
+    wj_add(0x24000000u | 200u << 14 | 60u << 2, 160u << 14 | 40u << 2); wj_add(0, 1024u << 16 | 1024u);
+    wj_add(0xff10013fu, 0x100000);
+    if (copied) {
+        wj_add(0xfd10013fu, panel);
+        wj_add(0x24000000u | 320u << 14 | 240u << 2, 200u << 2); wj_add(0, 1024u << 16 | 1024u);
+    }
+    wj_add(0x29000000u, 0);
+    for (at = 0; at < nfd && (fd[at][0] >> 24 & 63) != 0x24; at++) { }
+    return at < nfd ? (int)(fd[at][0] >> 14 & 0x3ff) : -1;
+}
+/* A state is loaded whose panel is at another place: the old address says nothing, the new one counts from its first list, drawn to before it is copied. */
+static void panel_loads(void)
+{
+    int plain, in;
+    memset(&g_wj, 0, sizeof(g_wj)); g_wj.feed = jit_feed; g_wide_k = 49152; g_om_seen = g_cc_seen = g_sq2d = g_ortho_pending = g_om_restore = 0;
+    g_wide_load = 1;
+    plain = panel_right(0x200000, 0);
+    in = panel_right(0x200000, 1);
+    CHECK(in == 200 && plain == 190, "a piece of a panel ends at %d, one of an unknown image at %d", in, plain);
+    CHECK(wj_panel(0x200000) && panel_right(0x200000, 0) == in, "the panel is known in the next list");
+    wj_forget();
+    CHECK(!wj_panel(0x200000) && !g_wj.own && !g_wj.tim && panel_right(0x200000, 0) == plain, "after a load the old panel is forgotten");
+    CHECK(panel_right(0x300000, 1) == in, "after a load the new panel counts from its first list");
+    CHECK(!wj_panel(0x200000) && wj_panel(0x300000), "after a load only the new panel is known");
+    g_wide_load = 0; wj_forget();
+    panel_right(0x200000, 1);
+    CHECK(!wj_panel(0x200000), "without N64_WIDE_LOAD no panel is looked for");
+    memset(&g_wj, 0, sizeof(g_wj)); g_wide2d_cur = 0;
+}
 static void game_rules(void)
 {
     const uint32_t step = 1024u << 16 | 1024u;
@@ -1833,6 +1870,7 @@ int main(void)
     jit_tests();
     boards();
     game_rules();
+    panel_loads();
     printf(fails ? "%d FAILED\n" : "all passed\n", fails);
     return fails != 0;
 }

@@ -519,8 +519,11 @@ __attribute__((visibility("default"))) void joey64_wide_shape_set(int shape)
     g_ws_load = g_ws_old = 0;
     g_ws_shown = g_ws.last = shape == 2;
     g_ws.hint = shape == 2;
+    g_ws_seen = shape == 2 ? 2 : 0;                     /* (cameras seen before the load say nothing; the state's last picture had one, or none) */
+    g_ws_cam = 0;
 }
 void armlet_wide_jit_reset(void);
+void armlet_wide_jit_loaded(void);
 /* A game starts (its N64_WIDE settings are read here: the process can have run another game with others), or is reset. */
 void armlet_wide_start(void)
 {
@@ -570,6 +573,7 @@ void armlet_wide_loaded(void)
     g_ws.have = g_ws.late = g_ws.sig_ok = g_ws.hint = 0;
     g_ws_load = g_ws_old = 1;
     g_ws_quiet = g_ws_cpu = g_ws_viw = 0;
+    armlet_wide_jit_loaded();                           /* (g_ws_cam and g_ws_seen: joey64_wide_shape_set; Rewind loads one state for each picture and has no shape, so they stay) */
 }
 int armlet_wide_env(void) { return wide_parse_env(getenv("N64_WIDE")) > 0; }
 static void wide_note(void)
@@ -638,7 +642,8 @@ int armlet_wide_jit_take(const struct armlet_ctx *c)
     *c->rsp.DPC_START_REG = *c->rsp.DPC_CURRENT_REG = *c->rsp.DPC_END_REG;
     return 1;
 }
-void armlet_wide_jit_reset(void) { memset(g_wj.pan, 0, sizeof(g_wj.pan)); g_wj.tim = 0; g_wj.npan = 0; g_wj.own = 0; g_wj.on = g_wj.prev = 0; g_wj.n = g_wj.scan = g_wj.need = 0; g_wj.tasks = g_wj.rects = g_wj.tris = g_wj.tri_kept = g_wj.tri_other = 0; }
+void armlet_wide_jit_loaded(void) { wj_forget(); }
+void armlet_wide_jit_reset(void) { wj_forget(); g_wj.on = g_wj.prev = 0; g_wj.n = g_wj.scan = g_wj.need = 0; g_wj.tasks = g_wj.rects = g_wj.tris = g_wj.tri_kept = g_wj.tri_other = 0; }
 void armlet_wide_jit_end(void)
 {
     if (!g_wj.on)
