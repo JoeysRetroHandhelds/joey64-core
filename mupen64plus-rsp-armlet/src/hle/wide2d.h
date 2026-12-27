@@ -107,6 +107,32 @@ static inline uint32_t wide2d_fine_px(uint32_t h1, int64_t *nxl, int64_t nxh, in
     return wide2d_shift_s(h1, (int32_t)(s / 128));
 }
 
+/* Its last upscaled row stays in the texel row its last N64 one shows: a rectangle a quarter of a row down whose T starts a quarter of a texel up
+ * showed the row past it (Wipeout 64's energy meter: a dashed line below it). Not when the first row would then show the one before its first */
+static inline uint32_t wide2d_fine_t(uint32_t h1, int yl, int yh, int dt)
+{
+    const int u = (int)joey64_rdp_upscaling(), y0 = yl >> 2, t = (int16_t)h1;
+    const int last = t + (int)((int64_t)(2 * ((yh * u + 3) / 4 - y0 * u) - 1) * dt / (64 * u)), own = ((t + ((yh - 1) / 4 - y0) * dt / 32) | 31), over = last - own;
+    return dt > 0 && yh > yl && over > 0 && over <= dt / (64 * u) + 1 && t + dt / (64 * u) - over >= (t & ~31) ? (h1 & 0xffff0000u) | (uint16_t)(t - over) : h1;
+}
+/* The same for a filtered one with more texels than pixels. Its first and last upscaled pixels, both ways, read what the first and the last N64
+ * pixel read at 4:3, so nothing beside it in its texture shows. The renderer moves S and T back by (u - 1) / 2u of a step (a filtered texel's
+ * centre is at its whole S), which is put back here. range: S from the first N64 pixel to the last (5.10). h: its height (10.2) */
+static inline uint32_t wide2d_small_px(uint32_t h1, int64_t *nxl, int64_t nxh, int64_t *ndp, int *dtp, int64_t range, int h)
+{
+    const int u = (int)joey64_rdp_upscaling(), q = wide2d_unit(wide2d_up());
+    const int64_t up = (*nxl + q - 1) & ~(int64_t)(q - 1), end = (nxh + q - 1) & ~(int64_t)(q - 1), n = (end - up) * u / 4, m = ((int64_t)h * u + 3) / 4;
+    int64_t t;
+    if (up >= nxh || n < 2 || m < 2)
+        return h1;
+    *nxl = up;
+    if (range * u / (n - 1) <= 0x7fff) *ndp = range * u / (n - 1);
+    t = (int64_t)((h + 3) / 4 - 1) * *dtp * u / (m - 1);
+    if (t > 0 && t <= 0x7fff) *dtp = (int)t;
+    t = (int16_t)h1 + (int64_t)*dtp * (u - 1) / (64 * u);
+    return (wide2d_shift_s(h1, (int32_t)(*ndp * (u - 1) / (64 * u))) & 0xffff0000u) | (uint16_t)(t > 32767 ? 32767 : t);
+}
+
 typedef int (*wide_emit_fn)(void *ctx, uint32_t w0, uint32_t w1);     /* returns 0 (HLE_OK) or nonzero */
 
 /* Where the picture is. The colour image is not always the picture (a 64x64 shadow, an 8x8 read-back) and not always as wide as it
@@ -2438,7 +2464,9 @@ static inline int wide2d_rect0(void *ctx, wide_emit_fn emit, uint32_t w0, uint32
         const int whole = !copy && !wide_soften() && dsdx == 1024 && (int16_t)h2 == 1024 && !(h1 & 0x001f001fu) && !(joey64_rdp_pack && joey64_rdp_pack());
         int point = keyed || whole || ((omh >> 12) & 3) == 0, repoint = !copy && (keyed || whole) && ((omh >> 12) & 3) != 0;
         int relin = !copy && ((omh >> 12) & 3) != 2 && soft;
-        int fine = nd > 0 && (copy || point) && !wide_soften();
+        /* (filtered and more than a texel a pixel at 4:3 already: squeezed, a stroke falls between two samples: Tony Hawk's Pro Skater's SCORE) */
+        const int small = !copy && !point && !wide_soften() && ((omh >> 12) & 3) == 2 && dsdx > 1024 && (int16_t)h2 > 0 && !(w1 & 3) && !(joey64_rdp_pack && joey64_rdp_pack());
+        int fine = nd > 0 && (copy || point || small) && !wide_soften(), dt = (int16_t)h2;
         const uint32_t s1 = h1;
         int e_ = 0;
         uint32_t nw0, nw1, nh2;
@@ -2461,17 +2489,22 @@ static inline int wide2d_rect0(void *ctx, wide_emit_fn emit, uint32_t w0, uint32
         }
         if (!soft && !fine && (copy || point))
             h1 = wide2d_shift_s(h1, wide2d_s_shift((int32_t)xh, (int32_t)xl, dsdx, nxh, nxl, nd));
-        if (fine)
-            h1 = wide2d_fine_px(h1, &nxl, nxh, &nd, (int64_t)((int32_t)xh - (int32_t)xl) * dsdx, wide2d_up());
-        else
+        if (fine && !small)
+            h1 = wide2d_fine_t(wide2d_fine_px(h1, &nxl, nxh, &nd, (int64_t)((int32_t)xh - (int32_t)xl) * dsdx, wide2d_up()), (int)(w1 & 0xfff), (int)yh, dt);
+        else if (small)
+            h1 = wide2d_small_px(h1, &nxl, nxh, &nd, &dt, (int64_t)(((int32_t)(xh - 1) >> 2) - ((int32_t)xl >> 2)) * dsdx, (int)(yh - (w1 & 0xfff)));
+        else {
             h1 = wide2d_whole_px(h1, &nxl, nxh, nd, (soft && (copy || relin)) || (!copy && !point) ? (int64_t)((int32_t)xh - (int32_t)xl) * dsdx : 0);
+            /* (made filtered, one texel a row: each row keeps the texels its point sampling read, none of the next row's) */
+            if (relin && ((omh >> 12) & 3) == 0 && dt == 1024) h1 &= 0xffffffe0u;
+        }
         {   /* it ends at a whole (upscaled) pixel too: that pixel is drawn anyway, but covered in part it let what is behind through between two pieces (Mario Kart 64's portraits) */
             const int64_t q = fine ? wide2d_unit(wide2d_up()) : 4, e = (nxh + q - 1) & ~(q - 1);
             if (nxh != xh && nxh > nxl && e <= 0xfff) nxh = e;
         }
         nw0 = (w0 & 0xff000000u) | ((uint32_t)nxh << 12) | (yh & 0xfff);
         nw1 = (w1 & 0xff000fffu) | ((uint32_t)nxl << 12) | (fine ? WIDE2D_FINE : 0);
-        nh2 = ((uint32_t)(uint16_t)nd << 16) | (h2 & 0xffff);
+        nh2 = ((uint32_t)(uint16_t)nd << 16) | (uint16_t)dt;
         if (copy) {
             /* (what copy mode ignores is put off: perspective, detail and mipmaps, YUV conversion, and the colour key, which made Dark Rift's HUD see-through) */
             uint32_t h = (omh & ~((3u << 20) | (3u << 12) | (7u << 16) | (1u << 19) | (7u << 9) | (1u << 8))) | (6u << 9) | (soft ? (2u << 12) : 0);

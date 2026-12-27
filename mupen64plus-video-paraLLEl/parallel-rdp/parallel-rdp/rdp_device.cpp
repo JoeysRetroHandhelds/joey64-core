@@ -1834,8 +1834,12 @@ void CommandProcessor::op_texture_rectangle(const uint32_t *words)
 	}
 	else if (wide_fine && !rect_replaced)
 	{
-		attr.s += int32_t(int64_t(attr.dsdx) / int64_t(2 * sf.x));
-		attr.t += int32_t(int64_t(attr.dtdy) / int64_t(2 * sf.y));
+		// (filtered, a whole s is a texel's centre, as above)
+		const bool bil = (static_state.flags & RASTERIZATION_BILERP_0_BIT) != 0 &&
+		                 (static_state.flags & RASTERIZATION_SAMPLE_MODE_BIT) != 0 &&
+		                 (static_state.flags & RASTERIZATION_COPY_BIT) == 0;
+		attr.s += bil ? -int32_t((int64_t(attr.dsdx) * (sf.x - 1)) / int64_t(2 * sf.x)) : int32_t(int64_t(attr.dsdx) / int64_t(2 * sf.x));
+		attr.t += bil ? -int32_t((int64_t(attr.dtdy) * (sf.y - 1)) / int64_t(2 * sf.y)) : int32_t(int64_t(attr.dtdy) / int64_t(2 * sf.y));
 	}
 	// (copy mode: centred in shading.h, where the replacement is sampled, so the stock copy path keeps its rows)
 
