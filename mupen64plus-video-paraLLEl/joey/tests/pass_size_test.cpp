@@ -57,6 +57,18 @@ int main()
 	is("single switches beside a list", RDP::joey_pass_size("4", "512", "2", "256", nullptr, 8, 8, 992, true), 512, 0, false);
 	is("a size that isn't one", at(nullptr, "500", 1, 1), 256, 0, false);
 	is("a size past the build", at(nullptr, "1024", 1, 1), 256, 0, false);
+	// The early end while the GPU is idle: beside a list only a plain "0" takes it away, and only where it is lean.
+	const struct { const char *what, *list, *idle; unsigned scale; bool can; unsigned prims, want; bool lean; } early[] = {
+		{ "early end off at 1x", "1", "0", 1, true, 992, 0, true }, { "early end off, 2_4 at 2x", "2_4", "0", 2, true, 992, 0, true },
+		{ "early end off, 2_4 at 4x", "2_4", "0", 4, true, 992, 0, true }, { "early end not set", "1", nullptr, 1, true, 992, 256, true },
+		{ "early end empty", "1", "", 1, true, 992, 256, true }, { "early end 128", "1", "128", 1, true, 992, 256, true },
+		{ "early end 00", "1", "00", 1, true, 992, 256, true }, { "early end 0x", "1", "0x", 1, true, 992, 256, true },
+		{ "early end off, scale not listed", "4", "0", 1, true, 512, 0, false }, { "early end 256, scale not listed", "4", "256", 1, true, 512, 0, false },
+		{ "early end off, malformed list", "1x", "0", 1, true, 512, 0, false }, { "early end off, no lean programs", "1", "0", 1, false, 512, 0, false },
+		{ "early end off without a list", nullptr, "0", 1, true, 512, 0, false }, { "early end 128 without a list", nullptr, "128", 1, true, 512, 128, false },
+	};
+	for (const auto &c : early)
+		is(c.what, RDP::joey_pass_size(c.list, "512", nullptr, c.idle, nullptr, c.scale, c.scale, 992, c.can), c.prims, c.want, c.lean);
 	// The tight spacing: with a list only where it is lean, without one everywhere.
 	const struct { const char *what, *list, *tight; unsigned scale; bool can, want; } spacing[] = {
 		{ "tight at 4x", "4", "1", 4, true, true }, { "tight at 2x", "4", "1", 2, true, false },

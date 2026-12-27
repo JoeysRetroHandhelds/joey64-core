@@ -45,7 +45,9 @@ static inline bool joey_scale_listed(const char *list, unsigned x, unsigned y)
 // The switches as they are set (null: not set). [most]: the largest pass the build holds. [can_lean]: the lean programs can
 // be used at all (tile hiding on, no ubershader).
 // N64_RDP_LEAN_AT=<factors>: lean, 992 and 256 while idle at these scales; N64_RDP_MAX_PRIMS and the plain binning at every
-// other. "0" is no scale. Not set: N64_RDP_LEAN_BIN, N64_RDP_MAX_PRIMS and N64_RDP_IDLE_PRIMS each count at every scale.
+// other. "0" is no scale. N64_RDP_IDLE_PRIMS=0 beside the list: lean and 992, but a pass doesn't end early while the GPU is
+// idle (each pass more can cost a copy of the picture back to the console's memory). Without a list N64_RDP_LEAN_BIN,
+// N64_RDP_MAX_PRIMS and N64_RDP_IDLE_PRIMS each count at every scale.
 // N64_RDP_TIGHT_BIN=1: tight, with a list only at its scales too.
 static inline PassSize joey_pass_size(const char *lean_at, const char *max_prims, const char *lean_bin, const char *idle_prims,
                                       const char *tight_bin, unsigned x, unsigned y, unsigned most, bool can_lean)
@@ -60,7 +62,7 @@ static inline PassSize joey_pass_size(const char *lean_at, const char *max_prims
 		if (can_lean && most >= 992 && joey_scale_listed(lean_at, x, y))
 		{
 			r.prims = 992;
-			r.idle = 256;
+			r.idle = idle_prims && idle_prims[0] == '0' && !idle_prims[1] ? 0 : 256;
 			r.lean = true;
 			r.tight = tight;
 		}

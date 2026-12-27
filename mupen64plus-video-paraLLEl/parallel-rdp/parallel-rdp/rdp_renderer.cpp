@@ -652,6 +652,8 @@ void Renderer::init_pass_size(const RendererOptions &options)
 	                           getenv("N64_RDP_TIGHT_BIN"), options.upscaling.x, options.upscaling.y, Limits::MaxPrimitives, can_lean);
 	LOGI("parallel-RDP: %u primitives a pass at %ux%u%s%s\n", pass_size.prims, options.upscaling.x, options.upscaling.y,
 	     at && *at ? ", N64_RDP_LEAN_AT=" : "", at && *at ? at : "");
+	if (pass_size.lean && !pass_size.idle)
+		LOGI("parallel-RDP: a pass doesn't end early while the GPU is idle\n");
 	if (pass_size.idle)
 		LOGI("parallel-RDP: a pass ends at %u primitives while the GPU is idle\n", pass_size.idle);
 	if (pass_size.tight)
