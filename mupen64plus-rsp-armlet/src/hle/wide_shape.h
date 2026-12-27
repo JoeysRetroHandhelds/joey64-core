@@ -106,6 +106,26 @@ static inline int ws_kind_at(ws_rd_fn rd, void *t, uint32_t data)
     b[0x800] = 0;
     { char *p = strstr(b, "RSP "); return p ? (p[60 < 0x800 - (p - b) ? 60 : 0x800 - (p - b)] = 0, ws_kind_of(p)) : ws_unnamed(rd, t, data); }
 }
+/* the microcode whose data these n bytes are: 1 a line microcode (L3DEX), 0 another, -1 no name in them. The names stand at 0x138, 0x139, 0x270 or
+ * 0x2b0; behind those a copy can go on into the data of the next microcode. */
+static inline int ws_line_text(ws_rd_fn rd, void *t, uint32_t data, uint32_t n)
+{
+    char b[0x301];
+    const char *p;
+    if (n > 0x300) n = 0x300;
+    n &= ~3u;
+    for (uint32_t i = 0; i < n; i++) {
+        const char c = (char)(rd(t, (data + i) & 0x7ffffc) >> (24 - 8 * ((data + i) & 3)));
+        b[i] = c >= 32 && c < 127 ? c : ' ';
+    }
+    b[n] = 0;
+    p = strstr(b, "RSP Gfx ");
+    if (!p)
+        p = strstr(b, "RSP SW ");
+    if (!p)
+        return -1;
+    { const char *l = strstr(p, "L3DEX"); return l && l - p < 24; }
+}
 /* the picture is at least what a draw's scissor covers in its image; a scissor taller than any picture says nothing of its height */
 static inline void ws_box(struct ws_scan *s, const int *sc)
 {

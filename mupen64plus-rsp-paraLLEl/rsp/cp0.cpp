@@ -23,6 +23,8 @@ extern "C" void (*rdram_read_guard)(uint32_t dram_addr, uint32_t length);
 extern "C" void (*rdram_dma_guard_end)(void);
 // N64_WIDE (arMLEt, joey64_armlet.c): called after a single 64-byte copy into DMEM, the size of a matrix. NULL unless it is on.
 extern "C" { void (*rsp_wide_dma)(uint32_t *words); }
+// The same for a single copy of 512 bytes or more to the start of DMEM: a microcode's data.
+extern "C" { void (*rsp_wide_data)(uint32_t source, uint32_t length); }
 #endif
 #include "../prsp_rdp_defer.h"
 
@@ -329,6 +331,8 @@ extern "C"
 #ifdef PARALLEL_INTEGRATION
 		if (rsp_wide_dma && (length == 64 || length == 72) && count == 0 && !(dest_first & 0x1000) && (dest_first & 0xfff) <= 0xfc0)
 			rsp_wide_dma(rsp->dmem + ((dest_first & 0xfff) >> 2)); // (72: F3DEX 0.96 and 1.00 give the length as 64, not 63)
+		else if (rsp_wide_data && length >= 0x200 && count == 0 && (dest_first & 0x1fff) < 0x100)
+			rsp_wide_data(source - length - skip, length);
 #endif
 
 		*rsp->cp0.cr[CP0_REGISTER_DMA_DRAM] = source;

@@ -6,7 +6,7 @@
  *  - texture rectangles, fills and scissors go through wide2d.h, with the kept commands as the list it reads ahead;
  *  - flat triangles (textured, without perspective and depth: text and panels drawn as triangles) are squeezed as RDP triangles: the edges about
  *    the picture's centre, the slopes with them, the x steps of colour and texture the other way. Those that make a background stay;
- *  - the line microcodes (L3DEX: Turok's map) draw a line as a parallelogram without a texture and cut its ends off with a scissor of its own:
+ *  - the line microcodes (L3DEX: Turok's map; told by the name in the data they load) draw a line as a parallelogram without a texture and cut its ends off with a scissor of its own:
  *    the two are squeezed together, or both left as they are where a camera drew the line.
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -33,6 +33,7 @@ static struct wide_jit {
     struct wide2d_run tr;
     struct wide2d_piece sq[WJ_SQ]; unsigned nsq;        /* the last pieces squeezed into this image, where they were */
     unsigned long tri_on, lines;
+    struct { unsigned at; int on; } ln[16]; unsigned nln; int ln0;      /* from which pair on a line microcode runs, or another one again; ln0: before the first */
     unsigned cam;                       /* from which pair on this task has loaded a camera (~0: none so far) */
     struct { unsigned at; int flat; } mk[64]; unsigned nmk; int mk0;     /* N64_WIDE_PANEL: from which pair on the projection is the picture's flat one, or a camera; mk0: before the first */
     uint32_t pan[4], tim; unsigned npan; int own;       /* N64_WIDE_LOAD: images copied over the whole width into the picture; the texture image set; own: such an image is drawn to now */
@@ -197,6 +198,23 @@ static int wj_deep(const uint32_t *t)
     return 0;
 }
 
+/* a line microcode was loaded (1), or another one (0) */
+static void wj_text(int line)
+{
+    if (!g_wj.on || (g_wj.nln ? g_wj.ln[g_wj.nln - 1].on : g_wj.ln0) == line)
+        return;
+    if (g_wj.nln == 16) {                               /* (too many: no lines from here) */
+        g_wj.ln[15].on = 0;
+        return;
+    }
+    g_wj.ln[g_wj.nln].at = g_wj.n; g_wj.ln[g_wj.nln++].on = line;
+}
+static int wj_line_at(unsigned i)
+{
+    int f = g_wj.ln0;
+    for (unsigned k = 0; k < g_wj.nln && g_wj.ln[k].at <= i; k++) f = g_wj.ln[k].on;
+    return f;
+}
 /* A line of a line microcode (its scissor comes right before it): no texture, two of its sides parallel. Steep, it is one piece as high as the
  * line; lying down, it runs from its first point's height to its last's and the scissor cuts it at both. */
 static int wj_line(const uint32_t *t)
@@ -477,7 +495,7 @@ static void wj_flush(void)
                 g_wj.own = wj_panel(t[1] & 0xffffff);
             bad = bad || wide2d_pass(NULL, wj_emit, w0, t[1]);
             g_w2s.scr = g_wj.own;
-            if (op == 0x2d && i + 1 < g_wj.scan && wj_line(t + 2) && g_wide_k > 0 && !g_w2s.sc_as && !wide2d_offscreen()) {
+            if (op == 0x2d && i + 1 < g_wj.scan && wj_line_at(i) && wj_line(t + 2) && g_wide_k > 0 && !g_w2s.sc_as && !wide2d_offscreen()) {
                 uint32_t e0 = g_w2s.sc0, e1 = g_w2s.sc1;
                 line = i < g_wj.cam ? 1 : 2;
                 if (line == 1) wj_line_scissor(t, &e0, &e1);
@@ -505,6 +523,10 @@ static void wj_flush(void)
       for (; k < g_wj.nmk && g_wj.mk[k].at <= g_wj.scan; k++) g_wj.mk0 = g_wj.mk[k].flat;
       for (; k < g_wj.nmk; k++, m++) { g_wj.mk[m] = g_wj.mk[k]; g_wj.mk[m].at -= g_wj.scan; }
       g_wj.nmk = m; }
+    { unsigned k = 0, m = 0;
+      for (; k < g_wj.nln && g_wj.ln[k].at <= g_wj.scan; k++) g_wj.ln0 = g_wj.ln[k].on;
+      for (; k < g_wj.nln; k++, m++) { g_wj.ln[m] = g_wj.ln[k]; g_wj.ln[m].at -= g_wj.scan; }
+      g_wj.nln = m; }
     if (g_wj.cam != ~0u)
         g_wj.cam -= g_wj.cam < g_wj.scan ? g_wj.cam : g_wj.scan;
     g_wj.scan = 0;

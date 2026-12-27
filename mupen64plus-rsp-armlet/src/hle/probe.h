@@ -70,10 +70,11 @@ void armlet_wide_pause(int on);
 void armlet_wide_start(void);                           /* a game starts or is reset */
 struct armlet_ctx;
 void armlet_wide_task(const struct armlet_ctx *c, int own);     /* before a fresh graphics task: is its picture drawn wide? own: a microcode with commands of its own, its list is not read ahead */
-void armlet_wide_loaded(void);                          /* a save state was loaded (not run-ahead's own) */
+void armlet_wide_loaded(uint32_t h_start, uint32_t v_start, uint32_t y_scale, uint32_t v_sync);        /* a save state was loaded (not run-ahead's own): its VI registers */
 int armlet_wide_env(void);
 void armlet_wide_task_jit(const struct armlet_ctx *c);          /* the same for a microcode without a native build */
 void armlet_wide_dma(uint32_t *w);
+void armlet_wide_data(uint32_t source, uint32_t length);        /* a long copy to the start of DMEM: a microcode's data */
 void armlet_wide_jit_begin(const struct armlet_ctx *c, int fresh, void (*feed)(const uint32_t *words, unsigned pairs));        /* the 2D of a task on the recompiler (wide_jit.h) */
 int armlet_wide_jit_take(const struct armlet_ctx *c);
 void armlet_wide_jit_end(void);

@@ -2042,7 +2042,7 @@ static bool retro_init_vulkan(void)
 
 /* N64_WIDE (mupen64plus-rsp-armlet/src/hle/f3d.c): what it knows of the game starts over, or is looked at again. Weak: arMLEt is arm64 only. */
 extern __attribute__((weak)) void armlet_wide_start(void);
-extern __attribute__((weak)) void armlet_wide_loaded(void);
+extern __attribute__((weak)) void armlet_wide_loaded(uint32_t h_start, uint32_t v_start, uint32_t y_scale, uint32_t v_sync);
 
 bool retro_load_game(const struct retro_game_info *game)
 {
@@ -2886,7 +2886,7 @@ bool retro_unserialize(const void *data, size_t size)
       /* ra_side and ra_hle only with the run-ahead state they were taken with (audit 3 L2) */
       gen = ret ? savestates_loaded_gen : 0;
       if (ret && !ra_same_instance() && !rb_context() && armlet_wide_loaded)
-         armlet_wide_loaded();
+         armlet_wide_loaded(g_dev.vi.regs[VI_H_START_REG], g_dev.vi.regs[VI_V_START_REG], g_dev.vi.regs[VI_Y_SCALE_REG], g_dev.vi.regs[VI_V_SYNC_REG]);
       /* the run-ahead state just taken: its RSP registers and task flags (the loader clears the flags) */
       if (ret && gen && ra_side.valid && ra_side.gen == gen && ra_same_instance())
       {

@@ -29,7 +29,8 @@ struct wide2d_state g_w2s;
 int g_wide_vt;
 int g_wide_bd;
 int32_t g_wide_on = 49152;
-static int g_wide_seen, g_wide_norm, g_wide_turns, g_prod, g_wide_recheck, g_ws_kind, g_ws_cam;
+static int g_wide_seen, g_wide_norm, g_wide_turns, g_prod, g_wide_recheck, g_ws_kind, g_ws_cam, g_wide_dma16, g_wide_dma_bal;
+static double g_wide_box = 1, g_wide_shape;
 static int32_t g_mp_x[4];
 #include "wide_replay.h"
 static int g_ws_seen;
@@ -1443,6 +1444,26 @@ static void jit_tests(void)
         g_wide_panel = g_wj.on = 0;
     }
     wj_add(0xef080cf0, 0x00504240); wj_flush();
+    /* a rectangle drawn as an untextured triangle command right after a scissor: only a line where a line microcode runs. Elsewhere it stays 10..220,
+     * and the scissor with it. The microcode can change in the middle of what is kept. */
+    for (int k = 0; k < 4; k++) {                       /* 0 another microcode, 1 a line one, 2 changed to a line one before it, 3 back from one */
+        static const uint32_t box[8] = { 0x08800190, 0x00640064, 0x00dc0000, 0, 0x000a0000, 0, 0x00dc0000, 0 };
+        const int line = k == 1 || k == 2;
+        const unsigned long was = g_wj.lines;
+        nfd = 0; g_wj.on = 1; g_wj.nln = 0; g_wj.ln0 = k == 1 || k == 3; g_wj.cam = ~0u;
+        wj_add(0xef000cf0, 0x00504240);
+        if (k == 2) wj_text(1);
+        if (k == 3) wj_text(0);
+        wj_add(0xed000000, 0x005003c0);
+        for (int i = 0; i < 4; i++) wj_add(box[2 * i], box[2 * i + 1]);
+        wj_add(0x29000000u, 0);
+        for (at = 0; at < nfd && (fd[at][0] >> 24 & 63) != 0x08; at++) { }
+        CHECK(at + 4 <= nfd && !memcmp(fd[at], box, sizeof(box)) == !line && g_wj.lines - was == (unsigned)line, "an untextured rectangle, microcode %d: x %.2f..%.2f", k,
+              (int32_t)fd[at + 2][0] / 65536.0, (int32_t)fd[at + 1][0] / 65536.0);
+        CHECK(g_wj.ln0 == line && !g_wj.nln, "the microcode after a flush, %d: %d", k, g_wj.ln0);
+        g_wj.on = 0; g_wj.ln0 = 0;
+    }
+    wj_add(0xef080cf0, 0x00504240); wj_flush();
     /* a task that ends inside a command: its start goes out, the rest straight on */
     nfd = 0;
     for (int i = 0; i < 5; i++) wj_add(t[2 * i], t[2 * i + 1]);
@@ -1659,7 +1680,9 @@ static void replays(void)
     g_wide_on = 49152;
     g_w2s.pn[0].pair = 5; g_w2s.pn[0].age = 1; g_wide_down = 0; g_prod = 7;
     had = g_w2s;
+    g_wide_box = 0.75; g_wide_shape = 1.8; g_wide_dma16 = 1;
     CHECK(armlet_wide_replay_take(&from) && from, "nothing taken");
+    g_wide_box = 1; g_wide_shape = 0; g_wide_dma16 = 0;                       /* (the letterbox has ended since) */
     /* the real task: it draws in the picture's columns and leaves its own history */
     wide2d_task_begin();
     w = wide2d_window();
@@ -1671,6 +1694,7 @@ static void replays(void)
         for (int n = 0; n < 3; n++) {
             armlet_wide_replay_begin(from);
             CHECK(!memcmp(&g_w2s, &had, sizeof(had)), "replay %d doesn't start where its task did", n);
+            CHECK(g_wide_box == 0.75 && g_wide_shape == 1.8 && g_wide_dma16 == 1, "replay %d judges its cameras by another letterbox than its task did", n);
             wide2d_task_begin();
             r = wide2d_window();
             CHECK(r.l == w.l && r.r == w.r && r.c == w.c, "replay %d: window %d..%d, its task's was %d..%d", n, r.l, r.r, w.l, w.r);
@@ -1679,6 +1703,7 @@ static void replays(void)
             armlet_wide_replay_end();
         }
         CHECK(!memcmp(&g_w2s, &real, sizeof(real)), "a replay changed the 2D history");
+        CHECK(g_wide_box == 1 && !g_wide_shape && !g_wide_dma16, "a replay changed the letterbox");
         CHECK(g_wide_k == 49152 && !g_wide_down && g_prod == 7 && !g_mp_x[2] && !g_ws_cam, "a replay changed what is kept beside it");
         CHECK(g_w2s.pn[0].pair == 4 && g_w2s.pn[0].age == 2, "a replay aged the panels: %d, %d", g_w2s.pn[0].pair, g_w2s.pn[0].age);
     }
@@ -1959,6 +1984,37 @@ int main(void)
         CHECK(wide_classify_box(1.7734, 640, 480, 1) == WIDE_ALREADY, "a 16:9 camera on all the lines");
         CHECK(wide_classify_box(2.3645, 640, 480, 0.75) == WIDE_ALREADY || wide_classify_box(2.3645, 640, 480, 0.75) == WIDE_OTHER, "a widescreen code's camera in the letterbox");
         CHECK(wide_classify_box(1.3333, 640, 480, 0.75) == WIDE_NORMAL, "a 4:3 camera in it");
+        {   /* a state in the letterbox loaded over a full picture: its own registers tell, the picture before says nothing */
+            const double q = wide_vi_box(100u << 16 | 454, 1365, 525);
+            CHECK(fabs(q - 0.750183) < 1e-5 && wide_classify_box(16.0 / 9, 640, 480, q) == WIDE_NORMAL && wide_classify_box(16.0 / 9, 640, 480, 1) == WIDE_ALREADY, "the letterbox of a loaded state: %.6f", q);
+        }
+        {   /* the shape of a letterbox that isn't scaled down (wide_vi_shape), and the cameras loaded for it on the recompiler */
+            const double s = wide_vi_shape(108u << 16 | 748, 110u << 16 | 444, 525), g = wide_vi_shape(128u << 16 | 728, 110u << 16 | 444, 525);
+            CHECK(s > 1.89 && s < 1.93, "167 of 240 lines: %.4f", s);
+            CHECK(g > 1.765 / 1.025 && g < 1.765 / 0.975, "600 wide, a camera of 1.765: %.4f", g);
+            CHECK(wide_vi_shape(108u << 16 | 748, 37u << 16 | 511, 525) == 0, "all the lines are no letterbox");
+            CHECK(wide_vi_shape(108u << 16 | 748, 64u << 16 | 600, 625) == 0, "PAL, 268 of 288 lines");
+            CHECK(wide_vi_on(130u << 16 | 730, 105u << 16 | 439) && !wide_vi_on(0, 105u << 16 | 439) && !wide_vi_on(130u << 16 | 730, 0), "a blank screen");
+            CHECK(wide_vi_shape(0, 0, 525) == 0 && wide_vi_shape(108u << 16 | 428, 110u << 16 | 444, 525) == 0, "nothing shown, or half the width");
+        }
+    }
+    {   /* the name in a microcode's data (ws_line_text) */
+        static const struct { const char *what, *name; uint32_t at; int line; } u[] = {
+            { "L3DEX 2.05", "RSP Gfx ucode L3DEX       fifo 2.05  Yoshitaka Yasumoto 1998 Nintendo.", 0x138, 1 },
+            { "L3DEX 1.00", "RSP Gfx ucode L3DEX         1.00 Yoshitaka Yasumoto Nintendo.", 0x2b0, 1 },
+            { "F3DEX 2.05", "RSP Gfx ucode F3DEX       fifo 2.05  Yoshitaka Yasumoto 1998 Nintendo.", 0x138, 0 },
+            { "S2DEX 1.07", "RSP Gfx ucode S2DEX  1.07 Yoshitaka Yasumoto Nintendo.", 0x139, 0 },
+            { "Fast3D", "RSP SW Version: 2.0H, 02-12-97", 0x270, 0 }, { "no name", "", 0x138, -1 },
+        };
+        for (unsigned i = 0; i < sizeof(u) / sizeof(u[0]); i++) {
+            memset((char *)ram + 0x380000, 0, 0x1000);
+            for (unsigned k = 0; u[i].name[k]; k++) {
+                const uint32_t a = 0x380000 + u[i].at + k;
+                ram[a / 4] |= (uint32_t)(uint8_t)u[i].name[k] << (24 - 8 * (a & 3));
+            }
+            CHECK(ws_line_text(ram_rd, 0, 0x380000, 0x800) == u[i].line, "%s: %d", u[i].what, ws_line_text(ram_rd, 0, 0x380000, 0x800));
+        }
+        CHECK(ws_line_text(ram_rd, 0, 0x380000, 0x40) == -1, "a short copy has no name in it");
     }
     {   /* wide2d.h (CX-1220-069): the shared F3DEX / F3DEX2 2D rules */
         struct f3d_mtx o;

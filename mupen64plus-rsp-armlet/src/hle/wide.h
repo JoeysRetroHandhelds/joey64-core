@@ -145,6 +145,21 @@ static inline double wide_vi_box(uint32_t v_start, uint32_t y_scale, uint32_t v_
         return 1;
     return 1 / q;
 }
+/* the VI shows something at all */
+static inline int wide_vi_on(uint32_t h_start, uint32_t v_start)
+{
+    return (h_start & 0x3ff) > (h_start >> 16 & 0x3ff) && (v_start & 0x3ff) > (v_start >> 16 & 0x3ff);
+}
+/* The shape a letterbox has on a 4:3 screen, 0 when the picture has all the screen's lines (85% or more of them): Ken Griffey Jr.'s Slugfest draws its
+ * stadium 600x334 with a camera of that shape and shows it in 167 of the 240 lines. */
+static inline double wide_vi_shape(uint32_t h_start, uint32_t v_start, uint32_t v_sync)
+{
+    const int from = (v_start >> 16) & 0x3ff, to = v_start & 0x3ff, l = (h_start >> 16) & 0x3ff, r = h_start & 0x3ff;
+    const double full = (v_sync & 0x3ff) > 560 ? 288 : 240, h = (to - from) * 0.5 / full, w = (r - l) / 640.0;
+    if (to <= from || r <= l || h > 0.85 || h < 0.4 || w < 0.8)
+        return 0;
+    return 4.0 / 3.0 * w / h;
+}
 /* The VI's width that stands for the drawn pictures (was: the one so far, 0 none), for a refresh with a graphics task behind it. The game can go
  * over to an image of its CPU's before that refresh (Rayman 2's title after a demo): one the last task didn't draw, by the width it drew into
  * (0 not known), leaves it as it was. */

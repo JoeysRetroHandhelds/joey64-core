@@ -34,6 +34,7 @@ const char *armlet_hle_last_why(void);
 #include "hle/hle.h"
 #include "hle/probe.h"
 
+extern void (*rsp_wide_data)(uint32_t source, uint32_t length);         /* the same: a copy of 512 bytes or more to the start of DMEM */
 extern void (*rsp_wide_dma)(uint32_t *words);           /* parallel-RSP, cp0.cpp: a 64-byte copy into DMEM was made (N64_WIDE) */
 #include "hle/validate.h"
 #include "prsp_bridge.h"
@@ -162,6 +163,7 @@ int joey64_armlet_pre_init(RSP_INFO *info)
     c->cached_seen = 0;
     armlet_config_load(&c->cfg);        /* (no config section in the core: the defaults, then the ARMLET_* environment) */
     rsp_wide_dma = armlet_wide_env() ? armlet_wide_dma : NULL;
+    rsp_wide_data = armlet_wide_env() ? armlet_wide_data : NULL;
     if (c->cfg.probe && armlet_wide_env()) {
         /* N64_WIDE: only native tasks are widened. The validator (a real task on the JIT against its native replay) would see two different
          * pictures, and each task it samples would be drawn unwidened: a build runs as soon as its canned tasks are equal, one with a few

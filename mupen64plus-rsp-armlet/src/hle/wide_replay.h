@@ -10,12 +10,14 @@ struct wide_replay {
     uint32_t cc0, cc1, omh, oml;
     int32_t mp_x[4];
     int cur, pend, cc, om, sq, restore, down, vt, bd;
-    int seen, norm, turns, prod, recheck, kind, cam;
+    int seen, norm, turns, prod, recheck, kind, cam, dma16, bal;
+    double box, shape;
 };
 #define WIDE_REPLAY_EACH(X) \
     X(s, g_w2s) X(k, g_wide_k) X(cc0, g_cc0) X(cc1, g_cc1) X(omh, g_omh) X(oml, g_oml) X(cur, g_wide2d_cur) X(pend, g_ortho_pending) X(cc, g_cc_seen) \
     X(om, g_om_seen) X(sq, g_sq2d) X(restore, g_om_restore) X(down, g_wide_down) X(vt, g_wide_vt) X(bd, g_wide_bd) X(seen, g_wide_seen) X(norm, g_wide_norm) \
-    X(turns, g_wide_turns) X(prod, g_prod) X(recheck, g_wide_recheck) X(kind, g_ws_kind) X(cam, g_ws_cam)
+    X(turns, g_wide_turns) X(prod, g_prod) X(recheck, g_wide_recheck) X(kind, g_ws_kind) X(cam, g_ws_cam) \
+    X(dma16, g_wide_dma16) X(bal, g_wide_dma_bal) X(box, g_wide_box) X(shape, g_wide_shape)
 static void wide_replay_get(struct wide_replay *r)
 {
 #define X(f, g) r->f = g;

@@ -258,13 +258,15 @@ static void wide_back_task(void)
 /* N64_WIDE_OWN=<aspect> (set for a game): its own 4:3 camera has an aspect a widescreen code's would have in that viewport (Tarzan, 2.1833 in 1.6) */
 static double g_wide_own;
 static int g_wide_load;                          /* N64_WIDE_LOAD=1: this game's lists are not finished when the task starts, so they are not read: the cameras loaded tell */
-static double g_wide_box = 1;                    /* wide_vi_box of the picture shown last */
+static double g_wide_box = 1, g_wide_shape;      /* wide_vi_box and wide_vi_shape of the picture shown last, as the task being drawn takes them */
+static uint32_t g_wide_vi[4]; static int g_wide_vi_new;    /* the VI's H_START, V_START, Y_SCALE and V_SYNC at the last scanout; new: no task has started since */
 enum wide_kind wide_kind_of(double a, int sx, int sy)
 {
     return g_wide_own > 0 && fabs(a - g_wide_own) <= 0.01 * g_wide_own ? WIDE_NORMAL : wide_classify_box(a, sx, sy, g_wide_box);
 }
 static int g_prod;                              /* wide_product: > 0 the 4:3 cameras lead, < 0 the widescreen ones */
 static int g_wide_recheck;                      /* a state was loaded since the last camera (armlet_wide_loaded) */
+static void wide_vi_take(void);
 static int g_wide_dma16, g_wide_dma_bal;        /* most cameras armlet_wide_dma sees are 16:9; how many more of them than of the game's own (-32..32) */
 /* N64_WIDE_CODE=1 (dev, with N64_WIDE): played with a widescreen code, whose camera makes the game itself keep the scenery at the sides. A
  * WIDE_ALREADY camera is drawn as it is and only the 2D is squeezed (wide2d.h), with the game's 4:3 cameras the code leaves; nothing stands
@@ -390,7 +392,10 @@ void armlet_wide_task(const struct armlet_ctx *c, int own)
         armlet_wide_task_jit(c);
         return;
     }
-    if (g_wide_on <= 0 || g_ws_off)
+    if (g_wide_on <= 0)
+        return;
+    wide_vi_take();
+    if (g_ws_off)
         return;
     wide_back_task();
     g_ws_load = g_ws_old = g_ws_quiet = g_ws_cpu = 0;
@@ -411,7 +416,10 @@ void armlet_wide_task(const struct armlet_ctx *c, int own)
 void armlet_wide_task_jit(const struct armlet_ctx *c)
 {
     int w;
-    if (g_wide_on <= 0 || g_ws_off)
+    if (g_wide_on <= 0)
+        return;
+    wide_vi_take();
+    if (g_ws_off)
         return;
     wide_back_task();
     g_ws_load = g_ws_old = g_ws_quiet = g_ws_cpu = 0;
@@ -442,19 +450,40 @@ void armlet_wide_task_jit(const struct armlet_ctx *c)
     g_ws_kind = WS_NONE;
     ws_draw(g_ws.last = w);
 }
-/* the VI is about to show the image at origin (video plugin) */
-void armlet_wide_scanout(uint32_t origin, uint32_t width, uint32_t v_start, uint32_t y_scale, uint32_t v_sync, const uint8_t *rdram, const uint8_t *dmem)
+/* What the last scanout showed, for the task that starts now (under the front-end lock, before a replay's copy of the state is made: the replay judges
+ * the cameras as the task did). */
+static void wide_vi_take(void)
 {
-    double box;
-    if (g_wide_on <= 0)
+    double box, shape;
+    if (!g_wide_vi_new)
         return;
-    box = wide_vi_box(v_start, y_scale, v_sync);
+    g_wide_vi_new = 0;
+    if (!wide_vi_on(g_wide_vi[0], g_wide_vi[1]))        /* (a blank screen between two pictures of a letterbox) */
+        return;
+    box = wide_vi_box(g_wide_vi[1], g_wide_vi[2], g_wide_vi[3]);
+    shape = wide_vi_shape(g_wide_vi[0], g_wide_vi[1], g_wide_vi[3]);
+    if (fabs(shape - g_wide_shape) > 0.01) {
+        g_wide_shape = shape;
+        g_wide_dma16 = g_wide_dma_bal = 0;
+    }
     if (fabs(box - g_wide_box) > 0.01) {                /* a letterbox starts or ends: the next camera tells anew */
         g_wide_box = box;
         g_wide_recheck = g_wide_down;
         if (g_wide_turns++ < 40)
             armlet_log(M64MSG_INFO, "wide: the VI shows the picture at %.3f of its height%s", box, box < 1 ? ": a letterbox, its cameras are the game's own" : "");
     }
+}
+static void wide_vi_put(uint32_t h_start, uint32_t v_start, uint32_t y_scale, uint32_t v_sync)
+{
+    g_wide_vi[0] = h_start; g_wide_vi[1] = v_start; g_wide_vi[2] = y_scale; g_wide_vi[3] = v_sync;
+    g_wide_vi_new = 1;
+}
+/* the VI is about to show the image at origin (video plugin) */
+void armlet_wide_scanout(uint32_t origin, uint32_t width, uint32_t h_start, uint32_t v_start, uint32_t y_scale, uint32_t v_sync, const uint8_t *rdram, const uint8_t *dmem)
+{
+    if (g_wide_on <= 0)
+        return;
+    wide_vi_put(h_start, v_start, y_scale, v_sync);
     if (g_ws_off)
         return;
     if (g_ws_load) {                                    /* a loaded state's picture, before the first task: its last task's list tells */
@@ -564,6 +593,7 @@ void armlet_wide_start(void)
     g_keep_n = -1;
     wide_board_start();
     g_wide_box = 1;
+    g_wide_shape = g_wide_vi_new = 0;
     g_wide_down = g_wide_recheck = g_wide_dma16 = g_wide_dma_bal = g_prod = g_wide_seen = g_wide_norm = g_wide_turns = 0;
     g_wide2d_cur = g_ortho_pending = g_sq2d = g_om_restore = g_om_seen = g_cc_seen = g_wide_vt = 0;
     memset(&g_w2s, 0, sizeof(g_w2s));
@@ -572,10 +602,17 @@ void armlet_wide_start(void)
                    g_wide_edge ? "; N64_WIDE_EDGE: a 2D item at the picture's side goes on to the wide picture's side" : "", g_wide_bar ? "; N64_WIDE_BAR" : g_wide_wall ? "; N64_WIDE_WALL" : "");
     armlet_wide_unlock(locked);
 }
-/* A save state was loaded. It may have the game's own 16:9 option the other way: a stand down is over when the next camera is a 4:3 one. */
-void armlet_wide_loaded(void)
+/* A save state was loaded. It may have the game's own 16:9 option the other way: a stand down is over when the next camera is a 4:3 one. The
+ * state's own VI registers tell whether its picture is a letterbox: the one shown before the load says nothing. */
+void armlet_wide_loaded(uint32_t h_start, uint32_t v_start, uint32_t y_scale, uint32_t v_sync)
 {
     const int locked = armlet_wide_lock();
+    if (!wide_vi_on(h_start, v_start)) {
+        g_wide_box = 1;
+        g_wide_shape = 0;
+    }
+    wide_vi_put(h_start, v_start, y_scale, v_sync);
+    wide_vi_take();
     g_wide_recheck = 1;
     g_wide_dma16 = g_wide_dma_bal = 0;
     memset(g_ws.buf, 0, sizeof(g_ws.buf));
@@ -623,6 +660,7 @@ void armlet_wide_jit_begin(const struct armlet_ctx *c, int fresh, wj_feed_fn fee
         g_w2s.fw[0] = g_wj.fw;
     }
     g_wj.nmk = 0; g_wj.mk0 = 0; g_wj.cam = ~0u;
+    g_wj.nln = 0; g_wj.ln0 = ws_line_text(ws_rdram, c->rsp.RDRAM, armlet_dmem32(c, ARMLET_TASK_UCODE_DATA), 0x800) == 1;
     wide2d_task_begin();
     if (g_wj.tasks++ % 1024 == 0)
         armlet_log(M64MSG_INFO, "wide: 2D of tasks on the recompiler: %lu tasks, %lu rectangles, %lu flat triangles squeezed, %lu kept, %lu not flat; since the start %lu rectangles squeezed, as they are: %lu background, %lu full, %lu at the side, %lu off screen, %lu copies of the picture, %lu before a combiner",
@@ -653,6 +691,13 @@ int armlet_wide_jit_take(const struct armlet_ctx *c)
     return 1;
 }
 void armlet_wide_jit_loaded(void) { wj_forget(); }
+/* the recompiler's copies of 512 bytes and more from RDRAM to the start of DMEM: another microcode's data (G_LOAD_UCODE), which has its name in it */
+void armlet_wide_data(uint32_t source, uint32_t length)
+{
+    int l;
+    if (g_wj.on && (l = ws_line_text(ws_rdram, g_wj.ram, source, length)) >= 0)
+        wj_text(l);
+}
 void armlet_wide_jit_reset(void) { wj_forget(); g_wj.on = g_wj.prev = 0; g_wj.n = g_wj.scan = g_wj.need = 0; g_wj.tasks = g_wj.rects = g_wj.tris = g_wj.tri_kept = g_wj.tri_other = 0; }
 void armlet_wide_jit_end(void)
 {
@@ -670,6 +715,8 @@ void armlet_wide_jit_end(void)
 static int wide_dma_squeeze(uint32_t *w, int32_t k)
 {
     int r = g_wide_own > 0 ? wide_words_squeeze_in(w, k, 0.99 * g_wide_own, 1.01 * g_wide_own) : 0;
+    if (r != 1 && g_wide_shape > 1.5)                   /* (no viewport is known here: one of the letterbox's shape is the game's own) */
+        r = wide_words_squeeze_in(w, k, 0.975 * g_wide_shape, 1.025 * g_wide_shape);
     return r == 1 ? 1 : wide_words_squeeze(w, k);
 }
 
