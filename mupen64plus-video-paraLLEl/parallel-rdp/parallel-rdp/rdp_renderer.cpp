@@ -183,9 +183,6 @@ void Renderer::set_shader_bank(const ShaderBank *bank)
 	shader_bank = bank;
 }
 
-std::atomic<bool> native_first_allowed{false};
-std::atomic<bool> native_first_flush_request{false};
-
 // Dev N64_TILE_PACK_SLACK: 0 when unset or not a positive number (init and the bases read it the same way).
 static uint32_t joey_pack_slack()
 {
@@ -243,14 +240,6 @@ const char *Renderer::init_pass_slots(const RendererOptions &options)
 
 bool Renderer::init_renderer(const RendererOptions &options)
 {
-	{
-		const char *nf = getenv("N64_RDP_NATIVE_FIRST");
-		defer_upscaled = nf && (nf[0] == '1' || nf[0] == '2');
-		native_first_always = nf && nf[0] == '2';
-		deferred_upscaled.clear();
-		if (defer_upscaled)
-			LOGI("native-first: upscaled passes may wait behind later 1x passes.\n");
-	}
 	if (options.upscaling.samples() == 0)
 		return false;
 	if (!options.upscaling.up() && options.super_sampled_readback)
@@ -351,7 +340,6 @@ bool Renderer::init_renderer(const RendererOptions &options)
 	{
 		Vulkan::BufferCreateInfo info = {};
 		info.size = Limits::MaxTMEMInstances * 0x1000;
-		// Transfer source: native-first copies what a held-back upscaled pass samples.
 		info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
 		             (texel_data_wanted() ? VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT : 0);
 		info.domain = Vulkan::BufferDomain::Device;
@@ -1474,14 +1462,6 @@ void Renderer::flush_and_signal(bool sync_full)
 void Renderer::flush_and_signal_all()
 {
 	{ joey_flush_tag = 2; flush_queues(); }
-	flush_deferred_upscaled();
-	static unsigned pictures;
-	if (defer_upscaled && ++pictures % 600 == 0)
-	{
-		LOGI("native-first: %u upscaled passes held back in the last 600 flushes; recorded early %u times for a CPU wait, %u for an overlap.\n",
-		     deferred_count, deferred_flushes_request, deferred_flushes_conflict);
-		deferred_count = deferred_flushes_request = deferred_flushes_conflict = 0;
-	}
 	submit_to_queue();
 	assert(!stream.cmd);
 }
@@ -1490,10 +1470,7 @@ void Renderer::set_skip_upscaled(bool skip)
 {
 	// A pass already queued keeps the setting it was recorded under.
 	if (skip != skip_upscaled)
-	{
-		{ joey_flush_tag = 3; flush_queues(); }
-		flush_deferred_upscaled();
-	}
+	{ joey_flush_tag = 3; flush_queues(); }
 	skip_upscaled = skip;
 }
 
@@ -1521,7 +1498,6 @@ void Renderer::ra_state(bool restore, unsigned slot)
 		return;
 	// Everything queued so far goes to the GPU first, so the copies see (or replace) all of it.
 	{ joey_flush_tag = 4; flush_queues(); }
-	flush_deferred_upscaled();
 	submit_to_queue();
 
 	// Nothing drawn, loaded or uploaded since the last copy: both sides still hold the same (2026-12-25). It also must not
@@ -3493,7 +3469,7 @@ int Renderer::rg353_pick(Vulkan::CommandBuffer &cmd)
         ImplementationConstants::TileWidth != 8 || ImplementationConstants::TileHeight != 8 ||
         Limits::MaxWidth != 1024)
         return -1;
-    const auto *counts = recording_deferred ? recording_deferred->state_tiles : stream.state_tiles;
+    const auto *counts = stream.state_tiles;
     int best = -1;
     unsigned largest = 255;
     uint64_t total = 0;
@@ -3510,7 +3486,7 @@ int Renderer::rg353_pick(Vulkan::CommandBuffer &cmd)
             best = int(i);
         }
     }
-    if (best != 0 || recording_deferred || rg353_repeated ||
+    if (best != 0 || rg353_repeated ||
         !rg353_prefix || rg353_prefix > 1024 || rg353_prefix > num_triangles())
         return -1;
     // Experimental gate on conservative tile bounds. The mixed depth
@@ -3595,13 +3571,13 @@ void Renderer::overlay_bind(Vulkan::CommandBuffer &cmd, unsigned selected, bool 
 
 int Renderer::overlay_pick(Vulkan::CommandBuffer &cmd)
 {
-    if (!overlay_program || recording_deferred || caps.upscaling != 1 || caps.ubershader || texpack_bank || debug_channel ||
+    if (!overlay_program || caps.upscaling != 1 || caps.ubershader || texpack_bank || debug_channel ||
         !caps.supports_small_integer_arithmetic || caps.no_storage_8bit || caps.no_storage_16bit ||
         fb.fmt != FBFormat::RGBA5551 || fb.addr == fb.depth_addr || rdram_size != 8388608 ||
         ImplementationConstants::TileWidth != 8 || ImplementationConstants::TileHeight != 8 ||
         Limits::MaxWidth != 1024)
         return -1;
-    const auto *counts = recording_deferred ? recording_deferred->state_tiles : stream.state_tiles;
+    const auto *counts = stream.state_tiles;
     int best = -1;
     unsigned largest = 255;
     uint64_t total = 0;
@@ -3808,8 +3784,6 @@ bool Renderer::is_depth_skip(const Vulkan::Program *program) const
 
 bool Renderer::pass_skips_depth_read() const
 {
-	if (recording_deferred)
-		return recording_deferred->skip_depth_read;
 	const auto &cache = stream.depth_blend_state_cache;
 	for (size_t i = 0; i < cache.size(); i++)
 		if (cache.data()[i].flags & DEPTH_BLEND_DEPTH_TEST_BIT)
@@ -3874,8 +3848,6 @@ Vulkan::Program *Renderer::upscaled_blend() const
 // share one pattern.
 uint32_t Renderer::pass_fine_bits() const
 {
-	if (recording_deferred)
-		return recording_deferred->fine_bits;
 	const uint32_t simple = simple_prims ? 1u << 24 : 0u;
 	const uint32_t alphas = DEPTH_BLEND_FINE_ALPHA_FIRST_BIT | DEPTH_BLEND_FINE_ALPHA_LAST_BIT;
 	const uint32_t pattern = DEPTH_BLEND_FINE_MATRIX_BIT | DEPTH_BLEND_FINE_INTERLACE_BIT, invert = DEPTH_BLEND_FINE_INVERT_ALPHA_BIT;
@@ -4138,11 +4110,11 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 	if (single_enabled && !single_started && !quad)
 		queue_single_fallbacks(cmd, upscaling);
 
-    const auto *classes = recording_deferred ? recording_deferred->snap_states : stream.snap_states;
+    const auto *classes = stream.snap_states;
     bool snapped = upscaling && snap_r && !quad && !texpack_bank && !debug_channel;
     pass_single = false;
     if (adaptive && snapped) {
-        const auto *tiles = recording_deferred ? recording_deferred->state_tiles : stream.state_tiles;
+        const auto *tiles = stream.state_tiles;
         uint64_t total = 0, eligible = 0;
         bool single = true;
         for (size_t i = 0; i < num_raster_states(); i++) {
@@ -4243,7 +4215,7 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 	bool group = upscaling && group_r && !texpack_bank;
 	if (group)
 	{
-		const auto *tiles = recording_deferred ? recording_deferred->state_tiles : stream.state_tiles;
+		const auto *tiles = stream.state_tiles;
 		uint64_t total = 0, native = 0;
 		for (size_t i = 0; i < num_raster_states(); i++)
 		{
@@ -4296,12 +4268,10 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 		{
 			static bool logged = false;
 			if (!logged)
-				LOGI("texel data: first upscaled pass, scale %u, held %d\n", unsigned(caps.upscaling), int(recording_deferred != nullptr));
+				LOGI("texel data: first upscaled pass, scale %u\n", unsigned(caps.upscaling));
 			logged = true;
 		}
-		cmd.set_buffer_view(0, 7, &tmem == tmem_instances.get() ? *texel_tmem_instances :
-		                          recording_deferred && &tmem == recording_deferred->tmem_copy.get() ?
-		                          *recording_deferred->tmem_view : *texel_tmem);
+		cmd.set_buffer_view(0, 7, &tmem == tmem_instances.get() ? *texel_tmem_instances : *texel_tmem);
 		cmd.set_buffer_view(0, 8, *instance.gpu.texel_tile);
 	}
 	else
@@ -4574,7 +4544,7 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 						break;
 					}
 					restore_single = miss_program;
-					const unsigned bound = (recording_deferred ? recording_deferred->state_tiles : stream.state_tiles)[i];
+					const unsigned bound = stream.state_tiles[i];
 					if (++slot.hits <= 12 || (slot.hits & 255) == 0 || bound >= 16384)
 						LOGI("single fallback: use %016llx for %016llx hits=%u bound=%u\n",
 						     (unsigned long long)slot.hash, (unsigned long long)miss_key, slot.hits, bound);
@@ -4950,7 +4920,7 @@ bool Renderer::list_tile_hide()
 // Makes the pass's list the first time it is asked for.
 bool Renderer::tile_hide_listed()
 {
-	if (!recording_deferred && !hide_pass_listed)
+	if (!hide_pass_listed)
 	{
 		const auto t0 = hide_time ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
 		hide_pass_listed = true;
@@ -4978,7 +4948,7 @@ bool Renderer::submit_tile_hide(Vulkan::CommandBuffer &cmd, bool upscale)
 		cmd.set_specialization_constant_mask(0x7f);
 		return false;
 	}
-	hide_used |= !recording_deferred;
+	hide_used = true;
 	cmd.set_storage_buffer(0, 9, *hide_buffers[buffer_instance]);
 	if (upscale)
 		cmd.set_storage_buffer(0, 10, *upscaling_multisampled_rdram);
@@ -4994,7 +4964,7 @@ bool Renderer::submit_tile_hide(Vulkan::CommandBuffer &cmd, bool upscale)
 	if (upscale)
 	{
 		if (!hide_upscaled++)
-			LOGI("tile hide: first drops in an upscaled pass%s\n", recording_deferred ? " (held back)" : "");
+			LOGI("tile hide: first drops in an upscaled pass\n");
 		if (!caps.super_sample_readback)
 			return true; // the native pass counted it
 	}
@@ -5088,7 +5058,7 @@ void Renderer::submit_tile_binning_combined(Vulkan::CommandBuffer &cmd, bool ups
 
 	cmd.set_specialization_constant(0, subgroup_size);
 	// A resting or empty list leaves the little-core devices' own path as it is.
-	if (cover_on() && !recording_deferred)
+	if (cover_on())
 	{
 		const auto t0 = hide_time ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
 		cover.finish(fb.width);
@@ -5096,9 +5066,9 @@ void Renderer::submit_tile_binning_combined(Vulkan::CommandBuffer &cmd, bool ups
 			cover_count[2] += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
 	}
 	const bool listed = cover_on() && cover.any && !upscale && rg353_bin && hide_program && submit_tile_hide(cmd, upscale);
-    if (rg353_bin && !upscale && !recording_deferred && rg353_count && !listed)
+    if (rg353_bin && !upscale && rg353_count && !listed)
         rg353_union();
-    if (!listed && rg353_bin && rg353_tiles >= 64 && !upscale && !recording_deferred &&
+    if (!listed && rg353_bin && rg353_tiles >= 64 && !upscale &&
         !caps.subgroup_tile_binning && !debug_channel && !texpack_bank &&
         fb.fmt == FBFormat::RGBA5551 && fb.addr != fb.depth_addr)
     {
@@ -5704,7 +5674,7 @@ static void wait_for_spans(Vulkan::CommandBuffer &cmd)
 		            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
 }
 
-void Renderer::submit_render_pass_upscaled(Vulkan::CommandBuffer &cmd, Vulkan::Buffer *tmem_override)
+void Renderer::submit_render_pass_upscaled(Vulkan::CommandBuffer &cmd)
 {
 	cmd.begin_region("render-pass-upscaled");
 	Vulkan::QueryPoolHandle start_ts, end_ts;
@@ -5745,7 +5715,7 @@ void Renderer::submit_render_pass_upscaled(Vulkan::CommandBuffer &cmd, Vulkan::B
 
 	if (!caps.ubershader)
 	{
-		submit_rasterization(cmd, tmem_override ? *tmem_override : need_tmem_upload ? *tmem_instances : *tmem, true);
+		submit_rasterization(cmd, need_tmem_upload ? *tmem_instances : *tmem, true);
         if (snap_audit && snap_r)
             cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                         VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
@@ -5755,7 +5725,7 @@ void Renderer::submit_render_pass_upscaled(Vulkan::CommandBuffer &cmd, Vulkan::B
 		            VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
 	}
 
-	submit_depth_blend(cmd, tmem_override ? *tmem_override : need_tmem_upload ? *tmem_instances : *tmem, true, caps.super_sample_readback);
+	submit_depth_blend(cmd, need_tmem_upload ? *tmem_instances : *tmem, true, caps.super_sample_readback);
 	pass_spacing = 0;
 	if (!caps.ubershader)
 		clear_indirect_buffer(cmd);
@@ -6030,14 +6000,6 @@ void Renderer::reset_context()
 void Renderer::begin_new_context()
 {
 	buffer_instance = (buffer_instance + 1) % num_sync_states;
-	for (auto &d : deferred_upscaled)
-	{
-		if (d.instance == buffer_instance)
-		{
-			flush_deferred_upscaled();
-			break;
-		}
-	}
 	reset_context();
 	bind_stream_instance();
 }
@@ -6668,19 +6630,6 @@ void Renderer::flush_queues(bool sync_full)
 	struct JoeyTagReset { JoeyPass &p; ~JoeyTagReset() { p.flush_tag = 0; } } joey_tag_reset{joey_pass};
 	// Every draw handed over so far is in the stream now and is recorded below (or was already).
 	flushed_draws = processor.draws_processed();
-	// Native-first: the CPU waited on drawn pages, so it may write them next; the held-back upscaled passes go
-	// first, before a later pass's upscaled-domain update can see that write.
-	if (native_first_flush_request.exchange(false, std::memory_order_acq_rel))
-	{
-		native_first_live = 600;
-		if (!deferred_upscaled.empty())
-		{
-			deferred_flushes_request++;
-			flush_deferred_upscaled();
-		}
-	}
-	else if (native_first_live)
-		native_first_live--;
 	if (stream.tmem_upload_infos.empty() && stream.span_info_jobs.empty())
 	{
 		base_primitive_index += stream.triangle_setup.size();
@@ -6707,24 +6656,6 @@ void Renderer::flush_queues(bool sync_full)
 		                                                     get_byte_size_for_bound_depth_framebuffer());
 	}
 
-	// Native-first: a 1x-only pass may go ahead of a held-back upscaled pass drawing in the same place (its own
-	// domain update finds nothing to copy: the held pass's 1x half already updated the reference). The next
-	// upscaled pass's update would copy the 1x-only pass's drawing up, so the held passes are recorded before it.
-	if (!deferred_upscaled.empty())
-	{
-		if (render_pass_is_upscaled())
-		{
-			if (deferred_dirty)
-			{
-				deferred_flushes_conflict++;
-				flush_deferred_upscaled();
-			}
-		}
-		else if (deferred_overlaps(fb.addr, fb.addr + get_byte_size_for_bound_color_framebuffer()) ||
-		         deferred_overlaps(fb.depth_addr, fb.depth_addr + get_byte_size_for_bound_depth_framebuffer()))
-			deferred_dirty = true;
-	}
-
 	// bind_stream_instance already waited for this instance's last use.
 	auto &instance = buffer_instances[buffer_instance];
 	sync_indices_needs_flush |= 1ull << buffer_instance;
@@ -6746,19 +6677,8 @@ void Renderer::flush_queues(bool sync_full)
 		pending_render_passes++;
 	}
 
-	if (render_pass_is_upscaled() && has_single_sampled_render_pass && native_first_on())
+	if (render_pass_is_upscaled())
 	{
-		ensure_command_buffer();
-		defer_upscaled_pass(!stream.tmem_upload_infos.empty());
-	}
-	else if (render_pass_is_upscaled())
-	{
-		// The held-back upscaled passes first, so upscaled passes keep their order.
-		if (!deferred_upscaled.empty())
-		{
-			ensure_command_buffer();
-			flush_deferred_upscaled();
-		}
 		if (has_single_sampled_render_pass)
 		{
 			// Joey64 (2026-11-10): N64_RDP_SPLIT_UPSCALED=1 always submits the 1x pass on its own here, so the fence
@@ -6874,9 +6794,6 @@ bool Renderer::fill_rectangle_fast(uint32_t xh, uint32_t yh, uint32_t xl, uint32
 		return false;
 	}
 
-	// Held-back upscaled passes write the same buffers, so they go first.
-	if (!deferred_upscaled.empty())
-		flush_deferred_upscaled();
 	ensure_command_buffer();
 	if (!is_host_coherent)
 	{
@@ -7131,127 +7048,6 @@ void Renderer::submit_fill_rect(Vulkan::CommandBuffer &cmd, uint32_t x0, uint32_
 	            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT | VK_PIPELINE_STAGE_2_HOST_BIT,
 	            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
 	            VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_HOST_READ_BIT);
-}
-
-bool Renderer::native_first_on() const
-{
-	return defer_upscaled && (native_first_live || native_first_always) && !caps.super_sample_readback &&
-	       deferred_upscaled.size() < 16 &&
-	       native_first_allowed.load(std::memory_order_relaxed);
-}
-
-bool Renderer::deferred_overlaps(uint32_t begin, uint32_t end) const
-{
-	for (auto &d : deferred_upscaled)
-		if ((begin < d.color_end && d.color_begin < end) || (begin < d.depth_end && d.depth_begin < end))
-			return true;
-	return false;
-}
-
-void Renderer::defer_upscaled_pass(bool need_tmem_upload)
-{
-	DeferredUpscaled d;
-	d.instance = buffer_instance;
-	d.base_primitive_index = base_primitive_index;
-	d.fb_state = fb;
-	d.num_spans = uint32_t(stream.span_info_jobs.size());
-	d.num_triangles = uint32_t(stream.triangle_setup.size());
-	d.raster_states.assign(stream.static_raster_state_cache.data(),
-	                       stream.static_raster_state_cache.data() + stream.static_raster_state_cache.size());
-	d.color_begin = fb.addr;
-	d.color_end = fb.addr + get_byte_size_for_bound_color_framebuffer();
-	d.depth_begin = fb.depth_addr;
-	d.depth_end = fb.depth_addr + get_byte_size_for_bound_depth_framebuffer();
-	d.box_x0 = joey_box_x0; d.box_y0 = joey_box_y0; d.box_x1 = joey_box_x1; d.box_y1 = joey_box_y1;
-	d.box_any = joey_box_any;
-	memcpy(d.state_tiles, stream.state_tiles, sizeof(d.state_tiles));
-    memcpy(d.snap_states,stream.snap_states,sizeof(d.snap_states));
-	d.fine_bits = pass_fine_bits();
-	d.skip_depth_read = depth_skip[0] && pass_skips_depth_read();
-
-	if (!deferred_tmem_pool.empty())
-	{
-		d.tmem_copy = std::move(deferred_tmem_pool.back());
-		deferred_tmem_pool.pop_back();
-		d.tmem_view = std::move(deferred_view_pool.back());
-		deferred_view_pool.pop_back();
-	}
-	else
-	{
-		Vulkan::BufferCreateInfo info = {};
-		info.size = Limits::MaxTMEMInstances * 0x1000;
-		info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-		             (texel_data ? VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT : 0);
-		info.domain = Vulkan::BufferDomain::Device;
-		d.tmem_copy = device->create_buffer(info);
-		device->set_name(*d.tmem_copy, "deferred-tmem");
-		if (texel_data)
-		{
-			Vulkan::BufferViewCreateInfo v = {};
-			v.buffer = d.tmem_copy.get();
-			v.format = VK_FORMAT_R16_UINT;
-			v.range = info.size;
-			d.tmem_view = device->create_buffer_view(v);
-		}
-	}
-
-	// The TMEM it samples: the instances this pass made, or the TMEM as it stands.
-	auto &cmd = *stream.cmd;
-	VkDeviceSize size = need_tmem_upload ?
-	                    std::min<VkDeviceSize>((stream.tmem_upload_infos.size() + 1) * 0x1000, tmem_instances->get_create_info().size) :
-	                    tmem->get_create_info().size;
-	cmd.barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT,
-	            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
-	            VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
-	cmd.copy_buffer(*d.tmem_copy, 0, need_tmem_upload ? *tmem_instances : *tmem, 0, size);
-	cmd.barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT,
-	            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-	            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
-	            (texel_data ? VK_ACCESS_2_SHADER_SAMPLED_READ_BIT : 0));
-	deferred_upscaled.push_back(std::move(d));
-	deferred_count++;
-}
-
-void Renderer::flush_deferred_upscaled()
-{
-	if (deferred_upscaled.empty())
-		return;
-	ensure_command_buffer();
-	auto &cmd = *stream.cmd;
-	const auto saved_fb = fb;
-	const unsigned saved_instance = buffer_instance;
-	const uint32_t saved_base = base_primitive_index;
-	const int sbx0 = joey_box_x0, sby0 = joey_box_y0, sbx1 = joey_box_x1, sby1 = joey_box_y1;
-	const bool sbany = joey_box_any;
-	for (auto &d : deferred_upscaled)
-	{
-		fb = d.fb_state;
-		buffer_instance = d.instance;
-		base_primitive_index = d.base_primitive_index;
-		recording_deferred = &d;
-		joey_box_x0 = d.box_x0; joey_box_y0 = d.box_y0; joey_box_x1 = d.box_x1; joey_box_y1 = d.box_y1;
-		joey_box_any = d.box_any;
-		cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-		            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-		            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-		submit_render_pass_upscaled(cmd, d.tmem_copy.get());
-		cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-		            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-		            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-		recording_deferred = nullptr;
-		sync_indices_needs_flush |= 1ull << d.instance;
-		pending_render_passes_upscaled++;
-		pending_primitives_upscaled += d.num_triangles;
-		deferred_tmem_pool.push_back(std::move(d.tmem_copy));
-		deferred_view_pool.push_back(std::move(d.tmem_view));
-	}
-	fb = saved_fb;
-	buffer_instance = saved_instance;
-	base_primitive_index = saved_base;
-	joey_box_x0 = sbx0; joey_box_y0 = sby0; joey_box_x1 = sbx1; joey_box_y1 = sby1;
-	joey_box_any = sbany;
-	deferred_upscaled.clear();
-	deferred_dirty = false;
 }
 
 bool Renderer::render_pass_is_upscaled() const
@@ -8115,7 +7911,7 @@ void Renderer::joey_write_work_bases(Vulkan::CommandBuffer &cmd)
 	const uint32_t cap = uint32_t(tile_work_list->get_create_info().size / sizeof(TileRasterWork));
 	uint32_t base = 0;
 	static bool warned;
-	const uint32_t *tiles = recording_deferred ? recording_deferred->state_tiles : stream.state_tiles;
+	const uint32_t *tiles = stream.state_tiles;
 	for (uint32_t i = 0; i < n; i++)
 	{
 		if (!joey_work_packed)

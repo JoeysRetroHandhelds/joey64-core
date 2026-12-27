@@ -1705,7 +1705,6 @@ static void handler(int sig, siginfo_t *info, void *uc)
 						range_waited++;
 						faults++;
 						faults_total.fetch_add(1, std::memory_order_relaxed);
-						::RDP::native_first_flush_request.store(true, std::memory_order_relaxed);
 						return;
 					}
 				}
@@ -1722,7 +1721,6 @@ static void handler(int sig, siginfo_t *info, void *uc)
 		}
 		faults++;
 		faults_total.fetch_add(1, std::memory_order_relaxed);
-		::RDP::native_first_flush_request.store(true, std::memory_order_relaxed);
 		return; // the access is retried, now with the RDP's results in RDRAM
 	}
 	// N64_AGUARD_READ=1 (async): a page the async guard shut for its drawn bytes.
@@ -1910,7 +1908,6 @@ static void init(void *rdram_ptr, size_t size, bool host_imported)
 		handler_installed = true;
 	}
 	enabled = true;
-	::RDP::native_first_allowed.store(true, std::memory_order_relaxed);
 	{
 		// N64_RDP_CPUCOPY=1 (dev, off by default): foir draws every command into its own copy of RDRAM.
 		// Stage 1: N64_RDP_CPUCOPY_VERIFY=1 compares it with the GPU's bytes whenever a page goes back to the CPU.

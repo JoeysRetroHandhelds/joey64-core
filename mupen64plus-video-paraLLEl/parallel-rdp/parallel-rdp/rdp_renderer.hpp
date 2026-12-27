@@ -47,11 +47,6 @@ extern std::atomic<bool> joey_warm_ckpt_ready;
 // Joey64 (2026-12-19): the import warm-up was stopped early by joey64_rdp_warm_stop (rdp_renderer.cpp).
 bool joey_warm_was_stopped();
 extern std::function<bool()> joey_warm_checkpoint;
-// Joey64 native-first (N64_RDP_NATIVE_FIRST=1): smart sync allows it (synchronous parallel-RDP with page faults),
-// and a CPU wait on drawn pages asks for the held-back upscaled passes to be recorded before anything else.
-extern std::atomic<bool> native_first_allowed;
-extern std::atomic<bool> native_first_flush_request;
-
 struct CoherencyOperation;
 
 struct SyncObject
@@ -245,10 +240,8 @@ public:
 	void flush_and_signal(bool sync_full = false);
 	// Joey64 (N64_AGUARD_READ=3): the draw number every draw up to which has gone to the GPU with its copy-back.
 	uint64_t draws_submitted() const { return submitted_draws; }
-	// flush_and_signal with the held-back upscaled passes too (native-first): before the picture is read.
+	// flush_and_signal before the picture is read (its own tag in the pass log).
 	void flush_and_signal_all();
-	// Records the upscaled passes native-first held back, in order.
-	void flush_deferred_upscaled();
 	// Joey64 run-ahead: no upscaled pass while set (the frame's picture is never shown); the native pass still runs.
 	void set_skip_upscaled(bool skip);
 	// Joey64 run-ahead: keep the RDP's own state (CommandProcessor::ra_state) or put it back.
@@ -424,7 +417,7 @@ private:
 	// A game that offers under 1 job per 20 primitives over 32 passes goes without for 256.
 	uint32_t hide_seen_passes = 0, hide_seen_prims = 0, hide_seen_drops = 0, hide_rest = 0, hide_pass_prims = 0;
 	uint32_t hide_look = 32, hide_next_rest = 256; // passes looked at before deciding, and how long the next rest is
-	// Each pass's list, made once: the native pass, the upscaled one and a held-back upscaled one all read it.
+	// Each pass's list, made once: the native pass and the upscaled one both read it.
 	bool hide_listed[Limits::MaxSyncStates] = {};
 	bool hide_pass_listed = false;
 	uint64_t hide_upscaled = 0;
@@ -578,48 +571,7 @@ private:
 	void bind_stream_instance();
 	uint32_t base_primitive_index = 0;
 
-	// Joey64 native-first (Paper Mario, 2026-11-14): an upscaled pass is held back and recorded after the 1x passes
-	// that follow it, so a CPU wait on those (a read-back) doesn't wait for the upscaled work queued before them.
-	// What the held pass reads is kept: its buffer instance (not reused until it is recorded), the framebuffer, its
-	// counts and raster states, and a copy of the TMEM it sampled.
-	struct DeferredUpscaled
-	{
-		unsigned instance = 0;
-		uint32_t base_primitive_index = 0;
-		decltype(fb) fb_state;
-		uint32_t num_spans = 0, num_triangles = 0;
-		std::vector<StaticRasterizationState> raster_states;
-		Vulkan::BufferHandle tmem_copy;
-		Vulkan::BufferViewHandle tmem_view; // only with texel_data
-		uint32_t color_begin = 0, color_end = 0, depth_begin = 0, depth_end = 0;
-		// Joey64 N64_DBOX_STATS: the pass's primitive box (1x pixels), replayed with the pass.
-		int box_x0 = 0, box_y0 = 0, box_x1 = 0, box_y1 = 0;
-		bool box_any = false;
-		// Each raster state's tile bound when the pass was held: its replay sizes the tile work list slices with them
-		// (joey_write_work_bases), not with the stream's, which a later pass has refilled or reset_context zeroed.
-		uint32_t state_tiles[Limits::MaxStaticRasterizationStates] = {};
-        uint8_t snap_states[Limits::MaxStaticRasterizationStates] = {};
-		bool skip_depth_read = false;
-		uint32_t fine_bits = 0; // pass_fine_bits() when the pass was held
-	};
-	std::vector<DeferredUpscaled> deferred_upscaled;
-	std::vector<Vulkan::BufferHandle> deferred_tmem_pool;
-	std::vector<Vulkan::BufferViewHandle> deferred_view_pool; // beside deferred_tmem_pool, null without texel_data
-	bool defer_upscaled = false;
-	// A 1x-only pass drew where a held-back pass draws: the next upscaled pass's domain update would copy that
-	// up before the held pass draws, so the held passes go first then.
-	bool deferred_dirty = false;
-	// Flushes left in which passes are held back: 600 again at each CPU wait. A game that never waits on the GPU
-	// gains nothing from holding back and pays its TMEM copies (GoldenEye 2.39 -> 3.53 ms at 4x, Odin 2 Portal).
-	// N64_RDP_NATIVE_FIRST=2 holds back always.
-	unsigned native_first_live = 0;
-	bool native_first_always = false;
-	unsigned deferred_count = 0, deferred_flushes_conflict = 0, deferred_flushes_request = 0;
-	const DeferredUpscaled *recording_deferred = nullptr;
-	bool native_first_on() const;
-	void defer_upscaled_pass(bool need_tmem_upload);
-	bool deferred_overlaps(uint32_t begin, uint32_t end) const;
-	size_t num_span_jobs() const { return recording_deferred ? recording_deferred->num_spans : stream.span_info_jobs.size(); }
+	size_t num_span_jobs() const { return stream.span_info_jobs.size(); }
 	unsigned pass_max_prims() const;
 	void pick_spacing(Vulkan::CommandBuffer &cmd, bool upscaled);
 	unsigned pass_spacing = 0;  // the pass being recorded: its tight spacing, 0 = the most a pass may have
@@ -628,9 +580,9 @@ private:
 	void init_pass_size(const RendererOptions &options);
 	const char *init_pass_slots(const RendererOptions &options);
 	unsigned max_span_setups() const;
-	size_t num_triangles() const { return recording_deferred ? recording_deferred->num_triangles : stream.triangle_setup.size(); }
-	size_t num_raster_states() const { return recording_deferred ? recording_deferred->raster_states.size() : stream.static_raster_state_cache.size(); }
-	const StaticRasterizationState *raster_states() const { return recording_deferred ? recording_deferred->raster_states.data() : stream.static_raster_state_cache.data(); }
+	size_t num_triangles() const { return stream.triangle_setup.size(); }
+	size_t num_raster_states() const { return stream.static_raster_state_cache.size(); }
+	const StaticRasterizationState *raster_states() const { return stream.static_raster_state_cache.data(); }
 	struct RaSaved
 	{
 		bool valid = false;
@@ -753,7 +705,7 @@ private:
 	Vulkan::BufferHandle quad_indirect;
 	bool quad_failed = false;
 	void submit_render_pass(Vulkan::CommandBuffer &cmd);
-	void submit_render_pass_upscaled(Vulkan::CommandBuffer &cmd, Vulkan::Buffer *tmem_override = nullptr);
+	void submit_render_pass_upscaled(Vulkan::CommandBuffer &cmd);
 	void submit_render_pass_end(Vulkan::CommandBuffer &cmd);
 	void submit_to_queue();
 	void begin_new_context();
