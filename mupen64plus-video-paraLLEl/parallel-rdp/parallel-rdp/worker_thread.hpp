@@ -22,6 +22,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <deque>
 #include <mutex>
 #include <thread>
@@ -93,8 +94,31 @@ public:
 	void push_front(T &&t)
 	{
 		std::lock_guard<std::mutex> holder{to_thread_mutex};
-		work_queue.push_front(std::move(t));
+		if (reused)
+			work_queue.insert(work_queue.begin() + reused, std::move(t));
+		else
+			work_queue.push_front(std::move(t));
 		to_thread_cond.notify_one();
+	}
+
+	// A second draw asks for this variant. Keep a FIFO prefix in order of first reuse.
+	// No new job, no wake or change to the completion target. A worker may already
+	// have taken it. Both consumers remove from the same end under this lock.
+	template <typename Match>
+	void promote(Match matches)
+	{
+		std::lock_guard<std::mutex> holder{to_thread_mutex};
+		for (auto it = work_queue.begin(); it != work_queue.end(); ++it)
+			if (matches(*it))
+			{
+				auto next = work_queue.begin() + reused;
+				if (it >= next)
+				{
+					std::rotate(next, it, it + 1);
+					++reused;
+				}
+				return;
+			}
 	}
 
 	// Joey64 (2026-12-08, the Preparing graphics wait): another thread takes queued work too, the same work the worker
@@ -113,6 +137,8 @@ public:
 					break;
 				value = std::move(work_queue.front());
 				work_queue.pop_front();
+				if (reused)
+					--reused;
 			}
 			executor.perform_work(value);
 			std::lock_guard<std::mutex> holder{to_main_mutex};
@@ -130,6 +156,7 @@ private:
 	std::mutex to_main_mutex;
 	std::condition_variable to_main_cond;
 	std::deque<T> work_queue;
+	size_t reused = 0;
 	Executor executor;
 
 #ifdef PARALLEL_RDP_SHADER_DIR
@@ -157,6 +184,8 @@ private:
 				to_thread_cond.wait(holder, [this]() { return !work_queue.empty(); });
 				value = std::move(work_queue.front());
 				work_queue.pop_front();
+				if (reused)
+					--reused;
 			}
 
 			if (executor.is_sentinel(value))

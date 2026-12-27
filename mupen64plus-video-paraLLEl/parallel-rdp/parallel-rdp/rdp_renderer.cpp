@@ -4005,8 +4005,29 @@ bool Renderer::quad_ready()
 	return true;
 }
 
+// A variant a second draw asks for moves to the front of the worker's queue: it is in use, others asked for once may not
+// come again. N64_RDP_REUSE_AT=<factors> as N64_RDP_LEAN_AT: at these scales. The app sets it by GPU (GpuRules).
+// N64_RDP_REUSE=0/1 forces it. Only draws after the launch wait count, not the lists built ahead; with pre-build off, which
+// has no wait, only once the first general rasterizer is built.
+void Renderer::reuse_variant(const Vulkan::DeferredPipelineCompile &compile)
+{
+	if (reuse_first < 0)
+	{
+		const char *e = getenv("N64_RDP_REUSE"), *at = getenv("N64_RDP_REUSE_AT");
+		reuse_first = e && *e ? *e == '1' : at && *at && joey_scale_listed(at, caps.scale.x, caps.scale.y);
+		LOGI("paraLLEl-RDP: programs asked for again are built first: %s\n", reuse_first ? "on" : "off");
+	}
+	if (!reuse_first || !pipeline_worker || !compile.hash ||
+	    !(pipeline_worker_may_idle.load(std::memory_order_acquire) ||
+	      (cbef_general_only && !cbef_early_key.load(std::memory_order_acquire))))
+		return;
+	pipeline_worker->promote([&](const Vulkan::DeferredPipelineCompile &item) {
+		return item.hash == compile.hash && item.program == compile.program;
+	});
+}
+
 // Sets program when its pipeline for the state set on cmd is built; else asks the worker for it and returns false.
-bool Renderer::program_ready(Vulkan::CommandBuffer &cmd, Vulkan::Program *program)
+bool Renderer::program_ready(Vulkan::CommandBuffer &cmd, Vulkan::Program *program, bool draw)
 {
 	cmd.set_program(program);
 	if (caps.force_sync)
@@ -4020,6 +4041,8 @@ bool Renderer::program_ready(Vulkan::CommandBuffer &cmd, Vulkan::Program *progra
 		pipelines_pushed.fetch_add(1, std::memory_order_relaxed);
 		pipeline_worker->push(std::move(compile));
 	}
+	else if (draw)
+		reuse_variant(compile);
 	return false;
 }
 
@@ -4443,6 +4466,8 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 				else
 					pipeline_worker->push(std::move(compile));
 			}
+			else
+				reuse_variant(compile);
 			cmd.set_specialization_constant_mask(scale_any_bits ? 0x87 : 7);
 			cmd.set_specialization_constant(2, scale_log2_bit);
 			if (scale_any_bits)
@@ -5386,7 +5411,7 @@ void Renderer::submit_depth_blend(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &tm
 			const uint32_t any = depth_blend_scaling | FineBitsAny, exact = depth_blend_scaling | pass_fine_bits();
 			auto *program = skip ? skip : pass_snap && snap_d ? snap_d : upscaled_blend();
 			cmd.set_specialization_constant(7, exact);
-			if (exact != any && !program_ready(cmd, program))
+			if (exact != any && !program_ready(cmd, program, true))
 				cmd.set_specialization_constant(7, any);
 		}
 		if (native_depth && !upscaled && !texpack_bank)
