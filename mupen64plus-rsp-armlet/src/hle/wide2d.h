@@ -971,6 +971,44 @@ static inline int wide2d_is_mask(const struct wide2d_run *q, int id)
         }
     return n >= 8 && (all & 3) == 3 && (in[2] <= in[0] || abs(in[0] + in[2] - w.l - w.r) * 10 <= w.r - w.l);
 }
+/* A frame of four pieces of one size, each with its own matrix and drawn one after the other, one in each corner of the picture and reaching
+ * its sides there (the round corners of Donkey Kong 64's "DK TV"): squeezed each keeps its shape and stays in its corner. Returns how far this
+ * one moves on after the squeeze, 10.2, 0 when it is none of four. */
+static inline int wide2d_corner(const struct wide2d_run *q, int id)
+{
+    const struct wide2d_win w = wide2d_window();
+    int box[7][4], at[7], W = w.r - w.l, H = w.b - w.t;
+    if (id < 0)
+        return 0;
+    for (int k = 0; k < 7; k++) {
+        int *o = box[k];
+        o[0] = o[1] = 32767; o[2] = o[3] = -32768;
+        for (int i = 0; i < q->np; i++) {
+            const struct wide2d_piece *p = &q->p[i];
+            if (p->id != id - 3 + k || p->r <= p->l || p->b <= p->t)
+                continue;
+            if (p->l < o[0]) o[0] = p->l;
+            if (p->t < o[1]) o[1] = p->t;
+            if (p->r > o[2]) o[2] = p->r;
+            if (p->b > o[3]) o[3] = p->b;
+        }
+        at[k] = 0;
+        if (o[2] <= o[0] || (o[2] - o[0]) * 6 < W || (o[2] - o[0]) * 2 > W + 16 || (o[3] - o[1]) * 4 < H || (o[3] - o[1]) * 3 > H * 2)
+            continue;
+        if ((o[0] <= w.l + 8) != (o[2] >= w.r - 8) && (o[1] <= w.t + 8) != (o[3] >= w.b - 8))
+            at[k] = 1 << ((o[2] >= w.r - 8) * 2 + (o[3] >= w.b - 8));
+    }
+    for (int s = 0; s < 4; s++) {
+        if ((at[s] | at[s + 1] | at[s + 2] | at[s + 3]) != 15)
+            continue;
+        int same = 1;
+        for (int k = s + 1; k < s + 4; k++)
+            same = same && abs(box[k][2] - box[k][0] - box[s][2] + box[s][0]) <= 8 && abs(box[k][3] - box[k][1] - box[s][3] + box[s][1]) <= 8;
+        if (same)
+            return at[3] > 3 ? box[3][2] - wide2d_x(box[3][2], w.c) : box[3][0] - wide2d_x(box[3][0], w.c);
+    }
+    return 0;
+}
 /* its vertices, mp being squeezed: one at or outside the picture's sides stays where it was, the hole's (inside) are squeezed, less and less
  * from 0.6 of the way to the side on, so that the hole's edge doesn't jump. The new model X. */
 static inline int16_t wide2d_mask_x(const struct f3d_mtx *mp, int16_t x, int16_t y, int16_t z)
@@ -1392,6 +1430,8 @@ static inline int wide2d_batch0(const struct f3d_mtx *mp, const double (*v)[3], 
             g_wide_vt = d;
         else
             g_w2s.mask = wide2d_is_mask(&g_w2s.fr, g_w2s.fr.i - 1);
+        if (!big && !g_w2s.mask && (d = wide2d_corner(&g_w2s.fr, g_w2s.fr.i - 1)) != 0)
+            g_wide_vt = d;
         g_w2.ortho_sq++;
         g_sq2d = 1;
         return 1;
@@ -2224,6 +2264,25 @@ static inline uint32_t wide2d_mix(const struct wide2d_src *s)
     }
     return 0;
 }
+/* A quarter of a round wipe: a black rectangle whose texture is its cover (nothing but the texel's alpha is used, the colour is 0), clamped,
+ * from its outer end, where the texture starts, to the circle's middle. The rest of the picture beside it is black as well, by fills that
+ * end where the quarter does: squeezed, it left the scene in sight between the two, and at the sides before there are any fills (the end of
+ * Conker's opening). Its outer end goes on to the picture's side, where the clamp keeps the texture's black edge. Returns 0 when it is
+ * something else, 1 the left half, 2 the right. */
+static inline int wide2d_wipe(const struct wide2d_win *w, int xl, int yl, int xh, int yh, uint32_t w1, uint32_t h1, int dsdx, uint32_t omh)
+{
+    const uint32_t *d = g_w2s.td[w1 >> 24 & 7];
+    const int s = (int16_t)(h1 >> 16), z = (int)(g_w2s.tz[w1 >> 24 & 7] >> 12 & 0xfff) * 8;       /* (10.5) */
+    const int end = s + (int)((int64_t)dsdx * (xh - xl) / 128);
+    if ((omh >> 20 & 3) || !g_cc_seen || !dsdx || xh - xl < 32 || yh - yl < 32
+        || (g_cc0 & 0x1ef) != 0x1ef || (g_cc1 >> 24 & 15) != 15 || (g_cc1 >> 6 & 7) != 7       /* (colour: 0 - 0) x 0 + 0 */
+        || (g_cc1 >> 18 & 0x3f) != 0x3f || (g_cc1 >> 3 & 7) != 7 || (g_cc1 & 7) != 1            /* (alpha: the texel's) */
+        || (d[1] >> 8 & 3) != 2)
+        return 0;
+    if (dsdx > 0)
+        return s - z <= 64 || xl <= w->l ? 1 : 0;       /* (cut at the picture's side it starts further on) */
+    return end - z <= 64 || xh >= w->r ? 2 : 0;
+}
 static inline int wide2d_rect0(void *ctx, wide_emit_fn emit, uint32_t w0, uint32_t w1, uint32_t h1, uint32_t h2, uint32_t dm_omh, uint32_t dm_oml, const struct wide2d_src *src)
 {
     unsigned xh = (w0 >> 12) & 0xfff, yh = w0 & 0xfff, xl = (w1 >> 12) & 0xfff;
@@ -2252,6 +2311,21 @@ static inline int wide2d_rect0(void *ctx, wide_emit_fn emit, uint32_t w0, uint32
     w = wide2d_window();
     wide2d_part(&w);
     c = w.c; W = w.r - w.l;                              /* the centre, 10.2 */
+    if ((w0 >> 24) == 0xe4 && !(w1 & 0x80000000u) && xh > xl && !g_w2_keep) {
+        const int half = wide2d_wipe(&w, (int)xl, (int)(w1 & 0xfff), (int)xh, (int)yh, w1, h1, dsdx, omh);
+        if (half) {
+            const int64_t nd = ((int64_t)dsdx << 16) / g_wide_k, x0 = wide2d_x((int)xl, c), x1 = wide2d_x((int)xh, c);
+            int64_t l = half == 1 && x0 > w.l ? w.l : (x0 + 2) & ~3, r = half == 2 && x1 < w.r ? w.r : (x1 + 2) & ~3, s;
+            if (l < 0) l = 0;
+            if (r > 0xfff) r = 0xfff;
+            if (r <= l) return 0;                       /* (all of it left of the picture) */
+            s = (int16_t)(h1 >> 16) + (l - x0) * nd / 128;
+            s = s > 32767 ? 32767 : s < -32768 ? -32768 : s;
+            g_w2.rect_sq++;
+            return emit(ctx, (w0 & 0xff000fffu) | (uint32_t)r << 12, (w1 & 0xff000fffu) | (uint32_t)l << 12)
+                || emit(ctx, (uint32_t)(uint16_t)s << 16 | (h1 & 0xffff), (uint32_t)(uint16_t)(nd > 32767 ? 32767 : nd < -32768 ? -32768 : nd) << 16 | (h2 & 0xffff));
+        }
+    }
     /* (a lamp's glow that begins left of the picture: Perfect Dark) */
     if (g_w2s.past && xl >= 0xc00 && !copy && !fill && !(w1 & 0x80000000u)) {
         const int flip = (w0 >> 24) == 0xe5, l = (int)xl - 0x1000, r = xh >= 0xc00 ? (int)xh - 0x1000 : (int)xh;     /* (flipped: T steps along x) */

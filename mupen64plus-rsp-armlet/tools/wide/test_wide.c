@@ -1009,6 +1009,47 @@ static void layout(void)
     ncap = 0; fillrect(202, 152, 320, 240); CHECK(CR(0) == 320 && CL(0) > 185, "a wipe's right corner: %.2f..%.2f", CL(0), CR(0));
     ncap = 0; fillrect(0, 20, 117, 60); CHECK(CL(0) > 30, "a box beside the picture: %.2f..%.2f", CL(0), CR(0));
     g_w2s.lr[2] = 0;
+    /* a round wipe of four quarters, each a black rectangle under its texture's cover: their outer ends go on to the picture's sides, and the
+     * circle keeps its shape about where its middle was (the end of Conker's opening: 2..290 of 292) */
+    {
+        const uint32_t c0 = g_cc0, c1 = g_cc1, t0 = g_w2s.td[0][0], t1 = g_w2s.td[0][1], z0 = g_w2s.tz[0]; const int cs = g_cc_seen;
+        game(292, 2, 0, 290, 216); mode(0);
+        g_cc_seen = 1; g_cc0 = 0xfcffffffu; g_cc1 = 0xfffff3f9u; g_w2s.td[0][0] = 0xf5881000u; g_w2s.td[0][1] = 0x00098260u; g_w2s.tz[0] = 0xf2002002u;
+#define WIPE(l, t, r, b, st, dd) (ncap = 0, wide2d_rect(0, capture, W0(0xe4, r, b), W1(l, t), (st), (dd), g_omh, g_oml, 0))
+        const double m = 146 + (189 - 146) * .75;       /* 178.25 */
+        WIPE(189, 66, 275, 152, 0x0819081eu, 0xfcffu << 16 | 0xfcffu); CHECK(ncap == 2 && fabs(CL(0) - m) <= .5 && CR(0) == 290, "a wipe's right half: %.2f..%.2f", CL(0), CR(0));
+        CHECK((int16_t)(cap[1][1] >> 16) == -1025 && abs((int16_t)(cap[1][0] >> 16) - 0x819) <= 16, "its texture: %d by %d", (int16_t)(cap[1][0] >> 16), (int16_t)(cap[1][1] >> 16));
+        WIPE(103, 66, 189, 152, 0x0006081eu, 0x0301u << 16 | 0xfcffu); CHECK(ncap == 2 && CL(0) == 2 && fabs(CR(0) - m) <= .5, "a wipe's left half: %.2f..%.2f", CL(0), CR(0));
+        { const double s = (int16_t)(cap[1][0] >> 16) / 32. + (m - CL(0)) * (int16_t)(cap[1][1] >> 16) / 1024.; CHECK(fabs(s - 0x819 / 32.) < 1, "its texture at the middle: %.2f", s); }
+        WIPE(0, 0, 189, 66, 0x009b0560u, 0x013fu << 16 | 0x013fu); CHECK(CL(0) == 2 && fabs(CR(0) - m) <= .5, "a wipe's left half, cut at the side: %.2f..%.2f", CL(0), CR(0));
+        g_w2s.td[0][1] = 0x00098060u;                   /* (a texture that repeats) */
+        WIPE(103, 66, 189, 152, 0x0006081eu, 0x0301u << 16 | 0xfcffu); CHECK(CL(0) > 110, "a black sprite that repeats: %.2f..%.2f", CL(0), CR(0));
+        g_w2s.td[0][1] = 0x00098260u; g_cc1 = 0xfffcf279u;
+        WIPE(103, 66, 189, 152, 0x0006081eu, 0x0301u << 16 | 0xfcffu); CHECK(CL(0) > 110, "a sprite with a colour: %.2f..%.2f", CL(0), CR(0));
+        g_cc1 = 0xfffff3f9u;
+        WIPE(120, 66, 126, 80, 0x00000000u, 0x0400u << 16 | 0x0400u); CHECK(CL(0) > 120, "a letter's shadow: %.2f..%.2f", CL(0), CR(0));
+#undef WIPE
+        g_cc_seen = cs; g_cc0 = c0; g_cc1 = c1; g_w2s.td[0][0] = t0; g_w2s.td[0][1] = t1; g_w2s.tz[0] = z0;
+    }
+    /* the round corners of a screen, one piece each, stay in the picture's corners; three of them, or a pair of gauges, don't (Donkey Kong 64's demos) */
+    {
+        static const struct tr co[4] = { { -2, -2, 126, 126 }, { 194, -2, 322, 126 }, { 194, 114, 322, 242 }, { -2, 114, 126, 242 } };
+        struct wide2d_piece pc[4]; struct wide2d_run r = g_w2s.fr;
+        game(320, 10, 10, 309, 229);
+        for (int m = 3; m <= 4; m++) {
+            g_w2s.fr.np = m;
+            for (int i = 0; i < 4; i++) { pc[i].l = (int16_t)(co[i].l * 4); pc[i].r = (int16_t)(co[i].r * 4); pc[i].t = (int16_t)(co[i].t * 4); pc[i].b = (int16_t)(co[i].b * 4); pc[i].id = (uint16_t)(i + 2); g_w2s.fr.p[i] = pc[i]; }
+            for (int i = 0; i < 4; i++) {
+                const int e = wide2d_corner(&g_w2s.fr, i + 2), x = i == 1 || i == 2 ? pc[i].r : pc[i].l;
+                if (m == 3) CHECK(!e, "a frame of three corners moved %d", e);
+                else CHECK(e && wide2d_x(x, wide2d_window().c) + e == x, "a screen's corner %d ends at %.2f, not %.2f", i, (wide2d_x(x, wide2d_window().c) + e) / 4., x / 4.);
+            }
+        }
+        g_w2s.fr = r; g_wide_vt = 0;
+        for (int i = 0; i < 4; i++) { q[i].l = co[i].l + (i == 0 || i == 3 ? 2 : -2); q[i].r = co[i].r + (i == 0 || i == 3 ? 2 : -2); q[i].t = co[i].t + (i < 2 ? 2 : -2); q[i].b = co[i].b + (i < 2 ? 2 : -2); }
+        game(320, 0, 0, 320, 240); d = flats(q, 4, 2, 0, 0); CHECK(d == 0 && g_wide_vt < -100, "a screen's four corners: %d kept, the last moved %d", d, g_wide_vt);
+        g_wide_vt = 0;
+    }
     /* two halves of a portrait meet at a whole pixel, no part-covered pixel between them (Mario Kart 64's player select) */
     g_wide_edge = 0; game(320, 0, 0, 320, 240); { static const double x[3] = { 231, 263, 295 }; for (int i = 0; i < 2; i++) { q[i].l = x[i]; q[i].r = x[i + 1]; q[i].t = 63; q[i].b = 95; } }
     run(q, 2, 1, 1024, 0x05000000u); CHECK(sent[0][1] == sent[1][0] && sent[1][0] == 238, "a portrait's halves: %.2f and %.2f", sent[0][1], sent[1][0]);
