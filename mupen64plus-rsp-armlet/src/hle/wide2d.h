@@ -108,10 +108,14 @@ static inline uint32_t wide2d_fine_px(uint32_t h1, int64_t *nxl, int64_t nxh, in
 }
 
 /* Its last upscaled row stays in the texel row its last N64 one shows: a rectangle a quarter of a row down whose T starts a quarter of a texel up
- * showed the row past it (Wipeout 64's energy meter: a dashed line below it). Not when the first row would then show the one before its first */
+ * showed the row past it (Wipeout 64's energy meter: a dashed line below it). Not when the first row would then show the one before its first.
+ * An image stored upside down (T goes up a texel a row): from the end of its first texel row, or each upscaled row showed the next one and the
+ * last the row past the image (Rush 2's menu panels: thin dashed lines beside and between them) */
 static inline uint32_t wide2d_fine_t(uint32_t h1, int yl, int yh, int dt)
 {
     const int u = (int)joey64_rdp_upscaling(), y0 = yl >> 2, t = (int16_t)h1;
+    if (dt == -1024 && u > 1)
+        return (h1 & 0xffff0000u) | (uint16_t)(t | 31);
     const int last = t + (int)((int64_t)(2 * ((yh * u + 3) / 4 - y0 * u) - 1) * dt / (64 * u)), own = ((t + ((yh - 1) / 4 - y0) * dt / 32) | 31), over = last - own;
     return dt > 0 && yh > yl && over > 0 && over <= dt / (64 * u) + 1 && t + dt / (64 * u) - over >= (t & ~31) ? (h1 & 0xffff0000u) | (uint16_t)(t - over) : h1;
 }
@@ -2438,8 +2442,11 @@ static inline int wide2d_rect0(void *ctx, wide_emit_fn emit, uint32_t w0, uint32
     /* (as wide as the picture but well inside one side and past the other: a line of text in a wide texture, Bomberman 64's pause page) */
     /* (N64_WIDE_BAR=2: a low strip from side to side over the 3D is a piece of a frame drawn in strips, and the texts in it are squeezed: Excitebike 64's page before a race) */
     const int strip = g_wide_bar == 2 && !fill && (int)(xh - xl) >= W * 9 / 10 && ((int)yh - (int)(w1 & 0xfff)) * 8 < w.b - w.t && (g_wide2d_cur || wide2d_over());
+    /* (one colour over all a camera shows, in a picture with a border of its own: the shade behind Rocket - Robot on Wheels' pause menu, 284 of 320 wide) */
+    const int shade = (g_wide2d_cur || wide2d_over()) && !copy && !fill && !h2 && g_w2s.vp_sx > 0 && g_w2s.vp_sx * 2 * 4 >= W * 3 && abs((int)xl - (g_w2s.vp_tx - g_w2s.vp_sx)) <= 8
+        && abs((int)xh - (g_w2s.vp_tx + g_w2s.vp_sx)) <= 8 && ((int)yh - (int)(w1 & 0xfff)) * 4 >= (w.b - w.t) * 3;
     if (strip) layer = 0;
-    else if (fill || ((int)(xh - xl) + (copy ? 4 : 0) >= W * 9 / 10 && !((int)xl > w.l + W / 12 && (int)xh > w.r + W / 24))) {
+    else if (fill || shade || ((int)(xh - xl) + (copy ? 4 : 0) >= W * 9 / 10 && !((int)xl > w.l + W / 12 && (int)xh > w.r + W / 24))) {
         if (g_w2s.past && !fill && !copy && (int)yh - (int)(w1 & 0xfff) == 4) {
             if (g_w2s.lna != g_w2s.ca) { g_w2s.lna = g_w2s.ca; g_w2s.ln = 0; }
             if (!g_w2s.ln || g_w2s.lny != (int)(w1 & 0xfff)) { g_w2s.ln++; g_w2s.lny = (int)(w1 & 0xfff); }

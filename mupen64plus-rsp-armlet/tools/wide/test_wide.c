@@ -760,6 +760,15 @@ static void layout(void)
                     CHECK(yl != 765 || was - own != 1 || t0 != -8 || last == own, "%dx, y %d, %d high, T %d: a row past the last", u, yl, h, t0);
                     CHECK(t == t0 || floor(t / 32.0 + (first + .5) / u) >= floor(t0 / 32.0), "%dx, y %d, %d high, T %d: a row before the first", u, yl, h, t0);
                 }
+    /* the same for an image stored upside down: each upscaled row shows the texel row its N64 row does, and none past the image */
+    for (g_test_up = 2; g_test_up <= 8; g_test_up++)
+        for (int h = 1; h <= 16; h++) {
+            const int u = (int)g_test_up, t = (int16_t)wide2d_fine_t((uint16_t)((h - 1) * 32), 400, 400 + h * 4, -1024);
+            for (int k = 0; k < h * u; k++) {
+                const int row = (int)floor(t / 32.0 - (k + .5) / u);
+                CHECK(row == h - 1 - k / u, "%dx, upside down, %d high: row %d shows %d (want %d)", u, h, k, row, h - 1 - k / u);
+            }
+        }
     /* filtered and smaller than its texels: the first and last upscaled pixels read what the first and last N64 pixels do at 4:3 */
     for (g_test_up = 2; g_test_up <= 8; g_test_up++)
         for (int64_t l = 400; l < 404; l++)
@@ -1763,6 +1772,18 @@ static void game_rules(void)
         CHECK(((f1 >> 12 & 0xfff) == 576) == on, "a column of a wipe, rule %d: from %u", on, f1 >> 12 & 0xfff);
     }
     g_wide_bar = 0;
+    for (int kind = 0; kind < 4; kind++) {              /* a shade over all a camera 287 wide shows; one with a texture; one that ends short of the view; one before the 3D */
+        memset(&g_w2s, 0, sizeof(g_w2s)); g_wide2d_cur = 1;
+        g_w2s.vp_sx = 574; g_w2s.vp_tx = 640; g_w2s.vp_sy = 424; g_w2s.vp_ty = 480;
+        wide2d_pass(0, capture, 0xff10013fu, 0x100000); wide2d_pass(0, capture, 0xed000000u, 0x005003c0u);
+        g_wide2d_cur = kind != 3; g_w2s.world = 0;
+        ncap = 0;
+        wide2d_rect(0, capture, 0xe4000000u | 1208u << 12 | 904u, (kind == 2 ? 120u : 72u) << 12 | 56u, 0, kind == 1 ? step : 0, 0, 0, 0);
+        int at = 0;
+        while (at < ncap - 1 && cap[at][0] >> 24 != 0xe4) at++;
+        const int l = cap[at][1] >> 12 & 0xfff, r = cap[at][0] >> 12 & 0xfff;
+        CHECK(ncap && (l == 72 && r == 1208) == !kind, "a shade as wide as the view, kind %d: %d..%d", kind, l, r);
+    }
     for (int on = 0; on < 2; on++) {
         memset(&g_w2s, 0, sizeof(g_w2s)); g_wide2d_cur = 1;
         wide2d_pass(0, capture, 0xff10013fu, 0x100000); wide2d_pass(0, capture, 0xed000000u | 640u << 12, 0x005001e0u);     /* the right upper quarter */
