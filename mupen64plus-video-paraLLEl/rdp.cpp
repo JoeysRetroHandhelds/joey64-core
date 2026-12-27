@@ -8159,7 +8159,10 @@ struct Shaders
 	void stop() { proc->drop_shaders(); }
 };
 static std::atomic<bool> wanted{false};
-static RDP::SwitchWaiter<Shaders, CommandProcessorFlags> waiter;
+// A hidden pack can still own a bank, but the replacement renderer
+// parks it. A visibility change must invalidate even an already-ready choice.
+using Target = std::pair<CommandProcessorFlags, bool>;
+static RDP::SwitchWaiter<Shaders, Target> waiter;
 static RDP::SwitchPoint point;
 static uint32_t blends = 0; // the depth blends this play has drawn, over every renderer
 
@@ -8186,12 +8189,16 @@ static void clear()
 	blends = 0;
 }
 
-static unique_ptr<Shaders> make(CommandProcessorFlags flags)
+static unique_ptr<Shaders> make(Target target)
 {
 	const double start = now_ms();
 	unique_ptr<Shaders> s(new Shaders);
-	s->proc.reset(new CommandProcessor(*frontend, flags));
+	s->proc.reset(new CommandProcessor(*frontend, target.first));
 	renderers_made.fetch_add(1, std::memory_order_relaxed);
+	// Width is fixed until the next pack init. Growth on the command
+	// thread swaps the image handle and changes height, never width.
+	if (target.second && !s->proc->match_pack_programs(TexPack::image.width != 0))
+		return {};
 	blends |= frontend->used_blends();
 	unsigned needed, rest;
 	const bool queued = s->proc->queue_shaders(blends, needed, rest);
@@ -8216,13 +8223,19 @@ static bool ready()
 		waiter.cancel(now_ms(), note);
 		return false;
 	}
-	// A texture pack has shaders of its own, set after the renderer is made: at once, as before.
-	if (limit <= 0 || !wanted.load(std::memory_order_relaxed) || frontend->has_texpack())
+	// N64_SWITCH_WAIT_PACK=0 restores the immediate pack switch.
+	// The app can still bypass all waits (e.g. fast-forward).
+	static const bool wait_pack = [] {
+		const char *e = getenv("N64_SWITCH_WAIT_PACK");
+		return !e || strcmp(e, "0") != 0;
+	}();
+	if (limit <= 0 || !wanted.load(std::memory_order_relaxed) || (!wait_pack && frontend->has_texpack()))
 	{
 		waiter.cancel(now_ms(), note);
 		return true;
 	}
-	return waiter.poll(frontend_flags(), now_ms(), double(limit), make, note) &&
+	const Target target(frontend_flags(), frontend->has_texpack() && TexPack::pick.shown);
+	return waiter.poll(target, now_ms(), double(limit), make, note) &&
 	       !Vulkan::joey_gpu_lost().load(std::memory_order_relaxed);
 }
 }
@@ -8238,9 +8251,11 @@ static bool apply_upscaling_change(bool new_picture)
 	const bool here = SwitchWait::point.at(taken_back, new_picture);
 	if (taken_back)
 		return false;
-	const bool scale = SwitchWait::ready();
-	if (!here || !(scale || TexPack::pick_waits()) || !frontend || Vulkan::joey_gpu_lost().load(std::memory_order_relaxed))
+	if (!here || !frontend || Vulkan::joey_gpu_lost().load(std::memory_order_relaxed))
+	{
+		SwitchWait::ready(); // keep polling, including cancellation on repeat frames
 		return false;
+	}
 	bool other = false, pack = false;
 	uint32_t asked = 0;
 	if (TexPack::pick_waits())
@@ -8256,11 +8271,15 @@ static bool apply_upscaling_change(bool new_picture)
 				Itp::drop_points(true);
 #endif
 		}
-		if (!pack && !scale)
-		{
+	}
+	// Poll after taking the pick, so the target is the bank init() will
+	// use. A new pack already requires a rebuild and takes the scale along.
+	const bool scale = !pack && SwitchWait::ready();
+	if (!scale && !pack)
+	{
+		if (asked)
 			TexPack::pick_finished(asked);
-			return false;
-		}
+		return false;
 	}
 	SwitchWait::blends |= frontend->used_blends();
 	if (!AGuard::fwd_pending.empty())

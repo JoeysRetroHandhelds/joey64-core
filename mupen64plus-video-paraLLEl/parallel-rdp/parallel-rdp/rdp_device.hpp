@@ -136,6 +136,7 @@ public:
 	// no picture memory; [running]'s buffers are borrowed until queue_shaders returns. Then shaders_ready, shaders_done and
 	// drop_shaders are the only calls. Its end waits for the pipeline in hand, so it goes once shaders_done says so.
 	CommandProcessor(CommandProcessor &running, CommandProcessorFlags flags);
+	bool match_pack_programs(bool image);
 	bool queue_shaders(uint32_t blends, unsigned &needed, unsigned &rest);
 	bool shaders_ready() const { return renderer.shaders_ready(); }
 	bool shaders_done() const { return renderer.shaders_done(); }

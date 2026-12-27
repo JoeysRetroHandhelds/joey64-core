@@ -166,7 +166,8 @@ public:
 	// Joey64 texture packs. set_texpack: the TEXPACK shaders and the replacement texel buffer (RGBA8, host-visible,
 	// written by the pack loader); with both set, every draw runs the TEXPACK shaders. set_tile_replace: the replacement
 	// the next draws use for this tile (present false = none); it rides in the tile's TileInfo (load_tile_info.h).
-	void set_texpack(const TexpackShaderBank *bank, Vulkan::BufferHandle texels, Vulkan::LinearHostImageHandle image);
+	void set_texpack(const TexpackShaderBank *bank, Vulkan::BufferHandle texels, Vulkan::LinearHostImageHandle image,
+	                 bool image_programs_only = false);
 	void set_tile_replace(uint32_t tile, bool present, uint32_t offset, uint32_t size, uint32_t orig, bool mips = false);
 	bool tile_replaced(uint32_t tile) const { return tile_replace[tile & 7].bits[3] != 0; }
 	const TileInfo &get_tile(uint32_t tile) const { return tiles[tile & 7]; }
@@ -327,6 +328,7 @@ private:
 	unsigned blend_seen = 0;
 	const ShaderBank *shader_bank = nullptr;
 	const TexpackShaderBank *texpack_bank = nullptr;
+	bool pack_image_programs_only = false; // shaders-only processor has no image to bind
 	Vulkan::BufferHandle texpack_texels;
 	Vulkan::LinearHostImageHandle texpack_image; // set: the _img shaders sample it at binding 13 instead
 	struct TileReplace

@@ -224,6 +224,27 @@ CommandProcessor::CommandProcessor(CommandProcessor &running, CommandProcessorFl
 	init_renderer();
 }
 
+// SwitchWait, before listing pipelines. Resolve against the new scale (including
+// the arbitrary-scale bank), without allocating or retaining any pack storage.
+bool CommandProcessor::match_pack_programs(bool image)
+{
+#ifdef PARALLEL_RDP_SHADER_DIR
+	(void)image;
+	return false;
+#else
+	if (!shaders_only || !is_supported || texpack_bank)
+		return false;
+	Vulkan::ResourceLayout layout;
+	BankDevice bank_device{device, renderer.sample_major(), renderer.get_upscale().any()};
+	texpack_bank.reset(new TexpackShaderBank(bank_device, layout, [&](const char *name, const char *define) -> int {
+		return renderer.resolve_shader_define(name, define);
+	}));
+	renderer.set_texpack(texpack_bank.get(), {}, {}, image);
+	LOGI("SwitchWait: pack programs (%s).\n", image ? "image" : "buffer");
+	return true;
+#endif
+}
+
 bool CommandProcessor::queue_shaders(uint32_t blends, unsigned &needed, unsigned &rest)
 {
 	needed = rest = 0;

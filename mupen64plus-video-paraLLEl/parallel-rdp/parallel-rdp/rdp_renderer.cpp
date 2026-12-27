@@ -150,8 +150,9 @@ static void tag_texpack_bank(Vulkan::Device *device, const TexpackShaderBank *ba
 }
 
 void Renderer::set_texpack(const TexpackShaderBank *bank, Vulkan::BufferHandle texels,
-                           Vulkan::LinearHostImageHandle image)
+                           Vulkan::LinearHostImageHandle image, bool image_programs_only)
 {
+	pack_image_programs_only = image_programs_only;
 	tag_texpack_bank(device, bank);
 	texpack_bank = bank;
 	texpack_texels = std::move(texels);
@@ -7946,7 +7947,7 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 
 		if (!caps.ubershader)
 		{
-			cmd.set_program(texpack_bank ? (texpack_image ? texpack_bank->rasterizer_img : texpack_bank->rasterizer) :
+			cmd.set_program(texpack_bank ? ((texpack_image || pack_image_programs_only) ? texpack_bank->rasterizer_img : texpack_bank->rasterizer) :
 			                shader_bank->rasterizer);
 			const uint32_t scale_any_bits = raster_scale_any_bits(upscaled != 0);
 			cmd.set_specialization_constant_mask(scale_any_bits ? 0x87 : 7);
@@ -7959,7 +7960,7 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 		}
 
 		if (caps.ubershader)
-			cmd.set_program(texpack_bank ? (texpack_image ? texpack_bank->ubershader_img : texpack_bank->ubershader) :
+			cmd.set_program(texpack_bank ? ((texpack_image || pack_image_programs_only) ? texpack_bank->ubershader_img : texpack_bank->ubershader) :
 			                shader_bank->ubershader);
 		else
 			cmd.set_program(upscaled != 0 ? upscaled_blend() : shader_bank->depth_blend);
@@ -8159,7 +8160,7 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 	static const bool raster_first = [] { const char *e = getenv("N64_RDP_RASTER_FIRST"); return !(e && e[0] == '0'); }();
 	if (raster_first && !caps.ubershader)
 	{
-		const Vulkan::Program *r = texpack_bank ? (texpack_image ? texpack_bank->rasterizer_img : texpack_bank->rasterizer) :
+		const Vulkan::Program *r = texpack_bank ? ((texpack_image || pack_image_programs_only) ? texpack_bank->rasterizer_img : texpack_bank->rasterizer) :
 		                           shader_bank->rasterizer;
 		std::stable_partition(list.begin(), list.end(),
 		                      [r](const Vulkan::DeferredPipelineCompile &c) { return c.program == r; });
