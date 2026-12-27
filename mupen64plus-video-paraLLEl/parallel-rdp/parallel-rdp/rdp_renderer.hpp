@@ -390,7 +390,7 @@ private:
 	TileCover cover;
 	unsigned cover_px = 0; // a cell's side in native pixels, 0: off
 	uint64_t cover_count[4] = {}; // passes, passes with a list, CPU ns (N64_RDP_TILE_HIDE=2), primitives
-	unsigned cover_rest = 0, cover_next_rest = 256, cover_look = 32, cover_seen = 0;
+	unsigned cover_rest = 0, cover_look = 32, cover_seen = 0;
 	uint64_t cover_from[2] = {};
 	void next_tile_cover();
 	bool cover_on() const { return cover_px && !cover_rest; }

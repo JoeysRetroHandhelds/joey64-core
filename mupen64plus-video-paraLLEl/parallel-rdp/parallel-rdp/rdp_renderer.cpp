@@ -4414,7 +4414,6 @@ void Renderer::init_tile_hide()
 			cover.log2 = Util::trailing_zeroes(cover_px);
 			cover.between = caps.upscaling > 1;
 			cover_rest = cover_seen = 0;
-			cover_next_rest = 256;
 			cover_look = 32;
 			cover_from[0] = cover_from[1] = 0;
 			lean_hide_program = program;
@@ -4453,7 +4452,8 @@ void Renderer::submit_coarse_clear(Vulkan::CommandBuffer &cmd, bool upscale)
 	cmd.end_region();
 }
 
-// As the tile hide list: a game with little to leave out rests, twice as long each time, with a shorter look in between.
+// A game with little to leave out rests, but never for long: a heavy scene can start at any time (an eighth of the passes
+// or so are looked at while it does).
 void Renderer::next_tile_cover()
 {
 	cover.reset();
@@ -4464,12 +4464,7 @@ void Renderer::next_tile_cover()
 		const uint64_t jobs = cover.jobs - cover_from[0], gone = cover.sure_jobs + cover.check_jobs - cover_from[1];
 		const bool little = gone * 25 < jobs;
 		if (little)
-		{
-			cover_rest = cover_next_rest;
-			cover_next_rest = std::min(cover_next_rest * 2, 2048u);
-		}
-		else
-			cover_next_rest = 256;
+			cover_rest = 64;
 		cover_look = little ? 8 : 32;
 		cover_seen = 0;
 		cover_from[0] = cover.jobs;
