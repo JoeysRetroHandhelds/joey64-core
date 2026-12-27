@@ -4054,8 +4054,10 @@ namespace
 
 void Renderer::set_single_bank(unsigned bank)
 {
-	const char *env = getenv("N64_RDP_SINGLE_FALLBACK");
-	single_enabled = env && !strcmp(env, "1");
+	// N64_RDP_SINGLE_FALLBACK_AT=<factors> as N64_RDP_LEAN_AT: at these scales. The app sets it by GPU (GpuRules).
+	// N64_RDP_SINGLE_FALLBACK=0/1 forces it.
+	const char *env = getenv("N64_RDP_SINGLE_FALLBACK"), *at = getenv("N64_RDP_SINGLE_FALLBACK_AT");
+	single_enabled = env && *env ? *env == '1' : at && *at && joey_scale_listed(at, caps.scale.x, caps.scale.y);
 	single_bank = bank;
 	if (single_enabled)
 		LOGI("single fallback: enabled, bank %u, after 120 scanouts\n", bank);
