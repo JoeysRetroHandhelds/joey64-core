@@ -6746,6 +6746,10 @@ static unsigned st_held_us, st_held_n;
 static void create()
 {
 	ItpPack::forget();
+	// A real picture still to be shown after a generated one was drawn by the renderer before (a new resolution, with no texture
+	// pack for pack_ends to see): the new one has it at native size only. The generated picture stays until the game's next one.
+	const bool held_real = force_next;
+	force_next = next_point = false;
 	CommandProcessorFlags flags = upscale_flags(active_upscaling) | COMMAND_PROCESSOR_FLAG_SECOND_BIT;
 	if (active_upscaling > 1 && super_sampled_read_back)
 		flags |= COMMAND_PROCESSOR_FLAG_SUPER_SAMPLED_READ_BACK_BIT;
@@ -6778,7 +6782,8 @@ static void create()
 	for (auto &b : batches) b.release();
 	pending_count = pending_index = pending_due = pending_total = 0;
 	pending_seq = 0;
-	log_cb(RETRO_LOG_INFO, "interp: second parallel-RDP made (%s).\n", upscale_name(active_upscaling).c_str());
+	log_cb(RETRO_LOG_INFO, "interp: second parallel-RDP made (%s)%s.\n", upscale_name(active_upscaling).c_str(),
+	       held_real ? ", the real picture still to be shown dropped" : "");
 }
 
 static void log_stats()
