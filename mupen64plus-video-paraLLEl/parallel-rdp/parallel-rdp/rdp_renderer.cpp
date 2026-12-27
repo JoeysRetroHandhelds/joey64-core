@@ -2661,7 +2661,7 @@ void Renderer::draw_shaded_primitive(TriangleSetup &setup, const AttributeSetup 
 
 	const auto derived = build_derived_attributes(attr);
 	stream.derived_setup.add(derived);
-	if (hide_program && !hide_rest)
+	if (hide_program && !hide_rest && !skip_hide_add)
 	{
 		const auto t0 = hide_time ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
 		const bool pd = constants.use_prim_depth;
@@ -4468,6 +4468,10 @@ void Renderer::init_tile_hide()
 		}
 		LOGI("tile cover: %s, cells of %u native pixels, scale %u\n", cover_px ? "on" : "not used", cover_px, caps.upscaling);
 	}
+	const char *skip = getenv("N64_RDP_SKIP_HIDE_ADD");
+	skip_hide_add = cover_px && skip && skip[0] == '1' && !skip[1];
+	if (skip_hide_add)
+		LOGI("tile hide: takes nothing beside the tile cover (N64_RDP_SKIP_HIDE_ADD)\n");
 	LOGI("tile hide: %s (subgroup %d, 32-bit storage %d), scale %u%s%s%s\n", hide_program ? "on" : "failed", int(sg), int(ns), caps.upscaling,
 	     caps.upscaling == 1 ? "" : joey_up_flat ? ", flat" : ", paged", sample_major() ? ", sample-major" : "",
 	     caps.super_sample_readback ? ", super-sampled read-back" : "");
@@ -4792,7 +4796,12 @@ void Renderer::submit_tile_binning_combined(Vulkan::CommandBuffer &cmd, bool ups
 	cmd.set_specialization_constant(0, subgroup_size);
 	// A resting or empty list leaves the little-core devices' own path as it is.
 	if (cover_on() && !recording_deferred)
+	{
+		const auto t0 = hide_time ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
 		cover.finish(fb.width);
+		if (hide_time)
+			cover_count[2] += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+	}
 	const bool listed = cover_on() && cover.any && !upscale && rg353_bin && hide_program && submit_tile_hide(cmd, upscale);
     if (rg353_bin && !upscale && !recording_deferred && rg353_count && !listed)
         rg353_union();
