@@ -2253,6 +2253,14 @@ static void pgo_flush(void)
         rename(tmp, final_path);
 }
 
+/* Joey64: frames that are thrown away or run again, whose sound stays out of the converter (more at sound_side) */
+static uint32_t sound_frame, sound_newest; /* this frame; the newest one that wasn't an extra one */
+static int sound_ahead, sound_discarded;   /* muted frames from here on go back to the run-ahead state; this frame */
+/* Run-ahead takes a state, runs muted frames and loads it. RetroArch's preemptive frames ask for the same context but take
+ * one every frame and load one only when a button changes: a muted frame of theirs is a real one. */
+static int sound_runahead = 1, sound_state_open, sound_unheard; /* it is run-ahead; not loaded yet; nothing heard since */
+static void sound_frame_start(void);
+static void sound_new_moment(void);
 void retro_run (void)
 {
     libretro_swap_buffer = false;
@@ -2292,7 +2300,9 @@ void retro_run (void)
     /* Joey64: a cheat turned off since the last frame: put back what it changed */
     cheat_undo_removed(&g_cheat_ctx, &g_dev.r4300);
 
+    sound_frame_start();
     co_switch(game_thread);
+    sound_discarded = 0; /* a save that runs on to where it can be taken: that sound is the next heard frame's */
 
     /* N64_RDP_ADAPT (dev switch): dento's sleepTime, game time against wall time since the last reset, once a frame. A frame
      * without video (run-ahead's hidden frames) isn't counted; out of +-50 ms (a pause, fast-forward, a state load) it starts over. */
@@ -2383,6 +2393,7 @@ void retro_reset (void)
      * sonninnos proposed this change). Cartridge saves stay (flash, SRAM, EEPROM aren't cleared by poweron).
      * Dev env N64_SOFT_RESET=1: the soft reset as before. */
     const char *soft = getenv("N64_SOFT_RESET");
+    sound_new_moment();
     if (armlet_wide_start)
         armlet_wide_start();
     cheat_originals_forget();
@@ -2447,6 +2458,67 @@ void hle_ra_state_save(void *out);
 void hle_ra_state_load(const void *in);
 static struct { int valid; uint32_t gen, task_locked, unsafe, task_intr; unsigned char rsp[2048];
    struct sp_dma sp_fifo[SP_DMA_FIFO_SIZE]; struct ai_dma ai_fifo[AI_DMA_FIFO_SIZE]; unsigned ai_format_changed; } ra_side;
+/* The sound beside every run-ahead and rollback state, whatever the RSP: the converter's rate (audio_backend_libretro.c)
+ * and the frame's number, which tells a frame that runs again from a new one. */
+#define RB_SIDE_SLOTS 64 /* states the frontend can hold at once */
+int libretro_audio_rate(void);
+void libretro_audio_rate_restore(int rate);
+static struct { uint32_t gen, frame; int rate; } sound_side[RB_SIDE_SLOTS];
+static bool ra_context(void)
+{
+   int ctx = 0;
+   return environ_cb(RETRO_ENVIRONMENT_GET_SAVESTATE_CONTEXT, &ctx) && ctx == RETRO_SAVESTATE_CONTEXT_RUNAHEAD_SAME_INSTANCE;
+}
+int libretro_audio_muted(void)
+{
+   int av = 3;
+   return environ_cb && environ_cb(RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE, &av) && !(av & 2);
+}
+int libretro_audio_discarded(void) { return sound_discarded; }
+static void sound_frame_start(void)
+{
+   const int muted = libretro_audio_muted();
+   sound_frame++;
+   if (!muted)
+      sound_ahead = sound_unheard = 0;
+   sound_discarded = muted && (sound_ahead || (int32_t)(sound_frame - sound_newest) <= 0);
+   if (!sound_discarded)
+      sound_newest = sound_frame;
+}
+static void sound_side_save(uint32_t gen)
+{
+   typeof(sound_side[0]) *s = &sound_side[gen % RB_SIDE_SLOTS];
+   s->gen = gen;
+   s->frame = sound_frame;
+   s->rate = libretro_audio_rate();
+   if (ra_context())
+   {
+      if (sound_state_open)
+         sound_runahead = 0;
+      sound_ahead = sound_runahead;
+      sound_state_open = sound_unheard = 1;
+   }
+}
+/* a state the user loads, a reset: another moment */
+static void sound_new_moment(void)
+{
+   sound_ahead = sound_state_open = 0;
+   sound_newest = sound_frame;
+}
+static void sound_side_load(uint32_t gen)
+{
+   typeof(sound_side[0]) *s = &sound_side[gen % RB_SIDE_SLOTS];
+   if (!gen || s->gen != gen) /* not one of ours */
+   {
+      sound_new_moment();
+      return;
+   }
+   if (ra_context())
+      sound_runahead = sound_state_open && sound_unheard;
+   sound_ahead = sound_state_open = 0;
+   sound_frame = s->frame;
+   libretro_audio_rate_restore(s->rate);
+}
 /* the state file holds neither the RSP's DMA queue nor the audio queue's addresses (the loader guesses those) */
 static bool ra_same_instance(void)
 {
@@ -2587,7 +2659,6 @@ static int rb_ra_context(void)
 /* What a state file leaves out (the RSP's registers and DMA queue, the audio queue, the HLE audio lists), kept for
  * each rollback state by its number (savestates_ra_gen) and put back with it: the loader's guesses changed when
  * audio interrupts came, and the games went out of step. */
-#define RB_SIDE_SLOTS 64
 extern int joey64_rsp_task_intr; /* rsp_core.c: an SP interrupt the task raised, for the coming SP event */
 static struct { uint32_t gen, task_locked, unsafe, task_intr; int rsp_ok, hle_ok; unsigned char rsp[2048];
    struct sp_dma sp_fifo[SP_DMA_FIFO_SIZE]; struct ai_dma ai_fifo[AI_DMA_FIFO_SIZE]; unsigned ai_format_changed;
@@ -2693,8 +2764,9 @@ bool retro_serialize(void *data, size_t size)
          glsm_ctl(GLSM_CTL_STATE_BIND, NULL);
       hle_ctx = ra_hle_context();
       const bool rb = !same && rb_context();
+      const bool ra = ra_context();
       savestates_ra_gen = 0;
-      if (same || hle_ctx || rb)
+      if (same || hle_ctx || rb || ra)
       {
          if (++ra_gen_next == 0) ++ra_gen_next;
          savestates_ra_gen = ra_gen_next;
@@ -2704,6 +2776,8 @@ bool retro_serialize(void *data, size_t size)
       savestates_ra_context = 0;
       ra_side.valid = 0;
       ra_hle.valid = 0;
+      if (ok && (ra || rb))
+         sound_side_save(savestates_ra_gen);
       if (ok && hle_ctx)
       {
          hle_ra_state_save(ra_hle.buf);
@@ -2817,6 +2891,10 @@ bool retro_unserialize(const void *data, size_t size)
       }
       if (ret && gen && ra_hle.valid && ra_hle.gen == gen && ra_hle_context())
          hle_ra_state_load(ra_hle.buf);
+      if (ret && (ra_context() || rb_context()))
+         sound_side_load(gen);
+      else if (ret)
+         sound_new_moment();
       if (ret && gen && rb_context())
          rb_side_load(gen);
       /* states at the frame's end are taken with no display list in part (retro_serialize): none now either */
@@ -2859,6 +2937,9 @@ bool retro_unserialize(const void *data, size_t size)
    {
       glsm_ctl(GLSM_CTL_STATE_UNBIND, NULL);
    }
+
+   if (retro_savestate_result && state_context_normal())
+      sound_new_moment();
 
    /* the load's own result (0 for another ROM's state or an incompatible version), as retro_serialize does */
    return !!retro_savestate_result;
