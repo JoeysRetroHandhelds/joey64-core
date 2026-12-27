@@ -184,6 +184,7 @@ public:
 	                           unsigned &num_urgent, unsigned &num_background);
 	// Joey64: with pre-build off, only the general rasterizers go to the worker (find_generals). False: none is missing.
 	bool build_generals_ahead();
+	void build_first_draws(); // N64_RDP_FIRST_DRAWS: at the end of the first frame
 	// Returns once the worker has built the first kind.
 	void wait_pipelines_ahead();
 	// Pre-build off (no launch wait): compile threads may go idle from load (N64_COMPILE_IDLE only).
@@ -741,6 +742,9 @@ private:
 	// queue_shaders: the blends to put first, and the hashes known_pipelines finds a game can wait for.
 	const uint32_t *wanted_blends = nullptr;
 	std::unordered_set<Util::Hash> later_pipelines;
+	bool listing_first_draws = false; // N64_RDP_FIRST_DRAWS: known_pipelines also lists the fill program
+	int first_draw_rank(const Vulkan::DeferredPipelineCompile &c) const;
+	std::vector<Vulkan::DeferredPipelineCompile> first_draw_list;
 public:
 	// Joey64 (shader-prep 1221, idea 2): more known pipelines from outside the renderer (the scan-out's), taken by the
 	// next known_pipelines() that is not native_only.
