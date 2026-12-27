@@ -3031,10 +3031,54 @@ void Renderer::update_deduced_height(const TriangleSetup &setup)
 // most), not for the most a pass may have. The binning and the blend of a pass must take the same one.
 unsigned Renderer::pass_max_prims() const
 {
-	const unsigned n = unsigned(num_triangles()), most = pass_size.prims;
-	if (!pass_size.tight || n == 0)
-		return most;
-	return std::min(most, n <= 128 ? 128u : n <= 256 ? 256u : n <= 512 ? 512u : most);
+	return pass_spacing ? pass_spacing : pass_size.prims;
+}
+
+// Sets the spacing for the pass about to be recorded: the tight one once its binning and its blends are built. Until then
+// they are asked for on the worker and the pass takes the most, which the start has built, so no draw builds any of them.
+void Renderer::pick_spacing(Vulkan::CommandBuffer &cmd, bool upscaled)
+{
+	pass_spacing = 0;
+	const unsigned n = unsigned(num_triangles());
+	const unsigned size = n <= 128 ? 0 : n <= 256 ? 1 : 2;
+	if (!pass_size.tight || n == 0 || n > 512 || (128u << size) >= pass_size.prims)
+		return;
+	pass_spacing = 128u << size;
+#ifndef PARALLEL_RDP_SHADER_DIR
+	if (caps.ubershader || caps.force_sync || !pipeline_worker)
+		return;
+	const bool same_addr = fb.addr == fb.depth_addr;
+	const uint64_t bit = uint64_t(1) << ((uint32_t(fb.fmt) * 2 + uint32_t(same_addr)) * 6 + size * 2 + uint32_t(upscaled));
+	if (spacing_built & bit)
+		return;
+	if (upscaled && !use_planes && !quad_ready() && !snap_checked)
+		init_snap();
+
+	set_tile_binning_constants(cmd, upscaled);
+	uint32_t subgroup_size = 32;
+	if (caps.subgroup_tile_binning)
+	{
+		subgroup_size = device->get_device_features().vk11_props.subgroupSize;
+		if (supports_subgroup_size_control(32, subgroup_size))
+		{
+			cmd.enable_subgroup_size_control(true);
+			cmd.set_subgroup_size_log2(true, 5, Util::trailing_zeroes(subgroup_size));
+		}
+	}
+	cmd.set_specialization_constant(0, subgroup_size);
+	bool built = program_ready(cmd, lean_program ? lean_program : shader_bank->tile_binning_combined);
+	cmd.enable_subgroup_size_control(false);
+
+	// Which of the two blends an upscaled pass takes is only known after its binning, so both have to be there.
+	set_depth_blend_constants(cmd, uint32_t(fb.fmt), same_addr, upscaled, upscaled && caps.super_sample_readback);
+	built = program_ready(cmd, upscaled ? upscaled_blend() : shader_bank->depth_blend) && built;
+	if (upscaled && snap_d && !texpack_bank)
+		built = program_ready(cmd, snap_d) && built;
+	if (built)
+		spacing_built |= bit;
+	else
+		pass_spacing = 0;
+#endif
 }
 
 bool Renderer::need_flush() const
@@ -5243,6 +5287,7 @@ void Renderer::submit_render_pass(Vulkan::CommandBuffer &cmd)
 	// pass should dominate here unless the workload is trivial.
 	if (need_render_pass)
 	{
+		pick_spacing(cmd, false);
 		if (lean_program)
 			submit_coarse_clear(cmd, false);
 		submit_span_setup_jobs(cmd, false);
@@ -5272,6 +5317,7 @@ void Renderer::submit_render_pass(Vulkan::CommandBuffer &cmd)
 
 	if (need_render_pass)
 		submit_depth_blend(cmd, need_tmem_upload ? *tmem_instances : *tmem, false, false);
+	pass_spacing = 0;
 
 	if (!caps.ubershader)
 		clear_indirect_buffer(cmd);
@@ -5322,6 +5368,7 @@ void Renderer::submit_render_pass_upscaled(Vulkan::CommandBuffer &cmd, Vulkan::B
 
 	bool need_tmem_upload = !stream.tmem_upload_infos.empty();
 
+	pick_spacing(cmd, true);
 	if (lean_program)
 		submit_coarse_clear(cmd, true);
 	submit_span_setup_jobs(cmd, true);
@@ -5364,6 +5411,7 @@ void Renderer::submit_render_pass_upscaled(Vulkan::CommandBuffer &cmd, Vulkan::B
 	}
 
 	submit_depth_blend(cmd, tmem_override ? *tmem_override : need_tmem_upload ? *tmem_instances : *tmem, true, caps.super_sample_readback);
+	pass_spacing = 0;
 	if (!caps.ubershader)
 		clear_indirect_buffer(cmd);
 
@@ -8133,10 +8181,16 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 	// build at load has them before the first draw. N64_KNOWN_GENERAL_FIRST=0: list order as before.
 	static const bool general_first = [] { const char *e = getenv("N64_KNOWN_GENERAL_FIRST"); return !(e && e[0] == '0'); }();
 	if (general_first)
+	{
+		// Right after them, waited for by nothing: the snap depth blends a game's first second draws with.
+		std::stable_partition(list.begin(), list.end(), [this](const Vulkan::DeferredPipelineCompile &c) {
+			return early_snap_blend(c);
+		});
 		std::stable_partition(list.begin(), list.end(), [this](const Vulkan::DeferredPipelineCompile &c) {
 			const bool raster = c.program && (c.program == shader_bank->rasterizer || c.program == snap_r || c.program == snap_p);
 			return raster && c.potential_static_state.spec_constant_mask == 7;
 		});
+	}
 
 	if (!native_only && !joey_extra_known.empty())
 	{
@@ -8220,6 +8274,17 @@ static long generals_wait_ms()
 	return ms;
 }
 
+// snap_d for a 16-bit picture (every game), the same with colour and depth at one address (Conker, Resident Evil 2) and for
+// an 8-bit picture (Conker). The first draws need them and built them themselves (Mali-G52 190 ms, G57 100 ms, Adreno 710
+// 90 ms each), 0.8 to 1 s after the wait. Built right after the general rasterizers they are there by then; waiting for the
+// first too made the start 40 ms (Adreno 735) to 80 ms (G57) longer.
+bool Renderer::early_snap_blend(const Vulkan::DeferredPipelineCompile &c) const
+{
+	const uint32_t *constants = c.potential_static_state.spec_constants;
+	return snap_d && c.program == snap_d &&
+	       (constants[1] == uint32_t(FBFormat::RGBA5551) || (constants[1] == uint32_t(FBFormat::I8) && constants[2] == 0));
+}
+
 unsigned Renderer::find_generals(const std::vector<Vulkan::DeferredPipelineCompile> &known)
 {
 	generals.clear();
@@ -8266,6 +8331,13 @@ bool Renderer::build_generals_ahead()
 				break;
 			}
 	pipelines_ahead_target = pipelines_pushed.load(std::memory_order_relaxed);
+	// The worker builds these after them, and nothing waits for them.
+	for (auto &item : known)
+		if (item.program && early_snap_blend(item))
+		{
+			pipelines_pushed.fetch_add(1, std::memory_order_relaxed);
+			pipeline_worker->push(std::move(item));
+		}
 	return true;
 }
 

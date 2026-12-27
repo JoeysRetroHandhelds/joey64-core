@@ -587,6 +587,9 @@ private:
 	bool deferred_overlaps(uint32_t begin, uint32_t end) const;
 	size_t num_span_jobs() const { return recording_deferred ? recording_deferred->num_spans : stream.span_info_jobs.size(); }
 	unsigned pass_max_prims() const;
+	void pick_spacing(Vulkan::CommandBuffer &cmd, bool upscaled);
+	unsigned pass_spacing = 0;  // the pass being recorded: its tight spacing, 0 = the most a pass may have
+	uint64_t spacing_built = 0; // which tight spacings have all their programs, by format, address, spacing and scale
 	PassSize pass_size; // joey/pass_size.h, for this renderer's scale
 	void init_pass_size(const RendererOptions &options);
 	const char *init_pass_slots(const RendererOptions &options);
@@ -845,6 +848,7 @@ private:
 	// The general rasterizers a start still has to build (find_generals), and launch's wait for them.
 	std::vector<std::pair<Vulkan::Program *, Util::Hash>> generals;
 	unsigned find_generals(const std::vector<Vulkan::DeferredPipelineCompile> &known);
+	bool early_snap_blend(const Vulkan::DeferredPipelineCompile &c) const; // the depth blends the first upscaled draws need
 	unsigned generals_built() const;
 	bool urgent_done() const;
 	void wait_generals();
