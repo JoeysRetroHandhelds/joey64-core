@@ -59,8 +59,14 @@ struct SamePicture
 		return is;
 	}
 
-	// Another renderer, the old one's GPU work done: its timeline starts at 0, and the old value would not be reached for long.
-	void new_renderer() { settle_until = 0; }
+	// Another renderer, the old one's GPU work done and in RDRAM, before the game goes on. [hash]: of the rows last shown, now. It
+	// is the baseline: what differs from it on the next refresh is the CPU's drawing. The old timeline means nothing any more.
+	void new_renderer(uint64_t hash)
+	{
+		last_hash = hash;
+		settle_until = 0;
+		settling = false;
+	}
 };
 }
 

@@ -16,7 +16,9 @@ struct Screen
 		r.drew = drew;
 		return seen.same(r, interpolation, timeline, [this](uint64_t v) { return landed >= v; });
 	}
-	void change_scale(uint32_t to) { r.scale = to; timeline = landed = 0; seen.new_renderer(); }
+	// [drained]: the shown rows' hash once the old renderer's work is in RDRAM
+	void new_renderer(uint64_t drained) { r.hash = drained; timeline = landed = 0; seen.new_renderer(drained); }
+	void change_scale(uint32_t to) { new_renderer(r.hash); r.scale = to; }
 };
 
 int main()
@@ -50,6 +52,28 @@ int main()
 		CHECK(s.same(true));
 		s.r.hash = 8;
 		CHECK(!s.same(true));
+	}
+	for (int scale = 1; scale <= 2; ++scale) for (int interpolation = 0; interpolation <= 1; ++interpolation)
+	{ // the CPU's first drawing comes before the first refresh after the change, and stays: shown once, at a new resolution or the
+	  // same one (another texture pack), with the last picture's GPU work not known to have landed before
+		Screen s;
+		s.landed = 0;
+		CHECK(!s.same(interpolation));
+		s.change_scale(scale);
+		s.r.hash = 8;
+		CHECK(!s.same(interpolation));
+		CHECK(s.same(interpolation));
+		CHECK(s.same(interpolation));
+	}
+	for (int scale = 1; scale <= 2; ++scale)
+	{ // the GPU's own late work, in RDRAM only with the drain, is no new picture
+		Screen s;
+		s.landed = 0;
+		CHECK(!s.same(true, true));
+		s.new_renderer(9);
+		s.r.scale = scale;
+		CHECK(s.same(true));
+		CHECK(s.same(true));
 	}
 	{ // interpolation off: another resolution is scanned out again, once
 		Screen s;

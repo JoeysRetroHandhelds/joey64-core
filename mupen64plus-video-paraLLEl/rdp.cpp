@@ -3755,6 +3755,27 @@ static void track(RDP::Op op, uint32_t w1, uint32_t w2)
 	}
 }
 
+static uint32_t rows_from, rows_to; // what the last refresh showed of RDRAM; none: from >= to
+static uint64_t hash_rows()
+{
+	uint64_t hash = 1469598103934665603ull;
+	if (rows_from < rows_to)
+	{
+		const uint8_t *mem = g_rdram_alias ? static_cast<const uint8_t *>(g_rdram_alias) : DRAM;
+		const uint64_t *w = reinterpret_cast<const uint64_t *>(mem + (rows_from & ~7u));
+		for (size_t i = 0, n = (rows_to - (rows_from & ~7u)) / 8; i < n; i++)
+			hash = (hash ^ w[i]) * 1099511628211ull;
+	}
+	return hash;
+}
+
+// After the old renderer's last work is in RDRAM (wait_for_timeline), before the game goes on.
+static void new_renderer()
+{
+	if (enabled && seen.have_last)
+		seen.new_renderer(hash_rows());
+}
+
 // True when this refresh would scan out the same picture as the last one.
 static bool same_as_last(bool keep_at_new_scale)
 {
@@ -3790,14 +3811,9 @@ static bool same_as_last(bool keep_at_new_scale)
 	}
 	drawn.clear();
 	last_drew = drew;
-	uint64_t hash = 1469598103934665603ull;
-	if (type >= 2 && s < e)
-	{
-		const uint8_t *mem = g_rdram_alias ? static_cast<const uint8_t *>(g_rdram_alias) : DRAM;
-		const uint64_t *w = reinterpret_cast<const uint64_t *>(mem + (s & ~7u));
-		for (size_t i = 0, n = (e - (s & ~7u)) / 8; i < n; i++)
-			hash = (hash ^ w[i]) * 1099511628211ull;
-	}
+	rows_from = type >= 2 ? s : 0;
+	rows_to = type >= 2 ? e : 0;
+	const uint64_t hash = hash_rows();
 	// No active picture: the H_START range is empty, or starts past the right edge, after parallel-RDP's offset
 	// (video_interface.cpp decode_vi_registers / scanout). parallel-RDP holds the last picture for under 4 such
 	// scanouts and then shows black (persist_frame_on_invalid_input). Skipping them as repeats stopped that count,
@@ -6606,7 +6622,7 @@ static bool selected_batch;
 static bool next_point;
 static bool force_next;
 using StagePair = void (*)(const retro_vulkan_image *, unsigned);
-static void drop_points();
+static void drop_points(bool keep_shown = false);
 static void drop_made();
 // Query the features actually enabled by Granite, never infer from the GPU name.
 extern "C" __attribute__((visibility("default"))) int joey64_ls_features(VkDevice logical, int fp16)
@@ -6979,8 +6995,9 @@ static Vulkan::ImageHandle real(const ScanoutOptions &opts)
 	return frontend->scanout(opts);
 }
 
-// The replays made for the renderer before, at another resolution. The picture on screen stays the one on screen: forgotten, it
-// counted as a new one, and the new renderer has it at native size only.
+// The replays made for the renderer before, at another resolution or with another texture pack, or with the pack on or off. The
+// picture on screen stays the one on screen: forgotten, it counted as a new one, and was scanned out as the renderer has it,
+// at native size or with the old textures.
 static void drop_replays()
 {
 	active.release();
@@ -7007,11 +7024,8 @@ static void ensure_processor()
 	std::lock_guard<std::mutex> lk(mtx);
 	ThreadIndex2 ti;
 	retire_spare();
-	if (cp)
-		Ahead::drop_replays();
-	else
-		Ahead::drop();
 	cp.reset();
+	Ahead::drop_replays();
 	create();
 	create_failed = !cp;
 }
@@ -7030,7 +7044,7 @@ static void pack_ends(bool any)
 	retire_spare();
 	cp.reset();
 	ItpPack::forget();
-	Ahead::drop();
+	Ahead::drop_replays();
 	for (auto &b : batches) b.release();
 	pending_count = pending_index = pending_due = pending_total = 0;
 	pending_seq = 0;
@@ -7583,11 +7597,15 @@ static void tick()
 namespace Itp
 {
 // Nothing made before comes on screen after. What the GPU still has in work goes on, and keeps its replacements (ItpPack).
-static void drop_points()
+// [keep_shown]: and what is on screen stays the last picture, not one to show again.
+static void drop_points(bool keep_shown)
 {
 	std::lock_guard<std::mutex> lk(mtx);
 	ThreadIndex2 ti;
-	Ahead::drop();
+	if (keep_shown)
+		Ahead::drop_replays();
+	else
+		Ahead::drop();
 	for (auto &b : batches) b.count = 0;
 	memset(drawn, 0, sizeof(drawn));
 	pending_count = pending_index = pending_due = pending_total = 0;
@@ -8229,7 +8247,7 @@ static bool apply_upscaling_change(bool new_picture)
 			// The pictures made with the textures from before, and the real one still to be shown after one: a paused game's redraw
 			// took it for the first one after the change. After pack_shown: a replay handed over from now on finds no textures.
 			if (TexPack::enabled)
-				Itp::drop_points();
+				Itp::drop_points(true);
 #endif
 		}
 		if (!pack && !scale)
@@ -8274,7 +8292,7 @@ static bool apply_upscaling_change(bool new_picture)
 	AGuard::reset_after_drain();
 	timeline_value = 0;
 	pending_timeline_value = 0;
-	Dup::seen.new_renderer();
+	Dup::new_renderer();
 	RaNative::skip_set = RaNative::prewarmed = false; // the new renderer was told neither
 	RaNative::prewarm_frames = 0;
 	if (pack)
