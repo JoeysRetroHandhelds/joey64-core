@@ -1,5 +1,6 @@
 // Joey64: pass_size.h's rule on a PC. sh pass_size_test.sh
 #include "../pass_size.h"
+#include <initializer_list>
 #include <stdio.h>
 
 static int failed;
@@ -19,6 +20,15 @@ static RDP::PassSize at(const char *lean_at, const char *max_prims, unsigned x, 
 
 int main()
 {
+	// "all" is every scale, half steps too; nothing else is a word.
+	for (unsigned x = 1; x <= 9; x++)
+	{
+		is("all, whole step", at("all", "512", x, x), 992, 256, true);
+		is("all, half step", at("all", "512", x, x + 1), 992, 256, true);
+		is("a list, half step", at("1_2_3_4_5_6_8_9", "512", x, x + 1), 512, 0, false);
+		for (const char *l : { "ALL", "all_", "al", "all2", "2_all", "any" })
+			is(l, at(l, "512", x, x), 512, 0, false);
+	}
 	// The measured scales.
 	is("4 at 4x", at("4", "512", 4, 4), 992, 256, true);
 	is("2_4 at 2x", at("2_4", "512", 2, 2), 992, 256, true);

@@ -4583,7 +4583,7 @@ void Renderer::init_tile_hide()
 	const char *cover_at = getenv("N64_RDP_TILE_COVER_AT"), *cv = getenv("N64_RDP_TILE_COVER");
 	if (cover_at && *cover_at)
 		cv = !joey_scale_listed(cover_at, caps.scale.x, caps.scale.y) ? nullptr : cv && *cv ? cv : "2";
-	if (cv && lean_hide_program && caps.scale.x == caps.scale.y)
+	if (cv && lean_hide_program)
 	{
 		const int px = atoi(cv);
 		layout.push_constant_size = 20;
@@ -4596,7 +4596,7 @@ void Renderer::init_tile_hide()
 #undef COVER
 		if (program && (px == 8 || px == 4 || px == 2))
 		{
-			// Not finer than an upscaled tile (at 3x one spans two or three cells).
+			// Not finer than an upscaled tile by the larger factor (at 3x one spans two or three cells, at 1.5x two across).
 			cover_px = std::max(unsigned(px), 8u / caps.upscaling);
 			cover = TileCover();
 			cover.log2 = Util::trailing_zeroes(cover_px);
@@ -4614,7 +4614,7 @@ void Renderer::init_tile_hide()
 			lean_hide_program = program;
 			device->tag_program(lean_hide_program, "joey.cover_binning");
 		}
-		LOGI("tile cover: %s, cells of %u native pixels, scale %u\n", cover_px ? "on" : "not used", cover_px, caps.upscaling);
+		LOGI("tile cover: %s, cells of %u native pixels, scale %ux%u\n", cover_px ? "on" : "not used", cover_px, caps.scale.x, caps.scale.y);
 	}
 	const char *skip = getenv("N64_RDP_SKIP_HIDE_ADD");
 	skip_hide_add = cover_px && skip && skip[0] == '1' && !skip[1];
