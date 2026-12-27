@@ -45,6 +45,8 @@ m64p_error open_disk(void);
 m64p_error close_disk(void);
 
 extern int g_rom_size;
+/* 1: the open ROM is a hack known to keep more than 32 KB in SRAM, in one piece */
+int rom_has_large_sram(void);
 
 typedef struct _rom_params
 {

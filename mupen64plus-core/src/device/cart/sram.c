@@ -32,6 +32,13 @@
 /* The 256 Kbit SRAM decodes 15 address lines and is mirrored through the
  * remainder of the save domain. */
 #define SRAM_ADDR_MASK ((uint32_t)SRAM_SIZE - 1)
+/* Some hacks were made for flash carts with more SRAM, addressed in one piece from the start of the save domain. */
+#define SRAM_LARGE_ADDR_MASK ((uint32_t)SRAM_LARGE_SIZE - 1)
+
+static uint32_t sram_mask(const struct sram* sram)
+{
+    return sram->large ? SRAM_LARGE_ADDR_MASK : SRAM_ADDR_MASK;
+}
 
 static size_t sram_dma_length(const struct sram* sram,
                               uint32_t dram_addr, uint32_t length)
@@ -58,6 +65,7 @@ void init_sram(struct sram* sram,
     sram->storage = storage;
     sram->istorage = istorage;
     sram->rdram = rdram;
+    sram->large = 0;
 }
 
 unsigned int sram_dma_read(void* opaque, const uint8_t* dram, uint32_t dram_addr, uint32_t cart_addr, uint32_t length)
@@ -66,16 +74,17 @@ unsigned int sram_dma_read(void* opaque, const uint8_t* dram, uint32_t dram_addr
     size_t transfer_length;
     struct sram* sram = (struct sram*)opaque;
     uint8_t* mem = sram->istorage->data(sram->storage);
+    const uint32_t mask = sram_mask(sram);
 
-    cart_addr &= SRAM_ADDR_MASK;
+    cart_addr &= mask;
     transfer_length = sram_dma_length(sram, dram_addr, length);
 
     for (i = 0; i < transfer_length; ++i) {
-        mem[((cart_addr+i) & SRAM_ADDR_MASK)^S8] = dram[(dram_addr+i)^S8];
+        mem[((cart_addr+i) & mask)^S8] = dram[(dram_addr+i)^S8];
     }
 
-    if (transfer_length > SRAM_SIZE - cart_addr) {
-        sram->istorage->save(sram->storage, 0, SRAM_SIZE);
+    if (transfer_length > mask + 1 - cart_addr) {
+        sram->istorage->save(sram->storage, 0, mask + 1);
     }
     else if (transfer_length != 0) {
         sram->istorage->save(sram->storage, cart_addr, transfer_length);
@@ -90,12 +99,13 @@ unsigned int sram_dma_write(void* opaque, uint8_t* dram, uint32_t dram_addr, uin
     size_t transfer_length;
     struct sram* sram = (struct sram*)opaque;
     const uint8_t* mem = sram->istorage->data(sram->storage);
+    const uint32_t mask = sram_mask(sram);
 
-    cart_addr &= SRAM_ADDR_MASK;
+    cart_addr &= mask;
     transfer_length = sram_dma_length(sram, dram_addr, length);
 
     for (i = 0; i < transfer_length; ++i) {
-        dram[(dram_addr+i)^S8] = mem[((cart_addr+i) & SRAM_ADDR_MASK)^S8];
+        dram[(dram_addr+i)^S8] = mem[((cart_addr+i) & mask)^S8];
     }
 
     return /* length / 8 */0x1000;
@@ -106,7 +116,7 @@ void read_sram(void* opaque, uint32_t address, uint32_t* value)
     struct sram* sram = (struct sram*)opaque;
     const uint8_t* mem = sram->istorage->data(sram->storage);
 
-    address &= SRAM_ADDR_MASK;
+    address &= sram_mask(sram);
 
     *value = *(uint32_t*)(mem + address);
 }
@@ -116,7 +126,7 @@ void write_sram(void* opaque, uint32_t address, uint32_t value, uint32_t mask)
     struct sram* sram = (struct sram*)opaque;
     uint8_t* mem = sram->istorage->data(sram->storage);
 
-    address &= SRAM_ADDR_MASK;
+    address &= sram_mask(sram);
 
     masked_write((uint32_t*)(mem + address), value, mask);
 

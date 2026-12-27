@@ -279,6 +279,20 @@ static void swap_copy_rom(void* dst, const void* src, size_t len, unsigned char*
     }
 }
 
+/* Hacks made for flash carts with 1 Mbit of SRAM, by the MD5 of the whole ROM: nothing a game does at run time tells
+ * them apart for certain, as a 256 Kbit cart may be read through its mirrors. */
+int rom_has_large_sram(void)
+{
+    static const char* const roms[] = {
+        "B462D28FF29E50A1781A90D875C049A3" /* WWF Hulkamania 64 (Beta 1 Bugfix, Full Save Version): 0x08000000 to 0x0800FC30 */
+    };
+    size_t i;
+    for (i = 0; i < sizeof(roms) / sizeof(roms[0]); ++i)
+        if (!strcmp(ROM_SETTINGS.MD5, roms[i]))
+            return 1;
+    return 0;
+}
+
 /* Joey64: per-game ROM word patches, in memory after the MD5 as fix_bad_setcombine does, so save states, hashes and the
  * game list keep the file's own. A game is matched by its header CRCs and every word's original value; another dump
  * is left alone. The header checksum stays as dumped (the boot code here doesn't check it). N64_WORD_FIX=0 off.

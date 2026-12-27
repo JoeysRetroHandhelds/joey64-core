@@ -27,12 +27,15 @@
 struct storage_backend_interface;
 
 enum { SRAM_SIZE = 0x8000 };
+/* Large SRAM (1 Mbit): the storage must have this much room behind its start (see libretro_memory.h). */
+enum { SRAM_LARGE_SIZE = 0x20000 };
 
 struct sram
 {
     void* storage;
     const struct storage_backend_interface* istorage;
     struct rdram* rdram;
+    int large; /* 1 Mbit in one piece: set once after init_sram, from the ROM alone (rom_has_large_sram), so a save state needs no copy */
 };
 
 void format_sram(uint8_t* sram);

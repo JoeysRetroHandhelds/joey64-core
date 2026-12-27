@@ -1847,6 +1847,10 @@ m64p_error main_run(void)
                 dd_rom_size,
                 &dd_disk, dd_idisk);
 
+    g_dev.cart.sram.large = rom_has_large_sram();
+    if (g_dev.cart.sram.large)
+        DebugMessage(M64MSG_INFO, "SRAM: 128 KB in one piece for this ROM");
+
     // Attach rom to plugins
     failure_rval = M64ERR_PLUGIN_FAIL;
     /* Joey64: no video plugin attached (a failed Vulkan start) is a failure, not a call to address 0 (report 407). */
