@@ -6524,6 +6524,7 @@ extern "C" void itp_tex_begin(unsigned gen)
 		std::lock_guard<std::mutex> l(mtx);
 		if (!spare || spare.use_count() > 1) // a replay still reads it
 			spare.reset(new ItpTexTask);
+		state.rice = TexPack::alt_mode == TexPack::ALT_ON;
 		spare->begin(state, TexPack::frame_no.load(), pack, gen);
 	}
 	filling = std::move(spare);

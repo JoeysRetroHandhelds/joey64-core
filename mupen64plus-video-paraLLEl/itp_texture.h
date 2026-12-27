@@ -24,7 +24,9 @@ struct ItpTexState
 {
 	uint32_t tile[8][2] = {}, size[8][2] = {};
 	uint64_t load[512] = {};                // the last load to each TMEM word
-	uint64_t lut[16] = {};                  // the last palette load over each 16 entries
+	uint64_t color[256] = {};               // the last palette load to each entry: one can leave part of 16 as it was
+	uint64_t lut[16] = {};                  // each 16 of them in one
+	bool rice = false;                      // the pack has Rice Video's keys: a 4-bit texture's palette can come from entry palette << 5
 	uint32_t timg[2] = {}, mode = 0, comb[2] = {};
 	uint32_t commands = 0, draws = 0;       // texture commands so far, textured draws since the last one
 
@@ -63,7 +65,12 @@ struct ItpTexState
 			if ((mode & 0x8000) || (tile[k][0] >> 21 & 7) == 2)
 			{
 				if ((tile[k][0] >> 19 & 3) == 0)
-					h = mix(h, lut[tile[k][1] >> 20 & 15]);
+				{
+					const unsigned p = tile[k][1] >> 20 & 15;
+					h = mix(h, lut[p]);
+					if (rice && p && p < 8)
+						h = mix(h, lut[p * 2]);
+				}
 				else
 					for (uint64_t l : lut) h = mix(h, l);
 			}
@@ -104,8 +111,15 @@ private:
 			else
 			{
 				const unsigned n = ((w[1] >> 14 & 1023) - (w[0] >> 14 & 1023) & 1023) + 1;
-				for (unsigned b = (at - 256) / 16; b < 16 && b * 16 < at - 256 + n; b++)
-					lut[b] = mix(h, at);
+				const unsigned first = at - 256, end = first + n < 256 ? first + n : 256;
+				for (unsigned i = first; i < end; i++)
+					color[i] = mix(h, at);
+				for (unsigned b = first / 16; b * 16 < end; b++)
+				{
+					uint64_t all = 0;
+					for (unsigned i = 0; i < 16; i++) all = mix(all, color[b * 16 + i]);
+					lut[b] = all;
+				}
 			}
 			return true;
 		}

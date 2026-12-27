@@ -237,5 +237,36 @@ int main()
 		had = {};                                                               // made new
 		assert(had.take(2, 3, give) && give);
 	}
+	// a palette loaded in parts: the entries a later load leaves alone still count
+	{
+		const auto pal = [](uint32_t from, uint32_t upper) {
+			return std::vector<Cmd>{ timg(from), tile(7, 256), tlut(7, 16), timg(upper), tile(7, 264), tlut(7, 8), tile(0, 0, 2, 0) };
+		};
+		const auto with = [](std::vector<Cmd> l, uint32_t pack) { l.push_back(tri(0, pack)); return l; };
+		ItpTexState p;
+		auto t = real(p, with(pal(0x1000, 0x2000), 11), 1);
+		ItpTexReplay q;
+		q.own = { real(p, pal(0x3000, 0x2000), 2) };
+		q.older = { t };
+		assert(replay(q, with(pal(0x3000, 0x2000), 0))[0] == 0 && q.missing == 1 && !q.from_older); // the lower half is another
+		q.own = { real(p, pal(0x1000, 0x2000), 3) };
+		assert(replay(q, with(pal(0x1000, 0x2000), 0))[0] == 11 && q.from_older == 1);              // as before again, whatever came between
+	}
+	// Rice Video's keys: a 4-bit texture's palette 1 is also entries 32 to 47
+	for (bool rice : { false, true })
+	{
+		const auto pal = [](uint32_t second) {
+			return std::vector<Cmd>{ timg(0x1000), tile(7, 272), tlut(7, 16), timg(second), tile(7, 288), tlut(7, 16), tile(0, 0, 2, 0, 1) };
+		};
+		const auto with = [](std::vector<Cmd> l, uint32_t pack) { l.push_back(tri(0, pack)); return l; };
+		ItpTexState p;
+		p.rice = rice;
+		auto t = real(p, with(pal(0x2000), 11), 1);
+		ItpTexReplay q;
+		q.own = { real(p, pal(0x3000), 2) };
+		q.older = { t };
+		assert(replay(q, with(pal(0x3000), 0))[0] == (rice ? 0u : 11u) && q.from_older == !rice);
+		assert(replay(q, with(pal(0x2000), 0))[0] == 11 && q.from_older == 1);
+	}
 	puts("itp_texture_test: ok");
 }
