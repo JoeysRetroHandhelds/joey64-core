@@ -618,6 +618,28 @@ static void layout(void)
         g_sq2d = 0;
     }
     g_wide_ink = 0;
+    /* a point-sampled letter made filtered, one texel a pixel: its texels start on whole ones, by column too, so none of the next row or column is mixed in */
+    for (int e = 0; e < 8; e++) {
+        const uint32_t st = (e & 1 ? 24u : 0u) << 16 | (uint16_t)(e & 2 ? 24 : -8);
+        int rows = 0, old;
+        game(320, 0, 0, 320, 240);
+        g_test_up = 1;
+        g_wide_ink = e >> 2;
+        old = (int)g_w2.rect_ink;
+        wide2d_pass(0, capture, 0xef000000u, 0x4000);
+        ncap = 0;
+        trect(58, 165, 65, 173, st, 1024, 0, 0);
+        for (int i = 0; i + 1 < ncap; i++)
+            if (cap[i][0] >> 24 == 0xe4) {
+                const int s = (int16_t)(cap[i + 1][0] >> 16), t = (int16_t)cap[i + 1][0];
+                CHECK(t == (e & 2 ? 0 : -32), "a letter's rows, %d: T %d", e, t);
+                CHECK(!g_wide_ink || !(s & 31), "a letter's columns, %d: S %d", e, s);
+                rows++;
+            }
+        CHECK(rows > 0 && ((int)g_w2.rect_ink > old) == (e >> 2), "a letter's rows, %d: %d pieces, by column %d", e, rows, (int)g_w2.rect_ink - old);
+        g_test_up = 0;
+    }
+    g_wide_ink = 0;
     /* Snowboard Kids 2's title: a logo of tiles from side to side, by a task without a camera on the world the task before it drew; without that world, or with the picture cleared first (Fighters Destiny's title), it is a band like others */
     for (int e = 0; e < 3; e++) {
         struct tr q[30];

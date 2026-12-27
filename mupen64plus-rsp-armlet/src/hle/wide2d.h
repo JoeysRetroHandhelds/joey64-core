@@ -2495,7 +2495,7 @@ static inline int wide2d_rect0(void *ctx, wide_emit_fn emit, uint32_t w0, uint32
         /* (filtered and more than a texel a pixel at 4:3 already: squeezed, a stroke falls between two samples: Tony Hawk's Pro Skater's SCORE) */
         const int small = !copy && !point && !wide_soften() && ((omh >> 12) & 3) == 2 && dsdx > 1024 && (int16_t)h2 > 0 && !(w1 & 3) && !(joey64_rdp_pack && joey64_rdp_pack());
         int fine = nd > 0 && (copy || point || small) && !wide_soften(), dt = (int16_t)h2;
-        const uint32_t s1 = h1;
+        uint32_t s1 = h1;
         int e_ = 0;
         uint32_t nw0, nw1, nh2;
         if (nxl < 0) nxl = 0;
@@ -2524,7 +2524,8 @@ static inline int wide2d_rect0(void *ctx, wide_emit_fn emit, uint32_t w0, uint32
         else {
             h1 = wide2d_whole_px(h1, &nxl, nxh, nd, (soft && (copy || relin)) || (!copy && !point) ? (int64_t)((int32_t)xh - (int32_t)xl) * dsdx : 0);
             /* (made filtered, one texel a row: each row keeps the texels its point sampling read, none of the next row's) */
-            if (relin && ((omh >> 12) & 3) == 0 && dt == 1024) h1 &= 0xffffffe0u;
+            if (relin && ((omh >> 12) & 3) == 0 && dt == 1024) { h1 &= 0xffffffe0u; s1 &= 0xffffffe0u; }
+            if (relin && ((omh >> 12) & 3) == 0 && dsdx == 1024) s1 &= 0xffe0ffffu;     /* (and its columns, where it goes out by column) */
         }
         {   /* it ends at a whole (upscaled) pixel too: that pixel is drawn anyway, but covered in part it let what is behind through between two pieces (Mario Kart 64's portraits) */
             const int64_t q = fine ? wide2d_unit(wide2d_up()) : 4, e = (nxh + q - 1) & ~(q - 1);
