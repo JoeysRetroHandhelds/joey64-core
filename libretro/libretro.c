@@ -2458,12 +2458,13 @@ void hle_ra_state_save(void *out);
 void hle_ra_state_load(const void *in);
 static struct { int valid; uint32_t gen, task_locked, unsafe, task_intr; unsigned char rsp[2048];
    struct sp_dma sp_fifo[SP_DMA_FIFO_SIZE]; struct ai_dma ai_fifo[AI_DMA_FIFO_SIZE]; unsigned ai_format_changed; } ra_side;
-/* The sound beside every run-ahead and rollback state, whatever the RSP: the converter's rate (audio_backend_libretro.c)
- * and the frame's number, which tells a frame that runs again from a new one. */
+/* The sound beside every run-ahead and rollback state, whatever the RSP: the converter's rate (audio_backend_libretro.c),
+ * the sound sent early (ai_controller.c) and the frame's number, which tells a frame that runs again from a new one. */
 #define RB_SIDE_SLOTS 64 /* states the frontend can hold at once */
 int libretro_audio_rate(void);
 void libretro_audio_rate_restore(int rate);
-static struct { uint32_t gen, frame; int rate; } sound_side[RB_SIDE_SLOTS];
+static struct { uint32_t gen, frame; int rate; unsigned early_size; unsigned char early[0x8100]; } sound_side[RB_SIDE_SLOTS];
+_Static_assert(sizeof(sound_side[0].early) >= 0x8000 + 128, "ai_controller.c: the copy and its counters");
 static bool ra_context(void)
 {
    int ctx = 0;
@@ -2491,6 +2492,11 @@ static void sound_side_save(uint32_t gen)
    s->gen = gen;
    s->frame = sound_frame;
    s->rate = libretro_audio_rate();
+   s->early_size = ai_early_state_size();
+   if (s->early_size > sizeof(s->early))
+      s->early_size = 0;
+   if (s->early_size)
+      ai_early_state_save(s->early);
    if (ra_context())
    {
       if (sound_state_open)
@@ -2518,6 +2524,8 @@ static void sound_side_load(uint32_t gen)
    sound_ahead = sound_state_open = 0;
    sound_frame = s->frame;
    libretro_audio_rate_restore(s->rate);
+   if (s->early_size)
+      ai_early_state_load(s->early);
 }
 /* the state file holds neither the RSP's DMA queue nor the audio queue's addresses (the loader guesses those) */
 static bool ra_same_instance(void)
@@ -2814,6 +2822,7 @@ bool retro_serialize(void *data, size_t size)
    }
 
 job:
+   ai_early_job(!state_context_normal());
    retro_savestate_complete = false;
    retro_savestate_result = 0;
 
@@ -2916,6 +2925,7 @@ bool retro_unserialize(const void *data, size_t size)
    retro_savestate_complete = false;
    retro_savestate_result = 0;
 
+   ai_early_job(!state_context_normal());
    savestates_set_job(savestates_job_load, savestates_type_m64p, data);
 
    if (current_rdp_type == RDP_PLUGIN_GLIDEN64)

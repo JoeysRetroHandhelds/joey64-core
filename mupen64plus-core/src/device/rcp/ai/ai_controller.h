@@ -89,4 +89,14 @@ void write_ai_regs(void* opaque, uint32_t address, uint32_t value, uint32_t mask
 
 void ai_end_of_dma_event(void* opaque);
 
+/* Joey64: sound handed over when it starts playing (N64_AUDIO_EARLY, ai_controller.c) */
+void ai_early_vi(struct ai_controller* ai);         /* once a VI, after cp0_update_count */
+void ai_early_saved(const struct ai_controller* ai); /* at any state save */
+void ai_early_loaded(struct ai_controller* ai);     /* after any state load */
+void ai_early_job(int ours);                        /* a state without the copy below; ours: run-ahead's or rollback's */
+unsigned int ai_early_state_size(void);             /* what a run-ahead or rollback state keeps beside it: its own load must go on
+                                                     * from exactly what had been sent, with the same lead, or sound is lost or doubled */
+void ai_early_state_save(void* to);
+void ai_early_state_load(const void* from);
+
 #endif

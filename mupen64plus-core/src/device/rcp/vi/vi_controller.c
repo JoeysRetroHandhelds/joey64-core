@@ -301,6 +301,8 @@ void vi_vertical_interrupt_event(void* opaque)
         add_interrupt_event(&vi->mi->r4300->cp0, VI_SCANOUT_EVT, vi_scanout_delay(vi));
     }
 
+    ai_early_vi(&g_dev.ai);
+
     /* toggle vi field if in interlaced mode */
     vi->field ^= (vi->regs[VI_STATUS_REG] >> 6) & 0x1;
 

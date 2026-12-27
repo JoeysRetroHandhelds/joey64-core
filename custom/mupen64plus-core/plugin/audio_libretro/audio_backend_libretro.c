@@ -471,8 +471,11 @@ void push_audio_samples_via_libretro(void* user_data, const void* buffer, size_t
    uint32_t saved_ai_dram = ai->regs[AI_DRAM_ADDR_REG];
 
    /* notify plugin of new samples to play.
-    * Exploit the fact that buffer points in ai->ri->rdram.dram to retrieve dram_addr_reg value */
-   ai->regs[AI_DRAM_ADDR_REG] = (uint8_t*)buffer - (uint8_t*)g_dev.ri.rdram->dram;
+    * Exploit the fact that buffer points in ai->ri->rdram.dram to retrieve dram_addr_reg value
+    * (Joey64: sound sent early is a copy outside of it, ai_controller.c: the register stays) */
+   uintptr_t offset = (uintptr_t)buffer - (uintptr_t)g_dev.ri.rdram->dram;
+   if (offset < g_dev.ri.rdram->dram_size)
+      ai->regs[AI_DRAM_ADDR_REG] = (uint32_t)offset;
    ai->regs[AI_LEN_REG] = size;
 
    aiLenChanged(user_data, buffer, size);
