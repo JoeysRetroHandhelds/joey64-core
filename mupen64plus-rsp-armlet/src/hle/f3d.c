@@ -600,7 +600,7 @@ void armlet_wide_jit_begin(const struct armlet_ctx *c, int fresh, wj_feed_fn fee
         memcpy(g_w2s.bar[0], g_wj.bar, sizeof(g_wj.bar));
         g_w2s.fw[0] = g_wj.fw;
     }
-    g_wj.nmk = 0; g_wj.mk0 = 0;
+    g_wj.nmk = 0; g_wj.mk0 = 0; g_wj.cam = ~0u;
     wide2d_task_begin();
     if (g_wj.tasks++ % 1024 == 0)
         armlet_log(M64MSG_INFO, "wide: 2D of tasks on the recompiler: %lu tasks, %lu rectangles, %lu flat triangles squeezed, %lu kept, %lu not flat; since the start %lu rectangles squeezed, as they are: %lu background, %lu full, %lu at the side, %lu off screen, %lu copies of the picture, %lu before a combiner",
@@ -688,6 +688,8 @@ void armlet_wide_dma(uint32_t *w)
         return;
     }
     int r = wide_dma_squeeze(w, g_wide_k);
+    if (r && g_wj.on && g_wj.cam == ~0u)
+        g_wj.cam = g_wj.n;
     if (g_wide_panel && (r || wj_is_picture(w)))
         wj_mark(!r);
     if (r == 2) {

@@ -5,7 +5,9 @@
  *    sent on (wj_flush), so nothing of the microcode's own display list has to be known;
  *  - texture rectangles, fills and scissors go through wide2d.h, with the kept commands as the list it reads ahead;
  *  - flat triangles (textured, without perspective and depth: text and panels drawn as triangles) are squeezed as RDP triangles: the edges about
- *    the picture's centre, the slopes with them, the x steps of colour and texture the other way. Those that make a background stay.
+ *    the picture's centre, the slopes with them, the x steps of colour and texture the other way. Those that make a background stay;
+ *  - the line microcodes (L3DEX: Turok's map) draw a line as a parallelogram without a texture and cut its ends off with a scissor of its own:
+ *    the two are squeezed together, or both left as they are where a camera drew the line.
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #ifndef WIDE_JIT_H
@@ -30,7 +32,8 @@ static struct wide_jit {
     int prev; int win[4], bar[2], fw;   /* the last recompiler task's: a declined native run has begun the task before us */
     struct wide2d_run tr;
     struct wide2d_piece sq[WJ_SQ]; unsigned nsq;        /* the last pieces squeezed into this image, where they were */
-    unsigned long tri_on;
+    unsigned long tri_on, lines;
+    unsigned cam;                       /* from which pair on this task has loaded a camera (~0: none so far) */
     struct { unsigned at; int flat; } mk[64]; unsigned nmk; int mk0;     /* N64_WIDE_PANEL: from which pair on the projection is the picture's flat one, or a camera; mk0: before the first */
     uint32_t pan[4], tim; unsigned npan; int own;       /* N64_WIDE_LOAD: images copied over the whole width into the picture; the texture image set; own: such an image is drawn to now */
 } g_wj;
@@ -194,6 +197,27 @@ static int wj_deep(const uint32_t *t)
     return 0;
 }
 
+/* A line of a line microcode (its scissor comes right before it): no texture, two of its sides parallel. Steep, it is one piece as high as the
+ * line; lying down, it runs from its first point's height to its last's and the scissor cuts it at both. */
+static int wj_line(const uint32_t *t)
+{
+    const unsigned op = t[0] >> 24 & 63;
+    if (op < 8 || op >= 16 || (op & 2))
+        return 0;
+    return (t[0] & 0x3fff) == (t[1] >> 16 & 0x3fff) ? t[5] == t[7] : t[3] == t[5] && !t[7];
+}
+/* a line's scissor squeezed as the line is; a side at the picture's own stays there */
+static void wj_line_scissor(const uint32_t *t, uint32_t *e0, uint32_t *e1)
+{
+    const struct wide2d_win w = wide2d_window();
+    const int l = (int)(t[0] >> 12 & 0xfff), r = (int)(t[1] >> 12 & 0xfff);
+    int a = l > w.l + 4 ? wide2d_x(l, w.c) : l, b = r < w.r - 4 ? wide2d_x(r, w.c) + 1 : r;
+    if (a < 0) a = 0;
+    if (b > 0xfff) b = 0xfff;
+    *e0 = ((t[0] & 0x3fffffffu) | 0xc0000000u) & 0xff000fffu; *e0 |= (uint32_t)a << 12;
+    *e1 = (t[1] & 0xff000fffu) | (uint32_t)b << 12;
+}
+
 /* A shade in front of the camera that covered the 4:3 picture to its sides and, squeezed with the world, stops short of them: one colour (no
  * texture), see-through, no depth written, over the whole height and as far from one side as from the other (Rogue Squadron's settings page). */
 static int wj_shade(const uint32_t *t, uint32_t omh, uint32_t oml)
@@ -348,7 +372,7 @@ static void wj_flush(void)
     const int vp[8] = { g_w2s.vp_sx, g_w2s.vp_tx, g_w2s.vp_sy, g_w2s.vp_ty, g_w2s.vw[2], g_w2s.scr, g_sq2d, g_ortho_pending };
     unsigned i, gi = 0, run = 0;        /* run: flat triangles left of the ones judged */
     int bad = 0, soft = 0;              /* soft: the RDP has a bilinear othermode of ours */
-    int fw = g_w2s.fw[0];
+    int fw = g_w2s.fw[0], cut = 0;      /* cut: the command before was a line's scissor, 1 squeezed, 2 left as the game's */
     unsigned band = 0; int in = 0;      /* wj_band's answer for the rectangles before this pair */
     if (!g_wj.scan)
         return;
@@ -373,6 +397,7 @@ static void wj_flush(void)
         const uint32_t *t = g_wj.w + 2 * i;
         const unsigned op = t[0] >> 24 & 63, len = wj_len[op];
         const uint32_t w0 = (t[0] & 0x3fffffffu) | 0xc0000000u;
+        int line = 0;
         gi += op == 0x24 || op == 0x25 ? 3 : 1;         /* (the next command in the list wide2d_layer reads) */
         if (op == 0x24 || op == 0x25) {
             struct wide2d_src s = { NULL, WJ_PC + 8 * gi, 2, 1, wj_rd, wj_seg, NULL, NULL, 0, 0, { 0 } };
@@ -392,7 +417,8 @@ static void wj_flush(void)
             uint32_t v[44];
             int sq = 0;
             memcpy(v, t, len * 8);
-            wide2d_commit();
+            if (!cut)                                   /* (a line's scissor is no part of the picture's) */
+                wide2d_commit();
             if (g_om_seen && wj_flat_at(i, g_omh) && !wj_deep(t) && !wide2d_offscreen()) {
                 if (!run) {
                     wj_run(i, g_omh);
@@ -411,7 +437,9 @@ static void wj_flush(void)
                     sq = wj_on(&a);
                     g_wj.tri_on += (unsigned)sq;
                 }
-                if (g_om_seen && !sq && !wide2d_offscreen() && wj_shade(t, g_omh, g_oml))
+                if (cut)                                /* (a line, as its scissor) */
+                    sq = cut == 1;
+                else if (g_om_seen && !sq && !wide2d_offscreen() && wj_shade(t, g_omh, g_oml))
                     wj_scale(v, wide2d_window().c, ((int64_t)1 << 32) / g_wide_k);
             }
             WIDE_TR("jit tri deep %d flat %d W %08x %08x op %02x %d,%d..%d,%d om %08x %08x cc %08x sq %d", wj_deep(t), wj_is_flat(t[0], g_omh), t[(op & 4 ? 24 : 8) + 3], t[(op & 4 ? 24 : 8) + 7], op, wj_box(t).l / 4, wj_box(t).t / 4, wj_box(t).r / 4, wj_box(t).b / 4, g_omh, g_oml, g_cc0, sq);
@@ -449,9 +477,20 @@ static void wj_flush(void)
                 g_wj.own = wj_panel(t[1] & 0xffffff);
             bad = bad || wide2d_pass(NULL, wj_emit, w0, t[1]);
             g_w2s.scr = g_wj.own;
+            if (op == 0x2d && i + 1 < g_wj.scan && wj_line(t + 2) && g_wide_k > 0 && !g_w2s.sc_as && !wide2d_offscreen()) {
+                uint32_t e0 = g_w2s.sc0, e1 = g_w2s.sc1;
+                line = i < g_wj.cam ? 1 : 2;
+                if (line == 1) wj_line_scissor(t, &e0, &e1);
+                if (e0 != g_w2s.se0 || e1 != g_w2s.se1) {
+                    g_w2s.se0 = e0; g_w2s.se1 = e1;
+                    bad = bad || wj_emit(NULL, e0, e1);
+                }
+                g_wj.lines++;
+            }
             if (g_w2.fill_sq != fill0)
                 wj_moved(bl, bt, br, bb);
         }
+        cut = line;
         i += len;
     }
     if (soft && !bad)
@@ -466,6 +505,8 @@ static void wj_flush(void)
       for (; k < g_wj.nmk && g_wj.mk[k].at <= g_wj.scan; k++) g_wj.mk0 = g_wj.mk[k].flat;
       for (; k < g_wj.nmk; k++, m++) { g_wj.mk[m] = g_wj.mk[k]; g_wj.mk[m].at -= g_wj.scan; }
       g_wj.nmk = m; }
+    if (g_wj.cam != ~0u)
+        g_wj.cam -= g_wj.cam < g_wj.scan ? g_wj.cam : g_wj.scan;
     g_wj.scan = 0;
     g_w2s.vp_sx = vp[0]; g_w2s.vp_tx = vp[1]; g_w2s.vp_sy = vp[2]; g_w2s.vp_ty = vp[3]; g_w2s.vw[2] = vp[4]; g_w2s.scr = vp[5]; g_sq2d = vp[6]; g_ortho_pending = vp[7];
 }
