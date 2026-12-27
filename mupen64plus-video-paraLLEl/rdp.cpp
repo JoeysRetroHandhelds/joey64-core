@@ -6623,6 +6623,7 @@ static bool selected_batch;
 static bool next_point;
 static bool force_next;
 using StagePair = void (*)(const retro_vulkan_image *, unsigned);
+static void drop_points();
 static void drop_made();
 // Query the features actually enabled by Granite, never infer from the GPU name.
 extern "C" __attribute__((visibility("default"))) int joey64_ls_features(VkDevice logical, int fp16)
@@ -7580,10 +7581,9 @@ static void tick()
 
 namespace Itp
 {
-static void drop_made()
+// Nothing made before comes on screen after. What the GPU still has in work goes on, and keeps its replacements (ItpPack).
+static void drop_points()
 {
-	Gap::choice.reset();
-	itp_choose_hold(0);
 	std::lock_guard<std::mutex> lk(mtx);
 	ThreadIndex2 ti;
 	Ahead::drop();
@@ -7592,6 +7592,12 @@ static void drop_made()
 	pending_count = pending_index = pending_due = pending_total = 0;
 	pending_seq = 0;
 	force_next = next_point = false;
+}
+static void drop_made()
+{
+	Gap::choice.reset();
+	itp_choose_hold(0);
+	drop_points();
 }
 }
 
@@ -8216,7 +8222,15 @@ static bool apply_upscaling_change(bool new_picture)
 	{
 		pack = TexPack::pick_take(other, asked);
 		if (!pack)
+		{
 			TexKeys::pack_shown();
+#ifdef JOEY64_INTERP_TRACE
+			// The pictures made with the textures from before, and the real one still to be shown after one: a paused game's redraw
+			// took it for the first one after the change. After pack_shown: a replay handed over from now on finds no textures.
+			if (TexPack::enabled)
+				Itp::drop_points();
+#endif
+		}
 		if (!pack && !scale)
 		{
 			TexPack::pick_finished(asked);
@@ -8643,14 +8657,7 @@ void complete_frame()
 		log_cb(RETRO_LOG_INFO, "interp: real pictures %s\n", Gap::choice.hold ? "wait for the generated ones (none is ready before its swap)"
 		                                                                       : "on their own refresh again");
 		itp_choose_hold(Gap::choice.hold);
-		std::lock_guard<std::mutex> lk(Itp::mtx);
-		Itp::ThreadIndex2 ti;
-		Itp::Ahead::drop();
-		for (auto &b : Itp::batches) b.count = 0;
-		memset(Itp::drawn, 0, sizeof(Itp::drawn));
-		Itp::pending_count = Itp::pending_index = Itp::pending_due = Itp::pending_total = 0;
-		Itp::pending_seq = 0;
-		Itp::force_next = Itp::next_point = false;
+		Itp::drop_points();
 	}
 	if (Gap::choose() && Gap::new_up)
 	{
