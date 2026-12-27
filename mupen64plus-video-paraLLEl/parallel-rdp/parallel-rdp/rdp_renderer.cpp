@@ -3754,10 +3754,71 @@ static bool joey_fine_dither_for(Vulkan::Device *device)
 	return on;
 }
 
-void Renderer::init_fine_blend()
+// Passes without a depth comparison draw with programs that don't read the old depth. N64_RDP_DEPTH_SKIP_AT=<factors> as
+// N64_RDP_LEAN_AT: at these scales. The app sets it by GPU (GpuRules). N64_RDP_DEPTH_SKIP=0/1 forces it. Programs of their
+// own, so the others keep their code and their saved pipelines.
+void Renderer::init_depth_skip(bool small_depth)
+{
+	for (auto &p : depth_skip)
+		p = nullptr;
+	const char *e = getenv("N64_RDP_DEPTH_SKIP"), *at = getenv("N64_RDP_DEPTH_SKIP_AT");
+	const bool on = e && *e ? *e == '1' : at && *at && joey_scale_listed(at, caps.scale.x, caps.scale.y);
+	if (!on || caps.scale.any() || caps.ubershader || debug_channel || (native_blend && !native_depth))
+		return;
+	const unsigned storage = caps.no_storage_16bit ? 3 : caps.no_storage_8bit ? 2 : caps.supports_small_integer_arithmetic ? 0 : 1;
+	auto layout = shader_bank->depth_blend->get_shader(Vulkan::ShaderStage::Compute)->get_layout();
+	const char *tags[] = { "joey.depth_skip", "joey.depth_skip_up", "joey.depth_skip_snap" };
+	for (unsigned i = 0; i < (caps.upscaling > 1 ? 3u : 1u); i++)
+	{
+		if (i == 2)
+		{
+			layout.sets[1].storage_buffer_mask |= 1;
+			layout.sets[1].array_size[0] = 1;
+		}
+		const unsigned kind = i == 2 ? 2 : (i == 1 && fine_dither ? 0 : 3) + unsigned(use_planes);
+		size_t size;
+		const bool small = small_depth && i == 0;
+		const uint32_t *code = depth_skip_code(small ? 5 : kind, small ? 0 : storage, caps.subgroup_depth_blend, size);
+		depth_skip[i] = device->request_program(code, size, &layout);
+		if (depth_skip[i])
+			device->tag_program(depth_skip[i], tags[i]);
+	}
+	if (native_depth)
+	{
+		size_t size;
+		const uint32_t *code = depth_skip_code(5, 1, caps.subgroup_depth_blend, size);
+		depth_skip[3] = device->request_program(code, size, &layout);
+		if (depth_skip[3])
+			device->tag_program(depth_skip[3], "joey.depth_skip_native");
+	}
+	LOGI("paraLLEl-RDP: passes without depth tests skip the depth read: native %d up %d snap %d\n",
+	     !!depth_skip[0], !!depth_skip[1], !!depth_skip[2]);
+}
+
+bool Renderer::is_depth_skip(const Vulkan::Program *program) const
+{
+	for (auto *p : depth_skip)
+		if (p && p == program)
+			return true;
+	return false;
+}
+
+bool Renderer::pass_skips_depth_read() const
+{
+	if (recording_deferred)
+		return recording_deferred->skip_depth_read;
+	const auto &cache = stream.depth_blend_state_cache;
+	for (size_t i = 0; i < cache.size(); i++)
+		if (cache.data()[i].flags & DEPTH_BLEND_DEPTH_TEST_BIT)
+			return false;
+	return true;
+}
+
+void Renderer::init_fine_blend(bool small_depth)
 {
 	fine_blend = nullptr;
 	fine_dither = caps.upscaling > 1 && joey_fine_dither_for(device);
+	init_depth_skip(small_depth);
 	if (!fine_dither || caps.scale.any() || caps.ubershader || debug_channel)
 		return;
 	const unsigned storage = caps.no_storage_16bit ? 3 : caps.no_storage_8bit ? 2 : caps.supports_small_integer_arithmetic ? 0 : 1;
@@ -5276,7 +5337,46 @@ void Renderer::submit_depth_blend(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &tm
 				{ "SUBGROUP", caps.subgroup_depth_blend ? 1 : 0 },
 		});
 #else
-		if (upscaled && pass_single)
+		// Without a depth comparison in the pass the old depth isn't read. Until that program is built, the ordinary one.
+		auto *skip = depth_skip[!upscaled ? 0 : pass_snap && snap_d ? 2 : 1];
+		if (!skip || texpack_bank || (upscaled && pass_single) || fb.addr == fb.depth_addr ||
+		    (!upscaled && (overlay_index >= 0 || rg353_index >= 0)) || !pass_skips_depth_read())
+			skip = nullptr;
+		if (skip)
+		{
+			const uint32_t fine = upscaled && fine_dither ? FineBitsAny : 0u;
+			cmd.set_specialization_constant(7, depth_blend_scaling | DepthSkipBit | fine);
+			if (program_ready(cmd, skip))
+				depth_blend_scaling |= DepthSkipBit;
+			else
+			{
+				cmd.set_specialization_constant(7, depth_blend_scaling | fine);
+				skip = nullptr;
+			}
+		}
+		if (depth_skip[0])
+		{
+			// Passes and the 8x8 groups of each pass's box, native and upscaled.
+			unsigned gw = (push.fb_width + 7) / 8, gh = (push.fb_height + 7) / 8, x0, y0, x1, y1;
+			uint64_t *n = depth_skip_count[upscaled ? 1 : 0];
+			const uint64_t groups = joey_box_tiles(joey_pass, upscaled ? caps.scale : Upscale(), gw, gh, x0, y0, x1, y1) ?
+			                        uint64_t(x1 - x0 + 1) * (y1 - y0 + 1) : uint64_t(gw) * gh;
+			n[0] += skip != nullptr;
+			n[1]++;
+			n[2] += skip ? groups : 0;
+			n[3] += groups;
+			const uint64_t all = depth_skip_count[0][1] + depth_skip_count[1][1];
+			if (all == 20 || all % 2000 == 0)
+			{
+				const auto &a = depth_skip_count[0], &b = depth_skip_count[1];
+				LOGI("depth read skipped: native %llu of %llu passes, %llu of %llu groups; up %llu of %llu passes, %llu of %llu groups\n",
+				     (unsigned long long)a[0], (unsigned long long)a[1], (unsigned long long)a[2], (unsigned long long)a[3],
+				     (unsigned long long)b[0], (unsigned long long)b[1], (unsigned long long)b[2], (unsigned long long)b[3]);
+			}
+		}
+		if (skip)
+			cmd.set_program(skip);
+		else if (upscaled && pass_single)
             cmd.set_program(pass_snap ? snap_single : plain_single);
         else
             cmd.set_program(!upscaled ? shader_bank->depth_blend : pass_snap && snap_d ? snap_d : upscaled_blend());
@@ -5284,7 +5384,7 @@ void Renderer::submit_depth_blend(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &tm
 		{
 			// The shader made for what this pass has, once it is built; until then the one for any pass.
 			const uint32_t any = depth_blend_scaling | FineBitsAny, exact = depth_blend_scaling | pass_fine_bits();
-			auto *program = pass_snap && snap_d ? snap_d : upscaled_blend();
+			auto *program = skip ? skip : pass_snap && snap_d ? snap_d : upscaled_blend();
 			cmd.set_specialization_constant(7, exact);
 			if (exact != any && !program_ready(cmd, program))
 				cmd.set_specialization_constant(7, any);
@@ -5294,8 +5394,9 @@ void Renderer::submit_depth_blend(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &tm
 			native_count[0] += native_prims != 0;
 			native_count[4] += native_prims;
 			native_count[5] += num_triangles();
-			if (native_prims && !program_ready(cmd, native_depth))
-				cmd.set_program(shader_bank->depth_blend);
+			auto *shortcut = skip ? depth_skip[3] : native_depth;
+			if (native_prims && shortcut && !program_ready(cmd, shortcut))
+				cmd.set_program(skip ? skip : shader_bank->depth_blend);
 			if (++native_count[1] % 2000 == 0 || native_count[1] == 250)
 				LOGI("native blend per pass: %llu of %llu passes, %llu of %llu states, %llu of %llu primitives\n",
 				     (unsigned long long)native_count[0], (unsigned long long)native_count[1], (unsigned long long)native_count[2],
@@ -6927,6 +7028,7 @@ void Renderer::defer_upscaled_pass(bool need_tmem_upload)
 	memcpy(d.state_tiles, stream.state_tiles, sizeof(d.state_tiles));
     memcpy(d.snap_states,stream.snap_states,sizeof(d.snap_states));
 	d.fine_bits = pass_fine_bits();
+	d.skip_depth_read = depth_skip[0] && pass_skips_depth_read();
 
 	if (!deferred_tmem_pool.empty())
 	{
@@ -8136,6 +8238,16 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 				add();
 			}
 		later = pass_later;
+		const auto add_skip = [&](Vulkan::Program *program) {
+			cmd.set_program(program);
+			set_depth_blend_constants(cmd, uint32_t(FBFormat::RGBA5551), false, upscaled != 0, upscaled != 0 && caps.super_sample_readback);
+			cmd.set_specialization_constant(7, depth_blend_scaling | DepthSkipBit | (upscaled && fine_dither ? FineBitsAny : 0u));
+			add();
+		};
+		if (depth_skip[upscaled] && !native_only && !texpack_bank)
+			add_skip(depth_skip[upscaled]);
+		if (depth_skip[3] && !upscaled && !native_only && !texpack_bank)
+			add_skip(depth_skip[3]);
 		// N64_RDP_NATIVE_BLEND=4: its depth blend draws native passes into RGBA5551 with depth elsewhere. Its rasterizer
 		// only draws specialised states, which the learned list has (joey.native_rasterizer).
 		if (native_depth && !upscaled && !native_only && !texpack_bank)
@@ -8245,6 +8357,13 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 						add();
 					}
 			later = false;
+			if (snap_d && depth_skip[2])
+			{
+				cmd.set_program(depth_skip[2]);
+				set_depth_blend_constants(cmd, uint32_t(FBFormat::RGBA5551), false, true, caps.super_sample_readback);
+				cmd.set_specialization_constant(7, depth_blend_scaling | DepthSkipBit | (fine_dither ? FineBitsAny : 0u));
+				add();
+			}
 			if (snap_count)
 			{
 				cmd.set_program(snap_count);
@@ -8279,9 +8398,9 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 	// end of phase 0 (a game start judged the warm-up done there and waited out its whole limit, cvm intr3.5).
 	if (joey_known_extended && joey_snap_phase != 1)
 	{
-		const Vulkan::Program *snaps[4] = { snap_r, snap_p, snap_d, snap_count };
+		const Vulkan::Program *snaps[5] = { snap_r, snap_p, snap_d, snap_count, depth_skip[2] };
 		auto is_snap = [&snaps](const Vulkan::DeferredPipelineCompile &c) {
-			return c.program && (c.program == snaps[0] || c.program == snaps[1] || c.program == snaps[2] || c.program == snaps[3]);
+			return c.program && (c.program == snaps[0] || c.program == snaps[1] || c.program == snaps[2] || c.program == snaps[3] || c.program == snaps[4]);
 		};
 		const size_t before = list.size();
 		if (joey_snap_phase == 2)
@@ -8481,7 +8600,7 @@ int Renderer::first_draw_rank(const Vulkan::DeferredPipelineCompile &c) const
 		return 2;
 	if (p == shader_bank->tmem_update)
 		return 4;
-	if (p == shader_bank->depth_blend || p == native_depth || (fine_blend && p == fine_blend))
+	if (p == shader_bank->depth_blend || p == native_depth || (fine_blend && p == fine_blend) || is_depth_skip(p))
 		return constants[1] == uint32_t(FBFormat::RGBA5551) && constants[2] == 0 ? 5 : 8;
 	if (p == snap_count || (hide_program && p == (lean_hide_program ? lean_hide_program : hide_program)))
 		return 6;

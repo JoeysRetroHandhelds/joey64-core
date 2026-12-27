@@ -159,7 +159,7 @@ public:
 	// N64_RDP_NATIVE_BLEND=4: the bank keeps its programs; these run only for a pass with a primitive the blend shortcuts
 	// take, and for raster states marked for the strip shortcuts.
 	void init_group(Vulkan::Program *program);
-	void init_fine_blend();
+	void init_fine_blend(bool small_depth);
 	void set_native_programs(Vulkan::Program *raster, Vulkan::Program *depth) { native_raster = raster; native_depth = depth; }
 	void set_shader_bank(const ShaderBank *bank);
 
@@ -582,6 +582,7 @@ private:
 		// (joey_write_work_bases), not with the stream's, which a later pass has refilled or reset_context zeroed.
 		uint32_t state_tiles[Limits::MaxStaticRasterizationStates] = {};
         uint8_t snap_states[Limits::MaxStaticRasterizationStates] = {};
+		bool skip_depth_read = false;
 		uint32_t fine_bits = 0; // pass_fine_bits() when the pass was held
 	};
 	std::vector<DeferredUpscaled> deferred_upscaled;
@@ -778,6 +779,12 @@ private:
 	static constexpr uint32_t FineBitsAny = ((DEPTH_BLEND_FINE_COLOR_BIT | DEPTH_BLEND_FINE_ALPHA_FIRST_BIT | DEPTH_BLEND_FINE_ALPHA_LAST_BIT) >> 9) << 17;
 	uint32_t depth_blend_scaling = 0;
 	uint32_t pass_fine_bits() const;
+	bool pass_skips_depth_read() const;
+	Vulkan::Program *depth_skip[4] = {}; // native, upscaled, snapped, native shortcut
+	uint64_t depth_skip_count[2][4] = {}; // native, upscaled: passes taken, all; groups taken, all
+	static constexpr uint32_t DepthSkipBit = 1u << 25; // constant 7, shaders/memory_interfacing.h DEPTH_SKIP
+	void init_depth_skip(bool small_depth);
+	bool is_depth_skip(const Vulkan::Program *program) const;
 	void set_depth_blend_constants(Vulkan::CommandBuffer &cmd, uint32_t fmt, bool same_addr,
 	                               bool upscaled, bool force_write_mask);
 

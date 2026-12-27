@@ -24,6 +24,7 @@ struct AnyModule
 #include "shaders/any_scale.inc"
 #include "../../joey/fine_dither.inc"
 #include "../../joey/simple_blend.inc"
+#include "../../joey/depth_skip.inc"
 
 static const uint32_t *any_code()
 {
@@ -130,6 +131,23 @@ const uint32_t *simple_blend_code(unsigned kind, unsigned storage, bool subgroup
 		return c;
 	}();
 	const auto &m = simple_modules[kind][storage][subgroup ? 1 : 0];
+	size = m.size;
+	return code.data() + m.word;
+}
+
+// The same and the 1x programs, for passes that compare no depth (N64_RDP_DEPTH_SKIP_AT).
+const uint32_t *depth_skip_code(unsigned kind, unsigned storage, bool subgroup, size_t &size)
+{
+	static const std::vector<uint32_t> code = [] {
+		std::vector<uint32_t> c(depth_skip_size / 4);
+		if (ZSTD_decompress(c.data(), depth_skip_size, depth_skip_packed, depth_skip_packed_size) != depth_skip_size)
+		{
+			LOGE("The depth skip modules don't unpack.\n");
+			abort();
+		}
+		return c;
+	}();
+	const auto &m = depth_skip_modules[kind][storage][subgroup ? 1 : 0];
 	size = m.size;
 	return code.data() + m.word;
 }

@@ -377,6 +377,7 @@ void CommandProcessor::init_renderer()
 			return renderer.resolve_shader_define(name, define);
 	}));
 	// Which GroupRasterizer matches the rasterizer in use (joey/any_scale.py's order).
+	bool small_depth = false;
 	int group = no_storage_16bit ? 3 : no_storage_8bit ? 2 : renderer.resolve_shader_define("rasterizer", "SMALL_TYPES");
 	// Joey64 DEV N64_RDP_SMALL_ARITH=1 (2026-12-19): on a GPU without 8/16-bit
 	// storage buffers (the NO_STORAGE_16BIT fallback) that has shaderInt8 and shaderInt16, the rasterizer and
@@ -401,6 +402,7 @@ void CommandProcessor::init_renderer()
 				             : bank_device.request_extra(AnyExtra::SmallDepthBlend0, sa_depth_blend_spirv_sg0, sizeof(sa_depth_blend_spirv_sg0), &dl);
 				if (r && d)
 				{
+					small_depth = true;
 					group = 4;
 					shader_bank->rasterizer = r;
 					shader_bank->depth_blend = d;
@@ -486,7 +488,7 @@ void CommandProcessor::init_renderer()
 		gl.sets[1].array_size[1] = 1;
 		renderer.init_group(bank_device.request_extra(AnyExtra(int(AnyExtra::GroupRasterizer0) + group), nullptr, 0, &gl));
 	}
-	renderer.init_fine_blend();
+	renderer.init_fine_blend(small_depth);
 	renderer.init_tile_hide();
 	vi.set_shader_bank(shader_bank.get());
 	vi.joey_make_skip_programs(factor);

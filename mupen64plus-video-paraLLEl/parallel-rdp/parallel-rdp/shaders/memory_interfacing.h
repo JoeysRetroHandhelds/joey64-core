@@ -352,6 +352,15 @@ void init_tile(uvec2 coord, uint fb_width, uint fb_height, uint fb_addr_index, u
 		load_vram_color(index, slice);
 
 		index = fb_depth_addr_index + SDX(fb_width) * coord.y + coord.x;
+#if DEPTH_SKIP
+		// Constant 7 bit 25: no state in this pass tests Z. Writes still set both values and the dirty bit.
+		if ((RDRAM_INCOHERENT_SCALING & (1 << 25)) != 0)
+		{
+			current_depth = u16(0);
+			current_dz = u8(0);
+			return;
+		}
+#endif
 		load_vram_depth(index, slice);
 	}
 }
