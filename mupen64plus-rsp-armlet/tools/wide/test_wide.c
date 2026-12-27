@@ -37,6 +37,11 @@ static int g_ws_seen;
 int g_ws_img, g_ws_img_new;
 static uint32_t ws_rdram(void *t, uint32_t a) { return *(const uint32_t *)((const uint8_t *)t + (a & 0x7ffffc)); }
 #include "wide_still.h"
+static int g_wide_paused;
+#ifndef WIDE_TEST_OWN
+static double g_wide_own;
+#endif
+#include "wide_dma.h"
 static uint32_t cap[4096][2];
 static int ncap;
 static int capture(void *c, uint32_t w0, uint32_t w1) { (void)c; cap[ncap][0] = w0; cap[ncap][1] = w1; ncap++; return 0; }
@@ -1714,6 +1719,49 @@ static void replays(void)
     memset(&g_w2s, 0, sizeof(g_w2s));
     g_prod = 0;
 }
+/* a camera a microcode without a native build saves and loads again: squeezed once, also where the letterbox's shape takes in the squeezed one */
+static void dma_twice(void)
+{
+    static const double shape[] = { 0, 1.752, 1.7644, 16 / 9., 1.796407, 1.82 };
+    const int32_t was = g_wide_k;
+    for (int s = 0; s < 6; s++)
+        for (int bal = 0; bal < 2; bal++) {
+            struct f3d_mtx p; uint32_t a[16], b[16]; double as0, as1;
+            persp(&p, 45, 4.f / 3, 100, 12800, 1);
+            for (int i = 0; i < 16; i++) { const int16_t *h = &p.i[0][0]; const uint16_t *f = &p.f[0][0]; a[i] = i < 8 ? (uint32_t)(uint16_t)h[i * 2] << 16 | (uint16_t)h[i * 2 + 1] : (uint32_t)f[(i - 8) * 2] << 16 | f[(i - 8) * 2 + 1]; }
+            memset(&g_wide_ours, 0, sizeof(g_wide_ours));
+            g_wide_k = g_wide_on = 49152; g_wide_shape = shape[s]; g_wide_dma16 = 0; g_wide_dma_bal = 0; g_wide_dma_n = 0; g_ws_seen = 0;
+            as0 = (int32_t)((a[0] & 0xffff0000u) | a[8] >> 16);
+            armlet_wide_dma(a);
+            as1 = (int32_t)((a[0] & 0xffff0000u) | a[8] >> 16);
+            CHECK(fabs(as1 / as0 - 0.75) < 0.001 && g_wide_dma_n == 1 && g_wide_dma_bal == -1, "a first load under a letterbox of %g: x times %g, %lu squeezed", shape[s], as1 / as0, g_wide_dma_n);
+            memcpy(b, a, 64);
+            if (bal) { g_wide_dma16 = 1; g_wide_dma_bal = 8; }
+            g_ws_seen = 0;
+            for (int i = 0; i < 40; i++) armlet_wide_dma(b);
+            CHECK(!memcmp(a, b, 64) && g_wide_dma_n == 1 && g_wide_dma_bal == (bal ? 8 : -1) && g_ws_seen == 3, "loaded again under a letterbox of %g: %s, %lu squeezed, balance %d, seen %d", shape[s], memcmp(a, b, 64) ? "changed" : "the same", g_wide_dma_n, g_wide_dma_bal, g_ws_seen);
+            for (int i = 0; i < 33; i++) {              /* (others since: the last 32 are known) */
+                persp(&p, 46 + i, 4.f / 3, 100, 12800, 1);
+                for (int j = 0; j < 16; j++) { const int16_t *h = &p.i[0][0]; const uint16_t *f = &p.f[0][0]; b[j] = j < 8 ? (uint32_t)(uint16_t)h[j * 2] << 16 | (uint16_t)h[j * 2 + 1] : (uint32_t)f[(j - 8) * 2] << 16 | f[(j - 8) * 2 + 1]; }
+                g_wide_dma16 = 0; g_wide_dma_bal = 0;
+                armlet_wide_dma(b); memcpy(a, b, 64); armlet_wide_dma(b);
+                CHECK(!memcmp(a, b, 64), "camera %d loaded again: changed", i);
+            }
+        }
+    {                                                   /* a letterbox's own camera, new: squeezed */
+        struct f3d_mtx p; uint32_t a[16]; int32_t x;
+        persp(&p, 45, 1.765f, 100, 12800, 1);
+        for (int j = 0; j < 16; j++) { const int16_t *h = &p.i[0][0]; const uint16_t *f = &p.f[0][0]; a[j] = j < 8 ? (uint32_t)(uint16_t)h[j * 2] << 16 | (uint16_t)h[j * 2 + 1] : (uint32_t)f[(j - 8) * 2] << 16 | f[(j - 8) * 2 + 1]; }
+        memset(&g_wide_ours, 0, sizeof(g_wide_ours)); g_wide_shape = 1.7644; g_wide_dma16 = 0; g_wide_dma_bal = 0;
+        x = (int32_t)((a[0] & 0xffff0000u) | a[8] >> 16);
+        armlet_wide_dma(a);
+        CHECK(fabs((double)(int32_t)((a[0] & 0xffff0000u) | a[8] >> 16) / x - 0.75) < 0.001, "a letterbox's own camera, new, is not squeezed");
+        memset(a, 0, sizeof(a)); g_ws_seen = 0; armlet_wide_dma(a);
+        CHECK(!g_ws_seen, "64 bytes of nothing were taken for a camera");
+    }
+    memset(&g_wide_ours, 0, sizeof(g_wide_ours));
+    g_wide_k = was; g_wide_shape = 0; g_wide_dma16 = 0; g_wide_dma_bal = 0; g_ws_seen = 0;
+}
 /* the shape of a picture whose lists are not read (wide_still.h): f3d.c's armlet_wide_task and joey64_wide_shape_set around it */
 static uint32_t still_ram[0x200000];
 static void still_image(int w, uint32_t a)
@@ -2111,6 +2159,7 @@ int main(void)
     game_rules();
     panel_loads();
     replays();
+    dma_twice();
     stills();
     printf(fails ? "%d FAILED\n" : "all passed\n", fails);
     return fails != 0;
