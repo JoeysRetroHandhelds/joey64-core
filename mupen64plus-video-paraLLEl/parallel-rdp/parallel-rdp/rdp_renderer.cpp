@@ -8096,7 +8096,7 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 
 	// Joey64 (shader-prep 1221, idea 2): the fill fast path's part-row program (no constants, one pipeline), compiled by
 	// the first part-row fill otherwise. Warm-up (or N64_KNOWN_FULL) only.
-	if ((joey_known_extended || known_full) && !native_only && fill_rect_ready())
+	if ((joey_known_extended || known_full || listing_first_draws) && !native_only && fill_rect_ready())
 	{
 		cmd.set_program(fill_rect_program);
 		cmd.set_specialization_constant_mask(0);
@@ -8316,11 +8316,72 @@ unsigned Renderer::generals_built() const
 	return n;
 }
 
+void Renderer::build_first_draws()
+{
+	if (first_draw_list.empty())
+		return;
+	LOGI("paraLLEl-RDP: first draws: %u programs for the worker.\n", unsigned(first_draw_list.size()));
+	for (auto &item : first_draw_list)
+	{
+		pipelines_pushed.fetch_add(1, std::memory_order_relaxed);
+		pipeline_worker->push(std::move(item));
+	}
+	first_draw_list.clear();
+}
+
+// Where a program comes in a game's first second of draws (build_generals_ahead); -1: not among them.
+int Renderer::first_draw_rank(const Vulkan::DeferredPipelineCompile &c) const
+{
+#ifndef PARALLEL_RDP_SHADER_DIR
+	const uint32_t *constants = c.potential_static_state.spec_constants;
+	const Vulkan::Program *p = c.program;
+	if (!p)
+		return -1;
+	if (early_snap_blend(c))
+		return 0;
+	if (p == shader_bank->update_upscaled_domain_pre || p == shader_bank->update_upscaled_domain_resolve)
+	{
+		// By pixel size and whether colour and depth share an address. The picture read-out runs the first with one address.
+		const bool pre = p == shader_bank->update_upscaled_domain_pre, same_addr = constants[2] != 0;
+		if (constants[1] == 1)
+			return pre ? (same_addr ? 1 : 3) : same_addr ? 8 : 6;
+		return constants[1] == 0 && !same_addr ? (pre ? 7 : 8) : -1;
+	}
+	if (p == shader_bank->span_setup || p == (lean_program ? lean_program : shader_bank->tile_binning_combined) ||
+	    p == coarse_clear_program || p == shader_bank->clear_indirect_buffer || p == fill_rect_program ||
+	    p == shader_bank->clear_super_sampled_write_mask || p == shader_bank->masked_rdram_resolve ||
+	    p == shader_bank->clear_write_mask)
+		return 2;
+	if (p == shader_bank->tmem_update)
+		return 4;
+	if (p == shader_bank->depth_blend || p == native_depth || (fine_blend && p == fine_blend))
+		return constants[1] == uint32_t(FBFormat::RGBA5551) && constants[2] == 0 ? 5 : 8;
+	if (p == snap_count || (hide_program && p == (lean_hide_program ? lean_hide_program : hide_program)))
+		return 6;
+#else
+	(void)c;
+#endif
+	return -1;
+}
+
 bool Renderer::build_generals_ahead()
 {
 	if (!pipeline_worker)
 		return false;
+	// The worker also builds the other programs of a game's first draws (N64_RDP_FIRST_DRAWS=0: no), from the end of the first
+	// frame on. It has nothing to do until those come, and they built each of these on their own thread. Not earlier: beside
+	// the general rasterizers and the first frame it takes a fast core from them (Adreno 613: a first frame of 172 ms of
+	// processor time instead of 95).
+	static const bool first_draws = [] { const char *e = getenv("N64_RDP_FIRST_DRAWS"); return !(e && e[0] == '0'); }();
+	const uint32_t blends = (3u << (uint32_t(FBFormat::RGBA5551) * 2)) | (1u << (uint32_t(FBFormat::I8) * 2));
+	if (first_draws)
+	{
+		wanted_blends = &blends;
+		listing_first_draws = true;
+	}
 	std::vector<Vulkan::DeferredPipelineCompile> known = known_pipelines();
+	wanted_blends = nullptr;
+	listing_first_draws = false;
 	if (!find_generals(known))
 		return false;
 	for (auto &item : known)
@@ -8333,6 +8394,17 @@ bool Renderer::build_generals_ahead()
 			}
 	pipelines_ahead_target = pipelines_pushed.load(std::memory_order_relaxed);
 	// The worker builds these after them, and nothing waits for them.
+	if (first_draws)
+	{
+		std::stable_sort(known.begin(), known.end(), [this](const Vulkan::DeferredPipelineCompile &a,
+		                                                    const Vulkan::DeferredPipelineCompile &b) {
+			return first_draw_rank(a) < first_draw_rank(b);
+		});
+		first_draw_list.clear();
+		for (auto &item : known)
+			if (first_draw_rank(item) > 0 && !later_pipelines.count(item.hash))
+				first_draw_list.push_back(std::move(item));
+	}
 	for (auto &item : known)
 		if (item.program && early_snap_blend(item))
 		{
