@@ -640,6 +640,15 @@ int Renderer::resolve_shader_define(const char *name, const char *define) const
 		return 0;
 }
 
+// N64_RDP_TILE_COVER_SLOW_AT=<factors> as N64_RDP_LEAN_AT: at these scales the tile cover works for a processor that is slow
+// beside its GPU: passes don't end early while the GPU is idle, the hide list rests below 25 jobs per 100 primitives, and
+// a frame's passes that had nothing to leave out aren't looked at for 16 frames. The three switches of their own still count.
+static const char *cover_slow_env(const char *name, const char *value, unsigned x, unsigned y)
+{
+	const char *own = getenv(name), *at = getenv("N64_RDP_TILE_COVER_SLOW_AT");
+	return own ? own : at && *at && joey_scale_listed(at, x, y) ? value : nullptr;
+}
+
 // Joey64 (ten ideas #3): primitives a render pass takes before a forced flush, by the scale drawn at (joey/pass_size.h):
 // N64_RDP_MAX_PRIMS=<n> (a multiple of 32, at most Limits::MaxPrimitives; 256, upstream's, unless set), or 992 with the lean
 // binning at the scales in N64_RDP_LEAN_AT. The app sets both by GPU (GpuRules). Before init_buffers, which sizes by it.
@@ -648,7 +657,8 @@ void Renderer::init_pass_size(const RendererOptions &options)
 	const char *at = getenv("N64_RDP_LEAN_AT"), *hide_env = getenv("N64_RDP_TILE_HIDE");
 	const bool can_lean = !caps.ubershader && hide_env && atoi(hide_env) >= 1 &&
 	                      ImplementationConstants::TileWidth == 8 && ImplementationConstants::TileHeight == 8;
-	pass_size = joey_pass_size(at, getenv("N64_RDP_MAX_PRIMS"), getenv("N64_RDP_LEAN_BIN"), getenv("N64_RDP_IDLE_PRIMS"),
+	pass_size = joey_pass_size(at, getenv("N64_RDP_MAX_PRIMS"), getenv("N64_RDP_LEAN_BIN"),
+	                           cover_slow_env("N64_RDP_IDLE_PRIMS", "0", options.upscaling.x, options.upscaling.y),
 	                           getenv("N64_RDP_TIGHT_BIN"), options.upscaling.x, options.upscaling.y, Limits::MaxPrimitives, can_lean);
 	LOGI("parallel-RDP: %u primitives a pass at %ux%u%s%s\n", pass_size.prims, options.upscaling.x, options.upscaling.y,
 	     at && *at ? ", N64_RDP_LEAN_AT=" : "", at && *at ? at : "");
@@ -4465,7 +4475,7 @@ void Renderer::init_tile_hide()
 			cover_rest = cover_seen = 0;
 			cover_look = 32;
 			cover_from[0] = cover_from[1] = 0;
-			const char *skip = getenv("N64_RDP_TILE_COVER_SKIP");
+			const char *skip = cover_slow_env("N64_RDP_TILE_COVER_SKIP", "16", caps.scale.x, caps.scale.y);
 			cover_skip = skip ? unsigned(std::min(strtoul(skip, nullptr, 10), 250ul)) : 0;
 			cover_place = 0;
 			memset(cover_skips, 0, sizeof(cover_skips));
@@ -4483,7 +4493,7 @@ void Renderer::init_tile_hide()
 		LOGI("tile hide: takes nothing beside the tile cover (N64_RDP_SKIP_HIDE_ADD)\n");
 	// The cover carries every pass's list to the GPU, so the hide list no longer rests where the pass alone was refused; on a
 	// slow processor its look at each primitive can then cost more than the few jobs it finds.
-	const char *share = getenv("N64_RDP_TILE_HIDE_SHARE");
+	const char *share = cover_slow_env("N64_RDP_TILE_HIDE_SHARE", "25", caps.scale.x, caps.scale.y);
 	const long percent = share ? strtol(share, nullptr, 10) : 0;
 	hide_share = cover_px && percent > 0 && percent <= 1000 ? unsigned(percent) : 0;
 	if (hide_share)
