@@ -35,13 +35,13 @@ void armlet_wide_dma(uint32_t *w)
     if (g_wide_on <= 0 || g_wide_paused || g_wide_down)
         return;
     if (wide_dma_ours(w)) {                             /* (before its shape is asked: squeezed, it can be a letterbox's; it was counted when it was squeezed) */
+        g_ws_seen = 3;                                  /* (in a picture drawn at 4:3 too: the next one is wide) */
         if (g_wide_k <= 0)
             return;
         if (g_wj.on && g_wj.cam == ~0u)
             g_wj.cam = g_wj.n;
         if (g_wide_panel)
             wj_mark(0);
-        g_ws_seen = 3;
         return;
     }
     if (g_wide_dma16) {                                 /* (a flyover's 16:9 cameras are over: this one's own come back) */

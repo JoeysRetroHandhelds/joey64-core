@@ -1740,6 +1740,9 @@ static void dma_twice(void)
             g_ws_seen = 0;
             for (int i = 0; i < 40; i++) armlet_wide_dma(b);
             CHECK(!memcmp(a, b, 64) && g_wide_dma_n == 1 && g_wide_dma_bal == (bal ? 8 : -1) && g_ws_seen == 3, "loaded again under a letterbox of %g: %s, %lu squeezed, balance %d, seen %d", shape[s], memcmp(a, b, 64) ? "changed" : "the same", g_wide_dma_n, g_wide_dma_bal, g_ws_seen);
+            g_ws_seen = 0; g_wide_k = 0; armlet_wide_dma(b);    /* (in a picture drawn at 4:3: the next one is wide) */
+            CHECK(!memcmp(a, b, 64) && g_wide_dma_n == 1 && g_wide_dma_bal == (bal ? 8 : -1) && g_ws_seen == 3, "loaded again in a 4:3 picture under a letterbox of %g: seen %d", shape[s], g_ws_seen);
+            g_wide_k = g_wide_on;
             for (int i = 0; i < 33; i++) {              /* (others since: the last 32 are known) */
                 persp(&p, 46 + i, 4.f / 3, 100, 12800, 1);
                 for (int j = 0; j < 16; j++) { const int16_t *h = &p.i[0][0]; const uint16_t *f = &p.f[0][0]; b[j] = j < 8 ? (uint32_t)(uint16_t)h[j * 2] << 16 | (uint16_t)h[j * 2 + 1] : (uint32_t)f[(j - 8) * 2] << 16 | f[(j - 8) * 2 + 1]; }
