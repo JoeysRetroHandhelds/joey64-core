@@ -1454,6 +1454,8 @@ void Renderer::set_tmem(Vulkan::Buffer *buffer)
 void Renderer::flush_and_signal(bool sync_full)
 {
 	{ joey_flush_tag = 1; flush_queues(sync_full); }
+	if (sync_full)
+		cover_place = 0;
 	submit_to_queue();
 	assert(!stream.cmd);
 }
@@ -4463,6 +4465,13 @@ void Renderer::init_tile_hide()
 			cover_rest = cover_seen = 0;
 			cover_look = 32;
 			cover_from[0] = cover_from[1] = 0;
+			const char *skip = getenv("N64_RDP_TILE_COVER_SKIP");
+			cover_skip = skip ? unsigned(std::min(strtoul(skip, nullptr, 10), 250ul)) : 0;
+			cover_place = 0;
+			memset(cover_skips, 0, sizeof(cover_skips));
+			cover_pass_from[0] = cover_pass_from[1] = cover_skipped = 0;
+			if (cover_skip)
+				LOGI("tile cover: a pass with nothing to leave out isn't looked at for %u frames\n", cover_skip);
 			lean_hide_program = program;
 			device->tag_program(lean_hide_program, "joey.cover_binning");
 		}
@@ -4512,9 +4521,25 @@ void Renderer::submit_coarse_clear(Vulkan::CommandBuffer &cmd, bool upscale)
 
 // A game with little to leave out rests, but never for long: a heavy scene can start at any time (an eighth of the passes
 // or so are looked at while it does).
-void Renderer::next_tile_cover()
+void Renderer::next_tile_cover(bool nonempty)
 {
 	cover.reset();
+	if (cover_skip && nonempty)
+	{
+		uint8_t &skips = cover_skips[cover_place];
+		const uint64_t gone = cover.sure_jobs + cover.check_jobs, of = cover.jobs - cover_pass_from[0];
+		if (skips)
+		{
+			skips--;
+			cover_skipped++;
+		}
+		else if (!cover_rest && cover_place + 1 < sizeof(cover_skips) && (gone - cover_pass_from[1]) * 25 <= of)
+			skips = uint8_t(cover_skip);
+		cover_pass_from[0] = cover.jobs;
+		cover_pass_from[1] = gone;
+		if (cover_place + 1 < sizeof(cover_skips))
+			cover_place++;
+	}
 	if (cover_rest)
 		cover_rest--;
 	else if (cover.jobs != cover_from[0] && ++cover_seen >= cover_look)
@@ -4573,7 +4598,7 @@ void Renderer::next_tile_hide(bool nonempty)
 	hide_pass_listed = false;
 	hide.reset();
 	if (cover_px)
-		next_tile_cover();
+		next_tile_cover(nonempty);
 }
 
 // The pass's hidden jobs for the binning shader: a word per tile (0, 1 or 2 = check the stored dz), then the masks.
@@ -4854,11 +4879,11 @@ void Renderer::submit_tile_binning_combined(Vulkan::CommandBuffer &cmd, bool ups
 		if (upscale && !caps.super_sample_readback)
 			;
 		else if (cover_px && (++cover_count[0] % 1000 == 0 || cover_count[0] == 25))
-			LOGI("tile cover: %llu passes, %llu with a list; of %llu cell jobs %.1f%% go surely, %.1f%% if the depth before was far; %.1f us of CPU a pass (%llu primitives)\n",
+			LOGI("tile cover: %llu passes, %llu with a list; of %llu cell jobs %.1f%% go surely, %.1f%% if the depth before was far; %.1f us of CPU a pass (%llu primitives), %llu passes skipped\n",
 			     (unsigned long long)cover_count[0], (unsigned long long)cover_count[1], (unsigned long long)cover.jobs,
 			     100.0 * double(cover.sure_jobs) / double(std::max<uint64_t>(cover.jobs, 1)),
 			     100.0 * double(cover.check_jobs) / double(std::max<uint64_t>(cover.jobs, 1)),
-			     double(cover_count[2]) / 1000.0 / double(cover_count[0]), (unsigned long long)cover_count[3]);
+			     double(cover_count[2]) / 1000.0 / double(cover_count[0]), (unsigned long long)cover_count[3], (unsigned long long)cover_skipped);
 		if (upscale && !caps.super_sample_readback)
 			;
 		else if (++hide_count[0] % 1000 == 0 || hide_count[0] == 250)

@@ -397,8 +397,13 @@ private:
 	uint64_t cover_count[4] = {}; // passes, passes with a list, CPU ns (N64_RDP_TILE_HIDE=2), primitives
 	unsigned cover_rest = 0, cover_look = 32, cover_seen = 0;
 	uint64_t cover_from[2] = {};
-	void next_tile_cover();
-	bool cover_on() const { return cover_px && !cover_rest; }
+	// N64_RDP_TILE_COVER_SKIP: a frame's passes by their place in it; the ones that had nothing to leave out aren't noted for as
+	// many frames as the switch says. The last place stands for all after it and is always looked at.
+	unsigned cover_skip = 0, cover_place = 0;
+	uint8_t cover_skips[64] = {};
+	uint64_t cover_pass_from[2] = {}, cover_skipped = 0;
+	void next_tile_cover(bool nonempty);
+	bool cover_on() const { return cover_px && !cover_rest && !cover_skips[cover_place]; }
 	std::vector<uint32_t> hide_words;
 	bool hide_used = false; // the pass's drops reached a binning dispatch
 	Vulkan::BufferHandle hide_buffers[Limits::MaxSyncStates];
