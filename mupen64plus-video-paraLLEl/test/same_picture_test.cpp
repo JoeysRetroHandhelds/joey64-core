@@ -95,6 +95,42 @@ int main()
 		Screen s; CHECK(!s.same(true)); s.timeline = 101; s.r.hash = 9; CHECK(!s.same(true, true)); s.r.hash = 10; CHECK(s.same(true));
 		s.landed = 101; s.r.hash = 11; CHECK(s.same(true)); CHECK(s.same(true)); s.r.hash = 12; CHECK(!s.same(true));
 	}
+	{ // only the CPU drew: known on that refresh alone, whatever the resolution did
+		for (int scale = 1; scale <= 2; ++scale)
+		{
+			Screen s;
+			CHECK(!s.same(true, true)); CHECK(!s.seen.cpu_drew);
+			s.change_scale(scale);
+			CHECK(s.same(true)); CHECK(!s.seen.cpu_drew);
+			s.r.hash = 8;
+			CHECK(!s.same(true)); CHECK(s.seen.cpu_drew);
+			CHECK(s.same(true)); CHECK(!s.seen.cpu_drew);
+		}
+	}
+	{ // every other reason for a new picture is not the CPU's drawing: the first refresh, a flip, the RDP, its work landing late,
+	  // another resolution with interpolation off, interlaced
+		Screen s;
+		CHECK(!s.same(true)); CHECK(!s.seen.cpu_drew);
+		s.r.vi[1] = 0x3daa80; s.r.hash = 8; CHECK(!s.same(true)); CHECK(!s.seen.cpu_drew);
+		s.timeline = 101; s.r.hash = 9; CHECK(!s.same(true, true)); CHECK(!s.seen.cpu_drew);
+		s.r.hash = 10; CHECK(s.same(true)); CHECK(!s.seen.cpu_drew);
+		s.landed = 101; s.r.hash = 11; CHECK(s.same(true)); CHECK(!s.seen.cpu_drew);
+		s.change_scale(2); CHECK(!s.same(false)); CHECK(!s.seen.cpu_drew);
+		CHECK(s.same(false)); s.r.never = true; s.r.hash = 12; CHECK(!s.same(false)); CHECK(!s.seen.cpu_drew);
+	}
+	{ // without the hold: shown once, at once when the game's picture is on screen
+		RDP::CpuDrawing c;
+		CHECK(!c.show(false, false));
+		c.drew(); CHECK(c.show(false, false)); c.shown(); CHECK(!c.show(false, false));
+		// not while the rows hold a later picture, and not forgotten
+		c.drew(); CHECK(!c.show(false, true)); CHECK(c.show(false, false)); c.shown();
+		// behind a generated one: only when the next picture doesn't come
+		c.drew();
+		for (int i = 1; i < RDP::CpuDrawing::Patience; ++i) CHECK(!c.show(true, false));
+		CHECK(c.show(true, false)); c.shown();
+		c.drew(); CHECK(!c.show(true, false)); c.shown(); // it came
+		CHECK(!c.show(true, false)); CHECK(!c.show(false, false));
+	}
 	printf(bad ? "same_picture: %d failed\n" : "same_picture: ok\n", bad);
 	return bad != 0;
 }

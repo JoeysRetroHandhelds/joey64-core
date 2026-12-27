@@ -30,6 +30,7 @@ struct SamePicture
 	uint64_t settle_until = 0;
 	bool settling = false;
 	bool vi_same = false, hash_same = false; // of the last same()
+	bool cpu_drew = false; // and: only the CPU changed the rows on screen. Known, not guessed: false while the RDP's work may still land
 
 	// [keep_at_new_scale]: another resolution alone makes no new picture. The renderer for it has the picture on screen at native
 	// size only, and with interpolation on the one on screen may be a generated one, which it doesn't have at all: the picture
@@ -52,6 +53,7 @@ struct SamePicture
 			hash_same = true;
 		}
 		const bool is = have_last && !r.drew && hash_same && vi_same && !r.never;
+		cpu_drew = have_last && !r.drew && !hash_same && !r.never && memcmp(r.vi, last_vi, sizeof(last_vi)) == 0;
 		memcpy(last_vi, r.vi, sizeof(last_vi));
 		last_scale = r.scale;
 		last_hash = r.hash;
@@ -66,6 +68,28 @@ struct SamePicture
 		last_hash = hash;
 		settle_until = 0;
 		settling = false;
+	}
+};
+
+// Without the hold, the game's own picture goes on screen once, when it is new, and then the generated ones after it. What the
+// CPU draws into the picture on screen later belongs to no new one, so it asks for the game's picture once more.
+struct CpuDrawing
+{
+	enum { Patience = 12 };
+	bool due = false;
+	unsigned waited = 0;
+
+	void drew() { due = true; }
+	void shown() { due = false; waited = 0; } // the game's picture went on screen, or there is none to go back to
+
+	// On a refresh with nothing newer to show: the game's picture again? [behind]: a generated one, after it, is on screen. The
+	// next picture is close then and has the drawing too, so only one that doesn't come for Patience refreshes is not waited
+	// for: a step back otherwise. [held]: the rows on screen already hold a later picture (vi_dp_held).
+	bool show(bool behind, bool held)
+	{
+		if (!due || held)
+			return false;
+		return !behind || ++waited >= Patience;
 	}
 };
 }

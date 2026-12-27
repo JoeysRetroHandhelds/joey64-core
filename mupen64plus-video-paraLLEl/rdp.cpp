@@ -6824,6 +6824,7 @@ static ReplayBatch active;
 static uint32_t active_addr;
 static unsigned slots;                         // refreshes from the picture on screen to the next, as the last interval held
 static bool moved;                             // the VI's origin moved this refresh, by a line for the next field when interlaced
+static CpuDrawing cpu;                         // into the picture on screen, since it was shown
 static unsigned st_pic, st_ahead, st_none, st_locked, st_unready, st_wait_n;
 static uint64_t st_wait;
 
@@ -6992,6 +6993,7 @@ static Vulkan::ImageHandle real(const ScanoutOptions &opts)
 	}
 	real_field = field;
 	real_vi = vi_n;
+	cpu.shown();
 	return frontend->scanout(opts);
 }
 
@@ -7013,6 +7015,7 @@ static void drop()
 	loaded_seq = shown_seq = 0;
 	shown_addr = active_addr = 0;
 	last_point = -1;
+	cpu.shown();
 	next_display = 0;
 	memset(displays, 0, sizeof(displays));
 }
@@ -8813,6 +8816,10 @@ void complete_frame()
 			Dup::skipped = Dup::scanned = Dup::why_vi = Dup::why_drew = Dup::why_overflow = Dup::why_hash = 0;
 		}
 		repeated = same;
+#ifdef JOEY64_INTERP_TRACE
+		if (itp_mode == 4 && !same && Dup::seen.cpu_drew)
+			Itp::Ahead::cpu.drew();
+#endif
 		if (same && !itp_mode)
 		{
 			end_repeat();
@@ -8885,6 +8892,9 @@ void complete_frame()
 		}
 		// The other field of the picture on screen (480i: THPS2 lost half its fields here), no generated one shown since.
 		if (!image && Itp::Ahead::moved && Itp::Ahead::last_point < 0)
+			image = Itp::Ahead::real(opts);
+		// The CPU drew into the picture on screen (joey/same_picture.h).
+		if (!image && Itp::Ahead::cpu.show(Itp::Ahead::last_point >= 0, vi_dp_held))
 			image = Itp::Ahead::real(opts);
 		// Nothing newer: what is on screen stays. Scanning the game's buffer again would step back behind a generated one.
 		if (!image)
