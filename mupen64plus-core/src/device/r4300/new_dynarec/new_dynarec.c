@@ -3091,7 +3091,8 @@ static void *drc_worker(void *arg)
    * While the emulation thread sleeps until the worker is done, the worker has the inherited priority (drc_raise), else
    * other threads at the emulation thread's priority would hold up both. Only if it may be raised again (RLIMIT_NICE,
    * asked before anything is changed); if not it stays at the inherited one. The emulation thread waits for this once,
-   * in drc_thread_on, so the first job already finds both priorities.
+   * in drc_thread_on, and lowers the worker itself before the first job: a worker that lowered itself here could be
+   * pushed off its core before it is done, with the emulation thread asleep on it.
    * N64_DRC_NICE=<n> sets another value (-19: as before), N64_DRC_RAISE=0 never raises it. */
   {
     const char *e = getenv("N64_DRC_NICE"), *u = getenv("N64_DRC_RAISE");
@@ -3102,13 +3103,13 @@ static void *drc_worker(void *arg)
       n = e && *e ? atoi(e) : was + 9;
       if (n > 19) n = 19;
       if (n > was && raise && !(getrlimit(RLIMIT_NICE, &lim) == 0 && (lim.rlim_cur == RLIM_INFINITY || lim.rlim_cur >= (rlim_t)(20 - was)))) ok = 0;
-      else ok = setpriority(PRIO_PROCESS, 0, n) == 0;
+      else if (n <= was || !raise) ok = setpriority(PRIO_PROCESS, 0, n) == 0;
       if (!ok) n = was;
     }
     DebugMessage(M64MSG_INFO, "dynarec: compile thread priority %d, %d while the game waits for it (%s)", n, raise ? was : n, ok ? "ok" : "refused");
     pthread_mutex_lock(&drc_mx);
     drc_nice_low = n; drc_nice_high = was;
-    if (ok && n > was && raise) drc_tid = gettid();
+    if (ok && n > was && raise) { drc_tid = gettid(); drc_raised = 1; }
     drc_ready = 1;
     pthread_cond_broadcast(&drc_cv_main);
     pthread_mutex_unlock(&drc_mx);
