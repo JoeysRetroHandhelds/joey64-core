@@ -29,6 +29,8 @@ extern struct wide2d_counts g_w2;
 
 unsigned joey64_rdp_upscaling(void);
 #pragma weak joey64_rdp_upscaling
+unsigned joey64_rdp_upscaling_down(void);              /* (more than across at 2.5x and 3.5x: 2 by 3, 3 by 4) */
+#pragma weak joey64_rdp_upscaling_down
 int joey64_rdp_pack(void);                              /* a texture pack is loaded */
 #pragma weak joey64_rdp_pack
 static inline int wide_soften(void) { return !joey64_rdp_upscaling || joey64_rdp_upscaling() < 2; }
@@ -88,6 +90,7 @@ static inline uint32_t wide2d_whole_px(uint32_t h1, int64_t *nxl, int64_t nxh, i
  * the pixels it has. */
 #define WIDE2D_FINE 0x40000000u
 static inline int wide2d_up(void) { const int u = (int)joey64_rdp_upscaling(); return u > 4 && !(u & 3) ? 4 : u; }
+static inline int wide2d_down(void) { return joey64_rdp_upscaling_down ? (int)joey64_rdp_upscaling_down() : (int)joey64_rdp_upscaling(); }
 static inline int wide2d_unit(int u) { return u & 1 ? 4 : u == 4 ? 1 : 2; }
 static inline uint32_t wide2d_fine_px(uint32_t h1, int64_t *nxl, int64_t nxh, int64_t *ndp, int64_t span, int u)
 {
@@ -113,27 +116,27 @@ static inline uint32_t wide2d_fine_px(uint32_t h1, int64_t *nxl, int64_t nxh, in
  * last the row past the image (Rush 2's menu panels: thin dashed lines beside and between them) */
 static inline uint32_t wide2d_fine_t(uint32_t h1, int yl, int yh, int dt)
 {
-    const int u = (int)joey64_rdp_upscaling(), y0 = yl >> 2, t = (int16_t)h1;
+    const int u = wide2d_down(), y0 = yl >> 2, t = (int16_t)h1;
     if (dt == -1024 && u > 1)
         return (h1 & 0xffff0000u) | (uint16_t)(t | 31);
     const int last = t + (int)((int64_t)(2 * ((yh * u + 3) / 4 - y0 * u) - 1) * dt / (64 * u)), own = ((t + ((yh - 1) / 4 - y0) * dt / 32) | 31), over = last - own;
     return dt > 0 && yh > yl && over > 0 && over <= dt / (64 * u) + 1 && t + dt / (64 * u) - over >= (t & ~31) ? (h1 & 0xffff0000u) | (uint16_t)(t - over) : h1;
 }
 /* The same for a filtered one with more texels than pixels. Its first and last upscaled pixels, both ways, read what the first and the last N64
- * pixel read at 4:3, so nothing beside it in its texture shows. The renderer moves S and T back by (u - 1) / 2u of a step (a filtered texel's
+ * pixel read at 4:3, so nothing beside it in its texture shows. The renderer moves S and T back by (u - 1) / 2u of a step (u: across for S, down for T) (a filtered texel's
  * centre is at its whole S), which is put back here. range: S from the first N64 pixel to the last (5.10). h: its height (10.2) */
 static inline uint32_t wide2d_small_px(uint32_t h1, int64_t *nxl, int64_t nxh, int64_t *ndp, int *dtp, int64_t range, int h)
 {
-    const int u = (int)joey64_rdp_upscaling(), q = wide2d_unit(wide2d_up());
-    const int64_t up = (*nxl + q - 1) & ~(int64_t)(q - 1), end = (nxh + q - 1) & ~(int64_t)(q - 1), n = (end - up) * u / 4, m = ((int64_t)h * u + 3) / 4;
+    const int u = (int)joey64_rdp_upscaling(), v = wide2d_down(), q = wide2d_unit(wide2d_up());
+    const int64_t up = (*nxl + q - 1) & ~(int64_t)(q - 1), end = (nxh + q - 1) & ~(int64_t)(q - 1), n = (end - up) * u / 4, m = ((int64_t)h * v + 3) / 4;
     int64_t t;
     if (up >= nxh || n < 2 || m < 2)
         return h1;
     *nxl = up;
     if (range * u / (n - 1) <= 0x7fff) *ndp = range * u / (n - 1);
-    t = (int64_t)((h + 3) / 4 - 1) * *dtp * u / (m - 1);
+    t = (int64_t)((h + 3) / 4 - 1) * *dtp * v / (m - 1);
     if (t > 0 && t <= 0x7fff) *dtp = (int)t;
-    t = (int16_t)h1 + (int64_t)*dtp * (u - 1) / (64 * u);
+    t = (int16_t)h1 + (int64_t)*dtp * (v - 1) / (64 * v);
     return (wide2d_shift_s(h1, (int32_t)(*ndp * (u - 1) / (64 * u))) & 0xffff0000u) | (uint16_t)(t > 32767 ? 32767 : t);
 }
 

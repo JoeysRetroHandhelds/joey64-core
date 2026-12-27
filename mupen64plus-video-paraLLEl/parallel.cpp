@@ -292,6 +292,10 @@ extern "C" unsigned joey64_rdp_upscaling(void)
 {
 	return RDP::drawn_upscaling() & 15u; // across
 }
+extern "C" unsigned joey64_rdp_upscaling_down(void)
+{
+	return RDP::Upscale(RDP::drawn_upscaling()).y;
+}
 
 void parallel_set_super_sampled_read_back_dither(bool enable)
 {
