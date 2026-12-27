@@ -8328,7 +8328,7 @@ void Renderer::build_first_draws()
 	first_draw_list.clear();
 }
 
-// Where a program comes in a game's first second of draws, for N64_RDP_FIRST_DRAWS; -1: not among them.
+// Where a program comes in a game's first second of draws (build_generals_ahead); -1: not among them.
 int Renderer::first_draw_rank(const Vulkan::DeferredPipelineCompile &c) const
 {
 #ifndef PARALLEL_RDP_SHADER_DIR
@@ -8367,11 +8367,11 @@ bool Renderer::build_generals_ahead()
 {
 	if (!pipeline_worker)
 		return false;
-	// N64_RDP_FIRST_DRAWS=1: the worker also builds the other programs of a game's first draws, from the end of the first
+	// The worker also builds the other programs of a game's first draws (N64_RDP_FIRST_DRAWS=0: no), from the end of the first
 	// frame on. It has nothing to do until those come, and they built each of these on their own thread. Not earlier: beside
 	// the general rasterizers and the first frame it takes a fast core from them (Adreno 613: a first frame of 172 ms of
 	// processor time instead of 95).
-	static const bool first_draws = [] { const char *e = getenv("N64_RDP_FIRST_DRAWS"); return e && e[0] == '1'; }();
+	static const bool first_draws = [] { const char *e = getenv("N64_RDP_FIRST_DRAWS"); return !(e && e[0] == '0'); }();
 	const uint32_t blends = (3u << (uint32_t(FBFormat::RGBA5551) * 2)) | (1u << (uint32_t(FBFormat::I8) * 2));
 	if (first_draws)
 	{
