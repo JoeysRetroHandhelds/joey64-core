@@ -989,6 +989,8 @@ static int cmd_movemem(struct f3d_task *f, uint32_t w0, uint32_t w1)
         return HLE_DECLINE;
     if (g_wide_k > 0 && !wide_forced && dest == f->L->viewport && (hle_dm32(t, dest) != vp || hle_dm32(t, dest + 8) != vt))
         mtx_recompute(t, f->L);                         /* (N64_WIDE: the camera is judged against its viewport) */
+    if (g_wide_k <= 0 && g_wide_on > 0 && dest == f->L->viewport)
+        wide2d_plain_view((int16_t)hle_dm16(t, dest), (int16_t)hle_dm16(t, dest + 2), (int16_t)hle_dm16(t, dest + 8), (int16_t)hle_dm16(t, dest + 10));
     return HLE_OK;
 }
 

@@ -676,7 +676,9 @@ static void layout(void)
           l = PLAIN(-40, 360); CHECK(l == 10 && b >> 14 == 310 && (a & 0xfff) == 40 && (b & 0xfff) == 916, "4:3, the room one is in: %u..%u", l, b >> 14);
           l = PLAIN(-14, 26); CHECK(l == 10 && b >> 14 == 26, "4:3, a room at the left: %u..%u", l, b >> 14);
           l = PLAIN(135, 226); CHECK(l == 135 && b >> 14 == 226, "4:3, a door: %u..%u", l, b >> 14);
-          l = PLAIN(0, 320); CHECK(l == 0 && b >> 14 == 320, "4:3, the whole image: %u..%u", l, b >> 14); }
+          l = PLAIN(0, 320); CHECK(l == 0 && b >> 14 == 320, "4:3, the whole image: %u..%u", l, b >> 14);
+          wide2d_plain_view(320, 480, 320, 480); l = PLAIN(-10, 330); CHECK(l == 0 && b >> 14 == 160, "4:3, a player's half: %u..%u", l, b >> 14);
+          wide2d_plain_view(640, 480, 640, 480); l = PLAIN(-10, 330); CHECK(l == 0 && b >> 14 == 320, "4:3, the whole view after it: %u..%u", l, b >> 14); }
         #undef PLAIN
         g_w2s.vp_sx = t[0]; g_w2s.vp_tx = t[1]; g_w2s.vp_sy = t[2]; g_w2s.vp_ty = t[3];
     }

@@ -1557,6 +1557,12 @@ static inline void wide2d_plain(uint32_t *w0, uint32_t *w1)
         wide2d_outside(w0, w1);
 }
 
+/* a viewport loaded in such a picture (scale and translation, 10.2): a scissor before the next matrix is cut to this one (two players' views before it) */
+static inline void wide2d_plain_view(int sx, int sy, int tx, int ty)
+{
+    g_w2s.vp_sx = sx; g_w2s.vp_sy = sy; g_w2s.vp_tx = tx; g_w2s.vp_ty = ty;
+}
+
 /* the scissor for the RDP: an edge inside the picture moves with the squeeze (a 3D scissor too: GoldenEye clips each room to its door),
  * one at or near the picture's side stays (a scissor too wide cuts nothing) */
 static inline void wide2d_scissor_eff(uint32_t *e0, uint32_t *e1)
@@ -2335,7 +2341,7 @@ static inline int wide2d_rect0(void *ctx, wide_emit_fn emit, uint32_t w0, uint32
     int layer;
     wide2d_commit();
     if (g_w2s.scr && !copy && !fill && !xl && !(w1 & 0xfff) && xh && dsdx > 0 && (w0 >> 24) == 0xe4 && (g_w2s.fx = wide2d_mix(src)) != 0) {
-        const int nd = (int)(((int64_t)dsdx << 16) / g_wide_k);
+        const int nd = (int)(((int64_t)dsdx * 65536) / g_wide_k);
         return emit(ctx, (w0 & 0xff000fffu) | (uint32_t)wide2d_mix_w((int)xh) << 12, w1) || emit(ctx, h1, (uint32_t)(nd > 32767 ? 32767 : nd) << 16 | (h2 & 0xffff));
     }
     if (wide2d_offscreen()) { g_w2.rect_off++; goto as_is; }
@@ -2356,7 +2362,7 @@ static inline int wide2d_rect0(void *ctx, wide_emit_fn emit, uint32_t w0, uint32
     if ((w0 >> 24) == 0xe4 && !(w1 & 0x80000000u) && xh > xl && !g_w2_keep) {
         const int half = wide2d_wipe(&w, (int)xl, (int)(w1 & 0xfff), (int)xh, (int)yh, w1, h1, dsdx, omh);
         if (half) {
-            const int64_t nd = ((int64_t)dsdx << 16) / g_wide_k, x0 = wide2d_x((int)xl, c), x1 = wide2d_x((int)xh, c);
+            const int64_t nd = ((int64_t)dsdx * 65536) / g_wide_k, x0 = wide2d_x((int)xl, c), x1 = wide2d_x((int)xh, c);
             int64_t l = half == 1 && x0 > w.l ? w.l : (x0 + 2) & ~3, r = half == 2 && x1 < w.r ? w.r : (x1 + 2) & ~3, s;
             if (l < 0) l = 0;
             if (r > 0xfff) r = 0xfff;
@@ -2423,7 +2429,7 @@ static inline int wide2d_rect0(void *ctx, wide_emit_fn emit, uint32_t w0, uint32
     }
     {
         int64_t nxl = c + ((int64_t)((int32_t)xl - c) * g_wide_k >> 16), nxh = c + ((int64_t)((int32_t)xh - c) * g_wide_k >> 16);
-        int64_t nd = ((int64_t)dsdx << 16) / g_wide_k;
+        int64_t nd = ((int64_t)dsdx * 65536) / g_wide_k;
         /* (a point-sampled sprite drawn larger both ways: squeezed it still shows every texel, and bilinear its last row would mix in the row past it: ISS '98's letters) */
         int big = !copy && ((omh >> 12) & 3) == 0 && (int16_t)h2 > 0 && (int16_t)h2 < 1024 && nd > 0 && nd <= 1024;
         int keyed = wide2d_keyed(omh, src), soft = wide_soften() && !keyed && !big;

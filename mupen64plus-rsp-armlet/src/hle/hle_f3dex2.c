@@ -1160,6 +1160,8 @@ static int run_loop(struct f3 *f, int *handover)
             uint32_t vp = hle_dm32(t, F2_VIEWPORT_SCALE), vt = hle_dm32(t, F2_VIEWPORT_TRANS);
             f3_dma_rd(f, dst, seg_addr(t, w1), (w0 >> 16) & 0xff);
             dst &= 0x1fff;                                  /* (w0 >> 5 leaves the opcode and the length above the address) */
+            if (g_wide_k <= 0 && g_wide_on > 0 && dst == F2_VIEWPORT_SCALE)
+                wide2d_plain_view((int16_t)hle_dm16(t, dst), (int16_t)hle_dm16(t, dst + 2), (int16_t)hle_dm16(t, dst + 8), (int16_t)hle_dm16(t, dst + 10));
             if (g_wide_k > 0 && dst == F2_VIEWPORT_SCALE && wide2d_view(f, w2e2, (int16_t)hle_dm16(t, dst), (int16_t)hle_dm16(t, dst + 2), (int16_t)hle_dm16(t, dst + 8), (int16_t)hle_dm16(t, dst + 10)))
                 return HLE_DECLINE;
             if (g_wide_k > 0 && g_wide_mvp && dst != F2_MVP && (hle_dm32(t, F2_VIEWPORT_SCALE) != vp || hle_dm32(t, F2_VIEWPORT_TRANS) != vt))
@@ -1200,6 +1202,8 @@ static int run_loop(struct f3 *f, int *handover)
                 rc = wide2d_pass(f, w2e2, w0, w1) ? HLE_DECLINE : HLE_OK;
                 break;
             }
+            if (g_wide_on > 0 && kd != K_SYNC)
+                wide2d_plain(&w0, &w1);
             if (kd != K_SYNC)
                 hle_st32(t, f->s7 + MUT(1, 4, 0), w1);
             hle_st32(t, f->s7, w0);

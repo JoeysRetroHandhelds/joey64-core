@@ -477,6 +477,8 @@ static int cmd_movemem(struct f3dex_task *f, uint32_t w0, uint32_t w1)
         return HLE_DECLINE;
     if (g_wide_k > 0 && !wide_forced && dest == f->L->viewport && (hle_dm32(t, dest) != vp || hle_dm32(t, dest + 8) != vt))
         mvp_recompute(f);                               /* (N64_WIDE: the camera is judged against its viewport) */
+    if (g_wide_k <= 0 && g_wide_on > 0 && dest == f->L->viewport)
+        wide2d_plain_view((int16_t)hle_dm16(t, dest), (int16_t)hle_dm16(t, dest + 2), (int16_t)hle_dm16(t, dest + 8), (int16_t)hle_dm16(t, dest + 10));
     return HLE_OK;
 }
 
@@ -1314,6 +1316,8 @@ static int f3dex_run(struct hle_task *t, const struct hle_ucode *u)
                 hle_st16(t, 0x148, (uint16_t)((w1 >> 12) & 0xfff));
                 hle_st16(t, 0x14a, (uint16_t)(w1 & 0xfff));
             }
+            if (g_wide_k <= 0 && g_wide_on > 0)
+                wide2d_plain(&w0, &w1);
             if (g_wide_k > 0 && (op == 0xe4 || op == 0xe5) && wide2d_on()) {     /* (N64_WIDE 2D: held for its halves) */
                 w2_held = 1; w2_hw0 = w0; w2_hw1 = w1;
             } else if (g_wide_k > 0 ? wide2d_pass(&f, w2e, w0, w1) : emit8(&f, w0, w1) != HLE_OK)
