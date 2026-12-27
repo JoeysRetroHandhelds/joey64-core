@@ -1310,6 +1310,22 @@ static char* tpak_port_path(const char* what, int control_id, const char* shared
     return shared ? strdup(shared) : NULL;
 }
 
+/* Joey64: the files besides the save memory that this game can write while it runs, which no state holds. 1: a 64DD disk.
+ * 2: a Transfer Pak's Game Boy save, when the game takes that pak and any port has a Game Boy game, whatever pak the port has
+ * now: it can be changed while playing. Counts what retro_load_game found beside the cartridge too. For the host, once the
+ * game is loaded: frames that are taken back would leave what they wrote. */
+__attribute__((visibility("default"))) int joey64_own_files(void)
+{
+    int i, own = (retro_dd_path_img != NULL && retro_dd_path_img[0] != '\0') ? 1 : 0;
+    for (i = 0; ROM_SETTINGS.transferpak && i < GAME_CONTROLLERS_COUNT; ++i) {
+        char* rom = tpak_port_path("ROM", i, retro_transferpak_rom_path);
+        if (rom != NULL && rom[0] != '\0')
+            own |= 2;
+        free(rom);
+    }
+    return own;
+}
+
 static void init_gb_rom(void* opaque, void** storage, const struct storage_backend_interface** istorage)
 {
     struct gb_cart_data* data = (struct gb_cart_data*)opaque;
