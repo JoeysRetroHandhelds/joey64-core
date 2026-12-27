@@ -1587,6 +1587,8 @@ static int f3d_run(struct hle_task *t, const struct hle_ucode *u)
                     return HLE_DECLINE;
                 goto next;
             }
+            if (g_wide_on > 0)
+                wide2d_plain(&w0, &w1);
             if (emit8(&f, w0, w1) != HLE_OK)
                 return HLE_DECLINE;
             goto next;

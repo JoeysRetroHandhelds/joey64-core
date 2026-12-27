@@ -324,7 +324,9 @@ static inline void ws_scan(struct ws_scan *s, ws_rd_fn rd, void *t, uint32_t pc,
                     if (z->pg && !s->draws && !s->ncam) ws_carry(s, z);
                 }
             } else if (op == 0xed) {
-                sc[0] = (int)(a >> 14 & 0x3ff); sc[1] = (int)(a >> 2 & 0x3ff); sc[2] = (int)((b >> 12 & 0xfff) + 3) >> 2; sc[3] = (int)((b & 0xfff) + 3) >> 2;
+                sc[0] = (int)(a >> 14 & 0x3ff);
+                if (sc[0] >= 1024 - 40 && (b >> 12 & 0xfff) < (a >> 12 & 0xfff)) sc[0] = 0;     /* (begins left of the picture: wide2d_outside) */
+                sc[1] = (int)(a >> 2 & 0x3ff); sc[2] = (int)((b >> 12 & 0xfff) + 3) >> 2; sc[3] = (int)((b & 0xfff) + 3) >> 2;
                 if (added) added = 2;                   /* (Donkey Kong 64 draws a room through its doors, a scissor each) */
             } else if (op == 0xfe) { zimg = ws_seg(seg, b);
             } else if (op == 0xfd) { timg = ws_seg(seg, b); tw = (int)(a & 0xfff) + 1; tsz = a >> 19 & 3; tfm = a >> 21 & 7;

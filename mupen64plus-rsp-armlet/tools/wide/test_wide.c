@@ -670,6 +670,14 @@ static void layout(void)
         ncap = 0; ROOM(900, 100); CHECK(ncap == 1 && SL(0) == 900 && SR(0) == 100, "one that cuts everything: %g..%g", SL(0), SR(0));
         { const int32_t k = g_wide_k; g_wide_k = 0; ncap = 0; ROOM(-14, 26); CHECK(ncap == 1 && SL(0) == 10 && SR(0) == 26, "a room at the left of a 4:3 picture: %g..%g", SL(0), SR(0)); g_wide_k = k; }
         #undef ROOM
+        /* (the same in a picture drawn at 4:3, where nothing else is changed) */
+        #define PLAIN(l, r) (a = 0xed000000u | ((uint32_t)((l) * 4) & 0xfff) << 12 | 40, b = ((uint32_t)((r) * 4) & 0xfff) << 12 | 916, wide2d_plain(&a, &b), a >> 14 & 0x3ff)
+        { uint32_t a = 0xff10013fu, b = 0x200000, l; wide2d_plain(&a, &b); CHECK(a == 0xff10013fu && b == 0x200000 && g_w2s.cw == 320, "an image set");
+          l = PLAIN(-40, 360); CHECK(l == 10 && b >> 14 == 310 && (a & 0xfff) == 40 && (b & 0xfff) == 916, "4:3, the room one is in: %u..%u", l, b >> 14);
+          l = PLAIN(-14, 26); CHECK(l == 10 && b >> 14 == 26, "4:3, a room at the left: %u..%u", l, b >> 14);
+          l = PLAIN(135, 226); CHECK(l == 135 && b >> 14 == 226, "4:3, a door: %u..%u", l, b >> 14);
+          l = PLAIN(0, 320); CHECK(l == 0 && b >> 14 == 320, "4:3, the whole image: %u..%u", l, b >> 14); }
+        #undef PLAIN
         g_w2s.vp_sx = t[0]; g_w2s.vp_tx = t[1]; g_w2s.vp_sy = t[2]; g_w2s.vp_ty = t[3];
     }
     /* a map's box at one side: its top line, as wide as its scissor, moves with it */
@@ -1223,6 +1231,9 @@ static void shapes(void)
     memset(&ws, 0, sizeof(ws));                         /* (Buck Bumble's, set in by a border, and a view of the whole picture after them) */
     begin(A); camera(10, 7, 200, 102); (void)task(); camera(110, 121, 200, 102); (void)task(); camera(0, 0, 320, 240); CHECK(task() == 0 && ws_shown(&ws, A) == 0, "views beside panels, a border further in, are wide");
     memset(&ws, 0, sizeof(ws)); begin(A); camera(0, 0, 320, 240); CHECK(task() == 1 && ws_shown(&ws, A) == 1, "a view of the whole picture alone is not wide");
+    /* a room's scissor that begins left of the picture (12 bits: Donkey Kong 64's rooms, looked for as far as the wide picture goes) */
+    memset(&ws, 0, sizeof(ws)); begin(A); cmd(0xedf60000u, 0x005a03c0u); camera(0, 0, 320, 240);
+    CHECK(task() == 1 && ws.s.cam == 100 && ws_shown(&ws, A) == 1, "a room that begins left of the picture: covers %d", ws.s.cam);
     /* a part of the game that stays at 4:3 (N64_WIDE_KEEP), and the next one */
     ws.keep = 1; begin(A); camera(0, 0, 320, 240); CHECK(task() == 0 && ws_shown(&ws, A) == 0, "a part that stays at 4:3 is wide");
     begin(B); camera(0, 0, 320, 240); CHECK(task() == 0 && ws_shown(&ws, B) == 0, "its second picture is wide");

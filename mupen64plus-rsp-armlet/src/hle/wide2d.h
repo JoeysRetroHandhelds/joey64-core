@@ -1548,6 +1548,15 @@ static inline void wide2d_outside(uint32_t *w0, uint32_t *w1)
     *w1 = (*w1 & 0xff000fffu) | (uint32_t)r << 12;
 }
 
+/* an RDP command of a picture drawn at 4:3 while N64_WIDE is set: its game may look for rooms as far as a wide one goes all the same */
+static inline void wide2d_plain(uint32_t *w0, uint32_t *w1)
+{
+    if (*w0 >> 24 == 0xff)
+        g_w2s.cw = (int)(*w0 & 0xfff) + 1;
+    else if (*w0 >> 24 == 0xed)
+        wide2d_outside(w0, w1);
+}
+
 /* the scissor for the RDP: an edge inside the picture moves with the squeeze (a 3D scissor too: GoldenEye clips each room to its door),
  * one at or near the picture's side stays (a scissor too wide cuts nothing) */
 static inline void wide2d_scissor_eff(uint32_t *e0, uint32_t *e1)
