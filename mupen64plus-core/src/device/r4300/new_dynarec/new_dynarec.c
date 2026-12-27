@@ -33,6 +33,7 @@
 #include <winsock2.h>
 #include <windows.h>
 #else
+#include <errno.h>
 #include <unistd.h>
 #endif
 
@@ -416,9 +417,12 @@ static int drc_cache_wraps;
 #define DRC_STAT_TSYNC drc_stat_sync
 #define DRC_STAT_TWAIT drc_stat_wait_ms
 #define DRC_STAT_TDROP drc_stat_dropped
-#define DRC_STAT_RESET (drc_stat_runs = drc_stat_ins = drc_stat_forced = drc_stat_async = drc_stat_sync = drc_stat_dropped = 0, drc_stat_wait_ms = 0)
+#define DRC_STAT_RESET (drc_stat_runs = drc_stat_ins = drc_stat_forced = drc_stat_async = drc_stat_sync = drc_stat_dropped = drc_stat_hand = 0, drc_stat_wait_ms = drc_stat_hand_ms = drc_stat_hand_max = 0)
 static unsigned drc_stat_async, drc_stat_sync, drc_stat_dropped;
 static double drc_stat_wait_ms;
+/* the emulation thread asleep until the worker is done (drc_finish_locked), not in drc_stat_wait_ms unless in a compile it asked for */
+static unsigned drc_stat_hand;
+static double drc_stat_hand_ms, drc_stat_hand_max;
 static unsigned drc_stat_runs, drc_stat_ins, drc_stat_forced;
 #else
 #define DRC_STAT_RUNS 0u
@@ -3062,6 +3066,16 @@ static double drc_ms(void)
   return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
 }
 
+/* The worker's two priorities and its thread id, 0 when it keeps one (drc_worker sets them under drc_mx). */
+static int drc_tid, drc_nice_low, drc_nice_high, drc_raised;
+
+/* On the emulation thread, with drc_mx held: 1 before it sleeps until the worker is done, 0 once the worker is idle. */
+static void drc_raise(int up)
+{
+  if (!drc_tid || drc_raised == up) return;
+  if (setpriority(PRIO_PROCESS, drc_tid, up ? drc_nice_high : drc_nice_low) == 0) drc_raised = up;
+}
+
 static void *drc_worker(void *arg)
 {
   (void)arg;
@@ -3071,13 +3085,26 @@ static void *drc_worker(void *arg)
    * the whole compile, once per block, when the other fast core was busy: chips whose fast cores are equal share them
    * (Flip, F-Zero X at 2x: frames of 100 to 200 ms with 500 to 1,300 preemptions after new code was loaded). One step
    * lower changes nothing; at nine the same blocks are ready and those frames are gone. Never above what it inherits.
-   * N64_DRC_NICE=<n> sets another value (-19: as before). */
+   * While the emulation thread sleeps until the worker is done, the worker has the inherited priority (drc_raise), else
+   * other threads at the emulation thread's priority would hold up both. Only if this thread may go back up: a worker
+   * that can't stays at the inherited one.
+   * N64_DRC_NICE=<n> sets another value (-19: as before), N64_DRC_RAISE=0 never raises it. */
   {
-    const char *e = getenv("N64_DRC_NICE");
-    int n = e && *e ? atoi(e) : getpriority(PRIO_PROCESS, 0) + 9;
-    if (n > 19) n = 19;
-    int r = setpriority(PRIO_PROCESS, 0, n);
-    DebugMessage(M64MSG_INFO, "dynarec: compile thread priority %d (%s)", n, r == 0 ? "ok" : "refused");
+    const char *e = getenv("N64_DRC_NICE"), *u = getenv("N64_DRC_RAISE");
+    errno = 0;
+    int was = getpriority(PRIO_PROCESS, 0), n = was, ok = !(was == -1 && errno);
+    if (ok) {
+      n = e && *e ? atoi(e) : was + 9;
+      if (n > 19) n = 19;
+      ok = setpriority(PRIO_PROCESS, 0, n) == 0;
+      if (ok && n > was && setpriority(PRIO_PROCESS, 0, was) != 0) { ok = 0; n = getpriority(PRIO_PROCESS, 0); }
+      else if (ok) setpriority(PRIO_PROCESS, 0, n);
+    }
+    DebugMessage(M64MSG_INFO, "dynarec: compile thread priority %d, %d while the game waits for it (%s)", n, u && *u == '0' ? n : was, ok ? "ok" : "refused");
+    pthread_mutex_lock(&drc_mx);
+    drc_nice_low = n; drc_nice_high = was;
+    if (ok && n > was && !(u && *u == '0')) drc_tid = gettid();
+    pthread_mutex_unlock(&drc_mx);
   }
   drc_on_worker = 1;
   pthread_mutex_lock(&drc_mx);
@@ -3143,6 +3170,9 @@ static int drc_front_done(void)
 /* With drc_mx held: let a queued compile that reached pass 9 finish, or wait for the one in flight to. */
 static void drc_finish_locked(int wait_running)
 {
+  if (drc_tstate == DRC_T_IDLE || (drc_tstate == DRC_T_JOB && !wait_running)) return;
+  double t0 = drc_ms();
+  drc_raise(1);
   for (;;) {
     if (drc_tstate == DRC_T_FRONT_DONE) {
       drc_tstate = DRC_T_GRANT;
@@ -3151,8 +3181,13 @@ static void drc_finish_locked(int wait_running)
       if (drc_job_async && drc_job_result == DRC_DROPPED) drc_stat_dropped++;
     }
     else if (drc_tstate != DRC_T_IDLE && wait_running) pthread_cond_wait(&drc_cv_main, &drc_mx);
-    else return;
+    else break;
   }
+  drc_raise(0);
+  t0 = drc_ms() - t0;
+  drc_stat_hand++;
+  drc_stat_hand_ms += t0;
+  if (t0 > drc_stat_hand_max) drc_stat_hand_max = t0;
 }
 
 /* On the emulation thread at a lookup: finish a ready compile, start the next queued one. */
@@ -10098,6 +10133,7 @@ int new_recompile_block_worker(int addr)
                    blocks, t1 - window_start, total_ms, worst_ms, drc_stat_inv_blocks, drc_stat_inv_all, drc_stat_expire, DRC_STAT_RUNS, DRC_STAT_INS, DRC_STAT_FORCED, DRC_STAT_TASYNC, DRC_STAT_TSYNC, DRC_STAT_TWAIT, DRC_STAT_TDROP);
       drc_stat_inv_blocks = drc_stat_inv_all = drc_stat_expire = 0;
 #if NEW_DYNAREC == NEW_DYNAREC_ARM64
+      DebugMessage(M64MSG_INFO, "dynarec: the game slept until the compile thread was done %u times, %.1f ms, longest %.2f ms", drc_stat_hand, drc_stat_hand_ms, drc_stat_hand_max);
       if (DRC_STAT_FORCED) {
         char wb[256]; int wl = 0;
         for (int w = 0; w < 10; w++) if (drc_stat_why[w]) wl += snprintf(wb + wl, sizeof(wb) - wl, "%s%s %u", wl ? ", " : "", drc_why_name[w], drc_stat_why[w]);
