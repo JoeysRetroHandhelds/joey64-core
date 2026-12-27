@@ -602,7 +602,10 @@ Shader::Shader(Hash hash, Device *device_, const uint32_t *data, size_t size,
 #endif
 	auto &table = device->get_device_table();
 	if (table.vkCreateShaderModule(device->get_device(), &info, nullptr, &module) != VK_SUCCESS)
+	{
 		LOGE("Failed to create shader module.\n");
+		module = VK_NULL_HANDLE; // Undefined after a failure.
+	}
 
 #ifdef GRANITE_VULKAN_FOSSILIZE
 	device->register_shader_module(module, get_hash(), info);

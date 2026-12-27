@@ -4096,7 +4096,13 @@ void Renderer::queue_single_fallbacks(Vulkan::CommandBuffer &cmd, bool upscaling
 		const auto &blob = single_modules[modules[i]];
 		auto layout = sources[i]->get_shader(Vulkan::ShaderStage::Compute)->get_layout();
 		slot.helper = device->request_program(words.data() + blob.word, blob.bytes, &layout);
-		if (!slot.helper) continue;
+		// request_program() returns a program even when its module couldn't be created. Without one the parent stays in use.
+		if (!slot.helper || !slot.helper->get_shader(Vulkan::ShaderStage::Compute)->get_module())
+		{
+			LOGE("single fallback: no module for %s, skipped\n", tags[i]);
+			slot.helper = nullptr;
+			continue;
+		}
 		slot.source = sources[i];
 		device->tag_program(slot.helper, tags[i]);
 		cmd.set_program(slot.helper);
