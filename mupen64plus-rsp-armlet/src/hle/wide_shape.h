@@ -553,6 +553,7 @@ struct ws_state {
     int p_late, p_cov;                  /* the picture before it: a 2D task came before the camera's; what its cameras covered */
     int wait;                           /* a page whose camera has drawn nothing yet was given one picture to show its 3D */
     int play, page, idle;               /* play: the pictures since the last blank one were 3D, so a painted sky with little 3D before it is no page; page: the last was one; refreshes since the last task */
+    int clear_play;                     /* a separate clear began this picture during play, before its camera task */
     int last;                           /* the last picture's shape (1 wide) */
     uint32_t pbgh; int stood;           /* a page's background, and for how many lists it has been this one */
     uint32_t jimg, jclr;                /* ws_jit: the image of the picture being drawn; one cleared by a task of its own */
@@ -710,7 +711,7 @@ static inline int ws_faded(const struct ws_state *w, ws_rd_fn rd, void *t)
     for (int i = 0; i < WS_BUFS; i++) {
         const struct ws_buf *b = &w->buf[i];
         int lo = 999, hi = -1;
-        if (!b->cw || b->age + 4 < w->age) continue;
+        if (!b->cw || b->age + 4 < w->age || (w->clear_play && b->a == w->fa)) continue;
         ws_picture(b->a, b->cw, b->box, rd, t, pic);
         for (int k = 0; k < WS_CELLS; k++) {
             if (pic[k] < lo) lo = pic[k];
@@ -752,6 +753,7 @@ static inline int ws_task(struct ws_state *w, ws_rd_fn rd, void *t, uint32_t dl,
     }
     b = ws_find(w, s->cimg);
     if (!w->have || w->fa != s->cimg || b->shown) {     /* another picture */
+        w->clear_play = 0;
         w->p_late = w->late;
         w->p_cov = w->have ? ws_cover(&w->f, &in) : 0;
         w->blank = w->have && !w->ftasks && !w->fcam ? w->blank + 1 : 0;
@@ -764,11 +766,19 @@ static inline int ws_task(struct ws_state *w, ws_rd_fn rd, void *t, uint32_t dl,
         w->age++;
         b->shown = 0;
     }
-    if (w->idle >= WS_IDLE || (s->ok && !s->ncam && !s->draws))
+    if (w->idle >= WS_IDLE)
+        w->play = w->clear_play = 0;
+    /* Chameleon Twist 2 clears the image in a task of its own before drawing the sky and the scene.
+     * The clear is a blank picture only if it is shown or another image starts before the camera arrives. */
+    if (s->ok && !s->ncam && !s->draws) {
+        if (s->full && s->cimg && w->play) w->clear_play = 1;
         w->play = 0;
+    } else if (w->clear_play && s->cam >= 50 && s->deep)
+        w->play = 1;
     w->idle = 0;
     if (w->play && ws_page(s) && ws_faded(w, rd, t))
         w->play = 0;
+    if (s->draws || s->ncam) w->clear_play = 0;
     page = s->plane || s->over || (s->sheet && !w->play) || (s->ok && s->ncam && !s->scene && s->bgc >= 70 && !w->play
         && s->geo < (!w->page ? WS_GEO_IN : ws_stood(w) >= WS_STOOD ? WS_GEO_STOOD : WS_GEO_OUT));
     wait = page && !s->plane && !s->sheet && !s->over && !w->page && !w->wait && !s->geo && w->last;     /* (the first picture of Super Mario 64's file select has its wood only) */

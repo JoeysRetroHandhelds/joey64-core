@@ -1291,6 +1291,14 @@ static void shapes(void)
     begin(A); image(P, 0, 0, 320, 240, 320); camera(0, 0, 320, 240); CHECK(task() == 0 && ws_shown(&ws, A) == 0, "a title with a small model is wide (2D %d%%, 3D %d%%)", ws.s.bgc, ws.s.geo);
     begin(B); camera(0, 0, 320, 240); CHECK(task() == 1 && ws_shown(&ws, B) == 1, "a small model without a page is not wide");
     begin(C); image(P, 0, 0, 320, 240, 320); camera(0, 0, 320, 240); CHECK(task() == 1 && ws_shown(&ws, C) == 1, "a painted sky in play changed the shape");
+    /* Chameleon Twist 2: a clear in its own task, then sky and a small amount of 3D on that same image. */
+    begin(A); fill(); CHECK(task() == 1, "a clear before the sky lost the shape");
+    begin(A); image(P, 0, 0, 320, 240, 320); camera(0, 0, 320, 240);
+    half(0x100304 + 16 * 2, -800);     /* the triangle reaches back into the scene */
+    CHECK(task() == 1 && ws.play && ws_shown(&ws, A) == 1, "a separate clear turned a sky into a page");
+    CHECK(ws.s.deep && ws.s.geo < WS_GEO_IN && ws.s.bgc >= 70, "split sky fixture lacks depth or has too much foreground");
+    begin(B); image(P, 0, 0, 320, 240, 320); camera(0, 0, 320, 240);
+    CHECK(task() == 1 && ws_shown(&ws, B) == 1, "play was lost after a split picture");
     memset(ram + B / 4, 0xff, 320 * 240 * 2); begin(A); image(P, 0, 0, 320, 240, 320); camera(0, 0, 320, 240); CHECK(task() == 0 && ws_shown(&ws, A) == 0, "a title after a fade to white is wide");
     paint(B, 3); far_ = -50; begin(B); camera(0, 0, 320, 240); task(); ws_shown(&ws, B); far_ = 400;
     begin(A); fill(); CHECK(task() == 1 && ws_shown(&ws, A) == 1, "the blank picture after play");
