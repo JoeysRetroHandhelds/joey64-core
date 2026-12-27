@@ -7,6 +7,8 @@
 #include "wide.h"
 #include "wide2d.h"
 #include "wide_shape.h"
+static unsigned g_test_up;                               /* (the renderer's upscaling, 0 as without one) */
+unsigned joey64_rdp_upscaling(void) { return g_test_up; }
 static int g_wide_load;                                  /* (f3d.c's) */
 #include "wide_jit.h"
 
@@ -735,6 +737,30 @@ static void layout(void)
                 }
                 for (int t = 0; t < wd; t++) CHECK(seen[t >> 5] >> (t & 31) & 1, "%dx, start %d, %d wide: texel %d not drawn", u, (int)l, wd, t);
             }
+    /* upscaled, down: the last row shows the texel row the last N64 row shows (a T a quarter of a texel up), the first none above its own */
+    for (g_test_up = 2; g_test_up <= 8; g_test_up++)
+        for (int yl = 764; yl < 768; yl++)
+            for (int h = 8; h <= 96; h += 4)
+                for (int t0 = -16; t0 <= 16; t0 += 4) {
+                    const int u = (int)g_test_up, yh = yl + h, y0 = yl >> 2, n = (yh * u + 3) / 4 - y0 * u, first = (yl * u + 3) / 4 - y0 * u;
+                    const int t = (int16_t)wide2d_fine_t((uint16_t)t0, yl, yh, 1024), own = (int)floor((t0 + ((yh - 1) / 4 - y0) * 32) / 32.0);
+                    const int last = (int)floor(t / 32.0 + (n - .5) / u), was = (int)floor(t0 / 32.0 + (n - .5) / u);
+                    CHECK(t == t0 || last == own, "%dx, y %d, %d high, T %d: last row %d (want %d)", u, yl, h, t0, last, own);
+                    CHECK(yl != 765 || was - own != 1 || t0 != -8 || last == own, "%dx, y %d, %d high, T %d: a row past the last", u, yl, h, t0);
+                    CHECK(t == t0 || floor(t / 32.0 + (first + .5) / u) >= floor(t0 / 32.0), "%dx, y %d, %d high, T %d: a row before the first", u, yl, h, t0);
+                }
+    /* filtered and smaller than its texels: the first and last upscaled pixels read what the first and last N64 pixels do at 4:3 */
+    for (g_test_up = 2; g_test_up <= 8; g_test_up++)
+        for (int64_t l = 400; l < 404; l++)
+            for (int wd = 8; wd <= 64; wd += 4) {
+                const int u = (int)g_test_up, q = wide2d_unit(wide2d_up()); const int64_t range = (int64_t)(wd - 1) * 1536;
+                int64_t nl = l, nr = l + wd * 3, nd = 2048; int dt = 1536; const uint32_t h = wide2d_small_px(0, &nl, nr, &nd, &dt, range, wd * 4);
+                const int n = (int)(((nr + q - 1) / q * q - nl) * u / 4), m = wd * u; const double c = (u - 1) / 2.0 / u;
+                const double s0 = (int16_t)(h >> 16) / 32.0 - nd / 1024.0 * c, s1 = s0 + (n - 1) * nd / 1024.0 / u, e0 = (int16_t)h / 32.0 - dt / 1024.0 * c, e1 = e0 + (m - 1) * dt / 1024.0 / u;
+                CHECK(fabs(s0) < 0.07 && fabs(s1 - range / 1024.0) < 0.2, "%dx, start %d, %d wide: S %.3f to %.3f (want 0 to %.3f)", u, (int)l, wd, s0, s1, range / 1024.0);
+                CHECK(fabs(e0) < 0.07 && fabs(e1 - range / 1024.0) < 0.2, "%dx, %d high: T %.3f to %.3f (want 0 to %.3f)", u, wd, e0, e1, range / 1024.0);
+            }
+    g_test_up = 0;
     /* its fade: a 3D rectangle that fills the 4:3 picture to its sides; a smaller one, a turned one and one of a skybox's size are scenery */
     { struct f3d_mtx p, m = { { { 0 } } }, mp0;
     static const double z[4] = { 1.0, 0.9, 1.0, 1.4 };
