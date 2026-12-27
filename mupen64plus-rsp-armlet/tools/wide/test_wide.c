@@ -656,6 +656,22 @@ static void layout(void)
         if (own) { ncap = 0; trect(30, 74, 87, 91, 0, 1024, 0, 1); CHECK(CL(0) == 71 && CR(0) == 114 && cap[1][1] >> 16 == 1024, "drawn back: %g..%g step %u", CL(0), CR(0), cap[1][1] >> 16); }
     }
     wide2d_task_begin(); CHECK(!g_w2s.fx, "an effect of the last task"); }
+    /* a room looked for past the picture's sides: a left side below 0 (12 bits), a right side past the image */
+    {
+        const int t[4] = { g_w2s.vp_sx, g_w2s.vp_tx, g_w2s.vp_sy, g_w2s.vp_ty };
+        #define ROOM(l, r) wide2d_pass(0, capture, 0xed000000u | ((uint32_t)((l) * 4) & 0xfff) << 12 | 40, ((uint32_t)((r) * 4) & 0xfff) << 12 | 916)
+        game(320, 10, 10, 309, 229); g_w2s.vp_sx = 600; g_w2s.vp_tx = 640; g_w2s.vp_sy = 440; g_w2s.vp_ty = 480;
+        ncap = 0; ROOM(-40, 360); CHECK(ncap == 1 && SL(0) == 10 && SR(0) == 309, "the room one is in: %g..%g", SL(0), SR(0));
+        ncap = 0; ROOM(-14, 26); CHECK(ncap == 1 && SL(0) == 29 && SR(0) == 60, "a room at the left: %g..%g", SL(0), SR(0));
+        ncap = 0; ROOM(-38, 2); CHECK(ncap == 1 && SL(0) == 11 && SR(0) == 42, "a room only in the wide part at the left: %g..%g", SL(0), SR(0));
+        ncap = 0; ROOM(273, 334); CHECK(ncap == 1 && SL(0) == 244 && SR(0) == 291, "a room at the right: %g..%g", SL(0), SR(0));
+        ncap = 0; ROOM(330, 356); CHECK(ncap == 1 && SL(0) == 287 && SR(0) == 307, "a room only in the wide part at the right: %g..%g", SL(0), SR(0));
+        ncap = 0; ROOM(10, 309); CHECK(ncap == 1 && SL(0) == 10 && SR(0) == 309, "the picture's own: %g..%g", SL(0), SR(0));
+        ncap = 0; ROOM(900, 100); CHECK(ncap == 1 && SL(0) == 900 && SR(0) == 100, "one that cuts everything: %g..%g", SL(0), SR(0));
+        { const int32_t k = g_wide_k; g_wide_k = 0; ncap = 0; ROOM(-14, 26); CHECK(ncap == 1 && SL(0) == 10 && SR(0) == 26, "a room at the left of a 4:3 picture: %g..%g", SL(0), SR(0)); g_wide_k = k; }
+        #undef ROOM
+        g_w2s.vp_sx = t[0]; g_w2s.vp_tx = t[1]; g_w2s.vp_sy = t[2]; g_w2s.vp_ty = t[3];
+    }
     /* a map's box at one side: its top line, as wide as its scissor, moves with it */
     game(320, 0, 0, 320, 240); scissor(39, 159, 105, 221); mode(3); ncap = 0; fillrect(40, 159, 103, 159);
     CHECK(ncap == 1 && (cap[0][1] >> 14 & 0x3ff) == 70 && (cap[0][0] >> 14 & 0x3ff) == 117, "a box's top line under its own scissor: %u..%u", cap[0][1] >> 14 & 0x3ff, cap[0][0] >> 14 & 0x3ff);

@@ -139,6 +139,7 @@ struct wide2d_state {
     int bar[2][2];                      /* the game's own bars at the sides (fills as high as the picture): the left one's right edge, the right one's left edge (0: none), this task and the last */
     uint32_t sc0, sc1, se0, se1;        /* the game's scissor, and the one the RDP has */
     int have_sc;
+    int sc_out, sc_l, sc_r;            /* the scissor as the game set it goes past the picture on a side: that far (wide2d_outside) */
     int sc_as;                         /* the scissor is in the wide picture's own coordinates: marked by a code (bit 31 of its second word) */
     int past;                           /* there was such a scissor: the code lets rectangles begin left of the picture too (from 0xc00 on: 12-bit two's complement) */
     struct { uint32_t at; float x0, x1, y0, y1, w, q[4][2]; int age, pair; } pn[2];  /* the last panel of a sky (wide2d_panel), in many vertices and in 4; pair: tasks left in which two of it count as side by side */
@@ -1526,13 +1527,34 @@ static inline int wide2d_own_cut(const struct wide2d_win *w)
     return vr > 0 && r > l && l >= vl - 8 && r <= vr + 8 && (l - vl) * 10 <= vr - vl && (vr - r) * 10 <= vr - vl && abs(vc - w->c) * 100 > 3 * (w->r - w->l) && !wide2d_inset((vr - vl) / 2, vc, &d);
 }
 
+/* A room looked for beyond the picture's sides (Donkey Kong 64) has a scissor that goes past them: a left side below 0 wraps in the RDP's 12 bits
+ * and cuts everything. It is kept as it was meant, up to 40 pixels outside, and cut to the view drawn (the image, before one is known). */
+static inline void wide2d_outside(uint32_t *w0, uint32_t *w1)
+{
+    const int cw = g_w2s.cw * 4, r0 = (int)(*w1 >> 12 & 0xfff);
+    int l = (int)(*w0 >> 12 & 0xfff), r = r0, a = 0, b = cw;
+    g_w2s.sc_out = 0;
+    if (l >= 0x1000 - 160 && r < l)
+        l -= 0x1000;
+    if (cw < 1024 || (l >= 0 && r <= cw + 8) || r > cw + 164 || r <= 0)
+        return;
+    if (g_w2s.vp_sx && g_w2s.vp_tx - abs(g_w2s.vp_sx) >= 0 && g_w2s.vp_tx + abs(g_w2s.vp_sx) <= cw) {
+        a = g_w2s.vp_tx - abs(g_w2s.vp_sx); b = g_w2s.vp_tx + abs(g_w2s.vp_sx);
+    }
+    g_w2s.sc_out = 1; g_w2s.sc_l = l; g_w2s.sc_r = r;
+    l = l < a ? a : l; r = r > b ? b : r;
+    if (l > r) l = r;
+    *w0 = (*w0 & 0xff000fffu) | (uint32_t)l << 12;
+    *w1 = (*w1 & 0xff000fffu) | (uint32_t)r << 12;
+}
+
 /* the scissor for the RDP: an edge inside the picture moves with the squeeze (a 3D scissor too: GoldenEye clips each room to its door),
  * one at or near the picture's side stays (a scissor too wide cuts nothing) */
 static inline void wide2d_scissor_eff(uint32_t *e0, uint32_t *e1)
 {
     int l = (int)(g_w2s.sc0 >> 12 & 0xfff), r = (int)(g_w2s.sc1 >> 12 & 0xfff);
     *e0 = g_w2s.sc0; *e1 = g_w2s.sc1;
-    if (!wide2d_on() || wide2d_offscreen() || r <= l || g_w2s.sc_as)
+    if (!wide2d_on() || wide2d_offscreen() || (r <= l && !g_w2s.sc_out) || g_w2s.sc_as)
         return;
     {
         struct wide2d_win w = wide2d_window();
@@ -1542,6 +1564,16 @@ static inline void wide2d_scissor_eff(uint32_t *e0, uint32_t *e1)
         }
         else if (wide2d_own_cut(&w)) {                  /* (or the view loaded since the last matrix, cut at its own sides: Tony Hawk's Pro Skater 3, Duke Nukem - Zero Hour) */
             w.l = g_w2s.vw[0]; w.r = g_w2s.vw[2]; w.c = (w.l + w.r) / 2;
+        }
+        if (g_w2s.sc_out) {                             /* (its real sides squeezed, no further than the view) */
+            int a = wide2d_x(g_w2s.sc_l, w.c) & ~3, b = (wide2d_x(g_w2s.sc_r, w.c) + 3) & ~3;
+            if (a < w.l) a = w.l;
+            if (b > w.r) b = w.r;
+            if (a > b) a = b;
+            *e0 = (*e0 & 0xff000fffu) | (uint32_t)a << 12;
+            *e1 = (*e1 & 0xff000fffu) | (uint32_t)b << 12;
+            g_w2.scissor_sq++;
+            return;
         }
         if (wide2d_inner(&w) && l <= pl + 8 && r >= pr - 8)
             return;
@@ -1750,6 +1782,7 @@ static inline int wide2d_pass(void *ctx, wide_emit_fn emit, uint32_t w0, uint32_
         g_w2s.sc_as = (int)(w1 >> 31);                  /* (Perfect Dark's rooms, cut to their doors) */
         g_w2s.past |= g_w2s.sc_as;
         w1 &= 0x7fffffffu;
+        wide2d_outside(&w0, &w1);
         g_w2s.sc0 = w0; g_w2s.sc1 = w1; g_w2s.have_sc = 1;
         wide2d_scratch();
         wide2d_scissor_eff(&g_w2s.se0, &g_w2s.se1);
