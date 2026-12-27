@@ -258,9 +258,10 @@ static void wide_back_task(void)
 /* N64_WIDE_OWN=<aspect> (set for a game): its own 4:3 camera has an aspect a widescreen code's would have in that viewport (Tarzan, 2.1833 in 1.6) */
 static double g_wide_own;
 static int g_wide_load;                          /* N64_WIDE_LOAD=1: this game's lists are not finished when the task starts, so they are not read: the cameras loaded tell */
-static enum wide_kind wide_kind_of(double a, int sx, int sy)
+static double g_wide_box = 1;                    /* wide_vi_box of the picture shown last */
+enum wide_kind wide_kind_of(double a, int sx, int sy)
 {
-    return g_wide_own > 0 && fabs(a - g_wide_own) <= 0.01 * g_wide_own ? WIDE_NORMAL : wide_classify(a, sx, sy);
+    return g_wide_own > 0 && fabs(a - g_wide_own) <= 0.01 * g_wide_own ? WIDE_NORMAL : wide_classify_box(a, sx, sy, g_wide_box);
 }
 static int g_prod;                              /* wide_product: > 0 the 4:3 cameras lead, < 0 the widescreen ones */
 static int g_wide_recheck;                      /* a state was loaded since the last camera (armlet_wide_loaded) */
@@ -436,9 +437,19 @@ void armlet_wide_task_jit(const struct armlet_ctx *c)
     ws_draw(g_ws.last = w);
 }
 /* the VI is about to show the image at origin (video plugin) */
-void armlet_wide_scanout(uint32_t origin, uint32_t width, const uint8_t *rdram, const uint8_t *dmem)
+void armlet_wide_scanout(uint32_t origin, uint32_t width, uint32_t v_start, uint32_t y_scale, uint32_t v_sync, const uint8_t *rdram, const uint8_t *dmem)
 {
-    if (g_wide_on <= 0 || g_ws_off)
+    double box;
+    if (g_wide_on <= 0)
+        return;
+    box = wide_vi_box(v_start, y_scale, v_sync);
+    if (fabs(box - g_wide_box) > 0.01) {                /* a letterbox starts or ends: the next camera tells anew */
+        g_wide_box = box;
+        g_wide_recheck = g_wide_down;
+        if (g_wide_turns++ < 40)
+            armlet_log(M64MSG_INFO, "wide: the VI shows the picture at %.3f of its height%s", box, box < 1 ? ": a letterbox, its cameras are the game's own" : "");
+    }
+    if (g_ws_off)
         return;
     if (g_ws_load) {                                    /* a loaded state's picture, before the first task: its last task's list tells */
         const uint32_t *d = (const uint32_t *)(dmem + 0xfc0);
@@ -542,6 +553,7 @@ void armlet_wide_start(void)
     g_wide_part = e && *e == '1';
     g_keep_n = -1;
     wide_board_start();
+    g_wide_box = 1;
     g_wide_down = g_wide_recheck = g_wide_dma16 = g_wide_dma_bal = g_prod = g_wide_seen = g_wide_norm = g_wide_turns = 0;
     g_wide2d_cur = g_ortho_pending = g_sq2d = g_om_restore = g_om_seen = g_cc_seen = g_wide_vt = 0;
     memset(&g_w2s, 0, sizeof(g_w2s));
@@ -763,7 +775,7 @@ void wide_mvp(const struct f3d_mtx *pj, struct f3d_mtx *mp, int sx, int sy, int 
             kind = a >= lo && a <= hi ? WIDE_NORMAL : WIDE_OTHER;
         if (kind != WIDE_OTHER) {
             if (g_wide_down && kind == WIDE_NORMAL)
-                armlet_log(M64MSG_INFO, "wide: the loaded state has a 4:3 camera (aspect %.4f): N64_WIDE is on again", a);
+                armlet_log(M64MSG_INFO, "wide: a 4:3 camera (aspect %.4f) after a loaded state or a letterbox: N64_WIDE is on again", a);
             g_wide_down = g_wide_down && kind == WIDE_ALREADY;
             g_wide_recheck = 0;
         }

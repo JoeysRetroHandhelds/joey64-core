@@ -1944,6 +1944,19 @@ int main(void)
             CHECK(wide_classify(c[i].a, (int)(c[i].w * 2), -(int)(c[i].h * 2)) == c[i].k, "%s: a negative scale", c[i].what);
         }
     }
+    {   /* a letterbox the VI makes (wide_vi_box): VI_V_START, VI_Y_SCALE and VI_V_SYNC as in save states */
+        static const struct { const char *what; uint32_t v, y, s; double box; } b[] = {
+            { "Jet Force Gemini, a cutscene", 97 << 16 | 451, 1365, 525, 0.75 }, { "Jet Force Gemini, play", 37 << 16 | 511, 1024, 525, 1 },
+            { "Banjo-Tooie (Europe)", 64 << 16 | 600, 1024, 625, 1 }, { "Turok 2, 480 lines", 37 << 16 | 511, 2048, 525, 1 },
+            { "FIFA 99 (USA), 360 lines", 37 << 16 | 511, 1536, 525, 1 }, { "PAL, 240 lines in 263", 47 << 16 | 573, 934, 625, 1 }, { "nothing shown", 0, 1365, 525, 1 },
+        };
+        for (unsigned i = 0; i < sizeof(b) / sizeof(b[0]); i++)
+            CHECK(fabs(wide_vi_box(b[i].v, b[i].y, b[i].s) - b[i].box) < 2e-3, "%s: %.4f", b[i].what, wide_vi_box(b[i].v, b[i].y, b[i].s));
+        CHECK(wide_classify_box(1.7734, 640, 480, 0.75) == WIDE_NORMAL, "a 16:9 camera in the VI's 16:9 letterbox");
+        CHECK(wide_classify_box(1.7734, 640, 480, 1) == WIDE_ALREADY, "a 16:9 camera on all the lines");
+        CHECK(wide_classify_box(2.3645, 640, 480, 0.75) == WIDE_ALREADY || wide_classify_box(2.3645, 640, 480, 0.75) == WIDE_OTHER, "a widescreen code's camera in the letterbox");
+        CHECK(wide_classify_box(1.3333, 640, 480, 0.75) == WIDE_NORMAL, "a 4:3 camera in it");
+    }
     {   /* wide2d.h (CX-1220-069): the shared F3DEX / F3DEX2 2D rules */
         struct f3d_mtx o;
         double hud[4][3] = { { 20, 20, 0 }, { 100, 20, 0 }, { 20, 40, 0 }, { 100, 40, 0 } };

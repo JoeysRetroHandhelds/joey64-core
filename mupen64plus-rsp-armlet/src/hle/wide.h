@@ -135,6 +135,24 @@ static inline enum wide_kind wide_classify(double a, int sx, int sy)
     return wide_d_normal(d) || wide_d_normal(d2) ? WIDE_NORMAL : WIDE_OTHER;
 }
 
+/* How much lower the VI shows the picture than the game draws it, 1 when it doesn't: a letterbox made by the VI (Jet Force Gemini's cutscenes:
+ * 236 lines, drawn by a 16:9 camera, shown in 177 of the screen's 240). A picture of about the screen's lines, in 85% of them or less. */
+static inline double wide_vi_box(uint32_t v_start, uint32_t y_scale, uint32_t v_sync)
+{
+    const int from = (v_start >> 16) & 0x3ff, to = v_start & 0x3ff;
+    const double full = (v_sync & 0x3ff) > 560 ? 288 : 240, shown = (to - from) * 0.5, q = (y_scale & 0xfff) / 1024.0;
+    if (to <= from || q < 1.12 || shown > 0.85 * full || shown * q > 1.15 * full || shown * q < 0.7 * full)
+        return 1;
+    return 1 / q;
+}
+/* the same camera with that known: one that has the letterbox's shape is the game's own 4:3 picture. A widescreen code's or option's picture has all the lines. */
+static inline enum wide_kind wide_classify_box(double a, int sx, int sy, double box)
+{
+    const enum wide_kind k = wide_classify(a, sx, sy);
+    const double d = sx ? fabs(a * box * sy / sx) : 0;
+    return k == WIDE_ALREADY && box < 1 && d >= 0.9 && d <= 1.1 ? WIDE_NORMAL : k;
+}
+
 /* the squeeze for a target aspect, in 0.16 (16:9 from 4:3: 0.75 = 49152) */
 static inline int32_t wide_factor_q16(double native, double target)
 {
@@ -240,6 +258,7 @@ static inline int32_t wide_parse_env(const char *e)
  * the product mp when pj is the game's own camera (wide_classify). The F3DEX / F3DEX2 matrices have f3d_mtx's layout (wide_mvp_any). A
  * viewport loaded after the matrix makes the caller recompute the product. */
 int wide_camera(const struct f3d_mtx *pj, int sx, int sy);      /* 1: wide_mvp squeezes a product of pj in this viewport */
+enum wide_kind wide_kind_of(double a, int sx, int sy);         /* wide_classify for the game being played: its own camera (N64_WIDE_OWN) and a letterbox the VI makes (wide_vi_box) known */
 extern int32_t g_wide_on;                                       /* the game has N64_WIDE on, whatever the picture being drawn has (f3d.c) */
 unsigned long armlet_wide_dma_hits(void);                       /* cameras squeezed as they were loaded, since the start */
 void wide_mvp(const struct f3d_mtx *pj, struct f3d_mtx *mp, int sx, int sy, int tx, int ty);

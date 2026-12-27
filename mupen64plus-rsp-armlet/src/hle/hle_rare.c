@@ -287,7 +287,7 @@ static void wide_rare(struct f3d_vctx *c)
             n[0] += x * x; n[1] += y * y;
             w += fabs(wide_mtx_get(&c->mp, r, 3) / 65536.0);
         }
-        if (w < 1e-4 && n[0] > 1e-9 && wide_classify(sqrt(n[1] / n[0]), c->vscale[0], c->vscale[1]) == WIDE_NORMAL) {
+        if (w < 1e-4 && n[0] > 1e-9 && wide_kind_of(sqrt(n[1] / n[0]), c->vscale[0], c->vscale[1]) == WIDE_NORMAL) {
             wide_squeeze_x(&c->mp, g_wide_k);
             return;
         }
