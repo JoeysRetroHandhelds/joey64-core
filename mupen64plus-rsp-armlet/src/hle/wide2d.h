@@ -21,6 +21,7 @@
 
 /* the state, defined in f3d.c */
 extern int32_t g_wide_k;
+extern int g_ws_img, g_ws_img_new;      /* the widest image a task draws into (f3d.c) */
 extern int g_wide2d_cur, g_ortho_pending, g_cc_seen, g_om_seen, g_sq2d, g_om_restore, g_wide_down;
 extern uint32_t g_cc0, g_cc1, g_omh, g_oml;
 struct wide2d_counts { unsigned long ortho_sq, ortho_full, rect_sq, rect_copy, rect_full, rect_marked, rect_flip, rect_nocc, rect_relin, rect_ink, ortho_relin, rect_off, rect_layer, rect_frame, rect_side, fill_sq, fill_kept, scissor_sq, vp_moved, cover3d, edge, tri_ink; };

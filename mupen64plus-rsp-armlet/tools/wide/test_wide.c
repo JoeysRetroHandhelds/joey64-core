@@ -32,6 +32,10 @@ int32_t g_wide_on = 49152;
 static int g_wide_seen, g_wide_norm, g_wide_turns, g_prod, g_wide_recheck, g_ws_kind, g_ws_cam;
 static int32_t g_mp_x[4];
 #include "wide_replay.h"
+static int g_ws_seen;
+int g_ws_img, g_ws_img_new;
+static uint32_t ws_rdram(void *t, uint32_t a) { return *(const uint32_t *)((const uint8_t *)t + (a & 0x7ffffc)); }
+#include "wide_still.h"
 static uint32_t cap[4096][2];
 static int ncap;
 static int capture(void *c, uint32_t w0, uint32_t w1) { (void)c; cap[ncap][0] = w0; cap[ncap][1] = w1; ncap++; return 0; }
@@ -1685,6 +1689,73 @@ static void replays(void)
     memset(&g_w2s, 0, sizeof(g_w2s));
     g_prod = 0;
 }
+/* the shape of a picture whose lists are not read (wide_still.h): f3d.c's armlet_wide_task and joey64_wide_shape_set around it */
+static uint32_t still_ram[0x200000];
+static void still_image(int w, uint32_t a)
+{
+    if (g_wide_k > 0) { g_w2s.cw = w; g_w2s.ca = a; }
+    ws_image(0xff100000u | (uint32_t)(w - 1));
+}
+static int still_task(int image)                        /* the task begins, and sets an image that wide or none (0) */
+{
+    const int w = ws_still((uint8_t *)still_ram, g_ws_cam > 0 || g_ws_seen > 0);
+    ws_age(1);
+    if (w != (g_wide_k > 0)) { g_wide_k = w ? g_wide_on : 0; memset(&g_w2s, 0, sizeof(g_w2s)); }
+    if (image) still_image(image, image >= 256 ? 0x100000 : 0x1000);
+    return w;
+}
+static void still_scene(uint32_t seed) { for (int i = 0; i < 320 * 240 / 2; i++) still_ram[0x100000 / 4 + i] = ((uint32_t)i * 2654435761u + seed) & 0xfffefffe; }
+static void still_wide(void)                            /* a game in play: its pictures have a camera */
+{
+    ws_still_load(0);
+    g_wide_k = g_wide_on; memset(&g_w2s, 0, sizeof(g_w2s));
+    still_scene(1);
+    for (int i = 0; i < 4; i++) { g_ws_cam = 3; still_task(320); }
+    g_ws_cam = 3;
+}
+static int still_run(int n, int image)
+{
+    int m = 0;
+    while (n--) m = m * 2 + still_task(image);
+    return m;
+}
+static void stills(void)
+{
+    const struct wide2d_state was = g_w2s;
+    int m;
+    still_wide();
+    CHECK(still_run(7, 64) == 127 && g_ws_cam >= 2 && still_task(320), "seven small textures between two pictures: 4:3 after them");
+    for (int small = 0; small <= 4; small++)            /* a 4:3 state, loaded after so many small textures; then small textures only */
+        for (int full = 0; full < 2; full++) {
+            still_wide();
+            still_run(small, 64);
+            ws_still_load(1);
+            if (full) still_image(320, 0x100000);
+            m = still_run(8, 64);
+            CHECK(!m, "a 4:3 state after %d small textures%s: wide pictures %02x", small, full ? " and a picture" : "", m);
+            CHECK(!still_run(4, 320), "its pictures after them are wide");
+            g_ws_cam = 3;                               /* a camera again */
+            CHECK(still_task(320), "a camera after a 4:3 state: not wide");
+        }
+    still_wide(); still_run(3, 64);
+    ws_still_load(2);
+    CHECK(still_run(8, 64) == 255, "a wide state: small textures end it");
+    still_wide(); still_run(3, 64);                     /* another game starts, or this one again */
+    ws_still_load(0);
+    CHECK(!still_run(8, 64), "a game starts with the shape of the one before it");
+    ws_still_load(0); g_wide_k = g_wide_on; memset(&g_w2s, 0, sizeof(g_w2s));
+    g_ws_cam = 2;
+    m = still_task(64);                                 /* one small texture, then tasks that set no image */
+    m = still_run(8, 0);
+    CHECK(m == 0xc0, "tasks without an image after a small texture: %02x", m);
+    ws_still_load(0); g_wide_k = g_wide_on; memset(&g_w2s, 0, sizeof(g_w2s));
+    g_ws_cam = 2;
+    CHECK(still_run(9, 64) == 511, "small textures count as pictures");
+    still_wide(); still_run(1, 64);                     /* the same with a picture before it that is still the one of its camera */
+    m = still_run(8, 0);
+    CHECK(!(m & 15), "tasks without an image after a picture and a small texture: %02x", m);
+    ws_still_load(0); g_ws_cam = 0; g_wide_k = g_wide_on; g_w2s = was;
+}
 int main(void)
 {
     /* words written over a squeezed product (gSPInsertMatrix), in any order: as if the game's whole product had been squeezed */
@@ -1968,6 +2039,7 @@ int main(void)
     game_rules();
     panel_loads();
     replays();
+    stills();
     printf(fails ? "%d FAILED\n" : "all passed\n", fails);
     return fails != 0;
 }

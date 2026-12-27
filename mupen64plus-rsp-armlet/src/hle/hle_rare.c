@@ -28,6 +28,8 @@
 #endif
 #include "wide.h"
 #include "wide2d.h"
+#define WIDE_STILL_IMAGE_ONLY
+#include "wide_still.h"
 
 #ifdef ARMLET_NATIVE
 
@@ -842,6 +844,8 @@ static int cmd_blk(struct rare *f)         /* b1 RDP commands from the data buff
         return hle_decline(t, "RDP block: more than was transferred");
     for (i = 0; i < n; i++) {
         uint32_t w0 = bb32(&f->buf, 8 * i), w1 = bb32(&f->buf, 8 * i + 4);
+        if (w0 >> 24 == 0xff)
+            ws_image(w0);
 #ifdef JOEY64_INTERP_TRACE
         itp_rare_out(f, &w0, &w1);
 #endif
@@ -1058,6 +1062,8 @@ static int run_loop(struct rare *f, int *done)
                 }
                 w1r = seg(t, w1r);
             }
+            if (op == 0xff)
+                ws_image(w0);
 #ifdef JOEY64_INTERP_TRACE
             itp_rare_out(f, &w0, &w1r);
 #endif
