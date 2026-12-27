@@ -138,6 +138,31 @@ int main()
 		p.reset();
 		CHECK(!p.at(false, false));
 	}
+	{ // Same resolution, pack hidden mid-build, then shown after ready on a repeat.
+		begin();
+		using Target = std::pair<unsigned, bool>;
+		RDP::SwitchWaiter<Fake, Target> w;
+		auto choose = [](Target t) { return make(int(t.first * 2 + t.second)); };
+		CHECK(!w.poll({4, true}, now, 8000, choose, note));
+		now += 100;
+		CHECK(!w.poll({4, false}, now, 8000, choose, note));
+		CHECK(stopped == 1 && made == 1 && w.builders() == 1);
+		now += 700;
+		CHECK(!w.poll({4, false}, now, 8000, choose, note));
+		now += 2100;
+		CHECK(w.poll({4, false}, now, 8000, choose, note));
+		CHECK(!w.poll({4, true}, now, 8000, choose, note));
+		now += 700;
+		CHECK(!w.poll({4, true}, now, 8000, choose, note));
+		CHECK((keys == std::vector<int>{9, 8, 9}));
+		now += 2100;
+		CHECK(w.poll({4, true}, now, 8000, choose, note));
+		CHECK(most_busy == 1 && waited == 0);
+		w.switched();
+		now += 1400;
+		w.sweep();
+		CHECK(!w.waiting() && w.builders() == 0 && waited == 0);
+	}
 	{ // the log's words: "built" only when every one was
 		const auto words = [](RDP::SwitchNote what, unsigned failed) { return std::string(RDP::switch_note_words(what, failed)); };
 		CHECK(words(RDP::SwitchNote::Built, 0) == "were built");
