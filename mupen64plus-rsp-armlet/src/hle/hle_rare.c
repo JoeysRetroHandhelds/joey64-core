@@ -28,6 +28,8 @@
 #endif
 #include "wide.h"
 #include "wide2d.h"
+#define WIDE_STILL_IMAGE_ONLY
+#include "wide_still.h"
 
 #ifdef ARMLET_NATIVE
 
@@ -834,13 +836,6 @@ static int cmd_dl(struct rare *f)
     return HLE_OK;
 }
 
-static inline void ws_image(uint32_t w0)    /* the picture's shape goes by tasks that draw one (armlet_wide_task) */
-{
-    const int w = (int)(w0 & 0xfff) + 1;
-    if (g_ws_img_new || w > g_ws_img)
-        g_ws_img = w;
-    g_ws_img_new = 0;
-}
 static int cmd_blk(struct rare *f)         /* b1 RDP commands from the data buffer, each with its own room check and DPC_END */
 {
     struct hle_task *t = f->t;

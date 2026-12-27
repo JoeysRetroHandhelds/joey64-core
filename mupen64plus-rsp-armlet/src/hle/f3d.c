@@ -321,7 +321,7 @@ static int g_ws_old;                                    /* scanouts since a stat
 static int g_ws_seen;                           /* tasks for which a camera armlet_wide_dma saw still counts */
 static int g_ws_read;                           /* the same for lists read of tasks on the recompiler */
 static int g_ws_native;                         /* tasks since a list was read for a native build: the game mixes microcodes */
-int g_ws_img;                                   /* the widest image the last task drew into, 0 not known (kept by hle_rare.c, whose games draw small textures between their pictures) */
+int g_ws_img;                                   /* the widest image the last task drew into, 0 not known (ws_image, by hle_rare.c, whose games draw small textures between their pictures) */
 int g_ws_img_new;                               /* a new task: the next image it sets counts alone */
 static unsigned g_ws_said;
 static uint32_t ws_rdram(void *t, uint32_t a) { return *(const uint32_t *)((const uint8_t *)t + (a & 0x7ffffc)); }
@@ -338,46 +338,7 @@ static void ws_draw(int w)
                    g_ws.s.cimg, g_ws.s.cam, g_ws.s.bgc, g_ws.s.geo, g_ws.s.draws, g_ws.s.n);
     }
 }
-/* A microcode whose lists are not read goes by its cameras. The last picture had none: does it still show the wide one before it (the scene behind
- * Indiana Jones' inventory, copied in tiles while its page is made)? cam: whether the last three tasks had a camera; sees 192 points of the picture. */
-static int ws_still(uint8_t *ram, int cam)
-{
-    static int16_t sig[WS_CELLS], prev[2][WS_CELLS];    /* the last picture with a camera, and the two before this */
-    static int ok;
-    int16_t pic[WS_CELLS];
-    struct wide2d_win w;
-    int box[4];
-#ifdef WIDE_TRACE
-    static int n;
-    if (n++ < 900) armlet_log(M64MSG_INFO, "still: cam %d %d seen %d k %d cw %d ca %06x off %d ok %d", cam, g_ws_cam, g_ws_seen, g_wide_k, g_w2s.cw, g_w2s.ca, wide2d_offscreen(), ok);
-#endif
-    if (g_wide_k <= 0) {
-        if (!cam) ok = 0;
-        return cam;
-    }
-    if (!g_w2s.cw || !g_w2s.ca || wide2d_offscreen() || g_w2s.cw < W2_FW_MIN)   /* (its last task drew into an image of its own: that says nothing) */
-        return cam || ok;
-    if (cam && g_ws_cam < 3 && g_ws_seen < 3)
-        return cam;
-    w = wide2d_window();
-    box[0] = w.l / 4; box[1] = w.t / 4; box[2] = w.r / 4; box[3] = w.b / 4;
-    ws_picture(g_w2s.ca & 0x7fffff, g_w2s.cw, box, ws_rdram, ram, pic);
-    if (cam) {
-        memcpy(sig, pic, sizeof(sig));
-        memcpy(prev[0], pic, sizeof(pic));
-        memcpy(prev[1], pic, sizeof(pic));
-        return ok = 1;
-    }
-    /* (Mickey's Speedway USA blurs the race behind its pause menu a little more with each picture, in two images that take turns: always 0.9 like
-     * one of the two before, less and less like the first. Another screen comes at once and is like none.) */
-    if (ok) {
-        const double a = ws_like(pic, prev[0]), b = ws_like(pic, prev[1]), l = a > b ? a : b, f = ws_like(pic, sig);
-        ok = f >= 0.6 || l >= 0.88 || (l >= 0.75 && f >= 0.4);
-    }
-    memcpy(prev[1], prev[0], sizeof(pic));
-    memcpy(prev[0], pic, sizeof(pic));
-    return ok;
-}
+#include "wide_still.h"
 int wide_board_now(const void *rdram);                  /* wide_board.h, in hle_f3dex2.c */
 void wide_board_start(void);
 /* N64_WIDE_KEEP=<address>/<number>[-<number>][/..] (the address hex, set for a game): where the game keeps the number of the part it has loaded (32 bits), and
@@ -422,7 +383,7 @@ void armlet_wide_task_jit(const struct armlet_ctx *c);
 /* before a fresh graphics task (under the front-end lock: the validator pauses N64_WIDE for its own) */
 void armlet_wide_task(const struct armlet_ctx *c, int own)
 {
-    int w, small;
+    int w;
     if (g_wide_load) {
         armlet_wide_task_jit(c);
         return;
@@ -437,12 +398,7 @@ void armlet_wide_task(const struct armlet_ctx *c, int own)
     g_wide_bd = g_ws.board = wide_board_now(c->rsp.RDRAM);
     g_ws.keep = ws_keep(c->rsp.RDRAM);
     w = ws_task(&g_ws, ws_rdram, c->rsp.RDRAM, armlet_dmem32(c, ARMLET_TASK_DATA_PTR), g_ws_kind, g_ws_kind == WS_NONE ? ws_still(c->rsp.RDRAM, g_ws_cam > 0 || g_ws_seen > 0) : -1);     /* (g_ws_seen: a task the native build declined ran on the recompiler) */
-    small = own && g_ws_img && g_ws_img < W2_FW_MIN;    /* (Jet Force Gemini draws seven textures, a task each, between two pictures: they are no pictures without a camera) */
-    g_ws_img_new = 1;
-    if (g_ws_cam > 0 && !small)
-        g_ws_cam--;
-    if (g_ws_seen > 0 && !small)
-        g_ws_seen--;
+    ws_age(own);
     ws_draw(w);
 }
 /* before a fresh graphics task of a microcode without a native build, which runs on the recompiler: only the cameras armlet_wide_dma sees it load
@@ -546,8 +502,7 @@ __attribute__((visibility("default"))) void joey64_wide_shape_set(int shape)
     g_ws_load = g_ws_old = 0;
     g_ws_shown = g_ws.last = shape == 2;
     g_ws.hint = shape == 2;
-    g_ws_seen = shape == 2 ? 2 : 0;                     /* (cameras seen before the load say nothing; the state's last picture had one, or none) */
-    g_ws_cam = g_ws_img = g_ws_img_new = 0;
+    ws_still_load(shape);
     armlet_wide_unlock(locked);
 }
 /* for the app: 1 while N64_WIDE stands down for a widescreen camera of the game's own: what the app changed in the game's memory for a wider picture goes back */
@@ -559,8 +514,8 @@ void armlet_wide_start(void)
     const char *e = getenv("N64_WIDE_CODE");
     g_wide_on = g_wide_k = wide_parse_env(getenv("N64_WIDE"));
     memset(&g_ws, 0, sizeof(g_ws));
-    g_ws_img = g_ws_img_new = 0;
-    g_ws_cam = g_ws_seen = g_ws_read = g_ws_native = g_ws_shown = g_ws_load = g_ws_old = g_ws_quiet = g_ws_cpu = g_ws_viw = 0;
+    ws_still_load(0);
+    g_ws_read = g_ws_native = g_ws_shown = g_ws_load = g_ws_old = g_ws_quiet = g_ws_cpu = g_ws_viw = 0;
     armlet_wide_jit_reset();
     g_ws_said = 0;
     g_ws_kind = WS_NONE;
