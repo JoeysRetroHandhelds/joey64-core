@@ -3338,6 +3338,40 @@ static int blk_find(u_int vaddr, u_int sum, int add, u_int len, u_char done)
   return blk_n - 1;
 }
 
+/* The whole file with a 0 after it; NULL when there is none. Read at once and taken apart by blk_hex: fscanf took much of
+ * a game's first frame (11 thousand lines on a slow core). A full table is 0.9 MB of text; more than 4 MB is no list. */
+static char *blk_read_file(const char *path, size_t *len)
+{
+  FILE *f = fopen(path, "rb");
+  char *s = NULL;
+  long n;
+  if (!f) return NULL;
+  if (fseek(f, 0, SEEK_END) == 0 && (n = ftell(f)) > 0 && n <= 4 << 20 && fseek(f, 0, SEEK_SET) == 0 && (s = (char *)malloc((size_t)n + 1)) != NULL) {
+    *len = fread(s, 1, (size_t)n, f);
+    s[*len] = 0;
+  }
+  fclose(f);
+  return s;
+}
+
+/* The next hex number at *p; 0 when what follows is none. */
+static int blk_hex(const char **p, u_int *v)
+{
+  const char *c = *p;
+  u_int n = 0;
+  int digits = 0;
+  while (*c == ' ' || *c == '\n' || *c == '\r' || *c == '\t') c++;
+  for (;; c++, digits++) {
+    u_int d = (u_char)*c;
+    if (d - '0' < 10u) d -= '0';
+    else if ((d | 32) - 'a' < 6u) d = (d | 32) - 'a' + 10;
+    else break;
+    n = n << 4 | d;
+  }
+  *p = c; *v = n;
+  return digits > 0;
+}
+
 static void blk_init(void)
 {
   const char *e = getenv("N64_DRC_LIST");
@@ -3349,12 +3383,14 @@ static void blk_init(void)
   snprintf(blk_path, sizeof(blk_path), "%s", e);
   blk_page = 4096; blk_ms_max = 0;
   blk_n = blk_rr = 0; blk_loaded = blk_queued = blk_saves = 0; blk_full = 0;
-  FILE *f = fopen(blk_path, "r");
-  if (f) {
+  size_t len = 0;
+  char *text = blk_read_file(blk_path, &len);
+  if (text) {
+    const char *c = text;
     u_int a, l, s;
-    while (fscanf(f, "%x %x %x", &a, &l, &s) == 3)
+    while (blk_hex(&c, &a) && blk_hex(&c, &l) && blk_hex(&c, &s))
       if (drc_in_rdram(a) && !blk_page0(a) && l >= 4 && l <= MAXBLOCK * 4 && blk_find(a, s, 1, l, 0) >= 0) blk_loaded++;
-    fclose(f);
+    free(text);
   }
   blk_saved_n = blk_n; /* the file already holds these */
   blk_last_poll = blk_last_save = drc_ms();
