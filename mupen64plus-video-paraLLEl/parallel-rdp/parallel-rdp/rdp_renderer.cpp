@@ -3217,7 +3217,9 @@ void Renderer::update_tmem_instances(Vulkan::CommandBuffer &cmd)
 	cmd.set_specialization_constant_mask(1);
 	cmd.set_specialization_constant(0, ImplementationConstants::DefaultWorkgroupSize);
     bool rgba = false;
-    bool wide = wide_tmem && !debug_channel && !texpack_bank && count >= 8;
+    // N64_RDP_TMEM_FROM (dev): from how many loads a pass the 64-bit copy runs.
+    static const unsigned wide_from = [] { const char *e = getenv("N64_RDP_TMEM_FROM"); return e && *e ? unsigned(atoi(e)) : 8u; }();
+    bool wide = wide_tmem && !debug_channel && !texpack_bank && count >= wide_from;
     for (unsigned i = 0; wide && i < count; ++i)
     {
         const auto &u = stream.tmem_upload_infos.data()[i];
