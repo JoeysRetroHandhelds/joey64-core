@@ -271,6 +271,7 @@ struct DeferredPipelineCompile
 	Util::Hash hash;
 	VkPipelineCache cache;
 	uint32_t subgroup_size_tag;
+	bool transient_helper = false;
 };
 
 class CommandBuffer;

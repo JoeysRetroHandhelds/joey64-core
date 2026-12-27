@@ -162,6 +162,12 @@ public:
 	void init_fine_blend(bool small_depth);
 	void set_native_programs(Vulkan::Program *raster, Vulkan::Program *depth) { native_raster = raster; native_depth = depth; }
 	void set_shader_bank(const ShaderBank *bank);
+	void set_single_bank(unsigned bank);
+	void single_scanout()
+	{
+		if (single_enabled && single_frames.load(std::memory_order_relaxed) < 120)
+			single_frames.fetch_add(1, std::memory_order_relaxed);
+	}
 
 	// Joey64 texture packs. set_texpack: the TEXPACK shaders and the replacement texel buffer (RGBA8, host-visible,
 	// written by the pack loader); with both set, every draw runs the TEXPACK shaders. set_tile_replace: the replacement
@@ -431,6 +437,17 @@ private:
 	Vulkan::BufferHandle tmem_instances;
 	Vulkan::BufferHandle span_setups;
 	bool texel_data = false;
+	bool single_enabled = false, single_started = false;
+	unsigned single_bank = 0;
+	std::atomic_uint single_frames{0};
+	struct SingleFallback
+	{
+		Vulkan::Program *source = nullptr, *helper = nullptr;
+		uint64_t hash = 0;
+		unsigned hits = 0;
+	};
+	SingleFallback single_fallback[3];
+	void queue_single_fallbacks(Vulkan::CommandBuffer &cmd, bool upscaling);
 	Vulkan::BufferViewHandle texel_spans, texel_tmem, texel_tmem_instances;
 	Vulkan::BufferHandle blender_divider_lut_buffer;
 	Vulkan::BufferViewHandle blender_divider_buffer;

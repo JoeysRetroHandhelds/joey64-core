@@ -27,6 +27,7 @@
 #include "joey_gpu_note.hpp"
 #include "rdp_window.hpp"
 #include "../../joey/rg353p_native.hpp"
+#include "../../joey/zstd/zstd.h"
 #include "rdp_device.hpp"
 #include "logging.hpp"
 #include "bitops.hpp"
@@ -4046,6 +4047,73 @@ bool Renderer::program_ready(Vulkan::CommandBuffer &cmd, Vulkan::Program *progra
 	return false;
 }
 
+namespace
+{
+#include "../../joey/single_cycle.inc"
+}
+
+void Renderer::set_single_bank(unsigned bank)
+{
+	const char *env = getenv("N64_RDP_SINGLE_FALLBACK");
+	single_enabled = env && !strcmp(env, "1");
+	single_bank = bank;
+	if (single_enabled)
+		LOGI("single fallback: enabled, bank %u, after 120 scanouts\n", bank);
+}
+
+// Never add work to launch preparation. Submit only after real pictures, behind
+// existing work. Each helper uses its parent's layout and general constants.
+void Renderer::queue_single_fallbacks(Vulkan::CommandBuffer &cmd, bool upscaling)
+{
+#ifndef PARALLEL_RDP_SHADER_DIR
+	if (single_frames.load(std::memory_order_relaxed) < 120 || !pipeline_worker ||
+	    caps.force_sync || caps.scale.any() || caps.ubershader || texpack_bank || debug_channel ||
+	    upscaling != (caps.upscaling > 1))
+		return;
+	single_started = true;
+	const auto start = std::chrono::steady_clock::now();
+	std::vector<uint32_t> words(single_size / 4);
+	if (ZSTD_decompress(words.data(), single_size, single_packed, single_bytes) != single_size)
+	{
+		LOGE("single fallback: decode failed\n");
+		return;
+	}
+	const unsigned snap = caps.no_storage_16bit ? 3 : caps.no_storage_8bit ? 2 :
+	                      caps.supports_small_integer_arithmetic ? 0 : 1;
+	const unsigned modules[] = { single_bank, 7 + snap, 11 + snap };
+	Vulkan::Program *sources[] = { shader_bank->rasterizer, snap_r, snap_p };
+	const char *tags[] = { "joey.single", "joey.single_r", "joey.single_p" };
+	cmd.set_specialization_constant_mask(7);
+	cmd.set_specialization_constant(0, ImplementationConstants::TileWidth);
+	cmd.set_specialization_constant(1, ImplementationConstants::TileHeight);
+	cmd.set_specialization_constant(2, raster_scale_log2_bits(upscaling));
+	for (unsigned i = 0; i < 3; i++)
+	{
+		if (!sources[i]) continue;
+		auto &slot = single_fallback[i];
+		const auto &blob = single_modules[modules[i]];
+		auto layout = sources[i]->get_shader(Vulkan::ShaderStage::Compute)->get_layout();
+		slot.helper = device->request_program(words.data() + blob.word, blob.bytes, &layout);
+		if (!slot.helper) continue;
+		slot.source = sources[i];
+		device->tag_program(slot.helper, tags[i]);
+		cmd.set_program(slot.helper);
+		Vulkan::DeferredPipelineCompile job;
+		cmd.extract_pipeline_state(job);
+		job.transient_helper = true; // Keep the helper out of learned launch lists.
+		slot.hash = job.hash;
+		LOGI("single fallback: queue %s %016llx scale=%u\n", tags[i],
+		     (unsigned long long)job.hash, caps.upscaling);
+		pipelines_pushed.fetch_add(1, std::memory_order_relaxed);
+		pipeline_worker->push(std::move(job));
+	}
+	cmd.set_specialization_constant_mask(0);
+	LOGI("single fallback: setup %lld us after 120 scanouts\n",
+	     (long long)std::chrono::duration_cast<std::chrono::microseconds>(
+	         std::chrono::steady_clock::now() - start).count());
+#endif
+}
+
 void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &tmem, bool upscaling)
 {
 	cmd.begin_region("rasterization");
@@ -4057,6 +4125,8 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 	// the binning pass's counts, before this pass's own bindings (it uses set 0's first two).
 	const bool quad = upscaling && quad_ready();
     if (upscaling && !use_planes && !quad && !snap_checked) init_snap();
+	if (single_enabled && !single_started && !quad)
+		queue_single_fallbacks(cmd, upscaling);
 
     const auto *classes = recording_deferred ? recording_deferred->snap_states : stream.snap_states;
     bool snapped = upscaling && snap_r && !quad && !texpack_bank && !debug_channel;
@@ -4445,10 +4515,13 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
                  unsigned(i), unsigned(num_raster_states()));
             --cbef_probe_left;
         }
+		Vulkan::Program *restore_single = nullptr;
         if (!caps.force_sync && !cmd.flush_pipeline_state_without_blocking())
 		{
 			Vulkan::DeferredPipelineCompile compile;
 			cmd.extract_pipeline_state(compile);
+			auto *miss_program = compile.program;
+			const auto miss_key = compile.hash;
 			if (pending_async_pipelines.count(compile.hash) == 0)
 			{
 				pending_async_pipelines.insert(compile.hash);
@@ -4472,6 +4545,32 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 			cmd.set_specialization_constant(2, scale_log2_bit);
 			if (scale_any_bits)
 				cmd.set_specialization_constant(7, scale_any_bits);
+			// Never replace a ready specialization. Restore the parent's program
+			// after dispatch, including on consecutive states of the same kind.
+			if (single_started && !(state.flags & single_mask) && upscaling == (caps.upscaling > 1) &&
+			    !texpack_bank && !debug_channel && !quad)
+			{
+				for (auto &slot : single_fallback)
+				{
+					if (slot.source != miss_program || !slot.helper ||
+					    slot.helper->get_pipeline(slot.hash).pipeline == VK_NULL_HANDLE)
+						continue;
+					cmd.set_program(slot.helper);
+					Vulkan::DeferredPipelineCompile actual;
+					cmd.extract_pipeline_state(actual);
+					if (actual.hash != slot.hash)
+					{
+						cmd.set_program(miss_program);
+						break;
+					}
+					restore_single = miss_program;
+					const unsigned bound = (recording_deferred ? recording_deferred->state_tiles : stream.state_tiles)[i];
+					if (++slot.hits <= 12 || (slot.hits & 255) == 0 || bound >= 16384)
+						LOGI("single fallback: use %016llx for %016llx hits=%u bound=%u\n",
+						     (unsigned long long)slot.hash, (unsigned long long)miss_key, slot.hits, bound);
+					break;
+				}
+			}
             // Only a fallback dispatch with the very same hash needs this job.
             if (cbef_general_only && cbef_early_key.load(std::memory_order_acquire))
             {
@@ -4493,6 +4592,8 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 
 		cmd.dispatch_indirect(grouped ? *snap_args : quad ? *quad_indirect : *indirect_dispatch_buffer,
 		                      4 * sizeof(uint32_t) * i * (grouped && snap_slot ? 2 * snap_slot : 1));
+		if (restore_single)
+			cmd.set_program(restore_single);
         if (use_texel || use_lod || use_native || (group && grouped)) cmd.set_program(shader_bank->rasterizer);
 	}
 

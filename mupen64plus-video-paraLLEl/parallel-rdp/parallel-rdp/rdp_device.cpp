@@ -481,6 +481,7 @@ void CommandProcessor::init_renderer()
 			LOGI("texel data: not used (the GPU has 16-bit storage)\n");
 	}
 	renderer.set_shader_bank(shader_bank.get());
+	renderer.set_single_bank(group);
 	if (factor.any())
 	{
 		auto gl = shader_bank->rasterizer->get_shader(Vulkan::ShaderStage::Compute)->get_layout();
@@ -2454,6 +2455,8 @@ Vulkan::ImageHandle CommandProcessor::scanout(const ScanoutOptions &opts, VkImag
 	renderer.unlock_command_processing();
 
 	auto scanout = vi.scanout(target_layout, opts, renderer.get_upscale());
+	if (scanout)
+		renderer.single_scanout();
 	return scanout;
 }
 
