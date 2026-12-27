@@ -127,7 +127,7 @@ public:
 			int f0 = 1, f1 = 0; // the tiles it covers whole
 			if (sure && rows && dc < 15)
 			{
-				f0 = std::max((int(lmax >> 15) >> 3) + 1, (slo + 7) >> 3);
+				f0 = std::max((int(lmax >> 15) >> 3) + 1, (int(sc.xlo) + 31) >> 5); // a clip within a pixel leaves part of it
 				f1 = std::min((int(rmin >> 15) >> 3) - 1, (std::min(sfull, int(fb_width)) >> 3) - 1);
 			}
 			if (!live && f1 < f0)
