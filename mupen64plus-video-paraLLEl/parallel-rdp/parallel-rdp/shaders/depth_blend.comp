@@ -49,6 +49,9 @@ const int JOEY_STRIP = MAX_WIDTH_AND_STRIP >> 16;
 #include "debug.h"
 #include "data_structures_buffers.h"
 #include "memory_interfacing.h"
+#if SIMPLE_BLEND
+#include "simple_blend.h"
+#endif
 
 #if !NO_STORAGE_8BIT
 layout(set = 0, binding = 3, std430) readonly buffer ColorBuffer
@@ -215,6 +218,11 @@ void main()
                             rgb = (rgb * w + memory * (32 - w)) >> 5;
                         }
                         write_color(u8x4(rgb_dither(u8x3(rgb), shaded.z_dith & 511), 224));
+                    }
+#endif
+#if SIMPLE_BLEND
+                    else if (simple_blend(x, y, primitive_index, shaded))
+                    {
                     }
 #endif
                     else

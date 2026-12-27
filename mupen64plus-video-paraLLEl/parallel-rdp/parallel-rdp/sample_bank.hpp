@@ -23,6 +23,7 @@ struct AnyModule
 #include "shaders/sample_major.inc"
 #include "shaders/any_scale.inc"
 #include "../../joey/fine_dither.inc"
+#include "../../joey/simple_blend.inc"
 
 static const uint32_t *any_code()
 {
@@ -112,6 +113,23 @@ const uint32_t *fine_dither_code(unsigned kind, unsigned storage, bool subgroup,
 		return c;
 	}();
 	const auto &m = fine_modules[kind][storage][subgroup ? 1 : 0];
+	size = m.size;
+	return code.data() + m.word;
+}
+
+// The same with the simple blends' own path (shaders/simple_blend.h).
+const uint32_t *simple_blend_code(unsigned kind, unsigned storage, bool subgroup, size_t &size)
+{
+	static const std::vector<uint32_t> code = [] {
+		std::vector<uint32_t> c(simple_size / 4);
+		if (ZSTD_decompress(c.data(), simple_size, simple_packed, simple_packed_size) != simple_size)
+		{
+			LOGE("The simple blend modules don't unpack.\n");
+			abort();
+		}
+		return c;
+	}();
+	const auto &m = simple_modules[kind][storage][subgroup ? 1 : 0];
 	size = m.size;
 	return code.data() + m.word;
 }

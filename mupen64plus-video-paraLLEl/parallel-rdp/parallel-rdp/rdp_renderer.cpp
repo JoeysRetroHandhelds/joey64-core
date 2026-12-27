@@ -2907,6 +2907,12 @@ void Renderer::draw_shaded_primitive(TriangleSetup &setup, const AttributeSetup 
 			fine |= DEPTH_BLEND_FINE_INTERLACE_BIT;
 		blend_state.flags |= fine;
 	}
+	if (simple_blend && fb.fmt == FBFormat::RGBA5551 && fb.addr != fb.depth_addr &&
+	    !(shade_state.flags & (RASTERIZATION_COPY_BIT | RASTERIZATION_FILL_BIT)))
+	{
+		indices.padding[0] = simple_blend_of(blend_state);
+		simple_prims += indices.padding[0] != 0;
+	}
 	indices.depth_blend_index = stream.depth_blend_state_cache.add(blend_state);
 	indices.tile_instance_index = uint8_t(stream.tmem_upload_infos.size());
     if (!memo_on)
@@ -3683,7 +3689,7 @@ void Renderer::init_snap()
         dl.sets[1].storage_buffer_mask |= 1;
         dl.sets[1].array_size[0] = 1;
         size_t size;
-        const uint32_t *code = fine_dither_code(2, i, caps.subgroup_depth_blend, size);
+        const uint32_t *code = upscaled_blend_code(2, i, size);
         snap_d = device->request_program(code, size, &dl);
         if (!snap_d) return;
     }
@@ -3757,9 +3763,40 @@ void Renderer::init_fine_blend()
 	const unsigned storage = caps.no_storage_16bit ? 3 : caps.no_storage_8bit ? 2 : caps.supports_small_integer_arithmetic ? 0 : 1;
 	auto layout = shader_bank->depth_blend->get_shader(Vulkan::ShaderStage::Compute)->get_layout();
 	size_t size;
-	const uint32_t *code = fine_dither_code(use_planes ? 1 : 0, storage, caps.subgroup_depth_blend, size);
+	const char *e = getenv("N64_RDP_SIMPLE_BLEND");
+	simple_blend = e && e[0] == '1' && !texpack_bank;
+	LOGI("paraLLEl-RDP: simple blends' own path above 1x: %s\n", simple_blend ? "on" : "off");
+	const uint32_t *code = upscaled_blend_code(use_planes ? 1 : 0, storage, size);
 	fine_blend = device->request_program(code, size, &layout);
 	device->tag_program(fine_blend, "joey.fine_blend");
+}
+
+const uint32_t *Renderer::upscaled_blend_code(unsigned kind, unsigned storage, size_t &size) const
+{
+	return simple_blend ? simple_blend_code(kind, storage, caps.subgroup_depth_blend, size) :
+	                      fine_dither_code(kind, storage, caps.subgroup_depth_blend, size);
+}
+
+// simple_blend.h's kind of a depth blend state (with its fine dither flags), 0 for none.
+uint8_t Renderer::simple_blend_of(const DepthBlendState &state) const
+{
+	const DepthBlendFlags fine = DEPTH_BLEND_FINE_COLOR_BIT | DEPTH_BLEND_FINE_MATRIX_BIT | DEPTH_BLEND_FINE_INTERLACE_BIT |
+	                             DEPTH_BLEND_FINE_ALPHA_FIRST_BIT | DEPTH_BLEND_FINE_ALPHA_LAST_BIT | DEPTH_BLEND_FINE_INVERT_ALPHA_BIT;
+	const bool two = (state.flags & DEPTH_BLEND_MULTI_CYCLE_BIT) != 0;
+	const auto &first = state.blend_cycles[0], &last = state.blend_cycles[two ? 1 : 0];
+	// The first of two cycles may only hand the pixel on: nothing of it, plus all of it.
+	if (two && !(first.blend_1b == BlendMode1B::Zero && first.blend_2a == BlendMode2A::PixelColor && first.blend_2b == BlendMode2B::One))
+		return 0;
+	if (last.blend_1a != BlendMode1A::PixelColor || last.blend_1b != BlendMode1B::PixelAlpha || last.blend_2b != BlendMode2B::InvPixelAlpha)
+		return 0;
+	const DepthBlendFlags flags = state.flags & ~(fine | DEPTH_BLEND_MULTI_CYCLE_BIT);
+	unsigned kind = 0;
+	if (flags == (DEPTH_BLEND_DITHER_ENABLE_BIT | DEPTH_BLEND_AA_BIT) && state.coverage_mode == CoverageMode::Clamp)
+		kind = 1;
+	else if (flags == (DEPTH_BLEND_DITHER_ENABLE_BIT | DEPTH_BLEND_FORCE_BLEND_BIT | DEPTH_BLEND_IMAGE_READ_ENABLE_BIT) &&
+	         state.coverage_mode == CoverageMode::Zap && last.blend_2a == BlendMode2A::MemoryColor)
+		kind = 2;
+	return kind ? uint8_t(kind | ((state.flags & fine) >> 9) << 2) : 0;
 }
 
 Vulkan::Program *Renderer::upscaled_blend() const
@@ -3773,6 +3810,7 @@ uint32_t Renderer::pass_fine_bits() const
 {
 	if (recording_deferred)
 		return recording_deferred->fine_bits;
+	const uint32_t simple = simple_prims ? 1u << 24 : 0u;
 	const uint32_t alphas = DEPTH_BLEND_FINE_ALPHA_FIRST_BIT | DEPTH_BLEND_FINE_ALPHA_LAST_BIT;
 	const uint32_t pattern = DEPTH_BLEND_FINE_MATRIX_BIT | DEPTH_BLEND_FINE_INTERLACE_BIT, invert = DEPTH_BLEND_FINE_INVERT_ALPHA_BIT;
 	const auto &cache = stream.depth_blend_state_cache;
@@ -3789,10 +3827,10 @@ uint32_t Renderer::pass_fine_bits() const
 	}
 	any &= alphas | pattern | invert | DEPTH_BLEND_FINE_COLOR_BIT;
 	if (!any)
-		return 0;
+		return simple;
 	if (((any ^ colour_all) & pattern) == 0 && (!(any & alphas) || ((any ^ alpha_all) & invert) == 0))
-		return (any >> 9) << 17 | 1u << 23;
-	return ((any & ~(pattern | invert)) >> 9) << 17;
+		return simple | (any >> 9) << 17 | 1u << 23;
+	return simple | ((any & ~(pattern | invert)) >> 9) << 17;
 }
 
 // Device::resolve_pipeline_record, but a list learned before the upscaled passes had their own depth blend names the
@@ -5688,6 +5726,16 @@ void Renderer::reset_context()
 	stream.depth_blend_state_cache.reset();
 	stream.tile_info_state_cache.reset();
 	memo_dirty = 255;
+	if (simple_blend && num_triangles())
+	{
+		simple_count[0] += simple_prims != 0;
+		simple_count[2] += simple_prims;
+		simple_count[3] += num_triangles();
+		if (++simple_count[1] % 2000 == 0 || simple_count[1] == 20)
+			LOGI("simple blends: in %llu of %llu passes, %llu of %llu primitives\n", (unsigned long long)simple_count[0],
+			     (unsigned long long)simple_count[1], (unsigned long long)simple_count[2], (unsigned long long)simple_count[3]);
+	}
+	simple_prims = 0;
 	stream.triangle_setup.reset();
 	joey_box_reset(joey_pass);
 	stream.attribute_setup.reset();
