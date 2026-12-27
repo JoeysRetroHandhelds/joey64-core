@@ -280,6 +280,17 @@ void set_audio_format_via_libretro(void* user_data,
    ai->regs[AI_DACRATE_REG] = saved_ai_dacrate;
 }
 
+/* Joey64: a muted frame that is thrown away or run again (run-ahead's extra frames, rollback's replayed ones) */
+int libretro_audio_discarded(void); /* libretro.c */
+
+/* The rate the converter works at, for a run-ahead or rollback state: an extra frame can change it. */
+int libretro_audio_rate(void) { return GameFreq; }
+void libretro_audio_rate_restore(int rate)
+{
+   if (rate > 0 && rate != GameFreq)
+      aiDacrateChanged(NULL, rate);
+}
+
 static void aiLenChanged(void* user_data, const void* buffer, size_t size)
 {
    uint32_t i;
@@ -325,6 +336,13 @@ static void aiLenChanged(void* user_data, const void* buffer, size_t size)
       p[i + 3] ^= p[i + 1];
       p[i + 1] ^= p[i + 3];
    }
+
+   /* Joey64: a discarded frame's samples stay out of the converter. It keeps the last samples and its place between two
+    * of them: with the discarded ones in it, every frame heard after an extra frame started on the wrong samples (noise
+    * about 15 dB under the sound with run-ahead on). The swap above stays: the game's memory must not depend on this.
+    * Frames that are only muted go on through it, so the first heard one follows on from them (libretro.h). */
+   if (libretro_audio_discarded())
+      return;
 
 #ifdef __APPLE__
    /* Create or recreate converter if sample rate changed */
@@ -453,8 +471,11 @@ void push_audio_samples_via_libretro(void* user_data, const void* buffer, size_t
    uint32_t saved_ai_dram = ai->regs[AI_DRAM_ADDR_REG];
 
    /* notify plugin of new samples to play.
-    * Exploit the fact that buffer points in ai->ri->rdram.dram to retrieve dram_addr_reg value */
-   ai->regs[AI_DRAM_ADDR_REG] = (uint8_t*)buffer - (uint8_t*)g_dev.ri.rdram->dram;
+    * Exploit the fact that buffer points in ai->ri->rdram.dram to retrieve dram_addr_reg value
+    * (Joey64: sound sent early is a copy outside of it, ai_controller.c: the register stays) */
+   uintptr_t offset = (uintptr_t)buffer - (uintptr_t)g_dev.ri.rdram->dram;
+   if (offset < g_dev.ri.rdram->dram_size)
+      ai->regs[AI_DRAM_ADDR_REG] = (uint32_t)offset;
    ai->regs[AI_LEN_REG] = size;
 
    aiLenChanged(user_data, buffer, size);

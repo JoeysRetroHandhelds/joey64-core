@@ -1682,6 +1682,7 @@ int savestates_load_m64p(struct device* dev, const void *data)
 
     /* Joey64: this play's VI refresh, not the one the state was made with */
     vi_refresh_after_state(&dev->vi);
+    ai_early_loaded(&dev->ai);
 
     dev->sp.rsp_task_locked = 0;
     joey64_rsp_task_intr = (rsp_event >> 16) == (RSP_EVENT_MARK >> 16) ? (int)(rsp_event & 0xffff) : 0;
@@ -1905,6 +1906,7 @@ static int savestates_load_pj64(struct device* dev,
     /* extra ai state */
     dev->ai.last_read = 0;
     dev->ai.delayed_carry = 0;
+    ai_early_loaded(&dev->ai);
 
     // pi_register
     dev->pi.regs[PI_DRAM_ADDR_REG]    = GETDATA(curr, uint32_t);
@@ -2670,6 +2672,7 @@ int savestates_save_m64p(const struct device* dev, void *data)
 #endif
 
     PUTDATA(curr, uint32_t, dev->ai.last_read);
+    ai_early_saved(&dev->ai);
     PUTDATA(curr, uint32_t, dev->ai.delayed_carry);
 
     PUTDATA(curr, uint32_t, dev->cart.cart_rom.last_write);
