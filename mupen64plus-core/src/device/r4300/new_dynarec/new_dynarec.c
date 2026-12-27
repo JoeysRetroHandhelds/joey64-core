@@ -3249,6 +3249,11 @@ static int blk_full, blk_cap = -1;
 static int blk_saved_n;
 static pthread_t blk_wr_th;
 static int blk_wr_started, blk_wr_busy, blk_wr_ok;
+/* Joey64 (2026-12-26): the walk a few pages a frame. All 4096 at once, every 10 s, took 20-30 ms of one frame once a game
+ * has 17-20 thousand blocks (players' Mali-G57 and G615, any game after an hour or so). blk_page: where it is, 4096
+ * between walks. N64_DRC_LIST_SWEEP: the pages a frame (16; 0 = all at once, as before). */
+static int blk_page = 4096, blk_sweep = -1;
+static double blk_ms_max; /* the longest a frame spent collecting and saving since the last line */
 
 /* Joey64 (2026-11-11): never a block in RDRAM's first 4 KB page (the exception vectors and the boot code libultra puts
  * after them). Cruis'n USA on the Flip looped on a black screen whenever its list held one there and it was compiled
@@ -3290,6 +3295,7 @@ static void blk_init(void)
   blk_hash = (u_int *)calloc(BLK_HASH, sizeof(*blk_hash));
   if (!blk_tab || !blk_hash) { free(blk_tab); free(blk_hash); blk_tab = NULL; blk_hash = NULL; return; }
   snprintf(blk_path, sizeof(blk_path), "%s", e);
+  blk_page = 4096; blk_ms_max = 0;
   blk_n = blk_rr = 0; blk_loaded = blk_queued = blk_saves = 0; blk_full = 0;
   FILE *f = fopen(blk_path, "r");
   if (f) {
@@ -3304,11 +3310,10 @@ static void blk_init(void)
   DebugMessage(M64MSG_INFO, "dynarec: block list %s: %u blocks to compile early when their code is in RAM", blk_path, blk_loaded);
 }
 
-/* Notes every block now compiled in RDRAM (its start entry) that the list doesn't have yet. */
-static void blk_collect(void)
+/* Notes every block now compiled in RDRAM (its start entry) that the list doesn't have yet, in jump_in's [from, to). */
+static void blk_collect_pages(int page, int to)
 {
-  int page;
-  for (page = 0; page < 4096; page++) {
+  for (; page < to; page++) {
     struct ll_entry *h;
     for (h = jump_in[page]; h; h = h->next) {
       if (h->vaddr != h->start || !drc_in_rdram(h->vaddr) || blk_page0(h->vaddr) || !h->copy || h->length < 4 || h->length > MAXBLOCK * 4) continue;
@@ -3317,16 +3322,18 @@ static void blk_collect(void)
   }
 }
 
+static void blk_collect(void) { blk_collect_pages(0, 4096); }
+
 /* The list as the file's text: one "address length checksum" line per block (at most 27 characters each). */
-static char *blk_text(size_t *len)
+static char *blk_text(const struct blk_ent *tab, int count, size_t *len)
 {
-  size_t cap = (size_t)blk_n * 27 + 1, n = 0;
+  size_t cap = (size_t)count * 27 + 1, n = 0;
   char *s = (char *)malloc(cap);
   int i;
   if (!s) return NULL;
   s[0] = 0;
-  for (i = 0; i < blk_n; i++)
-    n += (size_t)snprintf(s + n, cap - n, "%x %x %x\n", blk_tab[i].vaddr, blk_tab[i].len, blk_tab[i].sum);
+  for (i = 0; i < count; i++)
+    n += (size_t)snprintf(s + n, cap - n, "%x %x %x\n", tab[i].vaddr, tab[i].len, tab[i].sum);
   *len = n;
   return s;
 }
@@ -3345,12 +3352,16 @@ static int blk_write_file(const char *text, size_t len)
   return 1;
 }
 
+struct blk_copy { int n; struct blk_ent tab[]; };
+
 static void *blk_writer(void *arg)
 {
   { const char *joey_tn = getenv("N64_THREAD_NAMES"); if (joey_tn && *joey_tn == '1') pthread_setname_np(pthread_self(), "j64-drc-wr"); }
-  char *text = (char *)arg;
-  blk_wr_ok = blk_write_file(text, strlen(text));
-  free(text);
+  struct blk_copy *copy = (struct blk_copy *)arg;
+  size_t len = 0;
+  char *text = blk_text(copy->tab, copy->n, &len);
+  blk_wr_ok = text && blk_write_file(text, len);
+  free(text); free(copy);
   __atomic_store_n(&blk_wr_busy, 0, __ATOMIC_RELEASE);
   return NULL;
 }
@@ -3365,15 +3376,21 @@ static void blk_save(int wait)
     if (!blk_wr_ok) blk_saved_n = -1; /* that write failed: write again */
   }
   if (blk_wr_started || blk_n == blk_saved_n) return;
+  if (!wait) {
+    /* the writer puts the text together from a copy of the table (8 ms for 20 thousand blocks on a slow core) */
+    struct blk_copy *copy = (struct blk_copy *)malloc(sizeof(*copy) + (size_t)blk_n * sizeof(copy->tab[0]));
+    if (!copy) return;
+    copy->n = blk_n;
+    memcpy(copy->tab, blk_tab, (size_t)blk_n * sizeof(copy->tab[0]));
+    __atomic_store_n(&blk_wr_busy, 1, __ATOMIC_RELAXED);
+    if (pthread_create(&blk_wr_th, NULL, blk_writer, copy) == 0) { blk_wr_started = 1; blk_saved_n = blk_n; return; }
+    __atomic_store_n(&blk_wr_busy, 0, __ATOMIC_RELAXED);
+    free(copy);
+  }
   size_t len;
-  char *text = blk_text(&len);
+  char *text = blk_text(blk_tab, blk_n, &len);
   if (!text) return;
   blk_saved_n = blk_n;
-  if (!wait) {
-    __atomic_store_n(&blk_wr_busy, 1, __ATOMIC_RELAXED);
-    if (pthread_create(&blk_wr_th, NULL, blk_writer, text) == 0) { blk_wr_started = 1; return; }
-    __atomic_store_n(&blk_wr_busy, 0, __ATOMIC_RELAXED);
-  }
   if (!blk_write_file(text, len)) blk_saved_n = -1;
   free(text);
 }
@@ -3388,11 +3405,24 @@ void new_dynarec_blocklist_tick(void)
   if (blk_on < 0) blk_init();
   if (blk_on <= 0) return;
   double now = drc_ms();
-  if (now - blk_last_save > 10000) {
-    int before = blk_saved_n;
-    blk_collect(); blk_save(0); blk_last_save = now;
-    if (blk_saved_n != before)
-      DebugMessage(M64MSG_INFO, "dynarec: block list: %d blocks known (%u from the file), %u queued early so far", blk_n, blk_loaded, blk_queued);
+  if (blk_sweep < 0) { const char *c = getenv("N64_DRC_LIST_SWEEP"); blk_sweep = c && *c ? atoi(c) : 16; if (blk_sweep < 0) blk_sweep = 16; }
+  if (blk_page >= 4096 && now - blk_last_save > 10000) { blk_page = 0; blk_last_save = now; }
+  if (blk_page < 4096) {
+    int to = blk_sweep && blk_page + blk_sweep < 4096 ? blk_page + blk_sweep : 4096;
+    blk_collect_pages(blk_page, to);
+    blk_page = to;
+    if (to == 4096) {
+      int before = blk_saved_n;
+      blk_save(0);
+      double ms = drc_ms() - now;
+      if (ms > blk_ms_max) blk_ms_max = ms;
+      if (blk_saved_n != before)
+        DebugMessage(M64MSG_INFO, "dynarec: block list: %d blocks known (%u from the file), %u queued early so far, %.2f ms of a frame at most", blk_n, blk_loaded, blk_queued, blk_ms_max);
+      blk_ms_max = 0;
+    } else {
+      double ms = drc_ms() - now;
+      if (ms > blk_ms_max) blk_ms_max = ms;
+    }
   }
   if (blk_cap < 0) { const char *c = getenv("N64_DRC_LIST_CAP"); blk_cap = !(c && !strcmp(c, "0")); }
   if (!blk_full && blk_cap) {

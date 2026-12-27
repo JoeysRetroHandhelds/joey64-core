@@ -181,6 +181,8 @@ public:
 	// init_renderer, before any command is processed.
 	void build_pipelines_ahead(const Vulkan::PipelineRecord *records, size_t count,
 	                           unsigned &num_urgent, unsigned &num_background);
+	// Joey64: with pre-build off, only the general rasterizers go to the worker (find_generals). False: none is missing.
+	bool build_generals_ahead();
 	// Returns once the worker has built the first kind.
 	void wait_pipelines_ahead();
 	// Pre-build off (no launch wait): compile threads may go idle from load (N64_COMPILE_IDLE only).
@@ -831,6 +833,13 @@ private:
 	std::atomic_bool pipeline_worker_may_idle{false};
 	unsigned pipelines_ahead_target = 0;
 	unsigned pipelines_known_target = 0; // the known pipelines are the first this many on the worker
+	// The general rasterizers a start still has to build (find_generals), and launch's wait for them.
+	std::vector<std::pair<Vulkan::Program *, Util::Hash>> generals;
+	unsigned find_generals(const std::vector<Vulkan::DeferredPipelineCompile> &known);
+	unsigned generals_built() const;
+	bool urgent_done() const;
+	void wait_generals();
+	std::atomic_uint generals_helpers{0}; // threads beside the worker still at an urgent one
 
 	// EXPERIMENT (N64_RDP_PREBUILD_THREADS=<n>, n >= 2): last session's pipeline list is built on n threads of
 	// its own at launch instead of on the single pipeline worker (Dolphin uses more compile threads at start).

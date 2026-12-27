@@ -288,6 +288,12 @@ unsigned CommandProcessor::wait_all_pipelines(unsigned helpers)
 	return is_supported ? renderer.wait_all_pipelines(helpers) : 0;
 }
 
+void CommandProcessor::build_generals_ahead()
+{
+	if (is_supported && renderer.build_generals_ahead())
+		renderer.wait_pipelines_ahead();
+}
+
 void CommandProcessor::allow_idle_compiles()
 {
 	if (is_supported)
@@ -505,6 +511,55 @@ static Vulkan::LinearHostImageHandle make_texpack_image(Vulkan::Device &device, 
 	return img;
 }
 #endif
+
+// Joey64 (2026-12-26): the texture pack programs without a pack, for the warm-up (N64_WARM_TEXPACK=1): a small replacement
+// image (else buffer, chosen as enable_texpack does) that nothing draws from, so the known pipelines are the ones a play
+// with a pack binds. Its rasterizers are programs of their own, up to 3 s each on a Mali-G52.
+bool CommandProcessor::enable_texpack_programs()
+{
+#ifdef PARALLEL_RDP_SHADER_DIR
+	return false;
+#else
+	if (!is_supported || texpack_bank)
+		return false;
+	Vulkan::LinearHostImageHandle img;
+	const char *env = getenv("N64_RDP_TEXPACK_IMAGE");
+	if (!(env && env[0] == '0'))
+	{
+		// the same usage as the real one asks for, so a driver that refuses that one refuses this one
+		const bool can_copy = device.image_format_is_supported(VK_FORMAT_R8G8B8A8_UNORM,
+															   VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
+															   VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT,
+															   VK_IMAGE_TILING_LINEAR);
+		const unsigned w = std::min(8192u, device.get_gpu_properties().limits.maxImageDimension2D);
+		void *ptr = nullptr;
+		img = make_texpack_image(device, w, 16, can_copy, ptr);
+		if (!img && can_copy)
+			img = make_texpack_image(device, w, 16, false, ptr);
+	}
+	Vulkan::BufferHandle texels;
+	if (!img)
+	{
+		Vulkan::BufferCreateInfo info = {};
+		info.size = 64 * 1024;
+		info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+		info.domain = Vulkan::BufferDomain::LinkedDeviceHost;
+		texels = device.create_buffer(info);
+		if (!texels)
+			return false;
+	}
+	Vulkan::ResourceLayout layout;
+	BankDevice bank_device{device, renderer.sample_major(), renderer.get_upscale().any()};
+	texpack_bank.reset(new TexpackShaderBank(bank_device, layout, [&](const char *name, const char *define) -> int {
+		return renderer.resolve_shader_define(name, define);
+	}));
+	LOGI("Texture packs: the pack's programs only (%s).\n", img ? "image" : "buffer");
+	texpack_image = img;
+	texpack_texels = texels;
+	renderer.set_texpack(texpack_bank.get(), std::move(texels), std::move(img));
+	return true;
+#endif
+}
 
 void *CommandProcessor::enable_texpack(size_t max_bytes, size_t &bytes, TexpackImage *image, size_t start_bytes)
 {
