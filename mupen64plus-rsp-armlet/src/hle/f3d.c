@@ -318,6 +318,7 @@ static struct ws_state g_ws;
 static int g_ws_off, g_ws_kind = WS_NONE, g_ws_cam, g_ws_shown, g_ws_load;
 static int g_ws_quiet, g_ws_cpu;                        /* refreshes since the last graphics task; the image shown now has another width than the one shown behind that task */
 static uint32_t g_ws_viw;                               /* (that one's, 0 not known) */
+static int g_ws_rcw;                                    /* the width of the image the last graphics task drew into, 0 its list wasn't read */
 static int g_ws_old;                                    /* scanouts since a state without a shape was loaded (1 on), 0 once the game draws */
 static int g_ws_seen;                           /* tasks for which a camera armlet_wide_dma saw still counts */
 static int g_ws_read;                           /* the same for lists read of tasks on the recompiler */
@@ -398,7 +399,10 @@ void armlet_wide_task(const struct armlet_ctx *c, int own)
     g_ws_kind = own ? WS_NONE : ws_kind_at(ws_rdram, c->rsp.RDRAM, armlet_dmem32(c, ARMLET_TASK_UCODE_DATA));
     g_wide_bd = g_ws.board = wide_board_now(c->rsp.RDRAM);
     g_ws.keep = ws_keep(c->rsp.RDRAM);
+    g_ws_rcw = 0;
     w = ws_task(&g_ws, ws_rdram, c->rsp.RDRAM, armlet_dmem32(c, ARMLET_TASK_DATA_PTR), g_ws_kind, g_ws_kind == WS_NONE ? ws_still(c->rsp.RDRAM, g_ws_cam > 0 || g_ws_seen > 0) : -1);     /* (g_ws_seen: a task the native build declined ran on the recompiler) */
+    if (g_ws_kind != WS_NONE)
+        g_ws_rcw = g_ws.s.cw;
     ws_age(own);
     ws_draw(w);
 }
@@ -411,6 +415,7 @@ void armlet_wide_task_jit(const struct armlet_ctx *c)
         return;
     wide_back_task();
     g_ws_load = g_ws_old = g_ws_quiet = g_ws_cpu = 0;
+    g_ws_rcw = 0;
     w = g_ws_seen > 0;
     if (g_ws_seen > 0)
         g_ws_seen--;
@@ -425,6 +430,7 @@ void armlet_wide_task_jit(const struct armlet_ctx *c)
         g_ws_kind = ws_kind_at(ws_rdram, c->rsp.RDRAM, armlet_dmem32(c, ARMLET_TASK_UCODE_DATA));
         if (g_ws_kind != WS_NONE) {
             ws_scan(&g_ws.s, ws_rdram, c->rsp.RDRAM, armlet_dmem32(c, ARMLET_TASK_DATA_PTR), g_ws_kind, &g_ws.z);
+            g_ws_rcw = g_ws.s.cw;
             w = ws_jit(&g_ws, ws_rdram, c->rsp.RDRAM);
             g_ws_read = 4;
         } else if (g_ws_read > 0) {                     /* (Last Legion UX: its models are T3DUX's, the rest of the picture F3DLX's) */
@@ -470,8 +476,12 @@ void armlet_wide_scanout(uint32_t origin, uint32_t width, uint32_t v_start, uint
         g_ws.last = 0;
     g_ws_shown = ws_shown(&g_ws, origin);
     /* A picture the CPU made, in place of the 3D: no task for 12 refreshes and an image of another width (Rayman 2's title). A frozen scene has its own width. */
-    if (!g_ws_quiet)
-        g_ws_viw = width;
+    if (!g_ws_quiet) {
+        const uint32_t v = wide_task_width(g_ws_viw, width, g_ws_rcw);
+        if (v != width && g_wide_turns++ < 40)
+            armlet_log(M64MSG_INFO, "wide: the VI shows an image %u wide right behind a picture drawn %d wide", width, g_ws_rcw);
+        g_ws_viw = v;
+    }
     g_ws_cpu = g_ws_viw && width != g_ws_viw;
     if (g_ws_quiet < 12)
         g_ws_quiet++;

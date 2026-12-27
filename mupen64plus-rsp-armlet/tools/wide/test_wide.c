@@ -1952,6 +1952,9 @@ int main(void)
         };
         for (unsigned i = 0; i < sizeof(b) / sizeof(b[0]); i++)
             CHECK(fabs(wide_vi_box(b[i].v, b[i].y, b[i].s) - b[i].box) < 2e-3, "%s: %.4f", b[i].what, wide_vi_box(b[i].v, b[i].y, b[i].s));
+        CHECK(wide_task_width(0, 320, 320) == 320 && wide_task_width(320, 640, 640) == 640, "the picture the task drew");
+        CHECK(wide_task_width(320, 512, 320) == 320 && wide_task_width(1280, 512, 640) == 1280, "the CPU's picture right behind the last task");
+        CHECK(wide_task_width(320, 512, 0) == 512 && wide_task_width(400, 512, 320) == 512, "the task's width not known, or never shown");
         CHECK(wide_classify_box(1.7734, 640, 480, 0.75) == WIDE_NORMAL, "a 16:9 camera in the VI's 16:9 letterbox");
         CHECK(wide_classify_box(1.7734, 640, 480, 1) == WIDE_ALREADY, "a 16:9 camera on all the lines");
         CHECK(wide_classify_box(2.3645, 640, 480, 0.75) == WIDE_ALREADY || wide_classify_box(2.3645, 640, 480, 0.75) == WIDE_OTHER, "a widescreen code's camera in the letterbox");

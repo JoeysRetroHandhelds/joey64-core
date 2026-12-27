@@ -145,6 +145,14 @@ static inline double wide_vi_box(uint32_t v_start, uint32_t y_scale, uint32_t v_
         return 1;
     return 1 / q;
 }
+/* The VI's width that stands for the drawn pictures (was: the one so far, 0 none), for a refresh with a graphics task behind it. The game can go
+ * over to an image of its CPU's before that refresh (Rayman 2's title after a demo): one the last task didn't draw, by the width it drew into
+ * (0 not known), leaves it as it was. */
+static inline uint32_t wide_task_width(uint32_t was, uint32_t width, int drawn)
+{
+    const uint32_t d = drawn > 0 ? (uint32_t)drawn : 0;
+    return d && (was == d || was == 2 * d) && width != d && width != 2 * d ? was : width;     /* (twice: interlaced) */
+}
 /* the same camera with that known: one that has the letterbox's shape is the game's own 4:3 picture. A widescreen code's or option's picture has all the lines. */
 static inline enum wide_kind wide_classify_box(double a, int sx, int sy, double box)
 {
