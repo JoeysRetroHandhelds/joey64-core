@@ -868,6 +868,7 @@ private:
 	std::vector<std::pair<Vulkan::Program *, Util::Hash>> generals;
 	unsigned find_generals(const std::vector<Vulkan::DeferredPipelineCompile> &known);
 	bool early_snap_blend(const Vulkan::DeferredPipelineCompile &c) const; // the depth blends the first upscaled draws need
+	bool early_fine_blend(const Vulkan::DeferredPipelineCompile &c) const; // and the one simple blends fall back to
 	unsigned generals_built() const;
 	bool urgent_done() const;
 	void wait_generals();

@@ -8300,6 +8300,9 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 	{
 		// Right after them, waited for by nothing: the snap depth blends a game's first second draws with.
 		std::stable_partition(list.begin(), list.end(), [this](const Vulkan::DeferredPipelineCompile &c) {
+			return early_fine_blend(c);
+		});
+		std::stable_partition(list.begin(), list.end(), [this](const Vulkan::DeferredPipelineCompile &c) {
 			return early_snap_blend(c);
 		});
 		std::stable_partition(list.begin(), list.end(), [this](const Vulkan::DeferredPipelineCompile &c) {
@@ -8401,6 +8404,15 @@ bool Renderer::early_snap_blend(const Vulkan::DeferredPipelineCompile &c) const
 	       (constants[1] == uint32_t(FBFormat::RGBA5551) || (constants[1] == uint32_t(FBFormat::I8) && constants[2] == 0));
 }
 
+// Where simple blends have their own path, the blend its passes take until their own variant is built, and passes without
+// simple blends always: first needed a few frames in, so before the other first draws' programs.
+bool Renderer::early_fine_blend(const Vulkan::DeferredPipelineCompile &c) const
+{
+	const uint32_t *constants = c.potential_static_state.spec_constants;
+	return simple_blend && fine_blend && c.program == fine_blend && constants[1] == uint32_t(FBFormat::RGBA5551) &&
+	       constants[2] == 0;
+}
+
 unsigned Renderer::find_generals(const std::vector<Vulkan::DeferredPipelineCompile> &known)
 {
 	generals.clear();
@@ -8452,7 +8464,7 @@ int Renderer::first_draw_rank(const Vulkan::DeferredPipelineCompile &c) const
 	const Vulkan::Program *p = c.program;
 	if (!p)
 		return -1;
-	if (early_snap_blend(c))
+	if (early_snap_blend(c) || early_fine_blend(c))
 		return 0;
 	if (p == shader_bank->update_upscaled_domain_pre || p == shader_bank->update_upscaled_domain_resolve)
 	{
@@ -8520,12 +8532,13 @@ bool Renderer::build_generals_ahead()
 			if (first_draw_rank(item) > 0 && !later_pipelines.count(item.hash))
 				first_draw_list.push_back(std::move(item));
 	}
-	for (auto &item : known)
-		if (item.program && early_snap_blend(item))
-		{
-			pipelines_pushed.fetch_add(1, std::memory_order_relaxed);
-			pipeline_worker->push(std::move(item));
-		}
+	for (int fine = 0; fine < 2; fine++)
+		for (auto &item : known)
+			if (item.program && (fine ? early_fine_blend(item) : early_snap_blend(item)))
+			{
+				pipelines_pushed.fetch_add(1, std::memory_order_relaxed);
+				pipeline_worker->push(std::move(item));
+			}
 	return true;
 }
 
