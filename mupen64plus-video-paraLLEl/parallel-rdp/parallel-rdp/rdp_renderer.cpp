@@ -4530,10 +4530,14 @@ void Renderer::next_tile_cover()
 	}
 }
 
-void Renderer::next_tile_hide()
+void Renderer::next_tile_hide(bool nonempty)
 {
 	if (hide_rest)
-		hide_rest--;
+	{
+		// Count the same work as the sampling window. Empty context resets can exhaust a rest.
+		if (!hide_share || nonempty)
+			hide_rest--;
+	}
 	else if (hide_pass_prims)
 	{
 		hide_seen_prims += hide_pass_prims;
@@ -4545,10 +4549,10 @@ void Renderer::next_tile_hide()
 			// Nothing to gain: rest, twice as long each time, with a shorter look in between.
 			if (hide_share)
 			{
-				// Beside the tile cover: short rests, as the cover's own (next_tile_cover).
+				// Beside the tile cover: sample across a burst and its following heavy pass.
 				const bool little = uint64_t(hide_seen_drops) * 100 < uint64_t(hide_seen_prims) * hide_share;
-				hide_rest = little ? 64 : 0;
-				hide_look = little ? 8 : 32;
+				hide_rest = little ? 128 : 0;
+				hide_look = little ? 16 : 32;
 			}
 			else if (hide_seen_drops * 20 < hide_seen_prims)
 			{
@@ -5643,6 +5647,7 @@ void Renderer::submit_to_queue()
 
 void Renderer::reset_context()
 {
+	const bool had_primitives = stream.triangle_setup.size() != 0;
 	stream.scissor_setup.reset();
 	stream.static_raster_state_cache.reset();
 	stream.depth_blend_state_cache.reset();
@@ -5687,7 +5692,7 @@ void Renderer::reset_context()
 	memset(stream.state_tiles, 0, sizeof(stream.state_tiles));
     memset(stream.snap_states,0,sizeof(stream.snap_states));
 	if (hide_program)
-		next_tile_hide();
+		next_tile_hide(had_primitives);
 
 	fb.deduced_height = 0;
 	fb.depth_write_height = 0;

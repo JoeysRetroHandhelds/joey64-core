@@ -414,7 +414,7 @@ private:
 	bool list_tile_hide();
 	bool tile_hide_listed();
 	bool submit_tile_hide(Vulkan::CommandBuffer &cmd, bool upscale);
-	void next_tile_hide();
+	void next_tile_hide(bool nonempty);
 	uint32_t tile_hide_memory(bool upscale) const;
 	TileInfo tiles[Limits::MaxNumTiles];
 	Vulkan::BufferHandle tmem_instances;
