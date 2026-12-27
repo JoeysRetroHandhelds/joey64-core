@@ -4472,6 +4472,13 @@ void Renderer::init_tile_hide()
 	skip_hide_add = cover_px && skip && skip[0] == '1' && !skip[1];
 	if (skip_hide_add)
 		LOGI("tile hide: takes nothing beside the tile cover (N64_RDP_SKIP_HIDE_ADD)\n");
+	// The cover carries every pass's list to the GPU, so the hide list no longer rests where the pass alone was refused; on a
+	// slow processor its look at each primitive can then cost more than the few jobs it finds.
+	const char *share = getenv("N64_RDP_TILE_HIDE_SHARE");
+	const long percent = share ? strtol(share, nullptr, 10) : 0;
+	hide_share = cover_px && percent > 0 && percent <= 1000 ? unsigned(percent) : 0;
+	if (hide_share)
+		LOGI("tile hide: rests below %u jobs per 100 primitives beside the tile cover\n", hide_share);
 	LOGI("tile hide: %s (subgroup %d, 32-bit storage %d), scale %u%s%s%s\n", hide_program ? "on" : "failed", int(sg), int(ns), caps.upscaling,
 	     caps.upscaling == 1 ? "" : joey_up_flat ? ", flat" : ", paged", sample_major() ? ", sample-major" : "",
 	     caps.super_sample_readback ? ", super-sampled read-back" : "");
@@ -4536,7 +4543,14 @@ void Renderer::next_tile_hide()
 		if (++hide_seen_passes >= hide_look)
 		{
 			// Nothing to gain: rest, twice as long each time, with a shorter look in between.
-			if (hide_seen_drops * 20 < hide_seen_prims)
+			if (hide_share)
+			{
+				// Beside the tile cover: short rests, as the cover's own (next_tile_cover).
+				const bool little = uint64_t(hide_seen_drops) * 100 < uint64_t(hide_seen_prims) * hide_share;
+				hide_rest = little ? 64 : 0;
+				hide_look = little ? 8 : 32;
+			}
+			else if (hide_seen_drops * 20 < hide_seen_prims)
 			{
 				hide_rest = hide_next_rest;
 				hide_next_rest = std::min(hide_next_rest * 2, 2048u);

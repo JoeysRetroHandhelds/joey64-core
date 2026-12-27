@@ -392,6 +392,7 @@ private:
 	// Joey64 DEV N64_RDP_TILE_COVER=8|4|2 (joey/tile_cover.h): shading jobs a later triangle of the pass surely paints over.
 	TileCover cover;
 	unsigned cover_px = 0; // a cell's side in native pixels, 0: off
+	unsigned hide_share = 0; // N64_RDP_TILE_HIDE_SHARE=<percent>: beside the cover the list rests below this many jobs per 100 primitives
 	bool skip_hide_add = false; // N64_RDP_SKIP_HIDE_ADD=1, a test switch: with the cover on, the tile hide list takes nothing
 	uint64_t cover_count[4] = {}; // passes, passes with a list, CPU ns (N64_RDP_TILE_HIDE=2), primitives
 	unsigned cover_rest = 0, cover_look = 32, cover_seen = 0;
