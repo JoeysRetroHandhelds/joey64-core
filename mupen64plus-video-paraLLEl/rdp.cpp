@@ -1,5 +1,6 @@
 #include "joey/rg353p_native.hpp"
 #include "rdp.hpp"
+#include "joey/same_picture.h"
 #include "joey/switch_wait.h"
 #include "joey/smart_words.h"
 #include "joey/thread_name.h"
@@ -3697,16 +3698,8 @@ namespace Dup
 static bool enabled;
 static uint32_t color_addr, color_width, color_size, scissor_yh, scissor_yl;
 static vector<std::pair<uint32_t, uint32_t>> drawn; // byte ranges the RDP drew into since the last scanout
-static uint32_t last_vi[10];
-static uint64_t last_hash;
-static bool have_last;
+static SamePicture seen;
 static bool last_drew; // the last refresh's rows were drawn into since the scanout before (run-ahead's automatic native draws)
-// The RDP's results reach RDRAM (where the hash looks for CPU drawing) only when its GPU work for the frame
-// finishes: right after a draw into the scanned-out range the hash still sees the old picture. Until then
-// (settle_until on the timeline) the hash is not compared, and once there it is re-baselined, so a frame the
-// GPU finished late is not counted as CPU drawing (GoldenEye and Paper Mario: no repeats were found at all).
-static uint64_t settle_until;
-static bool settling;
 static unsigned skipped, scanned;
 // Why refreshes were new, over the same 600 (one refresh can count for several): VI registers changed, the RDP
 // drew into the scanned-out range (overflow: more than 32 targets, so everything counted), the RDRAM hash changed.
@@ -3763,12 +3756,11 @@ static void track(RDP::Op op, uint32_t w1, uint32_t w2)
 }
 
 // True when this refresh would scan out the same picture as the last one.
-static bool same_as_last()
+static bool same_as_last(bool keep_at_new_scale)
 {
-	const uint32_t vi[10] = { *GET_GFX_INFO(VI_STATUS_REG), *GET_GFX_INFO(VI_ORIGIN_REG), *GET_GFX_INFO(VI_WIDTH_REG),
+	const uint32_t vi[SamePicture::Regs] = { *GET_GFX_INFO(VI_STATUS_REG), *GET_GFX_INFO(VI_ORIGIN_REG), *GET_GFX_INFO(VI_WIDTH_REG),
 	                          *GET_GFX_INFO(VI_X_SCALE_REG), *GET_GFX_INFO(VI_Y_SCALE_REG), *GET_GFX_INFO(VI_H_START_REG),
-	                          *GET_GFX_INFO(VI_V_START_REG), *GET_GFX_INFO(VI_V_SYNC_REG), *GET_GFX_INFO(VI_H_SYNC_REG),
-	                          active_upscaling };
+	                          *GET_GFX_INFO(VI_V_START_REG), *GET_GFX_INFO(VI_V_SYNC_REG), *GET_GFX_INFO(VI_H_SYNC_REG) };
 	// Rows the VI reads: from the origin, the active lines stepped by the Y scale (2.10 fixed point, plus its
 	// subpixel start offset), and the next row when it interpolates between two. Exact, because games keep their
 	// frame buffers back to back (SM64): a margin made drawing the next frame look like drawing into this one.
@@ -3806,19 +3798,6 @@ static bool same_as_last()
 		for (size_t i = 0, n = (e - (s & ~7u)) / 8; i < n; i++)
 			hash = (hash ^ w[i]) * 1099511628211ull;
 	}
-	bool vi_same = memcmp(vi, last_vi, sizeof(vi)) == 0;
-	bool hash_same = hash == last_hash;
-	if (drew || !vi_same || !have_last) // a draw into the shown range, or a flip to a buffer drawn earlier
-	{
-		settle_until = timeline_value; // signalled for this frame in complete_frame
-		settling = true;
-	}
-	else if (settling)
-	{
-		if (frontend->timeline_reached(settle_until))
-			settling = false; // results in RDRAM now: this hash is the new baseline
-		hash_same = true;
-	}
 	// No active picture: the H_START range is empty, or starts past the right edge, after parallel-RDP's offset
 	// (video_interface.cpp decode_vi_registers / scanout). parallel-RDP holds the last picture for under 4 such
 	// scanouts and then shows black (persist_frame_on_invalid_input). Skipping them as repeats stopped that count,
@@ -3827,12 +3806,15 @@ static bool same_as_last()
 	const int h_lo = std::max(int((vi[5] >> 16) & 0x3FF) - h_off, 0);
 	const int h_hi = std::min(int(vi[5] & 0x3FF) - h_off, int(RDP::VI_SCANOUT_WIDTH));
 	const bool no_picture = h_hi <= h_lo || h_lo >= int(RDP::VI_SCANOUT_WIDTH);
-	bool same = have_last && !drew && hash_same && vi_same && !no_picture &&
-	            !(vi[0] & 0x40); // serrate: interlaced fields alternate
-	why_vi += !vi_same; why_drew += drew; why_hash += !hash_same;
-	memcpy(last_vi, vi, sizeof(vi));
-	last_hash = hash;
-	have_last = true;
+	SamePicture::Refresh now;
+	memcpy(now.vi, vi, sizeof(vi));
+	now.scale = active_upscaling;
+	now.hash = hash;
+	now.drew = drew;
+	now.never = no_picture || (vi[0] & 0x40); // serrate: interlaced fields alternate
+	// timeline_value is signalled for this frame in complete_frame
+	const bool same = seen.same(now, keep_at_new_scale, timeline_value, [](uint64_t value) { return frontend->timeline_reached(value); });
+	why_vi += !seen.vi_same; why_drew += drew; why_hash += !seen.hash_same;
 	return same;
 }
 }
@@ -6997,6 +6979,16 @@ static Vulkan::ImageHandle real(const ScanoutOptions &opts)
 	return frontend->scanout(opts);
 }
 
+// The replays made for the renderer before, at another resolution. The picture on screen stays the one on screen: forgotten, it
+// counted as a new one, and the new renderer has it at native size only.
+static void drop_replays()
+{
+	active.release();
+	loaded_seq = 0;
+	active_addr = 0;
+	last_point = -1;
+}
+
 static void drop()
 {
 	active.release();
@@ -7015,8 +7007,11 @@ static void ensure_processor()
 	std::lock_guard<std::mutex> lk(mtx);
 	ThreadIndex2 ti;
 	retire_spare();
+	if (cp)
+		Ahead::drop_replays();
+	else
+		Ahead::drop();
 	cp.reset();
-	Ahead::drop();
 	create();
 	create_failed = !cp;
 }
@@ -8279,6 +8274,7 @@ static bool apply_upscaling_change(bool new_picture)
 	AGuard::reset_after_drain();
 	timeline_value = 0;
 	pending_timeline_value = 0;
+	Dup::seen.new_renderer();
 	RaNative::skip_set = RaNative::prewarmed = false; // the new renderer was told neither
 	RaNative::prewarm_frames = 0;
 	if (pack)
@@ -8722,11 +8718,12 @@ void complete_frame()
 	}
 #else
 	const int itp_mode = 0;
+	const bool itp_can = false;
 #endif
 	bool repeated = false; // the game's own picture is the last one again (a generated one may go out)
 	if (Dup::enabled)
 	{
-		bool same = Dup::same_as_last();
+		bool same = Dup::same_as_last(itp_can);
 		// Run-ahead's automatic native draws: did the shown extra frame show rows it drew itself?
 		// N64_RA_NATIVE_DEBUG=1: count shown extra frames that drew what they showed, per 600, without turning off.
 		static const bool ra_dbg = getenv("N64_RA_NATIVE_DEBUG") && getenv("N64_RA_NATIVE_DEBUG")[0] == '1';
@@ -8754,7 +8751,7 @@ void complete_frame()
 				if (RaNative::native_now)
 				{
 					same = true;              // not scanned out: the last picture stays
-					Dup::have_last = false;   // and the next refresh is scanned out whatever it holds
+					Dup::seen.have_last = false;   // and the next refresh is scanned out whatever it holds
 				}
 			}
 			else if (RaNative::clean < 600 && ++RaNative::clean == 600)
@@ -8780,7 +8777,7 @@ void complete_frame()
 				{
 					RaNative::real_off = true;
 					same = true;              // not scanned out: the last picture stays
-					Dup::have_last = false;   // and the next refresh is scanned out whatever it holds
+					Dup::seen.have_last = false;   // and the next refresh is scanned out whatever it holds
 					log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: run-ahead: a shown frame showed the hidden frame's drawing (after %u that drew their own): hidden frames upscaled from now on; the last picture is held for it\n",
 					       RaNative::drew_run);
 				}
