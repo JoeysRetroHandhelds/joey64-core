@@ -3066,15 +3066,18 @@ static void *drc_worker(void *arg)
 {
   (void)arg;
   { const char *joey_tn = getenv("N64_THREAD_NAMES"); if (joey_tn && *joey_tn == '1') pthread_setname_np(pthread_self(), "j64-drc"); }
-  /* Dev N64_DRC_NICE=<n>: the worker's own priority. It is started by the emulation thread and inherits its nice (-19
-   * in Joey64), so on a core they share (the fastest one parked, no split) neither gives way to the other. */
+  /* The worker's priority (2026-12-27): nine steps below the emulation thread, which starts it and whose nice it would
+   * inherit (-19 in Joey64, so -10). At the same priority a worker woken on the emulation thread's core pushed it off for
+   * the whole compile, once per block, when the other fast core was busy: chips whose fast cores are equal share them
+   * (Flip, F-Zero X at 2x: frames of 100 to 200 ms with 500 to 1,300 preemptions after new code was loaded). One step
+   * lower changes nothing; at nine the same blocks are ready and those frames are gone. Never above what it inherits.
+   * N64_DRC_NICE=<n> sets another value (-19: as before). */
   {
     const char *e = getenv("N64_DRC_NICE");
-    if (e && *e) {
-      int n = atoi(e);
-      int r = setpriority(PRIO_PROCESS, 0, n);
-      DebugMessage(M64MSG_INFO, "dynarec: compile thread priority %d (%s)", n, r == 0 ? "ok" : "refused");
-    }
+    int n = e && *e ? atoi(e) : getpriority(PRIO_PROCESS, 0) + 9;
+    if (n > 19) n = 19;
+    int r = setpriority(PRIO_PROCESS, 0, n);
+    DebugMessage(M64MSG_INFO, "dynarec: compile thread priority %d (%s)", n, r == 0 ? "ok" : "refused");
   }
   drc_on_worker = 1;
   pthread_mutex_lock(&drc_mx);
