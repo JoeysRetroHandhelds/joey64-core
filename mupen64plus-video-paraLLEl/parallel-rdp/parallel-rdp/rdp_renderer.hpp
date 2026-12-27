@@ -323,7 +323,7 @@ private:
 	Vulkan::Program *native_raster = nullptr;
 	Vulkan::Program *native_depth = nullptr;
 	uint32_t native_prims = 0; // in the pass being recorded
-	// N64_RDP_SIMPLE_BLEND=1, above 1x: shaders/simple_blend.h's path for the simple blends.
+	// N64_RDP_SIMPLE_BLEND_AT, above 1x: shaders/simple_blend.h's path for the simple blends.
 	bool simple_blend = false;
 	uint32_t simple_prims = 0; // in the pass being recorded
 	uint64_t simple_count[4] = {}; // passes: with one, all; primitives: taken, all

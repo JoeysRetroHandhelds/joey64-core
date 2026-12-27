@@ -3763,8 +3763,10 @@ void Renderer::init_fine_blend()
 	const unsigned storage = caps.no_storage_16bit ? 3 : caps.no_storage_8bit ? 2 : caps.supports_small_integer_arithmetic ? 0 : 1;
 	auto layout = shader_bank->depth_blend->get_shader(Vulkan::ShaderStage::Compute)->get_layout();
 	size_t size;
-	const char *e = getenv("N64_RDP_SIMPLE_BLEND");
-	simple_blend = e && e[0] == '1' && !texpack_bank;
+	// N64_RDP_SIMPLE_BLEND_AT=<factors> as N64_RDP_LEAN_AT: at these scales. The app sets it by GPU (GpuRules).
+	// N64_RDP_SIMPLE_BLEND=0/1 forces it.
+	const char *e = getenv("N64_RDP_SIMPLE_BLEND"), *at = getenv("N64_RDP_SIMPLE_BLEND_AT");
+	simple_blend = (e && *e ? *e == '1' : at && *at && joey_scale_listed(at, caps.scale.x, caps.scale.y)) && !texpack_bank;
 	LOGI("paraLLEl-RDP: simple blends' own path above 1x: %s\n", simple_blend ? "on" : "off");
 	const uint32_t *code = upscaled_blend_code(use_planes ? 1 : 0, storage, size);
 	fine_blend = device->request_program(code, size, &layout);
