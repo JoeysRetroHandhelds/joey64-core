@@ -834,6 +834,13 @@ static int cmd_dl(struct rare *f)
     return HLE_OK;
 }
 
+static inline void ws_image(uint32_t w0)    /* the picture's shape goes by tasks that draw one (armlet_wide_task) */
+{
+    const int w = (int)(w0 & 0xfff) + 1;
+    if (g_ws_img_new || w > g_ws_img)
+        g_ws_img = w;
+    g_ws_img_new = 0;
+}
 static int cmd_blk(struct rare *f)         /* b1 RDP commands from the data buffer, each with its own room check and DPC_END */
 {
     struct hle_task *t = f->t;
@@ -842,6 +849,8 @@ static int cmd_blk(struct rare *f)         /* b1 RDP commands from the data buff
         return hle_decline(t, "RDP block: more than was transferred");
     for (i = 0; i < n; i++) {
         uint32_t w0 = bb32(&f->buf, 8 * i), w1 = bb32(&f->buf, 8 * i + 4);
+        if (w0 >> 24 == 0xff)
+            ws_image(w0);
 #ifdef JOEY64_INTERP_TRACE
         itp_rare_out(f, &w0, &w1);
 #endif
@@ -1058,6 +1067,8 @@ static int run_loop(struct rare *f, int *done)
                 }
                 w1r = seg(t, w1r);
             }
+            if (op == 0xff)
+                ws_image(w0);
 #ifdef JOEY64_INTERP_TRACE
             itp_rare_out(f, &w0, &w1r);
 #endif

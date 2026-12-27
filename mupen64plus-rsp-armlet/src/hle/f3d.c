@@ -321,6 +321,8 @@ static int g_ws_old;                                    /* scanouts since a stat
 static int g_ws_seen;                           /* tasks for which a camera armlet_wide_dma saw still counts */
 static int g_ws_read;                           /* the same for lists read of tasks on the recompiler */
 static int g_ws_native;                         /* tasks since a list was read for a native build: the game mixes microcodes */
+int g_ws_img;                                   /* the widest image the last task drew into, 0 not known (kept by hle_rare.c, whose games draw small textures between their pictures) */
+int g_ws_img_new;                               /* a new task: the next image it sets counts alone */
 static unsigned g_ws_said;
 static uint32_t ws_rdram(void *t, uint32_t a) { return *(const uint32_t *)((const uint8_t *)t + (a & 0x7ffffc)); }
 static void ws_draw(int w)
@@ -353,7 +355,7 @@ static int ws_still(uint8_t *ram, int cam)
         if (!cam) ok = 0;
         return cam;
     }
-    if (!g_w2s.cw || !g_w2s.ca || wide2d_offscreen())   /* (its last task drew into an image of its own: that says nothing) */
+    if (!g_w2s.cw || !g_w2s.ca || wide2d_offscreen() || g_w2s.cw < W2_FW_MIN)   /* (its last task drew into an image of its own: that says nothing) */
         return cam || ok;
     if (cam && g_ws_cam < 3 && g_ws_seen < 3)
         return cam;
@@ -420,7 +422,7 @@ void armlet_wide_task_jit(const struct armlet_ctx *c);
 /* before a fresh graphics task (under the front-end lock: the validator pauses N64_WIDE for its own) */
 void armlet_wide_task(const struct armlet_ctx *c, int own)
 {
-    int w;
+    int w, small;
     if (g_wide_load) {
         armlet_wide_task_jit(c);
         return;
@@ -435,9 +437,11 @@ void armlet_wide_task(const struct armlet_ctx *c, int own)
     g_wide_bd = g_ws.board = wide_board_now(c->rsp.RDRAM);
     g_ws.keep = ws_keep(c->rsp.RDRAM);
     w = ws_task(&g_ws, ws_rdram, c->rsp.RDRAM, armlet_dmem32(c, ARMLET_TASK_DATA_PTR), g_ws_kind, g_ws_kind == WS_NONE ? ws_still(c->rsp.RDRAM, g_ws_cam > 0 || g_ws_seen > 0) : -1);     /* (g_ws_seen: a task the native build declined ran on the recompiler) */
-    if (g_ws_cam > 0)
+    small = own && g_ws_img && g_ws_img < W2_FW_MIN;    /* (Jet Force Gemini draws seven textures, a task each, between two pictures: they are no pictures without a camera) */
+    g_ws_img_new = 1;
+    if (g_ws_cam > 0 && !small)
         g_ws_cam--;
-    if (g_ws_seen > 0)
+    if (g_ws_seen > 0 && !small)
         g_ws_seen--;
     ws_draw(w);
 }
@@ -543,7 +547,7 @@ __attribute__((visibility("default"))) void joey64_wide_shape_set(int shape)
     g_ws_shown = g_ws.last = shape == 2;
     g_ws.hint = shape == 2;
     g_ws_seen = shape == 2 ? 2 : 0;                     /* (cameras seen before the load say nothing; the state's last picture had one, or none) */
-    g_ws_cam = 0;
+    g_ws_cam = g_ws_img = g_ws_img_new = 0;
     armlet_wide_unlock(locked);
 }
 /* for the app: 1 while N64_WIDE stands down for a widescreen camera of the game's own: what the app changed in the game's memory for a wider picture goes back */
@@ -555,6 +559,7 @@ void armlet_wide_start(void)
     const char *e = getenv("N64_WIDE_CODE");
     g_wide_on = g_wide_k = wide_parse_env(getenv("N64_WIDE"));
     memset(&g_ws, 0, sizeof(g_ws));
+    g_ws_img = g_ws_img_new = 0;
     g_ws_cam = g_ws_seen = g_ws_read = g_ws_native = g_ws_shown = g_ws_load = g_ws_old = g_ws_quiet = g_ws_cpu = g_ws_viw = 0;
     armlet_wide_jit_reset();
     g_ws_said = 0;
