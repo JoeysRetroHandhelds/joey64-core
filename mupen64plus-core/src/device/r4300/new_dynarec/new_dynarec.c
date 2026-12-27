@@ -3067,13 +3067,16 @@ static double drc_ms(void)
 }
 
 /* The worker's two priorities and its thread id, 0 when it keeps one (drc_worker sets them under drc_mx). */
-static int drc_tid, drc_nice_low, drc_nice_high, drc_raised;
+static int drc_tid, drc_nice_low, drc_nice_high, drc_raised, drc_ready;
 
-/* On the emulation thread, with drc_mx held: 1 before it sleeps until the worker is done, 0 once the worker is idle. */
+/* On the emulation thread, with drc_mx held: 1 before it sleeps until the worker is done, 0 once the worker is idle (and
+ * again before each queued job, should that have failed). */
 static void drc_raise(int up)
 {
+  static int said;
   if (!drc_tid || drc_raised == up) return;
   if (setpriority(PRIO_PROCESS, drc_tid, up ? drc_nice_high : drc_nice_low) == 0) drc_raised = up;
+  else if (!said++) DebugMessage(M64MSG_WARNING, "dynarec: the compile thread's priority stays at %d (errno %d)", up ? drc_nice_low : drc_nice_high, errno);
 }
 
 static void *drc_worker(void *arg)
@@ -3086,24 +3089,28 @@ static void *drc_worker(void *arg)
    * (Flip, F-Zero X at 2x: frames of 100 to 200 ms with 500 to 1,300 preemptions after new code was loaded). One step
    * lower changes nothing; at nine the same blocks are ready and those frames are gone. Never above what it inherits.
    * While the emulation thread sleeps until the worker is done, the worker has the inherited priority (drc_raise), else
-   * other threads at the emulation thread's priority would hold up both. Only if this thread may go back up: a worker
-   * that can't stays at the inherited one.
+   * other threads at the emulation thread's priority would hold up both. Only if it may be raised again (RLIMIT_NICE,
+   * asked before anything is changed); if not it stays at the inherited one. The emulation thread waits for this once,
+   * in drc_thread_on, so the first job already finds both priorities.
    * N64_DRC_NICE=<n> sets another value (-19: as before), N64_DRC_RAISE=0 never raises it. */
   {
     const char *e = getenv("N64_DRC_NICE"), *u = getenv("N64_DRC_RAISE");
     errno = 0;
-    int was = getpriority(PRIO_PROCESS, 0), n = was, ok = !(was == -1 && errno);
+    int was = getpriority(PRIO_PROCESS, 0), n = was, ok = !(was == -1 && errno), raise = !(u && *u == '0');
     if (ok) {
+      struct rlimit lim;
       n = e && *e ? atoi(e) : was + 9;
       if (n > 19) n = 19;
-      ok = setpriority(PRIO_PROCESS, 0, n) == 0;
-      if (ok && n > was && setpriority(PRIO_PROCESS, 0, was) != 0) { ok = 0; n = getpriority(PRIO_PROCESS, 0); }
-      else if (ok) setpriority(PRIO_PROCESS, 0, n);
+      if (n > was && raise && !(getrlimit(RLIMIT_NICE, &lim) == 0 && (lim.rlim_cur == RLIM_INFINITY || lim.rlim_cur >= (rlim_t)(20 - was)))) ok = 0;
+      else ok = setpriority(PRIO_PROCESS, 0, n) == 0;
+      if (!ok) n = was;
     }
-    DebugMessage(M64MSG_INFO, "dynarec: compile thread priority %d, %d while the game waits for it (%s)", n, u && *u == '0' ? n : was, ok ? "ok" : "refused");
+    DebugMessage(M64MSG_INFO, "dynarec: compile thread priority %d, %d while the game waits for it (%s)", n, raise ? was : n, ok ? "ok" : "refused");
     pthread_mutex_lock(&drc_mx);
     drc_nice_low = n; drc_nice_high = was;
-    if (ok && n > was && !(u && *u == '0')) drc_tid = gettid();
+    if (ok && n > was && raise) drc_tid = gettid();
+    drc_ready = 1;
+    pthread_cond_broadcast(&drc_cv_main);
     pthread_mutex_unlock(&drc_mx);
   }
   drc_on_worker = 1;
@@ -3140,6 +3147,11 @@ static int drc_thread_on(void)
     const char* e = getenv("N64_DRC_THREAD");
     drc_thread = e && *e == '1';
     if (drc_thread && pthread_create(&drc_th, NULL, drc_worker, NULL) != 0) drc_thread = 0;
+    if (drc_thread) {
+      pthread_mutex_lock(&drc_mx);
+      while (!drc_ready) pthread_cond_wait(&drc_cv_main, &drc_mx);
+      pthread_mutex_unlock(&drc_mx);
+    }
     if (drc_thread) DebugMessage(M64MSG_INFO, "dynarec: compiling on its own thread; new RDRAM code runs in the interpreter until it is ready");
   }
   return drc_thread;
@@ -3220,6 +3232,7 @@ static void drc_service(void)
     drc_job_addr = a;
     drc_job_async = 1;
     drc_job_using_tlb = using_tlb;
+    drc_raise(0);
     drc_tstate = DRC_T_JOB;
     drc_stat_async++;
     pthread_cond_broadcast(&drc_cv_worker);
