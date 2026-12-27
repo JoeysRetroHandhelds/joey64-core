@@ -253,6 +253,28 @@ uint cover_from(ivec2 upscaled_tile)
         return sure;
     if ((fb_info.depth_index & 1u) != 0u)
         return sure;
+#if SCALE_ANY
+    // A tile needn't begin or end on a native pixel: every sample of the columns it touches is looked at.
+    for (int y = 0; y < 8; y++)
+    {
+        int ny = (upscaled_tile.y * 8 + y) / SCALE_Y, sy = (upscaled_tile.y * 8 + y) % SCALE_Y;
+        if (ny >= size.y)
+            break;
+        for (int nx = (upscaled_tile.x * 8) / SCALE_X; nx <= min((upscaled_tile.x * 8 + 7) / SCALE_X, size.x - 1); nx++)
+        {
+            int at = base + 2 * ((ny >> fb_info.cover_log2) * cells.x + (nx >> fb_info.cover_log2));
+            if ((tile_hide.elems[at] & 0xffffu) >= check)
+                continue;
+            uint need = tile_hide.elems[at + 1] << 2u, e = fb_info.depth_index + uint(ny * size.x + nx);
+            for (int sx = 0; sx < SCALE_X; sx++)
+            {
+                uint w = depth_memory.data[SCALE_UP ? upscaled_word(e, uint(sy * SCALE_X + sx)) : e >> 1u];
+                if (((e & 1u) == 0u ? w >> 16u : w & 0xffffu) < need)
+                    return sure;
+            }
+        }
+    }
+#else
     // Two native pixels beside each other share a word.
     const int columns = 8 / SCALE;
     for (int y = 0; y < 8; y++)
@@ -283,6 +305,7 @@ uint cover_from(ivec2 upscaled_tile)
             }
         }
     }
+#endif
     return check;
 }
 #endif

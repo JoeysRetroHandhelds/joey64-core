@@ -4583,17 +4583,20 @@ void Renderer::init_tile_hide()
 	const char *cover_at = getenv("N64_RDP_TILE_COVER_AT"), *cv = getenv("N64_RDP_TILE_COVER");
 	if (cover_at && *cover_at)
 		cv = !joey_scale_listed(cover_at, caps.scale.x, caps.scale.y) ? nullptr : cv && *cv ? cv : "2";
-	if (cv && lean_hide_program && !caps.scale.any())
+	if (cv && lean_hide_program && caps.scale.x == caps.scale.y)
 	{
 		const int px = atoi(cv);
 		layout.push_constant_size = 20;
 #define COVER(n) device->request_program(n, sizeof(n), &layout)
-		auto *program = sg ? (ns ? COVER(cover_binning_sg1_ns1) : COVER(cover_binning_sg1_ns0))
+		size_t any_size = 0;
+		const uint32_t *any_code = caps.scale.any() ? any_cover_binning(sg, ns, any_size) : nullptr;
+		auto *program = any_code ? device->request_program(any_code, any_size, &layout) :
+		                sg ? (ns ? COVER(cover_binning_sg1_ns1) : COVER(cover_binning_sg1_ns0))
 		                   : (ns ? COVER(cover_binning_sg0_ns1) : COVER(cover_binning_sg0_ns0));
 #undef COVER
 		if (program && (px == 8 || px == 4 || px == 2))
 		{
-			// Never finer than an upscaled tile.
+			// Not finer than an upscaled tile (at 3x one spans two or three cells).
 			cover_px = std::max(unsigned(px), 8u / caps.upscaling);
 			cover = TileCover();
 			cover.log2 = Util::trailing_zeroes(cover_px);

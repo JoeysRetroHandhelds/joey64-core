@@ -66,6 +66,8 @@ const uint32_t *simple_blend_code(unsigned kind, unsigned storage, bool subgroup
 const uint32_t *depth_skip_code(unsigned kind, unsigned storage, bool subgroup, size_t &size);
 // The same of its binning that leaves early (JOEY_LEAN), without or with the hidden tiles.
 const uint32_t *any_lean_binning(bool hide, bool subgroup, bool no_small_storage, size_t &size);
+// The same of its cover programs.
+const uint32_t *any_cover_binning(bool subgroup, bool no_small_storage, size_t &size);
 // The same of joey/vi_scale_one.inc.
 const uint32_t *any_vi_scale_one(size_t &size);
 
