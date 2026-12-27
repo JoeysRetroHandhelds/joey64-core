@@ -24,7 +24,6 @@ public:
 		uint16_t need;        // compressed z
 		uint16_t jobs;        // primitives in the cell since the last cover, without those that neither cover nor write depth
 		int32_t near_z;       // nearest z written there this pass (None: no depth written)
-		bool replaced;        // the depth from before the pass is gone
 	};
 	enum : int32_t { None = 0x7fffffff };
 	unsigned log2 = 3;
@@ -139,7 +138,7 @@ private:
 		const int C = 1 << log2, rl = int(log2) + 2, rs = 1 << rl, W = std::min(int(stride()), int(fb_width + C - 1) >> log2);
 		const bool depth = zc || zu;
 		double sx = 0, sr = 0, z0 = 0;
-		int64_t near_off = 0, full_off = 0;
+		int64_t near_off = 0, full_off = 0, snap_hi = 0;
 		if (depth)
 		{
 			sx = double(dzdx);
@@ -156,6 +155,7 @@ private:
 			const double slack = std::abs(sx) * ((t.flags & TRIANGLE_SETUP_SKIP_XFRAC_BIT) ? 1.02 : 0.02) + (between ? 4096 : 2048);
 			const double snap_lo = std::min(0.0, sx) + std::min(0.0, double(dzdy));
 			const double span = between ? C : C - 1;
+			snap_hi = std::max<int64_t>(0, dzdx) + std::max<int64_t>(0, dzdy); // a partly covered pixel's sample
 			near_off = int64_t(std::min(0.0, sx * span) + std::min(0.0, sr * span) - slack + snap_lo) - 2;
 			full_off = int64_t(std::max(0.0, sx * span) + std::max(0.0, sr * span) + slack) + 2;
 		}
@@ -205,7 +205,7 @@ private:
 			int f0 = 1, f1 = 0;
 			if (covers && rows)
 			{
-				f0 = std::max((int(lmax >> 15) >> int(log2)) + 1, (slo + C - 1) >> log2);
+				f0 = std::max((int(lmax >> 15) >> int(log2)) + 1, (int(sc.xlo) + rs - 1) >> rl); // a clip within a pixel leaves part of it
 				f1 = std::min((int(rmin >> 15) >> int(log2)) - 1, (std::min(sfull, int(fb_width)) >> log2) - 1);
 			}
 			const int first = x0 >> log2;
@@ -219,17 +219,19 @@ private:
 				if (depth)
 				{
 					const int64_t mn = c + near_off, mx = c + full_off;
-					wild = mn <= -1000000000 || mx >= 3200000000; // past this clamp_z wraps
+					wild = mn <= -1000000000 || mx + snap_hi >= 3200000000; // past this clamp_z wraps
 					zmin = wild ? -1 : unpack(pack(std::min(0x3ffff, std::max(0, int(mn >> 13) - 1))));
-					// The colour goes for good; the depth of what is dropped must go with it.
+					// The colour goes for good; the depth of what is dropped must go with it. A depth test then meets what was
+					// there before the pass, even where something dropped had replaced it: only the shader can tell.
 					if (tx >= f0 && tx <= f1 && !wild && (zu || q.near_z == None))
 					{
 						const int zmax = std::min(0x3ffff, std::max(0, int((mx + 8191) >> 13) + 1));
 						if (!zc || zmax < q.near_z || q.near_z >= 0x3ffff)
 						{
-							if (q.jobs)
+							// The shader reads the stored depths two pixels a word, which only holds in every row of an even width.
+							if (q.jobs && (!zc || !(fb_width & 1)))
 							{
-								if (!zc || q.replaced)
+								if (!zc)
 								{
 									q.sure = uint16_t(prim);
 									sure_jobs += q.jobs;
@@ -246,10 +248,7 @@ private:
 								any = true;
 							}
 							if (!zc && zu)
-							{
-								q.replaced = true;
 								q.near_z = None;
-							}
 							q.jobs = 0;
 						}
 					}
@@ -276,7 +275,7 @@ private:
 	Cell &fresh(Cell &q)
 	{
 		if (q.stamp != stamp)
-			q = { stamp, 0, 0, 0, 0, None, false };
+			q = { stamp, 0, 0, 0, 0, None };
 		return q;
 	}
 };
