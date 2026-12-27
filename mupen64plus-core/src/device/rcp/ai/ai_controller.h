@@ -89,7 +89,7 @@ void write_ai_regs(void* opaque, uint32_t address, uint32_t value, uint32_t mask
 
 void ai_end_of_dma_event(void* opaque);
 
-/* Joey64: sound handed over when it starts playing (N64_AUDIO_EARLY, ai_controller.c) */
+/* Joey64: sound handed over when it starts playing (ai_controller.c; N64_AUDIO_EARLY=0: off) */
 void ai_early_vi(struct ai_controller* ai);         /* once a VI, after cp0_update_count */
 void ai_early_saved(const struct ai_controller* ai); /* at any state save */
 void ai_early_loaded(struct ai_controller* ai);     /* after any state load */

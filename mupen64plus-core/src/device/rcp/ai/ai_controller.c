@@ -103,7 +103,7 @@ static int ai_early_mode(void)
 {
     if (early_mode < 0) {
         const char* e = getenv("N64_AUDIO_EARLY");
-        early_mode = e ? atoi(e) : 0;
+        early_mode = e ? atoi(e) : 3; /* on by default; N64_AUDIO_EARLY=0 turns it off */
         if (early_mode < 0 || early_mode > 3) early_mode = 0;
         e = getenv("N64_AUDIO_EARLY_LOG");
         early_log = e && e[0] == '1';
@@ -165,7 +165,7 @@ static void ai_early_start(struct ai_controller* ai)
     early.from = early.copied = 0;
     if (!early.hit && early.score) early.score--;
     early.hit = 0;
-    if (++early.buffers % 2048 == 0)
+    if (++early.buffers % 2048 == 0 && early_log)
         DebugMessage(M64MSG_INFO, "sound early: %u buffers, %u written while playing, %u times back to the usual timing", early.buffers, early.hits, early.backs);
     /* 30 s without a hit, then 60, 120, ... */
     if (early.late && early.clean > (uint64_t)ai->vi->delay * ai->vi->expected_refresh_rate * 30 << (early.backs < 6 ? early.backs - 1 : 5)) {
