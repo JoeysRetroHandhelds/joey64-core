@@ -282,6 +282,7 @@ void wide_trace(const char *f, ...)
     armlet_log(M64MSG_INFO, "wtr T%d %s", g_wide_tr, b);
 }
 #endif
+int g_wide_park;                                /* N64_WIDE_PARK=1 (set for a game): what waits beside the 4:3 picture stays out of sight (wide2d_parked) */
 int g_wide_tiny;                                /* N64_WIDE_INK=3: digits up to 4 pixels wide keep their width */
 int g_wide_ink;                                 /* N64_WIDE_INK: letters drawn column by column at native 1x: 1 all (set for a game), 2 (unset) those with thin strokes, 0 none (wide2d_ink) */
 int g_wide_wall;                                /* N64_WIDE_WALL=1 (set for a game): panels on a background belong to it (wide2d_wall) */
@@ -584,6 +585,8 @@ void armlet_wide_start(void)
     e = getenv("N64_WIDE_INK");
     g_wide_ink = !e || !*e || *e == '3' ? 2 : *e == '1';
     g_wide_tiny = e && *e == '3';
+    e = getenv("N64_WIDE_PARK");
+    g_wide_park = e && *e == '1';
     e = getenv("N64_WIDE_PANEL");
     g_wide_panel = e && *e == '1';
     e = getenv("N64_WIDE_LOAD");

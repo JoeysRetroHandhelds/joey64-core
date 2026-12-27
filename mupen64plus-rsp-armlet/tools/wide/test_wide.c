@@ -24,7 +24,7 @@ static void hle_rdram_write(struct hle_task *t, uint32_t a, const uint32_t *w, u
 
 /* wide2d.h's state (f3d.c's in the core) */
 int32_t g_wide_k = 49152;
-int g_wide2d_cur, g_ortho_pending, g_cc_seen, g_om_seen, g_sq2d, g_om_restore, g_wide_down, g_wide_edge, g_wide_panel, g_wide_bar, g_wide_wall, g_wide_ink, g_wide_tiny;
+int g_wide2d_cur, g_ortho_pending, g_cc_seen, g_om_seen, g_sq2d, g_om_restore, g_wide_down, g_wide_edge, g_wide_panel, g_wide_bar, g_wide_wall, g_wide_ink, g_wide_tiny, g_wide_park;
 uint32_t g_cc0, g_cc1, g_omh, g_oml;
 struct wide2d_counts g_w2;
 struct wide2d_state g_w2s;
@@ -280,6 +280,17 @@ static int column(double x, double h, int n)
     memset(&g_w2s, 0, sizeof(g_w2s)); g_om_seen = 1; g_oml = 0; g_ortho_pending = 1; g_sq2d = 0;
     g_w2s.vp_sx = 640; g_w2s.vp_tx = 640; g_w2s.vp_sy = 480; g_w2s.vp_ty = 480;
     return !wide2d_batch(&mp, (const double (*)[3])v, (unsigned)n, NULL);
+}
+/* a small flat item from x to x + w (half pictures): whether it stays as it is */
+static int parked(double x, double w)
+{
+    struct f3d_mtx mp;
+    const double v[4][3] = { { x, 0.1, 0 }, { x + w, 0.1, 0 }, { x + w, 0.2, 0 }, { x, 0.2, 0 } };
+    memset(&mp, 0, sizeof(mp));
+    for (int k = 0; k < 4; k++) mp.i[k][k] = 1;
+    memset(&g_w2s, 0, sizeof(g_w2s)); g_om_seen = 1; g_oml = 0; g_ortho_pending = 1; g_sq2d = 0;
+    g_w2s.vp_sx = 640; g_w2s.vp_tx = 640; g_w2s.vp_sy = 480; g_w2s.vp_ty = 480;
+    return !wide2d_batch(&mp, v, 4, NULL);
 }
 /* a flat panel w wide at x (half pictures) under a camera, 20 points at the address at: whether it stays as it is */
 static double lean;
@@ -1930,6 +1941,11 @@ static void stills(void)
 }
 int main(void)
 {
+    /* what waits beside the 4:3 picture stays there in a game set so */
+    g_wide_park = 1;
+    CHECK(parked(-1.25, 0.05) && parked(1.02, 0.3), "an item beside the picture is brought in");
+    CHECK(!parked(-0.7, 0.3) && !parked(0.3, 0.4), "an item in the picture isn't squeezed");
+    g_wide_park = 0;
     /* words written over a squeezed product (gSPInsertMatrix), in any order: as if the game's whole product had been squeezed */
     { static const int smash[12] = { 0, 4, 8, 12, 16, 20, 32, 36, 40, 44, 48, 52 };
     uint32_t seed = 1;

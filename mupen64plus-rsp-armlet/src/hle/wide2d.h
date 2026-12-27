@@ -202,6 +202,7 @@ extern int g_wide_panel;                /* N64_WIDE_PANEL=1, set for a game (wid
 extern int g_wide_bar;                  /* N64_WIDE_BAR=1, set for a game: a low band from side to side is its status bar and moves as one item with what is on it (Goemon); 2: so does a frame drawn in low strips over the 3D (Excitebike 64) */
 extern int g_wide_ink;                  /* N64_WIDE_INK: letters drawn column by column at native 1x (wide2d_ink): 1 every one (set for a game), 2 (unset) those with strokes one pixel wide, 0 none; 3: as 2, and digits up to 4 pixels wide keep their width at any scale */
 extern int g_wide_tiny;
+extern int g_wide_park;                 /* N64_WIDE_PARK=1, set for a game: a 2D item that waits wholly beside the 4:3 picture stays out of sight (Body Harvest's empty gauge) */
 extern int g_wide_wall;                 /* N64_WIDE_WALL=1, set for a game: what is hung on a background behind the scene belongs to it (Fighters Destiny: wide2d_wall) */
 extern int g_wide_vt;                   /* added to the viewport's x translation as the vertex code reads it (a small viewport moved with the squeeze) */
 
@@ -1409,6 +1410,22 @@ static inline int wide2d_panel(const struct f3d_mtx *mp, const double (*v)[3], u
 }
 
 /* the first batch after an orthographic recompute: 1 when the product mp is to be squeezed (then g_sq2d is set); v = model x y z */
+/* a 2D batch all of it past one side of the 4:3 picture: left as it is, it stays past the wide one's side too, where a squeeze would bring it in */
+static inline int wide2d_parked(const struct f3d_mtx *mp, const double (*v)[3], unsigned n)
+{
+    int left = 0, right = 0;
+    for (unsigned i = 0; i < n; i++) {
+        double x = wide_mtx_get(mp, 3, 0) / 65536.0, w = wide_mtx_get(mp, 3, 3) / 65536.0;
+        for (int r = 0; r < 3; r++) {
+            x += v[i][r] * wide_mtx_get(mp, r, 0) / 65536.0;
+            w += v[i][r] * wide_mtx_get(mp, r, 3) / 65536.0;
+        }
+        if (w <= 0) return 0;
+        left += x < -1.001 * w; right += x > 1.001 * w;
+    }
+    return n && (left == (int)n || right == (int)n);
+}
+
 static inline int wide2d_batch0(const struct f3d_mtx *mp, const double (*v)[3], unsigned n, const struct wide2d_src *src)
 {
     double mn = 1e30, mx = -1e30;
@@ -1446,6 +1463,10 @@ static inline int wide2d_batch0(const struct f3d_mtx *mp, const double (*v)[3], 
         g_w2.ortho_sq++;
         g_sq2d = 1;
         return 1;
+    }
+    if (g_wide_park && wide2d_parked(mp, v, n)) {
+        g_w2.ortho_full++;
+        return 0;
     }
     in = wide2d_flat(src);
     if (in > 0) {
