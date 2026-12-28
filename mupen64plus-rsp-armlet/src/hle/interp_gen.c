@@ -3175,13 +3175,14 @@ static void hint_job(uint64_t ns, unsigned count)
 /* Without the hint (refused on an RG 55G1, Android 14) the scheduler keeps the worker on the little cores at half their
  * clock: 15 to 17 ms a picture in Paper Mario, which shows its own a few ms after it began. When 30 pictures took over 6 ms
  * each on average (a refresh waits that long, N64_P2_WAIT_US), the worker goes to the big cores (capacity within 80% of the
- * fastest) for the rest of the play. The emulation thread shares them, with its far higher priority. Dev N64_P2_CORES=0: never. */
+ * fastest) for the rest of the play. A core 10% or more above the next one is left out: the host keeps it for the emulation
+ * thread alone. Else that thread shares them, with its far higher priority. Dev N64_P2_CORES=0: never. */
 static void cores_job(uint64_t ns, unsigned count)
 {
     static int done;
     static unsigned n;
     static uint64_t sum;
-    int cap[CPU_SETSIZE], cpus = 0, top = 0, big = 0;
+    int cap[CPU_SETSIZE], cpus = 0, top = 0, next = 0, prime = 0, big = 0;
     cpu_set_t set;
     const char *e;
     if (done || !count || hint_session)
@@ -3206,16 +3207,22 @@ static void cores_job(uint64_t ns, unsigned count)
         if (fscanf(f, "%d", &cap[cpus]) != 1)
             cap[cpus] = 0;
         fclose(f);
-        if (cap[cpus] > top)
+        if (cap[cpus] > top) {
+            next = top;
             top = cap[cpus];
+            prime = cpus;
+        } else if (cap[cpus] > next)
+            next = cap[cpus];
     }
+    if (top * 100 < next * 110)
+        prime = -1;
     CPU_ZERO(&set);
     for (int i = 0; i < cpus; i++)
-        if (top && cap[i] * 10 >= top * 8) {
+        if (top && i != prime && cap[i] * 10 >= top * 8) {
             CPU_SET(i, &set);
             big++;
         }
-    if (big < 2 || big == cpus)                     /* one alone is the emulation thread's */
+    if (big < 2 || big == cpus)                     /* one alone is too busy with the renderer's threads */
         return;
     const int ok = sched_setaffinity(0, sizeof(set), &set) == 0;
     armlet_log(ITP_INFO, "interp: worker took %u us a picture: to the %d big cores%s", us, big, ok ? "" : ", refused");
