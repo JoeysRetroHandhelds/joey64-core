@@ -313,9 +313,24 @@ static void load_pipeline_list()
 	read_pipeline_list(pipeline_game_path, pipeline_game_list);
 }
 
-// Adds the run's new pipelines to one list and writes it, when there are any.
+// Joey64 (2026-12-27): the lists are put together on the emulation thread and written on one of their own: on a slow
+// storage the rename alone held a frame up for 30 to 50 ms (f2fs_wait_on_all_pages, RG353P, twice in the first five
+// seconds of a first play).
+struct PipelineListWrite
+{
+	string path;
+	PipelineListHeader header;
+	vector<PipelineRecord> records;
+	const char *what;
+	unsigned added;
+};
+static std::thread pipeline_list_saver;
+static std::atomic<bool> pipeline_list_saving{false};
+static std::atomic<bool> pipeline_list_failed{false}; // a write failed: both lists are written again at the next save
+
+// Adds the run's new pipelines to one list; when there are any, the list as it goes to the file is added to writes.
 static void merge_pipeline_list(const string &path, vector<PipelineRecord> &list, size_t &seen, bool &dirty,
-                                const vector<PipelineRecord> &built, const char *what)
+                                const vector<PipelineRecord> &built, const char *what, vector<PipelineListWrite> &writes)
 {
 	if (path.empty() || (built.size() == seen && !dirty))
 		return;
@@ -331,6 +346,7 @@ static void merge_pipeline_list(const string &path, vector<PipelineRecord> &list
 			merged.push_back(r);
 	if (merged.size() == list.size() && !dirty)
 		return;
+	const unsigned added = unsigned(merged.size() - list.size());
 	if (merged.size() > pipeline_list_max)
 		merged.erase(merged.begin(), merged.begin() + (merged.size() - pipeline_list_max));
 
@@ -340,34 +356,71 @@ static void merge_pipeline_list(const string &path, vector<PipelineRecord> &list
 	header.record_size = sizeof(PipelineRecord);
 	header.count = uint32_t(merged.size());
 	header.checksum = pipeline_list_checksum(merged);
-
-	// Write a temporary file and rename it, so a kill mid-write can't leave a torn list.
-	string tmp = path + ".tmp";
-	FILE *f = fopen(tmp.c_str(), "wb");
-	if (!f)
-		return;
-	bool ok = fwrite(&header, sizeof(header), 1, f) == 1 &&
-	          fwrite(merged.data(), sizeof(PipelineRecord), merged.size(), f) == merged.size();
-	ok = fclose(f) == 0 && ok;
-	if (ok && rename(tmp.c_str(), path.c_str()) == 0)
-	{
-		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: saved %s pipeline list, %u pipelines (%u new).\n",
-		       what, unsigned(merged.size()), unsigned(merged.size() - list.size()));
-		list = std::move(merged);
-		dirty = false;
-	}
-	else
-		remove(tmp.c_str());
+	list = std::move(merged);
+	dirty = false;
+	writes.push_back({ path, header, list, what, added });
 }
 
-static void save_pipeline_list()
+static bool close_synced(FILE *f);
+
+static void write_pipeline_lists(const vector<PipelineListWrite> &writes)
+{
+	for (auto &w : writes)
+	{
+		// Write a temporary file and rename it, so a kill mid-write can't leave a torn list.
+		string tmp = w.path + ".tmp";
+		FILE *f = fopen(tmp.c_str(), "wb");
+		bool ok = f && fwrite(&w.header, sizeof(w.header), 1, f) == 1 &&
+		          fwrite(w.records.data(), sizeof(PipelineRecord), w.records.size(), f) == w.records.size();
+		if (f)
+			ok = close_synced(f) && ok;
+		if (ok && rename(tmp.c_str(), w.path.c_str()) == 0)
+			log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: saved %s pipeline list, %u pipelines (%u new).\n",
+			       w.what, unsigned(w.records.size()), w.added);
+		else
+		{
+			if (f)
+				remove(tmp.c_str());
+			pipeline_list_failed = true;
+		}
+	}
+}
+
+static void wait_pipeline_list_saver()
+{
+	if (pipeline_list_saver.joinable())
+		pipeline_list_saver.join();
+}
+
+// background: skipped (false) while the last one is still written; else at shutdown, on this thread.
+static bool save_pipeline_list(bool background)
 {
 	if (!device)
-		return;
+		return true;
+	if (background && pipeline_list_saving)
+		return false;
+	wait_pipeline_list_saver();
+	if (pipeline_list_failed.exchange(false))
+		pipeline_list_dirty = pipeline_game_list_dirty = true;
 	vector<PipelineRecord> built = device->get_pipeline_records();
-	merge_pipeline_list(pipeline_list_path, pipeline_list, pipeline_records_seen, pipeline_list_dirty, built, "shared");
+	vector<PipelineListWrite> writes;
+	merge_pipeline_list(pipeline_list_path, pipeline_list, pipeline_records_seen, pipeline_list_dirty, built, "shared", writes);
 	merge_pipeline_list(pipeline_game_path, pipeline_game_list, pipeline_game_records_seen, pipeline_game_list_dirty,
-	                    built, "this game's");
+	                    built, "this game's", writes);
+	if (writes.empty())
+		return true;
+	if (!background)
+	{
+		write_pipeline_lists(writes);
+		return true;
+	}
+	pipeline_list_saving = true;
+	pipeline_list_saver = std::thread([writes]() {
+		joey_name_thread("j64-plist");
+		write_pipeline_lists(writes);
+		pipeline_list_saving = false;
+	});
+	return true;
 }
 
 // Joey64 (2026-12-07): brings a loaded list up to this run's shaders. Records by tag get this run's pipeline hashes
@@ -632,10 +685,10 @@ static void wait_pipeline_cache_saver()
 // Returns false when a background save was skipped.
 static bool save_pipeline_cache(bool background = false)
 {
-	save_pipeline_list();
+	static const bool sync = getenv("N64_RDP_CACHE_SYNC") && *getenv("N64_RDP_CACHE_SYNC") == '1';
+	save_pipeline_list(background && !sync);
 	if (pipeline_cache_path.empty() || !device)
 		return true;
-	static const bool sync = getenv("N64_RDP_CACHE_SYNC") && *getenv("N64_RDP_CACHE_SYNC") == '1';
 	if (!background || sync)
 	{
 		wait_pipeline_cache_saver();
@@ -8728,9 +8781,8 @@ void complete_frame()
 		if (list_every && built != pipelines_at_list_save)
 		{
 			auto now = std::chrono::steady_clock::now();
-			if (now - last_list_save >= std::chrono::milliseconds(2000))
+			if (now - last_list_save >= std::chrono::milliseconds(2000) && save_pipeline_list(true))
 			{
-				save_pipeline_list();
 				pipelines_at_list_save = built;
 				last_list_save = now;
 			}
