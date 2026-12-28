@@ -3349,19 +3349,29 @@ void smart_settle()
 	Smart::unlock_all(0, false);
 }
 
+// Draws in the frontend's queue at the last SyncFull, or at the last ra_settle that waited for more.
+static uint64_t synced_draws;
+
 // Run-ahead's take and put back (libretro.c ra_cow_allowed, audit 3 M2): smart sync's settle, or else a wait for all
 // queued work, so RDRAM holds everything the RDP drew (async parallel-RDP copies its drawing back on a worker as the
 // GPU finishes it, which could land after the put back).
+// A display list can also run on past the frame's end (World Driver Championship, 2 refreshes a picture): what it has
+// drawn so far is after the last SyncFull, so smart_settle alone doesn't wait for it. The state then had RDRAM without
+// those draws, and the put back lost them: whole buildings and the sky were missing from the picture. That case waits for
+// everything queued; without such draws nothing changes.
 void ra_settle()
 {
 	if (Smart::enabled && synchronous)
 	{
 		// A frame can end in the middle of a display list. Finish those draws
 		// before the state boundary so a later SyncFull cannot protect a page
-		// marked before copy-on-write was armed (Blast Corps).
-		if (frontend && std::any_of(Smart::dirty.begin(), Smart::dirty.end(),
-		                            [](uint8_t d) { return d != 0; }))
+		// marked before copy-on-write was armed (Blast Corps), and so RDRAM has
+		// every draw since the last SyncFull (World Driver Championship).
+		if (frontend && (frontend->draws_enqueued() != synced_draws ||
+		                 std::any_of(Smart::dirty.begin(), Smart::dirty.end(),
+		                             [](uint8_t d) { return d != 0; })))
 		{
+			synced_draws = frontend->draws_enqueued();
 			frontend->wait_for_timeline(frontend->signal_timeline());
 			Smart::reset_after_drain();
 		}
@@ -7890,7 +7900,10 @@ void process_commands()
 		{
 			// For synchronous RDP (smart sync waits only when the CPU touches what was drawn):
 			if (Smart::enabled && synchronous && frontend)
+			{
 				Smart::on_sync_full();
+				synced_draws = frontend->draws_enqueued();
+			}
 			else if (synchronous && frontend)
 				frontend->wait_for_timeline(frontend->signal_timeline());
 			else if (AGuard::enabled)
