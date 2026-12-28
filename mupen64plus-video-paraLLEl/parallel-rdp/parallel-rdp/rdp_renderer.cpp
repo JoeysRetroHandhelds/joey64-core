@@ -4146,6 +4146,7 @@ bool Renderer::program_ready(Vulkan::CommandBuffer &cmd, Vulkan::Program *progra
 namespace
 {
 #include "../../joey/single_cycle.inc"
+#include "../../joey/single_any.inc"
 }
 
 void Renderer::set_single_bank(unsigned bank)
@@ -4165,13 +4166,17 @@ void Renderer::queue_single_fallbacks(Vulkan::CommandBuffer &cmd, bool upscaling
 {
 #ifndef PARALLEL_RDP_SHADER_DIR
 	if (single_frames.load(std::memory_order_relaxed) < 120 || !pipeline_worker ||
-	    caps.force_sync || caps.scale.any() || caps.ubershader || texpack_bank || debug_channel ||
+	    caps.force_sync || caps.ubershader || texpack_bank || debug_channel ||
 	    upscaling != (caps.upscaling > 1))
 		return;
 	single_started = true;
 	const auto start = std::chrono::steady_clock::now();
-	std::vector<uint32_t> words(single_size / 4);
-	if (ZSTD_decompress(words.data(), single_size, single_packed, single_bytes) != single_size)
+	// Steps other than 1x, 2x, 4x and 8x: the same helper of the any-scale rasterizer, which has no snap programs.
+	const uint32_t any_bits = raster_scale_any_bits(upscaling);
+	const size_t size = any_bits ? single_any_size : single_size;
+	std::vector<uint32_t> words(size / 4);
+	if (ZSTD_decompress(words.data(), size, any_bits ? single_any_packed : single_packed,
+	                    any_bits ? single_any_bytes : single_bytes) != size)
 	{
 		LOGE("single fallback: decode failed\n");
 		return;
@@ -4181,17 +4186,20 @@ void Renderer::queue_single_fallbacks(Vulkan::CommandBuffer &cmd, bool upscaling
 	const unsigned modules[] = { single_bank, 7 + snap, 11 + snap };
 	Vulkan::Program *sources[] = { shader_bank->rasterizer, snap_r, snap_p };
 	const char *tags[] = { "joey.single", "joey.single_r", "joey.single_p" };
-	cmd.set_specialization_constant_mask(7);
+	cmd.set_specialization_constant_mask(any_bits ? 0x87 : 7);
 	cmd.set_specialization_constant(0, ImplementationConstants::TileWidth);
 	cmd.set_specialization_constant(1, group_height());
 	cmd.set_specialization_constant(2, raster_scale_log2_bits(upscaling));
-	for (unsigned i = 0; i < 3; i++)
+	if (any_bits)
+		cmd.set_specialization_constant(7, any_bits);
+	for (unsigned i = 0; i < (any_bits ? 1u : 3u); i++)
 	{
 		if (!sources[i]) continue;
 		auto &slot = single_fallback[i];
-		const auto &blob = single_modules[modules[i]];
+		const size_t word = any_bits ? single_any_modules[single_bank].word : single_modules[modules[i]].word;
+		const size_t bytes = any_bits ? single_any_modules[single_bank].bytes : single_modules[modules[i]].bytes;
 		auto layout = sources[i]->get_shader(Vulkan::ShaderStage::Compute)->get_layout();
-		slot.helper = device->request_program(words.data() + blob.word, blob.bytes, &layout);
+		slot.helper = device->request_program(words.data() + word, bytes, &layout);
 		// request_program() returns a program even when its module couldn't be created. Without one the parent stays in use.
 		if (!slot.helper || !slot.helper->get_shader(Vulkan::ShaderStage::Compute)->get_module())
 		{
@@ -4206,8 +4214,8 @@ void Renderer::queue_single_fallbacks(Vulkan::CommandBuffer &cmd, bool upscaling
 		cmd.extract_pipeline_state(job);
 		job.transient_helper = true; // Keep the helper out of learned launch lists.
 		slot.hash = job.hash;
-		LOGI("single fallback: queue %s %016llx scale=%u\n", tags[i],
-		     (unsigned long long)job.hash, caps.upscaling);
+		LOGI("single fallback: queue %s %016llx scale=%ux%u\n", tags[i],
+		     (unsigned long long)job.hash, caps.scale.x, caps.scale.y);
 		pipelines_pushed.fetch_add(1, std::memory_order_relaxed);
 		pipeline_worker->push(std::move(job));
 	}

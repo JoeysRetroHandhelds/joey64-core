@@ -38,6 +38,16 @@ int main()
 	is("4 at 3.5x", at("4", "512", 3, 4), 512, 0, false);
 	is("2_4 at 1.5x", at("2_4", "512", 1, 2), 512, 0, false);
 	is("2_4 at 2.5x", at("2_4", "512", 2, 3), 512, 0, false);
+	// A half step by both its factors: only that step, beside whole ones, and never turned round.
+	is("2_1x2_2x3 at 1.5x", at("2_1x2_2x3", "512", 1, 2), 992, 256, true);
+	is("2_1x2_2x3 at 2.5x", at("2_1x2_2x3", "512", 2, 3), 992, 256, true);
+	is("2_1x2_2x3 at 2x", at("2_1x2_2x3", "512", 2, 2), 992, 256, true);
+	is("2_1x2_2x3 at 1x", at("2_1x2_2x3", "512", 1, 1), 512, 0, false);
+	is("2_1x2_2x3 at 3x", at("2_1x2_2x3", "512", 3, 3), 512, 0, false);
+	is("2_1x2_2x3 at 3.5x", at("2_1x2_2x3", "512", 3, 4), 512, 0, false);
+	is("1x2 at 2x1", at("1x2", "512", 2, 1), 512, 0, false);
+	for (const char *l : { "1x", "x2", "1x2x3", "1x2_", "1xx2", "1X2", "1x 2", "1x222" })
+		is(l, at(l, "512", 1, 2), 512, 0, false);
 	// Every other scale, also one changed to while running: the size that was set.
 	const unsigned others[] = { 1, 2, 3, 5, 6, 8, 9 };
 	for (unsigned s : others)

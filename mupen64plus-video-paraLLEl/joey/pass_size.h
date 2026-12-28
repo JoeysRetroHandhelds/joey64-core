@@ -17,30 +17,36 @@ struct PassSize
 	bool tight = false;   // the tiles' words are spaced for the triangles a pass has, not for the most it may have
 };
 
-// Is [x]x[y] in [list]: "all" is every scale, half steps too (1.5x is 1x2, 2.5x 2x3, 3.5x 3x4). Else whole factors of one or
-// two digits by "_", "2_4" for 2x and 4x: a step with different factors across and down never is, and a list with anything
-// else in it ("4x", "2_", " 4", "2,4") holds no scale at all.
+// Is [x]x[y] in [list]: "all" is every scale, half steps too (1.5x is 1x2, 2.5x 2x3, 3.5x 3x4). Else factors of one or
+// two digits by "_", "2_4" for 2x and 4x, a step with different factors across and down by both of them, "1x2_2". A list with
+// anything else in it ("4x", "2_", " 4", "2,4", "1x2x3") holds no scale at all.
 static inline bool joey_scale_listed(const char *list, unsigned x, unsigned y)
 {
 	if (!list || x == 0 || y == 0)
 		return false;
 	if (!strcmp(list, "all"))
 		return true;
-	if (x != y)
-		return false;
 	bool found = false;
 	for (;;)
 	{
-		unsigned v = 0, digits = 0;
-		for (; *list >= '0' && *list <= '9'; list++, digits++)
+		unsigned v[2] = {}, n = 0;
+		for (;;)
 		{
-			if (digits == 2)
+			unsigned digits = 0;
+			for (; *list >= '0' && *list <= '9'; list++, digits++)
+			{
+				if (digits == 2)
+					return false;
+				v[n] = v[n] * 10 + unsigned(*list - '0');
+			}
+			if (!digits)
 				return false;
-			v = v * 10 + unsigned(*list - '0');
+			if (n || *list != 'x')
+				break;
+			n = 1;
+			list++;
 		}
-		if (!digits)
-			return false;
-		found |= v == x;
+		found |= v[0] == x && v[n] == y;
 		if (!*list)
 			return found;
 		if (*list++ != '_')
