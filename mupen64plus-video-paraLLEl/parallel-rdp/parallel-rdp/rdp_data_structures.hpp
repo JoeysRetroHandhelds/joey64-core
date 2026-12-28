@@ -86,6 +86,9 @@ static constexpr uint32_t RASTERIZATION_DITHER_Z_UNUSED_BIT = 1u << 4;
 // Set (with Z used) to interpolate z after shading from the setup words reloaded there: nothing of z is live across the
 // texel fetches, for three more loads.
 static constexpr uint32_t RASTERIZATION_DITHER_Z_LATE_BIT = 1u << 5;
+// Texture packs: the draw can read a tile with a replacement, so it needs the pack's rasterizer. Never in a specialization
+// constant (above its 8 dither bits), and no shader reads it.
+static constexpr uint32_t RASTERIZATION_DITHER_PACK_TILE_BIT = 1u << 31;
 using StaticRasterizationFlags = uint32_t;
 
 enum DepthBlendFlagBits

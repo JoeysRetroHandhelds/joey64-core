@@ -165,6 +165,33 @@ void Renderer::set_texpack(const TexpackShaderBank *bank, Vulkan::BufferHandle t
 	texpack_image = std::move(image);
 }
 
+// With a pack only the draws that can read a replaced tile take the pack's rasterizer: the others get the ordinary one, and
+// passes that compare no depth leave its read out as without a pack. N64_RDP_PACK_PLAIN=0: every draw takes the pack's.
+static bool pack_plain()
+{
+	static const bool on = [] { const char *e = getenv("N64_RDP_PACK_PLAIN"); return !(e && e[0] == '0'); }();
+	return on;
+}
+
+// The tiles shading.h reads: the draw's own, the next one for a second texel, any of the eight with mip levels.
+bool Renderer::pack_tile_used(const TriangleSetup &setup, const StaticRasterizationState &state) const
+{
+	const auto flags = state.flags;
+	if (flags & RASTERIZATION_FILL_BIT)
+		return false;
+	if (!(flags & (RASTERIZATION_COPY_BIT | RASTERIZATION_USES_TEXEL0_BIT | RASTERIZATION_USES_TEXEL1_BIT |
+	               RASTERIZATION_USES_PIPELINED_TEXEL1_BIT)))
+		return false;
+	if (flags & RASTERIZATION_TEX_LOD_ENABLE_BIT)
+	{
+		for (auto &r : tile_replace)
+			if (r.bits[3])
+				return true;
+		return false;
+	}
+	return tile_replace[setup.tile & 7].bits[3] != 0 || tile_replace[(setup.tile + 1) & 7].bits[3] != 0;
+}
+
 void Renderer::set_tile_replace(uint32_t tile, bool present, uint32_t offset, uint32_t size, uint32_t orig, bool mips)
 {
 	// Packed into the upper 20 bits of the tile's slo/shi/tlo/thi; layout in shaders/load_tile_info.h.
@@ -2929,6 +2956,8 @@ void Renderer::draw_shaded_primitive(TriangleSetup &setup, const AttributeSetup 
             horizontal_seen = true;
         }
     }
+	if (texpack_bank && !caps.ubershader && pack_plain() && pack_tile_used(setup, raster_state))
+		raster_state.dither |= RASTERIZATION_DITHER_PACK_TILE_BIT;
     indices.static_index = stream.static_raster_state_cache.add(raster_state);
     if (!use_planes && !caps.ubershader && indices.static_index < Limits::MaxStaticRasterizationStates)
         stream.snap_states[indices.static_index] |= ((setup.flags & TRIANGLE_SETUP_DISABLE_UPSCALING_BIT) ? 1 : 2)
@@ -4386,7 +4415,7 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 	}
 
 	// The bank's rasterizer takes typed texel buffers with texel_data; every other program here keeps storage buffers.
-	const bool texel = texel_data && !quad && !texpack_bank && !snapped;
+	const auto bind_inputs = [&](bool texel) {
 	if (texel)
 	{
 		cmd.set_buffer_view(0, 0, *instance.gpu.texel_triangle);
@@ -4414,6 +4443,8 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 		cmd.set_storage_buffer(0, 7, tmem);
 		cmd.set_storage_buffer(0, 8, *instance.gpu.tile_info_state.buffer);
 	}
+	};
+	bind_inputs(texel_data && !quad && !texpack_bank && !snapped);
 	cmd.set_storage_buffer(0, 3, *instance.gpu.static_raster_state.buffer);
 	cmd.set_storage_buffer(0, 4, *instance.gpu.state_indices.buffer);
 
@@ -4482,8 +4513,52 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 
 	const uint32_t scale_log2_bit = raster_scale_log2_bits(upscaling), scale_any_bits = raster_scale_any_bits(upscaling);
 
-	for (size_t i = 0; i < num_raster_states(); i++)
+	// With a pack, the states without a replaced tile first, on the ordinary rasterizer once its general program is there
+	// (the worker builds it at the first such pass, so nothing waits for it), then the pack's.
+	size_t plain_states = 0;
+#ifndef PARALLEL_RDP_SHADER_DIR
+	Vulkan::Program *const pack_program = texpack_bank ? (texpack_image ? texpack_bank->rasterizer_img : texpack_bank->rasterizer) : nullptr;
+	if (texpack_bank && pack_plain() && !quad && !snapped)
 	{
+		for (size_t i = 0; i < num_raster_states(); i++)
+			plain_states += !(raster_states()[i].dither & RASTERIZATION_DITHER_PACK_TILE_BIT);
+		if (plain_states)
+		{
+			cmd.set_specialization_constant_mask(scale_any_bits ? 0x87 : 7);
+			cmd.set_specialization_constant(2, scale_log2_bit);
+			if (scale_any_bits)
+				cmd.set_specialization_constant(7, scale_any_bits);
+			if (program_ready(cmd, shader_bank->rasterizer))
+				bind_inputs(texel_data);
+			else
+			{
+				cmd.set_program(pack_program);
+				plain_states = 0;
+			}
+		}
+	}
+#endif
+	const size_t all_states = num_raster_states();
+	bool pack_round = false;
+
+	for (size_t n = 0; n < (plain_states ? 2 * all_states : all_states); n++)
+	{
+		const size_t i = n < all_states ? n : n - all_states;
+#ifndef PARALLEL_RDP_SHADER_DIR
+		if (plain_states)
+		{
+			if (n == all_states)
+			{
+				if (plain_states == all_states)
+					break;
+				pack_round = true;
+				bind_inputs(false);
+				cmd.set_program(pack_program);
+			}
+			if (((raster_states()[i].dither & RASTERIZATION_DITHER_PACK_TILE_BIT) != 0) != pack_round)
+				continue;
+		}
+#endif
 		if (int(i) == rg353_index || int(i) == overlay_index) continue;
         cmd.set_storage_buffer(1, 0, *tile_work_list,
 		                       VkDeviceSize(joey_work_base[i]) * sizeof(TileRasterWork),
@@ -4516,7 +4591,7 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 		cmd.set_specialization_constant(5, state.combiner[1].rgb);
 		cmd.set_specialization_constant(6, state.combiner[1].alpha);
 
-		cmd.set_specialization_constant(7, state.dither |
+		cmd.set_specialization_constant(7, (state.dither & ~RASTERIZATION_DITHER_PACK_TILE_BIT) |
 		                                   (state.texture_size << 8u) |
 		                                   (state.texture_fmt << 16u) | scale_any_bits);
 		cmd.set_specialization_constant_mask(0xff);
@@ -5789,7 +5864,7 @@ void Renderer::submit_depth_blend(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &tm
 #else
 		// Without a depth comparison in the pass the old depth isn't read. Until that program is built, the ordinary one.
 		auto *skip = depth_skip[!upscaled ? 0 : pass_snap && snap_d ? 2 : 1];
-		if (!skip || texpack_bank || (upscaled && pass_single) || fb.addr == fb.depth_addr ||
+		if (!skip || (texpack_bank && !pack_plain()) || (upscaled && pass_single) || fb.addr == fb.depth_addr ||
 		    (!upscaled && (overlay_index >= 0 || rg353_index >= 0)) || !pass_skips_depth_read())
 			skip = nullptr;
 		if (skip)
@@ -8531,7 +8606,7 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 			cmd.set_specialization_constant(7, depth_blend_scaling | DepthSkipBit | (upscaled && fine_dither ? FineBitsAny : 0u));
 			add();
 		};
-		if (depth_skip[upscaled] && !native_only && !texpack_bank)
+		if (depth_skip[upscaled] && !native_only && (!texpack_bank || pack_plain()))
 			add_skip(depth_skip[upscaled]);
 		if (depth_skip[3] && !upscaled && !native_only && !texpack_bank)
 			add_skip(depth_skip[3]);
@@ -8761,8 +8836,8 @@ bool Renderer::program_unused_this_run(const Vulkan::Program *program) const
 		return true;
 	if (texpack_bank && (program == texpack_bank->ubershader || program == texpack_bank->ubershader_img))
 		return true;
-	// Joey64 (2026-12-26): with a pack every draw binds the pack's rasterizer, never the stock one's variants.
-	if (texpack_bank && shader_bank && program == shader_bank->rasterizer)
+	// With a pack and N64_RDP_PACK_PLAIN=0 every draw binds the pack's rasterizer, never the stock one's variants.
+	if (texpack_bank && !pack_plain() && shader_bank && program == shader_bank->rasterizer)
 		return true;
 #else
 	(void)program;

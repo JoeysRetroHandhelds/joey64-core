@@ -352,6 +352,7 @@ private:
 	bool half_tiles() const { return half_tile_bank && shader_bank == half_tile_bank.get(); }
 	unsigned group_height() const { return half_tiles() ? 4u : ImplementationConstants::TileHeight; }
 	const TexpackShaderBank *texpack_bank = nullptr;
+	bool pack_tile_used(const TriangleSetup &setup, const StaticRasterizationState &state) const;
 	bool pack_image_programs_only = false; // shaders-only processor has no image to bind
 	Vulkan::BufferHandle texpack_texels;
 	Vulkan::LinearHostImageHandle texpack_image; // set: the _img shaders sample it at binding 13 instead
