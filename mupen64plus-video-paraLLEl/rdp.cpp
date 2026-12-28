@@ -8444,6 +8444,18 @@ static bool apply_upscaling_change(bool new_picture)
 		texpack_ghq_shutdown(); // the worker is gone; another pack, or this one's files as they are now
 	frontend->disable_forwarding();
 	frontend.reset();
+	// The old renderer's memory goes back to the driver before the new one takes its own. Without this its buffers and the pack's
+	// image waited for the frame contexts to come round, and blocks of up to 48 MB stayed in the allocator for a next one of the
+	// same size, which a different resolution never asks for: up from 1x step by step on a 2 GB device, Android ended the game
+	// at 3.5x. N64_SWITCH_KEEP_MEM=1 (dev): as before.
+	{
+		const char *keep = getenv("N64_SWITCH_KEEP_MEM");
+		const double t0 = SwitchWait::now_ms();
+		if (!(keep && keep[0] == '1'))
+			device->wait_idle();
+		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: the old renderer's memory %s, %.1f ms.\n",
+		       keep && keep[0] == '1' ? "kept" : "given back", SwitchWait::now_ms() - t0);
+	}
 	const bool made = create_frontend();
 	if (asked)
 	{
