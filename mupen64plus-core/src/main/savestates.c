@@ -321,6 +321,48 @@ static int ss_tlb_mark_matches(const unsigned char* mark)
 }
 static unsigned ss_tlb_saves_skipped, ss_tlb_loads_skipped;
 
+/* Joey64 (2026-12-27): RDRAM's upper 4 MB, all zero in a game that doesn't use the Expansion Pak but for the pages at
+ * 4 and 6 MB, where the console's start-up code measured the memory; those two are always copied. The mark's fifth word (the
+ * last of the unused bytes) says that this run wrote them as zeros: a full copy into such a buffer leaves them there while
+ * the game's are still zero, and a put back doesn't compare them. The state is whole either way, and any save that isn't
+ * run-ahead's, rollback's or rewind's writes the word as 0. N64_STATE_ZERO_SKIP=0: off. */
+#define SS_ZERO_WORD 0x5A34364Au
+#define SS_LOW (RDRAM_MAX_SIZE / 2)
+#define SS_MARK_AFTER_RDRAM (SP_MEM_SIZE + PIF_RAM_SIZE + 4)
+#define SS_PROBE(k) (SS_LOW + (k) * (SS_LOW / 2)) /* k 0 and 1 */
+static unsigned ss_zero_saves, ss_zero_loads;
+static int ss_zero_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("N64_STATE_ZERO_SKIP"); on = !(e && e[0] == '0'); }
+    return on && (savestates_ra_context || savestates_rewind_save);
+}
+/* rdram: where the state has RDRAM */
+static int ss_zero_marked(const unsigned char* rdram)
+{
+    uint32_t m[5];
+    memcpy(m, rdram + RDRAM_MAX_SIZE + SS_MARK_AFTER_RDRAM, sizeof(m));
+    return m[0] == 0x5434364Au && ss_run_id && m[1] == ss_run_id && m[4] == SS_ZERO_WORD;
+}
+/* A game that uses them is known by the page that last had something. */
+static int ss_upper_zero(const void* dram)
+{
+    static size_t last = 0;
+    const uint64_t* u = (const uint64_t*)((const uint8_t*)dram + SS_LOW);
+    const size_t page = 4096 / sizeof(*u), pages = SS_LOW / 4096;
+    size_t n, i;
+    for (n = 0; n <= pages; ++n)
+    {
+        const size_t p = n ? n - 1 : last;
+        const uint64_t* w = u + p * page;
+        uint64_t any = 0;
+        if (p % (pages / 2) == 0) continue; /* SS_PROBE */
+        for (i = 0; i < page; ++i) any |= w[i];
+        if (any) { last = p; return 0; }
+    }
+    return 1;
+}
+
 /* Joey64 (run-ahead copy-on-write, 2026-11-09): run-ahead's own state (savestates_ra_context == 2: libretro.c, with
  * parallel-RDP's smart sync on) doesn't copy RDRAM's 8 MB. The take waits for the RDP's drawing (smart sync's
  * settle; the copy did that too, faulting on the drawn pages) and makes RDRAM read-only. The first CPU write to a page
@@ -649,11 +691,11 @@ static void ss_drop_changed_code(struct r4300_core* r4300, int full)
         l_ms += (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
         if (++l_loads >= 300)
         {
-            DebugMessage(M64MSG_INFO, "load stats: %u loads, %u full flushes, %.1f pages changed, %.1f with code, drop %.3f ms a load, TLB tables skipped in %u saves and %u loads, %.1f TLB pages remapped a load",
-                l_loads, l_full, l_changed / 300.0, l_code / 300.0, l_ms / 300.0, ss_tlb_saves_skipped, ss_tlb_loads_skipped,
+            DebugMessage(M64MSG_INFO, "load stats: %u loads, %u full flushes, %.1f pages changed, %.1f with code, drop %.3f ms a load, TLB tables skipped in %u saves and %u loads, upper RDRAM in %u and %u, %.1f TLB pages remapped a load",
+                l_loads, l_full, l_changed / 300.0, l_code / 300.0, l_ms / 300.0, ss_tlb_saves_skipped, ss_tlb_loads_skipped, ss_zero_saves, ss_zero_loads,
                 ss_tlb_pages_changed / 300.0);
             l_loads = l_full = l_changed = l_code = 0; l_ms = 0;
-            ss_tlb_saves_skipped = ss_tlb_loads_skipped = 0; ss_tlb_pages_changed = 0;
+            ss_tlb_saves_skipped = ss_tlb_loads_skipped = ss_zero_saves = ss_zero_loads = 0; ss_tlb_pages_changed = 0;
 #ifdef SS_COW
             if (ss_cow.loads)
                 DebugMessage(M64MSG_INFO, "copy-on-write states: %u loads, %.1f pages a state from CPU writes, %.1f from RDP draws",
@@ -1083,7 +1125,22 @@ int savestates_load_m64p(struct device* dev, const void *data)
             savestates_rdp_settle(); /* run-ahead's full copy: the RDP's drawing in RDRAM before it's compared (OoT drifted without) */
         else if (!savestates_ra_context)
             ss_settle("N64_LOAD_SETTLE");
-        ss_copy_rdram(dev->rdram.dram, curr, RDRAM_MAX_SIZE); /* only what differs (Joey64) */
+        if (savestates_ra_context && ss_zero_on() && ss_zero_marked((const unsigned char*)curr) && ss_upper_zero(dev->rdram.dram))
+        {
+            ss_copy_rdram(dev->rdram.dram, curr, SS_LOW);
+            memset(ss_changed_pages + SS_LOW / 4096, 0, SS_LOW / 4096);
+            for (i = 0; i < 2; ++i)
+            {
+                uint8_t* d = (uint8_t*)dev->rdram.dram + SS_PROBE(i);
+                const uint8_t* s = (const uint8_t*)curr + SS_PROBE(i);
+                if (memcmp(d, s, 4096) == 0) continue;
+                memcpy(d, s, 4096);
+                ss_changed_pages[SS_PROBE(i) / 4096] = 1;
+            }
+            ss_zero_loads++;
+        }
+        else
+            ss_copy_rdram(dev->rdram.dram, curr, RDRAM_MAX_SIZE); /* only what differs (Joey64) */
         if (!savestates_ra_context)
             ss_load_check("load", (const uint8_t*)dev->rdram.dram, (const uint8_t*)curr);
     }
@@ -2315,6 +2372,7 @@ int savestates_save_m64p(const struct device* dev, char *filepath)
 int savestates_save_m64p(const struct device* dev, void *data)
 #endif
 {
+    int zero = 0; /* the upper 4 MB in this state are zeros (SS_ZERO_WORD) */
     unsigned char outbuf[4];
     int i;
 
@@ -2571,7 +2629,19 @@ int savestates_save_m64p(const struct device* dev, void *data)
         else if (!savestates_ra_context)
             ss_save_settle();
         if (rbt) clock_gettime(CLOCK_MONOTONIC, &t1);
-        PUTARRAY(dev->rdram.dram, curr, uint32_t, RDRAM_MAX_SIZE/4); /* a macro of two statements */
+        zero = ss_zero_on() && ss_upper_zero(dev->rdram.dram);
+        if (zero && ss_zero_marked((const unsigned char*)curr))
+        {
+            memcpy(curr, dev->rdram.dram, SS_LOW);
+            for (i = 0; i < 2; ++i)
+                memcpy(curr + SS_PROBE(i), (const uint8_t*)dev->rdram.dram + SS_PROBE(i), 4096);
+            curr += RDRAM_MAX_SIZE;
+            ss_zero_saves++;
+        }
+        else
+        {
+            PUTARRAY(dev->rdram.dram, curr, uint32_t, RDRAM_MAX_SIZE/4); /* a macro of two statements */
+        }
         if (!savestates_ra_context && !savestates_rewind_save) /* (the check waits: it would hide what a save after it misses) */
             ss_load_check("save", (const uint8_t*)dev->rdram.dram, (const uint8_t*)curr - RDRAM_MAX_SIZE);
         if (rbt)
@@ -2596,7 +2666,7 @@ int savestates_save_m64p(const struct device* dev, void *data)
     PUTDATA(curr, int32_t, dev->cart.use_flashram);
     {
         unsigned char* mark = (unsigned char*)curr;
-        uint32_t m[4];
+        uint32_t m[5];
         curr += 4+8+4+4; // Here used to be flashram state (now the TLB tables' mark, Joey64)
         if (ss_tlb_skip_save() && ss_tlb_mark_matches(mark))
         {
@@ -2609,11 +2679,10 @@ int savestates_save_m64p(const struct device* dev, void *data)
             PUTARRAY(dev->r4300.cp0.tlb.LUT_w, curr, uint32_t, 0x100000);
         }
         if (!ss_run_id) ss_run_id = ((uint32_t)time(NULL) * 2654435761u) | 1u;
-        m[0] = 0x5434364Au; m[1] = ss_run_id; m[2] = g_tlb_lut_gen; m[3] = savestates_ra_gen;
+        m[0] = 0x5434364Au; m[1] = ss_run_id; m[2] = g_tlb_lut_gen; m[3] = savestates_ra_gen; m[4] = zero ? SS_ZERO_WORD : 0;
         memcpy(mark, m, sizeof(m));
         if (savestates_rewind_save && !savestates_ra_context)
         {
-            memset(mark + sizeof(m), 0, 4+8+4+4 - sizeof(m));
             memset(curr, 0, save->size - (size_t)(curr - (char*)save->data));
         }
     }
