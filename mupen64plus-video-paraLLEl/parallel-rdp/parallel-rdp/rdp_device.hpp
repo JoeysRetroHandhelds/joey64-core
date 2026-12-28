@@ -149,6 +149,8 @@ public:
 	bool has_texpack() const { return texpack_bank != nullptr; }
 	// Joey64 (2026-12-26): only the pack's programs, for the warm-up.
 	bool enable_texpack_programs(bool alongside);
+	// Whether a pack turned on now has its replacements in an image (else a buffer), which decides its programs.
+	bool texpack_takes_image();
 
 	~CommandProcessor();
 

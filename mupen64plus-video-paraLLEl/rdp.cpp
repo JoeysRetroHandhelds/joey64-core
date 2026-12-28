@@ -5093,6 +5093,14 @@ static bool pick_waits()
 {
 	return pick_asked.load(std::memory_order_acquire) != pick_done.load(std::memory_order_relaxed);
 }
+// The one that waits brings a pack in where the renderer has none: that one's programs are built before it is taken.
+static bool pick_brings()
+{
+	if (!pick_waits() || frontend->has_texpack())
+		return false;
+	std::lock_guard<std::mutex> l(pick_lock);
+	return (pick_other || parked) && pick_next.shown && !(pick_next.given && pick_next.dir.empty());
+}
 // Takes it in; n is its number, done with pick_finished. True: it needs a new renderer (another pack, one read again, or one
 // that isn't loaded). other: the index in memory is another pack's. Else it is on or off from the next draw on.
 static bool pick_take(bool &other, uint32_t &n)
@@ -8270,7 +8278,7 @@ static bool create_frontend()
 }
 
 // A resolution changed in play compiled its shaders as the first frame needed them: 0.2 to 1.2 s with the picture still, the
-// first time a play went there. With the app's joey64_rdp_switch_wait on, the game goes on at the resolution it has while a
+// first time a play went there. A texture pack turned on in a game started without one did the same (2.9 s, Adreno 610). With the app's joey64_rdp_switch_wait on, the game goes on at the resolution it has while a
 // shaders-only CommandProcessor builds them on its own thread, and changes over once those the game draws with are there.
 // N64_SWITCH_WAIT_MS (8000): after that long it changes anyway, and whatever is missing is built as before. 0: never wait.
 // 8 s: a Mali-G52 takes 3.9 s for one general rasterizer; at 3 s the change still stopped the picture for 1 to 1.4 s.
@@ -8326,19 +8334,21 @@ static unique_ptr<Shaders> make(Target target)
 	renderers_made.fetch_add(1, std::memory_order_relaxed);
 	// Width is fixed until the next pack init. Growth on the command
 	// thread swaps the image handle and changes height, never width.
-	if (target.second && !s->proc->match_pack_programs(TexPack::image.width != 0))
+	const bool in_image = frontend->has_texpack() ? TexPack::image.width != 0 : target.second && frontend->texpack_takes_image();
+	if (target.second && !s->proc->match_pack_programs(in_image))
 		return {};
 	blends |= frontend->used_blends();
 	unsigned needed, rest;
 	const bool queued = s->proc->queue_shaders(blends, needed, rest);
-	log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: %s -> %s: %u shaders to build first, %u more after them (listed in %.1f ms).\n",
-	       upscale_name(active_upscaling).c_str(), upscale_name(upscaling).c_str(), needed, rest, now_ms() - start);
+	log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: %s -> %s%s: %u shaders to build first, %u more after them (listed in %.1f ms).\n",
+	       upscale_name(active_upscaling).c_str(), upscale_name(upscaling).c_str(),
+	       target.second && !frontend->has_texpack() ? " with a texture pack" : "", needed, rest, now_ms() - start);
 	if (!queued)
 		s.reset();
 	return s;
 }
 
-// Is the resolution another one than the game is drawn at, and may its renderer be made now? Asked at the end of every frame
+// Is the resolution another one than the game is drawn at, or a pack to come in, and may its renderer be made now? Asked at the end of every frame
 // the game keeps, also one that shows the last picture again: a choice taken back, the time limit and the end of the builds
 // count then too.
 static bool ready()
@@ -8347,7 +8357,8 @@ static bool ready()
 	if (upscale_samples(upscaling) > upscale_samples(upscale_fit_cap))
 		upscaling = upscale_fit_cap;
 	// A GPU that stopped answering gets no new renderer: the frontend sees it (joey64_rdp_gpu_lost) and ends the game.
-	if (!frontend || upscaling == active_upscaling || Vulkan::joey_gpu_lost().load(std::memory_order_relaxed))
+	const bool brings = frontend && TexPack::pick_brings();
+	if (!frontend || (upscaling == active_upscaling && !brings) || Vulkan::joey_gpu_lost().load(std::memory_order_relaxed))
 	{
 		waiter.cancel(now_ms(), note);
 		return false;
@@ -8358,12 +8369,12 @@ static bool ready()
 		const char *e = getenv("N64_SWITCH_WAIT_PACK");
 		return !e || strcmp(e, "0") != 0;
 	}();
-	if (limit <= 0 || !wanted.load(std::memory_order_relaxed) || (!wait_pack && frontend->has_texpack()))
+	if (limit <= 0 || !wanted.load(std::memory_order_relaxed) || (!wait_pack && (brings || frontend->has_texpack())))
 	{
 		waiter.cancel(now_ms(), note);
 		return true;
 	}
-	const Target target(frontend_flags(), frontend->has_texpack() && TexPack::pick.shown);
+	const Target target(frontend_flags(), brings || (frontend->has_texpack() && TexPack::pick.shown));
 	return waiter.poll(target, now_ms(), double(limit), make, note) &&
 	       !Vulkan::joey_gpu_lost().load(std::memory_order_relaxed);
 }
@@ -8387,6 +8398,8 @@ static bool apply_upscaling_change(bool new_picture)
 	}
 	bool other = false, pack = false;
 	uint32_t asked = 0;
+	if (TexPack::pick_brings() && !SwitchWait::ready())
+		return false;
 	if (TexPack::pick_waits())
 	{
 		pack = TexPack::pick_take(other, asked);

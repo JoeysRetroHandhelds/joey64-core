@@ -552,6 +552,36 @@ static Vulkan::LinearHostImageHandle make_texpack_image(Vulkan::Device &device, 
 }
 #endif
 
+#ifndef PARALLEL_RDP_SHADER_DIR
+// A replacement image nothing draws from, or null where enable_texpack would take the buffer.
+static Vulkan::LinearHostImageHandle small_texpack_image(Vulkan::Device &device)
+{
+	const char *env = getenv("N64_RDP_TEXPACK_IMAGE");
+	if (env && env[0] == '0')
+		return {};
+	// the same usage as the real one asks for, so a driver that refuses that one refuses this one
+	const bool can_copy = device.image_format_is_supported(VK_FORMAT_R8G8B8A8_UNORM,
+	                                                       VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
+	                                                       VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT,
+	                                                       VK_IMAGE_TILING_LINEAR);
+	const unsigned w = std::min(8192u, device.get_gpu_properties().limits.maxImageDimension2D);
+	void *ptr = nullptr;
+	auto img = make_texpack_image(device, w, 16, can_copy, ptr);
+	if (!img && can_copy)
+		img = make_texpack_image(device, w, 16, false, ptr);
+	return img;
+}
+#endif
+
+bool CommandProcessor::texpack_takes_image()
+{
+#ifdef PARALLEL_RDP_SHADER_DIR
+	return false;
+#else
+	return bool(small_texpack_image(device));
+#endif
+}
+
 // Joey64 (2026-12-26): the texture pack programs without a pack, for the warm-up (N64_WARM_TEXPACK=1): a small replacement
 // image (else buffer, chosen as enable_texpack does) that nothing draws from, so the known pipelines are the ones a play
 // with a pack binds. Its rasterizers are programs of their own, up to 3 s each on a Mali-G52.
@@ -562,21 +592,7 @@ bool CommandProcessor::enable_texpack_programs(bool alongside)
 #else
 	if (!is_supported || texpack_bank)
 		return false;
-	Vulkan::LinearHostImageHandle img;
-	const char *env = getenv("N64_RDP_TEXPACK_IMAGE");
-	if (!(env && env[0] == '0'))
-	{
-		// the same usage as the real one asks for, so a driver that refuses that one refuses this one
-		const bool can_copy = device.image_format_is_supported(VK_FORMAT_R8G8B8A8_UNORM,
-															   VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
-															   VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT,
-															   VK_IMAGE_TILING_LINEAR);
-		const unsigned w = std::min(8192u, device.get_gpu_properties().limits.maxImageDimension2D);
-		void *ptr = nullptr;
-		img = make_texpack_image(device, w, 16, can_copy, ptr);
-		if (!img && can_copy)
-			img = make_texpack_image(device, w, 16, false, ptr);
-	}
+	Vulkan::LinearHostImageHandle img = small_texpack_image(device);
 	Vulkan::BufferHandle texels;
 	if (!img)
 	{
