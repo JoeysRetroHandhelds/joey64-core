@@ -3022,6 +3022,7 @@ static int run_tail(struct slot *s, struct itp_stream *p)
 
 #ifdef __ANDROID__
 static void hint_job(uint64_t ns, unsigned count);
+static void cores_job(uint64_t ns, unsigned count);
 #endif
 static void run_job(struct slot *s)
 {
@@ -3053,6 +3054,7 @@ static void run_job(struct slot *s)
     dt = now_ns() - t0;
 #ifdef __ANDROID__
     hint_job(dt, count);
+    cores_job(dt, count);
 #endif
     static uint64_t stage_total;
     static unsigned stage_jobs;
@@ -3168,6 +3170,55 @@ static void hint_job(uint64_t ns, unsigned count)
         hint_target(hint_session, hint_us * 1000 * count);
     hint_last = count;
     hint_report(hint_session, (int64_t)ns);
+}
+
+/* Without the hint (refused on an RG 55G1, Android 14) the scheduler keeps the worker on the little cores at half their
+ * clock: 15 to 17 ms a picture in Paper Mario, which shows its own a few ms after it began. When 30 pictures took over 6 ms
+ * each on average (a refresh waits that long, N64_P2_WAIT_US), the worker goes to the big cores (capacity within 80% of the
+ * fastest) for the rest of the play. The emulation thread shares them, with its far higher priority. Dev N64_P2_CORES=0: never. */
+static void cores_job(uint64_t ns, unsigned count)
+{
+    static int done;
+    static unsigned n;
+    static uint64_t sum;
+    int cap[CPU_SETSIZE], cpus = 0, top = 0, big = 0;
+    cpu_set_t set;
+    const char *e;
+    if (done || !count || hint_session)
+        return;
+    sum += ns / count;
+    if (++n < 30)
+        return;
+    const unsigned us = (unsigned)(sum / n / 1000);
+    n = 0;
+    sum = 0;
+    if (us <= 6000)
+        return;
+    done = 1;
+    if ((e = getenv("N64_P2_CORES")) && e[0] == '0')
+        return;
+    for (; cpus < CPU_SETSIZE; cpus++) {
+        char path[80];
+        FILE *f;
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpu_capacity", cpus);
+        if (!(f = fopen(path, "r")))
+            break;
+        if (fscanf(f, "%d", &cap[cpus]) != 1)
+            cap[cpus] = 0;
+        fclose(f);
+        if (cap[cpus] > top)
+            top = cap[cpus];
+    }
+    CPU_ZERO(&set);
+    for (int i = 0; i < cpus; i++)
+        if (top && cap[i] * 10 >= top * 8) {
+            CPU_SET(i, &set);
+            big++;
+        }
+    if (big < 2 || big == cpus)                     /* one alone is the emulation thread's */
+        return;
+    const int ok = sched_setaffinity(0, sizeof(set), &set) == 0;
+    armlet_log(ITP_INFO, "interp: worker took %u us a picture: to the %d big cores%s", us, big, ok ? "" : ", refused");
 }
 #endif
 
