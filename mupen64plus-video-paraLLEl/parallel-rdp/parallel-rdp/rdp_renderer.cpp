@@ -2654,7 +2654,8 @@ void Renderer::draw_shaded_primitive(TriangleSetup &setup, const AttributeSetup 
 		}
 	}
 
-	if (auto_texture_lod && caps.upscaling > 1 && ordinary_mip(stream.static_raster_state, tiles, setup.tile))
+	if (auto_texture_lod && caps.upscaling > 1 && ordinary_mip(stream.static_raster_state, tiles, setup.tile) &&
+	    balanced_footprint(attr, (stream.static_raster_state.flags & RASTERIZATION_PERSPECTIVE_CORRECT_BIT) != 0))
 		setup.flags &= ~TRIANGLE_SETUP_NATIVE_LOD_BIT;
 
 	fixup_triangle_setup(setup);

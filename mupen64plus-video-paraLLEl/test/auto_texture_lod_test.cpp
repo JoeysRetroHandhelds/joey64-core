@@ -7,6 +7,27 @@ using namespace RDP;
 
 int main()
 {
+    AttributeSetup a = {};
+    a.w = 1 << 28;
+    a.dsdx = a.dtdy = 1 << 20;
+    assert(balanced_footprint(a, true));
+    a.dtdy *= -3;
+    assert(balanced_footprint(a, true));
+    a.dtdy = -4 * a.dsdx;
+    assert(!balanced_footprint(a, true));
+    a.t = a.w;
+    a.dwdy = -3 * a.dsdx;
+    assert(balanced_footprint(a, true));
+    assert(!balanced_footprint(a, false));
+    a.w = 0;
+    assert(!balanced_footprint(a, true));
+    assert(!balanced_footprint(AttributeSetup{}, false));
+    a = {};
+    a.dsdy = a.dtdx = 1 << 20;
+    assert(balanced_footprint(a, false));
+    a.dsdx = a.dtdy = a.dtdx;
+    assert(!balanced_footprint(a, false));
+
     StaticRasterizationState state = {};
     state.flags = RASTERIZATION_TEX_LOD_ENABLE_BIT | RASTERIZATION_MULTI_CYCLE_BIT;
     state.combiner[1].alpha.mul = AlphaMul::ShadeAlpha;

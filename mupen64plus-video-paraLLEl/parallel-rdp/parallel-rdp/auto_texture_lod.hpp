@@ -1,9 +1,34 @@
 #pragma once
 
 #include "rdp_data_structures.hpp"
+#include <cmath>
 
 namespace RDP
 {
+// Estimate the texture footprint at the triangle setup point. A steeply
+// foreshortened surface can shimmer when the long axis loses its filtering.
+// The perspective Jacobian is proportional to w * d(st) - st * dw.
+// Its common scale cancels, so no reciprocal or per-pixel work is needed.
+inline bool balanced_footprint(const AttributeSetup &a, bool perspective)
+{
+	float sx = float(a.dsdx), tx = float(a.dtdx), sy = float(a.dsdy), ty = float(a.dtdy);
+	if (perspective)
+	{
+		if (a.w <= 0)
+			return false;
+		// Remove the fixed-point scale before squaring the products.
+		const float w = a.w / 65536.f, s = a.s / 65536.f, t = a.t / 65536.f;
+		sx = sx * w - s * a.dwdx;
+		tx = tx * w - t * a.dwdx;
+		sy = sy * w - s * a.dwdy;
+		ty = ty * w - t * a.dwdy;
+	}
+	// Squared Frobenius norm / absolute determinant = r + 1/r,
+	// where r is the major/minor axis ratio. Keep native above about 3.2:1.
+	const float area = std::abs(sx * ty - sy * tx);
+	return area > 0.f && sx * sx + tx * tx + sy * sy + ty * ty <= 3.5f * area;
+}
+
 // Only bias a conventional mip pyramid. A game can use LOD as a
 // distance signal, even when the two textures happen to share a format.
 inline bool ordinary_mip(const StaticRasterizationState &state, const TileInfo *tiles, unsigned packed)
