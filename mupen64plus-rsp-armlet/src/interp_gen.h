@@ -45,8 +45,24 @@ unsigned itp_path_event(void *dx, uint32_t pc, unsigned depth, unsigned taken);
 
 /* rdp.cpp, implemented there: the second parallel-RDP (its own RDRAM) the generated frames are drawn by */
 /* scissor: the real processor's when the real task began, both words in one (0: none), for a task that sends none itself */
-/* first, last: the real tasks it stands for, by seq */
-struct itp_stream { uint8_t *data; size_t size, capacity; uint64_t scissor, first, last; };
+/* A scene followed by four targetless tasks needs all four. Dropping even the last
+ * one breaks the sequence check on the next picture (Mario Party boards). */
+#define ITP_MAX_TAIL 4
+/* Task numbers advance for each piece. The display knows only the scene task
+ * of the picture on screen. Never link across a missing task or a reset. */
+struct itp_history { uint64_t scene, last; unsigned gen; };
+static inline uint64_t itp_link(struct itp_history *h, unsigned gen, uint64_t after, uint64_t scene, uint64_t last)
+{
+    uint64_t previous = h->gen == gen && h->last == after ? h->scene : 0;
+    h->gen = gen;
+    h->scene = scene;
+    h->last = last;
+    return previous;
+}
+
+/* first, last: the real tasks it stands for, by seq. previous: the scene task of
+ * the picture it was blended from, which may have had more tasks after it. */
+struct itp_stream { uint8_t *data; size_t size, capacity; uint64_t scissor, first, last, previous; };
 uint64_t itp_scissor(void);
 /* texture packs: what the draws of the real task get, for its replays; seq 0: it is no part of a picture */
 void itp_tex_begin(unsigned gen);
@@ -59,6 +75,7 @@ int itp_gpu_submit(struct itp_stream *points, unsigned count, const uint8_t *src
 void itp_gpu_append(struct itp_stream *point, unsigned index, uint64_t seq);
 /* a replay of this real task is queued or running */
 int itp_in_work(uint64_t seq);
+int itp_next_in_work(uint64_t shown);
 void itp_set_points(unsigned count);
 /* N64_INTERP_NOHOLD=1: every batch is queued, and shown before its real picture's swap (rdp.cpp Itp::ahead) */
 int itp_nohold(void);

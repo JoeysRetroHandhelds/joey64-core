@@ -6985,10 +6985,11 @@ static void set_field(CommandProcessor &to, const Field &f, uint32_t addr)
 
 static bool load()                             // mtx held
 {
-	if (loaded_seq == shown_seq + 1) return true;
+	// A picture can span several tasks. Follow the exact pair the worker blended.
+	if (loaded_seq && active.points[0].previous == shown_seq) return true;
 	for (auto &b : batches)
 	{
-		if (!b.count || b.seq != shown_seq + 1) continue;
+		if (!b.count || b.points[0].previous != shown_seq) continue;
 		uint32_t addr = 0;
 		for (unsigned c = 0; c < b.ncimg; c++)
 			for (uint32_t d : displays)
@@ -7005,7 +7006,7 @@ static bool load()                             // mtx held
 		active.ready = b.ready;
 		b.count = 0;
 		active_addr = addr;
-		loaded_seq = shown_seq + 1;
+		loaded_seq = b.seq;
 		last_point = -1;
 		++st_taken;
 		return true;
@@ -7024,7 +7025,7 @@ static Vulkan::ImageHandle point(unsigned slot, const ScanoutOptions &opts)
 	bool have = load();
 	// Dev, N64_P2_WAIT_US=<us>: a game that finishes its picture just before a refresh (Mario Kart 64: 0-4 ms) has its first
 	// generated one a moment too late for the slot after it. Wait that long at most, only while its replay is in work.
-	if (!have && wait_us > 0 && itp_in_work(shown_seq + 1))
+	if (!have && wait_us > 0 && itp_next_in_work(shown_seq))
 	{
 		const auto t0 = std::chrono::steady_clock::now();
 		queued_cv.wait_for(lk, std::chrono::microseconds(wait_us), [&] { return have = load(); });

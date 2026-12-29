@@ -110,9 +110,10 @@ struct slot {
     unsigned path_n;
     _Atomic int state;          /* 0 free, 1 filling, 2 pending, 3 running */
     uint64_t seq;
+    uint64_t previous;          /* written and queried on the emulation thread, read by the worker */
     uint64_t after, last;       /* the task before this picture's first, and its last one */
     struct slot *pre[MAXPART];  /* the flat tasks this picture began with */
-    struct slot *tail[MAXPART]; /* the tasks that went on drawing where it stopped, naming no target */
+    struct slot *tail[ITP_MAX_TAIL]; /* the tasks that went on drawing where it stopped, naming no target */
     unsigned npre, ntail;
     uint32_t cimg;              /* the target it ended on */
     unsigned own_n;             /* its own draws; the tail's come after them */
@@ -840,6 +841,8 @@ static void let_go(struct slot *s)
 /* A picture whose tasks have all been recorded, for the worker. */
 static void queue(struct slot *s)
 {
+    static struct itp_history history;
+    s->previous = itp_link(&history, s->gen, s->after, s->seq, s->last);
     pthread_mutex_lock(&w_mx);
     if (g_pending) {
         let_go(g_pending);         /* the worker is behind: the older one is dropped */
@@ -971,7 +974,7 @@ void itp_task_end(int native, const char *why)
     }
     if (!s->r.ncimg) {                          /* it draws on where the task before it stopped */
         ++g_tails;
-        if (g_scene && g_scene->gen == s->gen && g_scene->last == s->seq - 1 && g_scene->ntail < MAXPART) {
+        if (g_scene && g_scene->gen == s->gen && g_scene->last == s->seq - 1 && g_scene->ntail < ITP_MAX_TAIL) {
             g_scene->tail[g_scene->ntail++] = s;
             g_scene->last = s->seq;
             if (g_tails >= g_tails_due) {
@@ -2855,6 +2858,7 @@ static int replay_point(struct slot *s, unsigned index, unsigned count)
             p->scissor = s->npre ? s->pre[0]->scissor : s->scissor;
             p->first = s->after + 1;
             p->last = s->last;
+            p->previous = s->previous;
             static int early;           /* the display can change its mind during a job */
             /* Also when the real picture waits: its first swap needs one point, not all three or five of them. */
             static int all = -1;
@@ -3228,6 +3232,14 @@ static void cores_job(uint64_t ns, unsigned count)
     armlet_log(ITP_INFO, "interp: worker took %u us a picture: to the %d big cores%s", us, big, ok ? "" : ", refused");
 }
 #endif
+
+int itp_next_in_work(uint64_t shown)
+{
+    for (int i = 0; i < NSLOT; i++)
+        if (atomic_load(&g_slot[i].state) >= 2 && g_slot[i].previous == shown)
+            return 1;
+    return 0;
+}
 
 int itp_in_work(uint64_t seq)
 {

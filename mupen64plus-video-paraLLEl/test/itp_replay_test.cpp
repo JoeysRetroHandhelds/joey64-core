@@ -31,6 +31,16 @@ struct Second { uint64_t scissor = 0; std::vector<uint64_t> drawn; unsigned sent
 
 int main()
 {
+	{   // A board picture: the scene and four more tasks. The next blend starts at the scene.
+		static_assert(ITP_MAX_TAIL >= 4);
+		itp_history h{};
+		assert(itp_link(&h, 1, 0, 1, 5) == 0);
+		assert(itp_link(&h, 1, 5, 6, 10) == 1);
+		assert(itp_link(&h, 1, 10, 12, 12) == 6); // flat task before the scene
+		assert(itp_link(&h, 1, 13, 14, 14) == 0); // task 13 missing
+		assert(itp_link(&h, 1, 14, 15, 15) == 14);
+		assert(itp_link(&h, 2, 15, 16, 16) == 0); // state load
+	}
 	unsigned len[64];
 	for (unsigned &l : len) l = 1;
 	auto play = [&](Second &p, const itp_stream &s) {
