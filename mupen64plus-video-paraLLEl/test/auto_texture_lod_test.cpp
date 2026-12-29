@@ -1,5 +1,6 @@
 // From this directory: c++ -std=c++17 auto_texture_lod_test.cpp -o lod_test
 #include "../parallel-rdp/parallel-rdp/auto_texture_lod.hpp"
+#include <algorithm>
 #include <cassert>
 
 using namespace RDP;
@@ -65,4 +66,36 @@ int main()
         tiles[i].size.thi -= 4;
         assert(sharp());
     }
+
+    // CI4 uses the upper half of TMEM as a palette. A different palette
+    // on a smaller tile can change the image instead of just its detail.
+    offset = 0;
+    for (unsigned i = 0; i < 6; ++i)
+    {
+        auto &m = tiles[i].meta;
+        m.fmt = TextureFormat::CI;
+        m.size = TextureSize::Bpp4;
+        m.stride = i == 0 ? 16 : 8;
+        m.offset = offset;
+        offset += (32u >> i) * m.stride;
+    }
+    assert(!sharp());
+    state.flags |= RASTERIZATION_TLUT_BIT;
+    assert(sharp());
+    tiles[2].meta.palette = 1;
+    assert(!sharp());
+    tiles[2].meta.palette = 0;
+    for (auto &tile : tiles)
+        tile.meta.offset += 1536;
+    assert(!sharp());
+    for (auto &tile : tiles)
+    {
+        tile.meta.fmt = TextureFormat::IA;
+        tile.meta.offset -= 1536;
+    }
+    assert(!sharp());
+    state.flags &= ~RASTERIZATION_TLUT_BIT;
+    assert(sharp());
+    tiles[1].meta.fmt = TextureFormat::I;
+    assert(!sharp());
 }
