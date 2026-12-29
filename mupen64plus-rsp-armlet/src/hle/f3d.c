@@ -284,7 +284,7 @@ void wide_trace(const char *f, ...)
 #endif
 int g_wide_park;                                /* N64_WIDE_PARK=1 (set for a game): what waits beside the 4:3 picture stays out of sight (wide2d_parked) */
 int g_wide_tiny;                                /* N64_WIDE_INK=3: digits up to 4 pixels wide keep their width */
-int g_wide_ink;                                 /* N64_WIDE_INK: letters drawn column by column at native 1x: 1 all (set for a game), 2 (unset) those with thin strokes, 0 none (wide2d_ink) */
+int g_wide_ink;                                 /* N64_WIDE_INK: letters drawn column by column at native 1x: 1 all (set for a game), 2 (unset) those with thin strokes, 0 none, 4/5 as 1/2 with small label spacing (wide2d_ink) */
 int g_wide_wall;                                /* N64_WIDE_WALL=1 (set for a game): panels on a background belong to it (wide2d_wall) */
 int g_wide_panel;                               /* N64_WIDE_PANEL=1 (set for a game): flat panels drawn with the texture's perspective on, on the recompiler (wide_jit.h) */
 int g_wide_bar;                                 /* N64_WIDE_BAR=1 (set for a game): its status bar moves as one item (wide2d_whole) */
@@ -583,7 +583,7 @@ void armlet_wide_start(void)
     if (g_wide_own < 1 || g_wide_own > 4)
         g_wide_own = 0;
     e = getenv("N64_WIDE_INK");
-    g_wide_ink = !e || !*e || *e == '3' ? 2 : *e == '1';
+    g_wide_ink = !e || !*e || *e == '3' ? 2 : (*e == '4' || *e == '5') ? *e - '0' : *e == '1';
     g_wide_tiny = e && *e == '3';
     e = getenv("N64_WIDE_PARK");
     g_wide_park = e && *e == '1';

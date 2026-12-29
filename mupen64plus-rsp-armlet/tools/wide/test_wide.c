@@ -537,6 +537,29 @@ static void layout(void)
                 CHECK(x == want && sn - s0 + 32 * (x - (int)CL(2 * k)) == 32 * i && i < 7, "column %d: at %d not %d, S %+d", i, x, want, sn - s0);
             }
     }
+    {   /* At Native the three columns and the gap of a 3x5 font cannot share three pixels. */
+        static struct wide2d_run q;
+        int left = 0, right = 0, to[W2_GN];
+        uint16_t v[W2_GN][16] = { { 0 } };
+        q.n = q.np = 3;
+        for (int j = 0; j < 3; j++)
+            q.p[j] = (struct wide2d_piece){ 400 + j * 16, 80, 412 + j * 16, 100, j };
+        q.i = 1;
+        CHECK(wide2d_label(&q, 100, 20, 3, 5, 640, 0, &left), "a short label lost its spacing");
+        q.i = 3;
+        CHECK(wide2d_label(&q, 108, 20, 3, 5, 640, 0, &right) && right == left + 8, "short label changed its stride");
+        q.p[0].b++;
+        CHECK(!wide2d_label(&q, 108, 20, 3, 5, 640, 0, &right), "unlike cells grew");
+        q.i = 0;
+        CHECK(!wide2d_label(&q, 108, 20, 3, 5, 640, 0, &right), "a missing run grew");
+        for (int j = 0; j < 7; j++) v[j][4] = 1;
+        CHECK(wide2d_spaced(v, 16, 12, 100, 640, 0, 115, to) == 7 && to[0] == 0 && to[6] == 4,
+              "a padded glyph filled the gap at its right");
+        CHECK(wide2d_spaced(v, 8, 13, 100, 640, 0, 115, to) == 7 && to[6] == 4,
+              "a proportional glyph filled the gap at its right");
+        v[13][4] = 1;
+        CHECK(!wide2d_spaced(v, 16, 12, 100, 640, 0, 115, to), "a wide sprite was treated as padded text");
+    }
     /* with the letter's texels at hand: a thick stroke's two columns share a pixel, not a stroke and the gap beside it; a thin stroke keeps a pixel */
     for (int e = 0; e < 40; e++) {
         static const char *g[2][4] = { { "11111.", "11.11.", "11.11.", "11.11." }, { "1.1.1.", "1.1.1.", "1.1.1.", "1.1.1." } };

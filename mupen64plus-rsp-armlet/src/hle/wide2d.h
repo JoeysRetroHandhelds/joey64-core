@@ -207,7 +207,7 @@ extern int g_wide_bd;                   /* a painted board is shown (wide_board.
 extern int g_wide_edge;                 /* N64_WIDE_EDGE=1 or 2, set for a game: wide2d_edge */
 extern int g_wide_panel;                /* N64_WIDE_PANEL=1, set for a game (wide_jit.h) */
 extern int g_wide_bar;                  /* N64_WIDE_BAR=1, set for a game: a low band from side to side is its status bar and moves as one item with what is on it (Goemon); 2: so does a frame drawn in low strips over the 3D (Excitebike 64) */
-extern int g_wide_ink;                  /* N64_WIDE_INK: letters drawn column by column at native 1x (wide2d_ink): 1 every one (set for a game), 2 (unset) those with strokes one pixel wide, 0 none; 3: as 2, and digits up to 4 pixels wide keep their width at any scale */
+extern int g_wide_ink;                  /* N64_WIDE_INK: letters drawn column by column at native 1x (wide2d_ink): 1 every one (set for a game), 2 (unset) those with strokes one pixel wide, 0 none; 3: as 2, and digits up to 4 pixels wide keep their width at any scale; 4/5: as 1/2 with small label spacing */
 extern int g_wide_tiny;
 extern int g_wide_park;                 /* N64_WIDE_PARK=1, set for a game: a 2D item that waits wholly beside the 4:3 picture stays out of sight (Body Harvest's empty gauge) */
 extern int g_wide_wall;                 /* N64_WIDE_WALL=1, set for a game: what is hung on a background behind the scene belongs to it (Fighters Destiny: wide2d_wall) */
@@ -2385,6 +2385,59 @@ static inline int wide2d_wipe(const struct wide2d_win *w, int xl, int yl, int xh
         return s - z <= 64 || xl <= w->l ? 1 : 0;       /* (cut at the picture's side it starts further on) */
     return end - z <= 64 || xh >= w->r ? 2 : 0;
 }
+/* A short, isolated label has room for the missing quarter of its width.
+ * Keep the run centred. Growing each letter around its own centre instead
+ * would close every gap. Require a complete run of whole, like cells. */
+static inline int wide2d_label(const struct wide2d_run *q, int x, int y, int n, int h, int c, int edge, int *left)
+{
+    const struct wide2d_piece *p = q->p;
+    int i = q->i - 1, a = i, b = i, gap = h == 5 ? 4 : 0;
+    if (g_wide_k != 49152 || i < 0 || i >= q->n || q->np != q->n ||
+        p[i].l != x * 4 || p[i].r != (x + n) * 4 || p[i].t != y * 4 || p[i].b != (y + h) * 4)
+        return 0;
+    while (a > 0 && p[a - 1].t == p[i].t && p[a - 1].r + gap == p[a].l && i - a < 10) a--;
+    while (b + 1 < q->n && p[b + 1].t == p[i].t && p[b].r + gap == p[b + 1].l && b - i < 10) b++;
+    if (a == b || b - a >= 10 || p[b].r - p[a].l > 160) return 0;
+    for (int j = a; j <= b; j++) {
+        int width = p[j].r - p[j].l;
+        if (p[j].b != p[i].b || (width & 3) || (h == 5 ? width < 4 || width > 20 : width != 32)) return 0;
+    }
+    /* A neighbouring word on this line must have room for its own expansion too. */
+    if ((a && p[a - 1].t == p[i].t && p[a - 1].r > p[a].l - 56 && p[a - 1].l < p[a].l) ||
+        (b + 1 < q->n && p[b + 1].t == p[i].t && p[b + 1].l < p[b].r + 56 && p[b + 1].r > p[b].r)) return 0;
+    int mid = (p[a].l + p[b].r) / 8;
+    int anchor = (c + edge + ((int64_t)(4 * mid - c) * g_wide_k >> 16) + 2) >> 2;
+    if (anchor + p[a].l / 4 - mid < 0 || anchor + p[b].r / 4 - mid > 1023) return 0;
+    *left = anchor + x - mid;
+    return 1;
+}
+
+/* Some fonts include transparent padding in the tile (Forsaken's 16x12
+ * cells advance by the ink width plus one). Others advance by the tile
+ * width (Rocket). Round both cell boundaries the same way and leave the
+ * last pixel for the gap, even where two cells would share a pixel. */
+static inline int wide2d_spaced(uint16_t v[W2_GN][16], int n, int h, int x, int c, int edge, int p0, int *to)
+{
+    int at[W2_GN], end = n;
+    while (end > 0) {
+        int y = 0;
+        while (y < h && !v[end - 1][y]) y++;
+        if (y < h) break;
+        end--;
+    }
+    if (end < 2 || (h == 12 && end > 9)) return 0;
+    int advance = h == 12 ? end + 1 : n;
+    int l = (c + edge + ((int64_t)(4 * x - c) * g_wide_k >> 16) + 2) >> 2;
+    int r = (c + edge + ((int64_t)(4 * (x + advance) - c) * g_wide_k >> 16) + 2) >> 2;
+    int width = r - l - 1;
+    if (width > end) width = end;
+    if (width < 1 || l < 0 || r > 1023) return 0;
+    for (int i = 0; i < end; i++) at[i] = i * width / end;
+    if (wide2d_share(v, end, h, width, at, to) < 0) return 0;
+    for (int i = 0; i < end; i++) to[i] += l - p0;
+    return end;
+}
+
 static inline int wide2d_rect0(void *ctx, wide_emit_fn emit, uint32_t w0, uint32_t w1, uint32_t h1, uint32_t h2, uint32_t dm_omh, uint32_t dm_oml, const struct wide2d_src *src)
 {
     unsigned xh = (w0 >> 12) & 0xfff, yh = w0 & 0xfff, xl = (w1 >> 12) & 0xfff;
@@ -2554,7 +2607,8 @@ static inline int wide2d_rect0(void *ctx, wide_emit_fn emit, uint32_t w0, uint32
         if (ink) {
             const int gn = (((int)xh + 3) >> 2) - ((int)xl >> 2), gh = (((int)yh + 3) >> 2) - ((int)(w1 & 0xfff) >> 2), fmt = (int)(g_w2s.td[w1 >> 24 & 7][0] >> 21 & 7);
             read = dsdx == 1024 && gn <= W2_GN && gh <= 16 && wide2d_glyph(src, w1, s1, (int16_t)h2, gn, gh, v);
-            if (g_wide_ink == 2 || gn > 24) ink = read && (fmt == 0 || fmt >= 2) && wide2d_thin(v, gn, gh);
+            int label = g_wide_ink == 5 && g_wide_k == 49152 && read && ((gh == 5 && gn <= 5) || (gh == 12 && gn == 16));
+            if (g_wide_ink == 2 || (g_wide_ink == 5 && !label) || gn > 24) ink = read && (fmt == 0 || fmt >= 2) && wide2d_thin(v, gn, gh);
         }
         if (ink) {
             const int x0 = (int)xl >> 2, y0 = (int)(w1 & 0xfff) >> 2, h = (((int)yh + 3) >> 2) - y0;
@@ -2564,7 +2618,18 @@ static inline int wide2d_rect0(void *ctx, wide_emit_fn emit, uint32_t w0, uint32
                 at[i + 1] = (int)(c + e_ + ((int64_t)((x0 + i) * 4 + 2 - c) * g_wide_k >> 16)) >> 2;
             const int before = at[0], p0 = at[1], m = at[n] - p0 + 1;
             for (int i = 0; i < n; i++) to[i] = at[i] = at[i + 1] - p0;
-            if (read) {
+            int left, used = 0;
+            if (read && g_wide_k == 49152 && !((xl | xh | w1 | yh) & 3)) {
+                if ((g_wide_ink == 4 && h == 8 && n == 8) || (g_wide_ink == 5 && h == 5 && n <= 5)) {
+                    if (wide2d_label(&g_w2s.rr, x0, y0, n, h, c, e_, &left)) {
+                        for (int i = 0; i < n; i++) to[i] = left - p0 + i;
+                        used = n;
+                    }
+                } else if ((g_wide_ink == 4 && h == 13 && n >= 5 && n <= 15) || (g_wide_ink == 5 && h == 12 && n == 16))
+                    used = wide2d_spaced(v, n, h, x0, c, e_, p0, to);
+            }
+            if (used) n = used;
+            else if (read) {
                 int a = wide2d_share(v, n, h, m, at, t2), b = -1;
                 if (a >= 0) memcpy(to, t2, sizeof(t2));
                 if (before == p0) {                     /* its first pixel is the letter's before it too: left to that one unless too much is lost */
