@@ -72,6 +72,7 @@ static unsigned joey_tile_cap_div = 1;
 // would not fit (checked before it is added), not when a whole scissor's worth might not (THPS2 at 2x on the O3P:
 // 9375 -> 10426 passes and -1.1% with the scissor reserve).
 static bool joey_tile_fit = false;
+static bool joey_tile_rows = false;
 static unsigned joey_tm_peak_total, joey_tm_peak_state, joey_tm_peak_states, joey_tm_passes, joey_tm_tilefull;
 static uint64_t joey_tm_sum_total;
 static std::chrono::steady_clock::time_point joey_tm_last_log;
@@ -272,6 +273,9 @@ bool Renderer::init_renderer(const RendererOptions &options)
 				joey_tile_cap_div = div;
 				const char *f = getenv("N64_TILE_FIT");
 				joey_tile_fit = !(f && f[0] == '0');
+				// Full 2x with tile fit and supersampled readback. Set 0 for the box bound.
+				const char *rows = getenv("N64_RDP_TILE_ROWS");
+				joey_tile_rows = !(rows && rows[0] == '0');
 			}
 			caps.max_num_tile_instances = std::max(grid, caps.max_num_tile_instances / div);
 			LOGI("tile cap: %u tile instances a pass (divided by %u, grid %u)%s.\n", caps.max_num_tile_instances, div, grid,
@@ -1954,6 +1958,40 @@ static void joey_whole_pixels(T &lo, T &hi, int n)
 	hi = std::max<T>(hi, 0) / n * n + n - 1;
 }
 
+// 2x only. Bound each 8-pixel tile row separately, as bin_primitive does.
+static unsigned joey_row_bound(const TriangleSetup &setup, const ScissorState &sc, Upscale scale, unsigned box)
+{
+	const int top = std::max(8 * (int(sc.ylo) >> 2), 2 * int(setup.yh));
+	const int bottom = std::min(8 * ((int(sc.yhi) + 3) >> 2), 2 * int(setup.yl)) - 1;
+	const int lo = 2 * (int(sc.xlo) >> 2), hi = 2 * ((int(sc.xhi) + 3) >> 2) - 1;
+	if (bottom < top || hi < lo || top < 0 || lo < 0 || top / 32 == bottom / 32)
+		return box;
+	const bool flip = (setup.flags & TRIANGLE_SETUP_FLIP_BIT) != 0;
+	unsigned count = 0;
+	// Each tile spans 32 sublines. On each side of ym both edges are linear.
+	// Sample the endpoints of both pieces, falling back on any binner overflow.
+	const int ym = 2 * int(setup.ym);
+	for (int y = top; y <= bottom; y = (y | 31) + 1)
+	{
+		const int last = std::min(y | 31, bottom);
+		int left = 4094, right = -4094;
+		auto sample = [&](int line) {
+			auto x = interpolate_x(setup, line, flip, scale);
+			if (x.first < -4094 || x.first > 4094 || x.second < -4094 || x.second > 4094)
+				return false;
+			left = std::min(left, x.first);
+			right = std::max(right, x.second);
+			return true;
+		};
+		if (!sample(y) || !sample(last) || (ym > y && ym <= last && (!sample(ym - 1) || !sample(ym))))
+			return box;
+		left = std::max(lo, std::min(hi, left));
+		right = std::max(lo, std::min(hi, right));
+		count += unsigned(std::max(1, right / 8 - left / 8 + 1));
+	}
+	return count;
+}
+
 unsigned Renderer::compute_conservative_max_num_tiles(const TriangleSetup &setup) const
 {
 	if (setup.yl <= setup.yh)
@@ -2622,7 +2660,12 @@ void Renderer::draw_shaded_primitive(TriangleSetup &setup, const AttributeSetup 
 	// max_shaded_tiles still keeps the whole pass inside the list.
 	if ((joey_work_packed || joey_tile_fit) && !caps.ubershader)
 		num_tiles = std::max(num_tiles, joey_binned_tiles(setup));
-	// With fit, num_tiles is the larger of both counts (above: the binner's reaches a tile further at rectangles' edges), plus a row
+	if (joey_tile_rows && joey_tile_fit && !caps.ubershader && caps.scale.x == 2 && caps.scale.y == 2 && ssrb_live() &&
+		num_tiles >= 24 && !(setup.flags & TRIANGLE_SETUP_FILL_COPY_RASTER_BIT) &&
+		(setup.dxhdy || setup.dxldy || setup.dxmdy))
+		num_tiles = joey_row_bound(setup, stream.scissor_state, caps.scale, num_tiles);
+
+	// With fit, reserve the conservative count (optionally tightened for sloping triangles), plus a row
 	// and a column of slack, so a primitive can never write past the cap.
 	if (joey_tile_fit && !caps.ubershader && stream.max_shaded_tiles &&
 	    stream.max_shaded_tiles + num_tiles + caps.max_tiles_x + caps.max_tiles_y >
