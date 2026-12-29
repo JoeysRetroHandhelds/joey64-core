@@ -503,6 +503,20 @@ bool Renderer::init_caps()
 		allow_subgroup = strtol(subgroup, nullptr, 0) > 0;
 		LOGI("Allow subgroups = %d\n", int(allow_subgroup));
 	}
+	else
+	{
+		// AIR X Pro: the proprietary compiler crashes in libllvm-qgl when
+		// building a 2x pipeline at startup (Killer Instinct Gold). The RP5
+		// driver (0x802ea000) and Turnip on the same GPU do not need this.
+		const auto &gpu = device->get_gpu_properties();
+		if (features.driver_id == VK_DRIVER_ID_QUALCOMM_PROPRIETARY_KHR &&
+		    gpu.driverVersion == 0x8030d000 && strcmp(gpu.deviceName, "Adreno (TM) 650") == 0 &&
+		    caps.scale.x == 2 && caps.scale.y == 2)
+		{
+			allow_subgroup = false;
+			LOGI("Adreno 650 driver 0x8030d000: avoiding subgroup shaders at 2x.\n");
+		}
+	}
 
 	bool allow_small_types = true;
 	bool forces_small_types = false;
