@@ -59,6 +59,22 @@ struct Upscale
 	bool any() const { return x != y || any_scale(x); }
 };
 
+// Constant 7 of the upscaled depth blends. Pipeline lists outlive a
+// resolution change. A learned blend for a different scale cannot be
+// bound by this run, even if its program tag resolves to the same shader.
+// Ignore write-mask, layout, fine dither and depth flags. Leave native
+// and unrecognized records alone.
+inline bool other_blend_scale(unsigned bits, Upscale scale)
+{
+	const unsigned shift = (bits >> 1) & 0x7f;
+	const unsigned axes = (bits >> 9) & 0xff;
+	if (shift && !axes && shift <= 3)
+		return scale.x != (1u << shift) || scale.y != (1u << shift);
+	if (!shift && axes && axes != 0x11 && (axes & 15) && (axes >> 4))
+		return axes != scale.bits();
+	return false;
+}
+
 // The any-scale version of tile_hide.inc's binning program (sample_bank.hpp).
 const uint32_t *any_hide_binning(bool subgroup, bool no_small_storage, size_t &size);
 const uint32_t *fine_dither_code(unsigned kind, unsigned storage, bool subgroup, size_t &size);

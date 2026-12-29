@@ -3930,6 +3930,14 @@ uint32_t Renderer::pass_fine_bits() const
 // bank's for them.
 bool Renderer::resolve_record(const Vulkan::PipelineRecord &record, Vulkan::DeferredPipelineCompile &compile) const
 {
+	// Only the learned list is filtered here. The known set, the saved
+	// records and a draw's own pipeline requests are unchanged.
+	static const bool keep = [] { const char *e = getenv("N64_RDP_PREBUILD_UNUSED"); return e && *e == '1'; }();
+	if (!keep && (record.spec_masks & 0x80u) && other_blend_scale(record.spec_constants[7], caps.scale) &&
+	    ((fine_blend && record.program_hash == fine_blend->get_tag()) ||
+	     (snap_d && record.program_hash == snap_d->get_tag())))
+		return false;
+
 	if (fine_blend && record.program_hash == shader_bank->depth_blend->get_tag() &&
 	    ((record.spec_constants[7] >> 1) & 0x7f) != 0)
 	{
