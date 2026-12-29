@@ -1466,6 +1466,36 @@ static void shapes(void)
     for (uint32_t i = 0; i < 320 * 240; i++) { int v = (ram[(B + 2 * i) / 4] >> (i & 1 ? 1 : 17) & 31) / 2; half(P + 2 * i, v << 11 | v << 6 | v << 1 | 1); }
     for (int i = 0; i < 3; i++) { begin(i & 1 ? A : C); image(P, 0, 0, 320, 240, 320); CHECK(task() == 1 && ws_shown(&ws, i & 1 ? A : C) == 1, "frozen scene, picture %d: 4:3", i); }
     paint(P, 6); begin(B); image(P, 0, 0, 320, 240, 320); CHECK(task() == 0, "another background after the frozen scene is wide");
+    /* A game keeps a 320x240 background without the bright status bar. On
+     * dark scenes a few white samples dominate the correlation. */
+    {
+        int16_t saved[WS_CELLS], shown[WS_CELLS];
+        for (int i = 0; i < WS_CELLS; i++) {
+            saved[i] = 12 + (i % 3) * 9;
+            shown[i] = i < 12 ? 248 : saved[i];
+        }
+        CHECK(ws_like(saved, shown) < 0.85, "test HUD did not obscure the correlation");
+        CHECK(ws_copy(saved, shown), "the same background without the HUD was lost");
+        for (int i = 0; i < WS_CELLS / 4; i++) saved[i] = -1;
+        CHECK(!ws_copy(saved, shown), "a partial page passed as a copy");
+        for (int i = 0; i < WS_CELLS; i++) saved[i] = shown[i] = 0;
+        saved[25] = shown[25] = 248;
+        CHECK(!ws_copy(saved, shown), "a flat page with one shared mark passed as a copy");
+    }
+    memset(&ws, 0, sizeof(ws));
+    begin(B); camera(0, 0, 320, 240); task(); ws_shown(&ws, B);
+    for (uint32_t y = 0; y < 240; y++) for (uint32_t x = 0; x < 320; x++) {
+        int v = 1 + x / 20 % 5;
+        uint32_t at = 2 * (y * 320 + x);
+        half(P + at, v << 11 | v << 6 | v << 1 | 1);
+        half(B + at, y < 20 ? 0xffff : (v << 11 | v << 6 | v << 1 | 1));
+    }
+    for (int i = 0; i < 3; i++) {
+        begin(i & 1 ? B : A); image(P, 0, 0, 320, 240, 320);
+        CHECK(task() == 1 && ws_shown(&ws, i & 1 ? B : A) == 1, "missing HUD narrowed paused picture %d", i);
+    }
+    paint(P, 6); begin(C); image(P, 0, 0, 320, 240, 320);
+    CHECK(task() == 0, "a new flat page stayed wide after a copied scene");
     /* a painted sheet a little deeper than a plane, to the sides of what the scissor shows (Star Fox 64's last page): 4:3; one short of them is a scene */
     for (int i = 0; i < 2; i++) {
         memset(&ws, 0, sizeof(ws)); begin(A); cmd(0xed000000u | 8u << 14 | 8u << 2, 312u << 14 | 232u << 2); camera(0, 0, 320, 240);

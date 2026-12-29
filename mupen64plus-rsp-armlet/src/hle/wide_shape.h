@@ -648,6 +648,24 @@ static inline double ws_like(const int16_t *a, const int16_t *b)
     return aa < 4 * n || bb < n ? 0 : ab / sqrt(aa * bb);          /* (one flat colour matches nothing) */
 }
 
+/* A copied scene may lack the bright HUD that was still in the frame
+ * buffer. On dark scenes those few pixels can dominate ws_like. Only
+ * accept a nearly exact copy of the whole grid, with detail in the
+ * matching pixels themselves. A plain page or a fade is not evidence. */
+static inline int ws_copy(const int16_t *a, const int16_t *b)
+{
+    int misses = 0, edges = 0;
+    for (int i = 0; i < WS_CELLS; i++) {
+        if (a[i] < 0 || a[i] != b[i]) {
+            if (++misses > WS_CELLS / 8) return 0;
+            continue;
+        }
+        if (i % WS_GX && a[i - 1] >= 0 && a[i - 1] == b[i - 1] && abs(a[i] - a[i - 1]) >= 8) edges++;
+        if (i >= WS_GX && a[i - WS_GX] >= 0 && a[i - WS_GX] == b[i - WS_GX] && abs(a[i] - a[i - WS_GX]) >= 8) edges++;
+    }
+    return edges >= WS_CELLS / 8;
+}
+
 /* the picture is put together from pieces of a wide one drawn just before, read out of its image: a scene seen through moving water (Quake), too
  * far out of place for the grid's comparison */
 static inline int ws_warped(const struct ws_state *w)
@@ -691,13 +709,13 @@ static inline int ws_frozen(struct ws_state *w, ws_rd_fn rd, void *t)
         memcpy(w->sig, lum, sizeof(lum));
         return w->sig_ok = 1;
     }
-    if (w->sig_ok && ws_like(lum, w->sig) >= 0.85)     /* (0.89: Mini Racers dims the race behind its pause menu and draws its pages on it) */
+    if (w->sig_ok && (ws_like(lum, w->sig) >= 0.85 || (bg && ws_copy(lum, w->sig))))     /* (0.89: Mini Racers dims the race behind its pause menu and draws its pages on it) */
         return 1;
     for (int i = 0; i < WS_BUFS; i++) {
         const struct ws_buf *b = &w->buf[i];
         if (!b->cw || !b->wide || !b->own || b->age + 8 < w->age) continue;
         ws_picture(b->a, b->cw, b->box, rd, t, pic);
-        if (ws_like(lum, pic) >= 0.85) {
+        if (ws_like(lum, pic) >= 0.85 || (bg && ws_copy(lum, pic))) {
             memcpy(w->sig, pic, sizeof(pic));
             return w->sig_ok = 1;
         }
