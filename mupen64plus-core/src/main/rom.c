@@ -460,6 +460,10 @@ m64p_error open_rom(const unsigned char* romimage, unsigned int size)
             /* Unknown defaults already specify four players and rumble. */
             ROM_SETTINGS.countperop = 1;
             ROM_SETTINGS.savetype = SAVETYPE_SRAM;
+            /* The NALP Remix patch runs the same 525-line, 60 Hz game as NALE.
+             * Pacing it at the header's usual 50 Hz starves the audio queue. */
+            if (ROM_HEADER.Country_code == 'P')
+                ROM_PARAMS.systemtype = SYSTEM_NTSC;
             DebugMessage(M64MSG_INFO, "Remix header: CountPerOp=1, SRAM, four players, rumble");
         }
         else if (ROM_HEADER.Cartridge_ID == 0x4445) /* Advanced Homebrew ROM Header */
