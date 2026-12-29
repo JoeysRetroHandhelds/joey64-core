@@ -167,6 +167,7 @@ public:
 	// Joey64 texture packs. set_texpack: the TEXPACK shaders and the replacement texel buffer (RGBA8, host-visible,
 	// written by the pack loader); with both set, every draw runs the TEXPACK shaders. set_tile_replace: the replacement
 	// the next draws use for this tile (present false = none); it rides in the tile's TileInfo (load_tile_info.h).
+	Vulkan::Program *warm_pack_rasterizer = nullptr; // additional program in the library warm-up only
 	void set_texpack(const TexpackShaderBank *bank, Vulkan::BufferHandle texels, Vulkan::LinearHostImageHandle image,
 	                 bool image_programs_only = false);
 	void set_tile_replace(uint32_t tile, bool present, uint32_t offset, uint32_t size, uint32_t orig, bool mips = false);

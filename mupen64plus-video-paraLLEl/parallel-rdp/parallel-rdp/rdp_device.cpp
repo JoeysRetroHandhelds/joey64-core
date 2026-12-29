@@ -21,6 +21,7 @@
  */
 
 #include "rdp_device.hpp"
+#include "pack_start.hpp"
 #include "joey_gpu_note.hpp"
 #include "rdp_window.hpp"
 #include "rdp_common.hpp"
@@ -540,7 +541,7 @@ static Vulkan::LinearHostImageHandle make_texpack_image(Vulkan::Device &device, 
 // Joey64 (2026-12-26): the texture pack programs without a pack, for the warm-up (N64_WARM_TEXPACK=1): a small replacement
 // image (else buffer, chosen as enable_texpack does) that nothing draws from, so the known pipelines are the ones a play
 // with a pack binds. Its rasterizers are programs of their own, up to 3 s each on a Mali-G52.
-bool CommandProcessor::enable_texpack_programs()
+bool CommandProcessor::enable_texpack_programs(bool alongside)
 {
 #ifdef PARALLEL_RDP_SHADER_DIR
 	return false;
@@ -581,7 +582,10 @@ bool CommandProcessor::enable_texpack_programs()
 	LOGI("Texture packs: the pack's programs only (%s).\n", img ? "image" : "buffer");
 	texpack_image = img;
 	texpack_texels = texels;
-	renderer.set_texpack(texpack_bank.get(), std::move(texels), std::move(img));
+	if (alongside)
+		renderer.warm_pack_rasterizer = img ? texpack_bank->rasterizer_img : texpack_bank->rasterizer;
+	else
+		renderer.set_texpack(texpack_bank.get(), std::move(texels), std::move(img));
 	return true;
 #endif
 }
@@ -638,18 +642,12 @@ void *CommandProcessor::enable_texpack(size_t max_bytes, size_t &bytes, TexpackI
 			{
 				// pre-size: the last play's size in whole steps (N64_RDP_TEXPACK_PRESIZE=0, dev: off)
 				const char *penv = getenv("N64_RDP_TEXPACK_PRESIZE");
-				unsigned want = step;
-				if (start_bytes && !(penv && penv[0] == '0'))
-				{
-					const size_t rows = (start_bytes + size_t(w) * 4 - 1) / (size_t(w) * 4);
-					want = unsigned(std::min<size_t>(h, (rows + step - 1) / step * step));
-					want = std::max(want, step);
-				}
+				const unsigned want = pack_start_rows(w, h, step, penv && penv[0] == '0' ? 0 : start_bytes, !genv_mb);
 				if (want > step)
 				{
 					img = make_texpack_image(device, w, want, true, ptr);
 					if (img)
-						LOGI("Texture packs: pre-sized to %u MB, this game's last size.\n",
+						LOGI("Texture packs: pre-sized to %u MB.\n",
 							 unsigned((size_t(w) * 4 * want) >> 20));
 					else
 						LOGW("Texture packs: a %u MB start was refused, starting at one step.\n",

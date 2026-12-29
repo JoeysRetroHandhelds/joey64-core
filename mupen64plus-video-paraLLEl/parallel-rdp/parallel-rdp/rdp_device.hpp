@@ -145,7 +145,7 @@ public:
 	uint32_t used_blends() const { return renderer.used_blends(); }
 	bool has_texpack() const { return texpack_bank != nullptr; }
 	// Joey64 (2026-12-26): only the pack's programs, for the warm-up.
-	bool enable_texpack_programs();
+	bool enable_texpack_programs(bool alongside);
 
 	~CommandProcessor();
 

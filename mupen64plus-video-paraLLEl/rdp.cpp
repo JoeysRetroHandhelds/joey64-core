@@ -9524,9 +9524,12 @@ extern "C" __attribute__((visibility("default"))) int joey64_rdp_warmup(PFN_vkGe
 					{
 						send_quirks(*proc);
 						const char *with_pack = getenv("N64_WARM_TEXPACK");
-						if (with_pack && with_pack[0] == '1' && !proc->enable_texpack_programs())
+						// 2 adds the pack's general rasterizers to the ordinary warm-up.
+						// Keep the stock programs and the game's learned list in that case.
+						if (with_pack && (with_pack[0] == '1' || with_pack[0] == '2') &&
+						    !proc->enable_texpack_programs(with_pack[0] == '2'))
 						{
-							no_pack = true;
+							no_pack = with_pack[0] == '1';
 							log_cb(RETRO_LOG_WARN, "paraLLEl-RDP: warm-up: no texture pack programs here.\n");
 						}
 						// Joey64 (2026-12-19, launch handoff): the stop ask's save, while builds may still run (the game's

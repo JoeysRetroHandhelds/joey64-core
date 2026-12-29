@@ -8155,6 +8155,13 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 			if (scale_any_bits)
 				cmd.set_specialization_constant(7, scale_any_bits);
 			add();
+			// Same tile size and scale constants, a different shader for draws
+			// using a replacement. Queue both before the game needs either.
+			if (warm_pack_rasterizer)
+			{
+				cmd.set_program(warm_pack_rasterizer);
+				add();
+			}
 		}
 
 		if (caps.ubershader)
