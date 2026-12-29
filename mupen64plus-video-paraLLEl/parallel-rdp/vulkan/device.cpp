@@ -2663,12 +2663,26 @@ bool Device::wait_idle_nolock()
 	for (auto &allocator : descriptor_set_allocators.get_read_write())
 		allocator.clear();
 
+	bool plain_destroy = false;
+	if (closing && last_idle == VK_SUCCESS)
+	{
+		const char *override_mode = getenv("N64_PVR_CLOSE");
+		plain_destroy = override_mode && *override_mode ? *override_mode == '1' : gpu_props.vendorID == 0x1010;
+		if (plain_destroy)
+			LOGI("Joey64 close: command buffers released with their pools.\n");
+	}
 	for (auto &frame : per_frame)
 	{
+		// Both begin() calls (here and in ~PerFrame) now see zero used buffers.
+		if (plain_destroy)
+			for (auto &pools : frame->cmd_pools)
+				for (auto &pool : pools)
+					pool.release_buffers_with_pool();
 		// A successful device-wide wait already covers every submitted frame. A refused
 		// submission may never signal its timeline value or fence.
 		frame->begin(true);
-		frame->trim_command_pools();
+		if (!plain_destroy)
+			frame->trim_command_pools();
 	}
 
 	{

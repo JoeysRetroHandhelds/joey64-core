@@ -42,6 +42,7 @@ public:
 
 	void begin();
 	void trim();
+	void release_buffers_with_pool();
 	VkCommandBuffer request_command_buffer();
 	VkCommandBuffer request_secondary_command_buffer();
 	void signal_submitted(VkCommandBuffer cmd);

@@ -163,6 +163,14 @@ void CommandPool::begin()
 	secondary_index = 0;
 }
 
+// Final idle only. vkDestroyCommandPool releases all its command buffers implicitly.
+void CommandPool::release_buffers_with_pool()
+{
+	buffers.clear();
+	secondary_buffers.clear();
+	index = secondary_index = 0;
+}
+
 void CommandPool::trim()
 {
 	if (pool == VK_NULL_HANDLE)
