@@ -1741,8 +1741,8 @@ static void handler(int sig, siginfo_t *info, void *uc)
 		old_action.sa_handler(sig);
 }
 
-// After a full GPU drain before the CommandProcessor is rebuilt: nothing is pending, and the old timeline values
-// mean nothing to the new one.
+// After a full GPU drain, discard completed draws and their timeline values.
+// Used at CommandProcessor rebuild and when a state splits a display list.
 static void reset_after_drain()
 {
 	if (!enabled)
@@ -3305,7 +3305,19 @@ void smart_settle()
 void ra_settle()
 {
 	if (Smart::enabled && synchronous)
-		smart_settle();
+	{
+		// A frame can end in the middle of a display list. Finish those draws
+		// before the state boundary so a later SyncFull cannot protect a page
+		// marked before copy-on-write was armed (Blast Corps).
+		if (frontend && std::any_of(Smart::dirty.begin(), Smart::dirty.end(),
+		                            [](uint8_t d) { return d != 0; }))
+		{
+			frontend->wait_for_timeline(frontend->signal_timeline());
+			Smart::reset_after_drain();
+		}
+		else
+			smart_settle();
+	}
 	else if (frontend)
 	{
 		frontend->wait_for_timeline(frontend->signal_timeline());
