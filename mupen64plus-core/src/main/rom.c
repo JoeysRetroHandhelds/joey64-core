@@ -409,9 +409,14 @@ m64p_error open_rom(const unsigned char* romimage, unsigned int size)
     ROM_PARAMS.headername[20] = '\0';
     trim(ROM_PARAMS.headername); /* Remove trailing whitespace from ROM name. */
 
-    /* Look up this ROM in the .ini file and fill in goodname, etc */
+    /* Remix builds share the retail ID and can retain an older header CRC.
+     * Only a whole-ROM database match takes priority over the pair below. */
+    const uint8_t* id = (const uint8_t*)&ROM_HEADER + 0x3b;
+    const int remix = (!strcmp(ROM_PARAMS.headername, "SMASH REMIX") &&
+                       (!memcmp(id, "NALE", 4) || !memcmp(id, "NALP", 4))) ||
+                      (!strcmp(ROM_PARAMS.headername, "REMIX EXTRA") && !memcmp(id, "NALE", 4));
     if ((entry=ini_search_by_md5(digest)) != NULL ||
-        (entry=ini_search_by_crc(tohl(ROM_HEADER.CRC1),tohl(ROM_HEADER.CRC2))) != NULL)
+        (!remix && (entry=ini_search_by_crc(tohl(ROM_HEADER.CRC1),tohl(ROM_HEADER.CRC2))) != NULL))
     {
         strncpy(ROM_SETTINGS.goodname, entry->goodname, 255);
         ROM_SETTINGS.goodname[255] = '\0';
@@ -450,8 +455,14 @@ m64p_error open_rom(const unsigned char* romimage, unsigned int size)
         ROM_SETTINGS.skippidmapastrdram = 0;
         ROM_PARAMS.cheats = NULL;
 
-        /* check if ROM has the Advanced Homebrew ROM Header (see https://n64brew.dev/wiki/ROM_Header) */
-        if (ROM_HEADER.Cartridge_ID == 0x4445)
+        if (remix)
+        {
+            /* Unknown defaults already specify four players and rumble. */
+            ROM_SETTINGS.countperop = 1;
+            ROM_SETTINGS.savetype = SAVETYPE_SRAM;
+            DebugMessage(M64MSG_INFO, "Remix header: CountPerOp=1, SRAM, four players, rumble");
+        }
+        else if (ROM_HEADER.Cartridge_ID == 0x4445) /* Advanced Homebrew ROM Header */
         {
             /* When current ROM has the Advanced Homebrew ROM Header, use the save type */
             ROM_SETTINGS.savetype = rom_homebrew_savetype_to_savetype(ROM_HEADER.Version >> 4);
