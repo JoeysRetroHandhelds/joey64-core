@@ -45,9 +45,10 @@ unsigned itp_path_event(void *dx, uint32_t pc, unsigned depth, unsigned taken);
 
 /* rdp.cpp, implemented there: the second parallel-RDP (its own RDRAM) the generated frames are drawn by */
 /* scissor: the real processor's when the real task began, both words in one (0: none), for a task that sends none itself */
-/* A scene followed by four targetless tasks needs all four. Dropping even the last
- * one breaks the sequence check on the next picture (Mario Party boards). */
-#define ITP_MAX_TAIL 4
+/* A board picture can grow beyond its usual scene and four targetless
+ * tasks. Keep up to half the 14 slots for a scene and its continuation.
+ * Losing the last task breaks the sequence check on the next picture. */
+#define ITP_MAX_TAIL 6
 /* Task numbers advance for each piece. The display knows only the scene task
  * of the picture on screen. Never link across a missing task or a reset. */
 struct itp_history { uint64_t scene, last; unsigned gen; };

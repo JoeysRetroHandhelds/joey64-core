@@ -32,7 +32,7 @@ struct Second { uint64_t scissor = 0; std::vector<uint64_t> drawn; unsigned sent
 int main()
 {
 	{   // A board picture: the scene and four more tasks. The next blend starts at the scene.
-		static_assert(ITP_MAX_TAIL >= 4);
+		static_assert(ITP_MAX_TAIL >= 6);
 		itp_history h{};
 		assert(itp_link(&h, 1, 0, 1, 5) == 0);
 		assert(itp_link(&h, 1, 5, 6, 10) == 1);
@@ -40,6 +40,8 @@ int main()
 		assert(itp_link(&h, 1, 13, 14, 14) == 0); // task 13 missing
 		assert(itp_link(&h, 1, 14, 15, 15) == 14);
 		assert(itp_link(&h, 2, 15, 16, 16) == 0); // state load
+		assert(itp_link(&h, 2, 16, 17, 23) == 16); // longer picture
+		assert(itp_link(&h, 2, 23, 24, 28) == 17);
 	}
 	unsigned len[64];
 	for (unsigned &l : len) l = 1;
