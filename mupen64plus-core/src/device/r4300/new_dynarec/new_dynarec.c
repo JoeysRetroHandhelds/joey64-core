@@ -3040,6 +3040,10 @@ void *drc_interp_block(void)
 enum { DRC_T_IDLE, DRC_T_JOB, DRC_T_FRONT_DONE, DRC_T_GRANT };
 #define DRC_DROPPED 0x7777
 static int drc_thread = -1;
+/* With a compile thread the first VI can spend longer interpreting the
+ * boot code than compiling it here. Stop at the first VI, before any
+ * loaded state or the block list needs the worker. Emulation thread only. */
+static int drc_boot_sync;
 static pthread_t drc_th;
 static pthread_mutex_t drc_mx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t drc_cv_worker = PTHREAD_COND_INITIALIZER, drc_cv_main = PTHREAD_COND_INITIALIZER;
@@ -3258,6 +3262,7 @@ static void drc_settle_start(void)
 static int drc_thread_cold(u_int vaddr)
 {
   if (drc_force || (vaddr & 3) || !drc_in_rdram(vaddr)) return 0;
+  if (drc_boot_sync) return 0;
   if (drc_settle_until > 1) {
     if (drc_ms() < drc_settle_until) return 0;
     drc_settle_until = 1; /* over, and said once */
@@ -3490,6 +3495,7 @@ static void blk_save(int wait)
  * full list is fine without those, so the queue limits here are only so the game's own new blocks come first.) */
 void new_dynarec_blocklist_tick(void)
 {
+  drc_boot_sync = 0;
   if (blk_on < 0) blk_init();
   if (blk_on <= 0) return;
   double now = drc_ms();
@@ -9935,6 +9941,9 @@ void new_dynarec_init(void)
 {
 #if NEW_DYNAREC == NEW_DYNAREC_ARM64
   drc_drain();
+  const char *boot_sync = getenv("N64_DRC_BOOT_SYNC");
+  drc_boot_sync = boot_sync && *boot_sync == '1';
+  if (drc_boot_sync) DebugMessage(M64MSG_INFO, "dynarec: compiling at once until the first VI");
 #endif
   DebugMessage(M64MSG_INFO, "Init new dynarec");
   ensure_dynarec_cache_alignment();
