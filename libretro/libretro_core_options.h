@@ -1209,12 +1209,13 @@ struct retro_core_option_v2_definition option_defs_us[] = {
         CORE_NAME "-parallel-rdp-native-texture-lod",
         "(ParaLLEl-RDP) Native texture LOD",
         "Native texture LOD",
-        "Use native texture LOD computation when upscaling, effectively a LOD bias.",
+        "Auto sharpens standard mipmaps when upscaling and keeps native detail for distance effects.",
         NULL,
         "parallel_rdp",
         {
             { "False", "Disabled" },
             { "True", "Enabled" },
+            { "Auto", "Auto" },
             { NULL, NULL },
         }
     },

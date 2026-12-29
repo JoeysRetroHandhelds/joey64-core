@@ -307,9 +307,10 @@ void parallel_set_downscaling_steps(unsigned steps)
 	RDP::downscaling_steps = steps;
 }
 
-void parallel_set_native_texture_lod(bool enable)
+void parallel_set_native_texture_lod(bool enable, bool automatic)
 {
-	RDP::native_texture_lod = enable;
+	RDP::native_texture_lod = enable || automatic;
+	RDP::auto_texture_lod = automatic;
 }
 
 void parallel_set_native_tex_rect(bool enable)

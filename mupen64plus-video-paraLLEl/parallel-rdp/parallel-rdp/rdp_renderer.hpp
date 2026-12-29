@@ -172,6 +172,7 @@ public:
 	                 bool image_programs_only = false);
 	void set_tile_replace(uint32_t tile, bool present, uint32_t offset, uint32_t size, uint32_t orig, bool mips = false);
 	bool tile_replaced(uint32_t tile) const { return tile_replace[tile & 7].bits[3] != 0; }
+	void set_auto_texture_lod(bool enable) { auto_texture_lod = enable; }
 	const TileInfo &get_tile(uint32_t tile) const { return tiles[tile & 7]; }
 
 	bool init_renderer(const RendererOptions &options);
@@ -427,6 +428,7 @@ private:
 	bool submit_tile_hide(Vulkan::CommandBuffer &cmd, bool upscale);
 	void next_tile_hide(bool nonempty);
 	uint32_t tile_hide_memory(bool upscale) const;
+	bool auto_texture_lod = false;
 	TileInfo tiles[Limits::MaxNumTiles];
 	Vulkan::BufferHandle tmem_instances;
 	Vulkan::BufferHandle span_setups;

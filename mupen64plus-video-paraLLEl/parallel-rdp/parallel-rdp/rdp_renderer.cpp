@@ -22,6 +22,7 @@
 
 #define NOMINMAX
 #include "rdp_renderer.hpp"
+#include "auto_texture_lod.hpp"
 #include "joey_adreno.hpp"
 #include "one_compile.hpp"
 #include "joey_gpu_note.hpp"
@@ -2652,6 +2653,9 @@ void Renderer::draw_shaded_primitive(TriangleSetup &setup, const AttributeSetup 
 			joey_rectlog_count++;
 		}
 	}
+
+	if (auto_texture_lod && caps.upscaling > 1 && ordinary_mip(stream.static_raster_state, tiles, setup.tile))
+		setup.flags &= ~TRIANGLE_SETUP_NATIVE_LOD_BIT;
 
 	fixup_triangle_setup(setup);
 

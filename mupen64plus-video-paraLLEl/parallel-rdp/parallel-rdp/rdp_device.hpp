@@ -92,6 +92,7 @@ struct Quirks
 {
 	inline Quirks()
 	{
+		u.words[0] = 0;
 		u.options.native_resolution_tex_rect = true;
 		u.options.native_texture_lod = false;
 	}
@@ -101,9 +102,10 @@ struct Quirks
 		u.options.native_resolution_tex_rect = enable;
 	}
 
-	inline void set_native_texture_lod(bool enable)
+	inline void set_native_texture_lod(bool enable, bool automatic = false)
 	{
 		u.options.native_texture_lod = enable;
+		u.options.auto_texture_lod = automatic;
 	}
 
 	union
@@ -117,6 +119,7 @@ struct Quirks
 			// Forces LOD to be computed as 1x upscale.
 			// Fixes content which relies on LOD computation to select textures in clever ways.
 			bool native_texture_lod;
+			bool auto_texture_lod;
 		} options;
 		uint32_t words[1];
 	} u;

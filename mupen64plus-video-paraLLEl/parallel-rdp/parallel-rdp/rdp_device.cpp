@@ -2085,6 +2085,7 @@ void CommandProcessor::enqueue_command_direct(unsigned, const uint32_t *words)
 	case Op::MetaSetQuirks:
 	{
 		quirks.u.words[0] = words[1];
+		renderer.set_auto_texture_lod(quirks.u.options.auto_texture_lod);
 		break;
 	}
 

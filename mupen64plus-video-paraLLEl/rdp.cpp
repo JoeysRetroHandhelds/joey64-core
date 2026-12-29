@@ -637,6 +637,7 @@ static CommandProcessorFlags upscale_flags(unsigned packed)
 
 unsigned downscaling_steps = 0;
 bool native_texture_lod = false;
+bool auto_texture_lod = false;
 bool native_tex_rect = true;
 bool synchronous = true, divot_filter = true, gamma_dither = true;
 bool synchronous_wanted = true;
@@ -6263,7 +6264,7 @@ static void note_scissor(const uint32_t *words)
 static void send_quirks(CommandProcessor &to)
 {
 	RDP::Quirks quirks;
-	quirks.set_native_texture_lod(native_texture_lod);
+	quirks.set_native_texture_lod(native_texture_lod, auto_texture_lod);
 	quirks.set_native_resolution_tex_rect(native_tex_rect);
 	to.set_quirks(quirks);
 }

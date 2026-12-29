@@ -1805,9 +1805,9 @@ static void update_variables(bool startup)
         var.key = CORE_NAME "-parallel-rdp-native-texture-lod";
         var.value = NULL;
         if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
-            parallel_set_native_texture_lod(!strcmp(var.value, "True"));
+            parallel_set_native_texture_lod(!strcmp(var.value, "True"), !strcmp(var.value, "Auto"));
         else
-            parallel_set_native_texture_lod(false);
+            parallel_set_native_texture_lod(false, false);
 
         var.key = CORE_NAME "-parallel-rdp-native-tex-rect";
         var.value = NULL;
