@@ -309,6 +309,7 @@ public:
 	void set_enable_async_thread_frame_context(bool enable);
 
 	void wait_idle();
+	bool prepare_shutdown();
 	void end_frame_context();
 
 	// RenderDoc integration API for app-guided captures.
@@ -662,7 +663,7 @@ private:
 		void operator=(const PerFrame &) = delete;
 		PerFrame(const PerFrame &) = delete;
 
-		void begin();
+		bool begin(bool idle = false);
 		void trim_command_pools();
 
 		Device &device;
@@ -878,7 +879,10 @@ private:
 	void add_frame_counter_nolock();
 	void decrement_frame_counter_nolock();
 	void submit_secondary(CommandBuffer &primary, CommandBuffer &secondary);
-	void wait_idle_nolock();
+	bool wait_idle_nolock();
+	bool closing = false;
+	VkResult last_submit = VK_NOT_READY, last_idle = VK_NOT_READY;
+	VkResult last_timeline = VK_NOT_READY, last_fences = VK_NOT_READY;
 	void end_frame_nolock();
 
 	void add_debug_channel_buffer(DebugChannelInterface *iface, std::string tag, BufferHandle buffer);

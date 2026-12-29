@@ -8337,6 +8337,22 @@ static void end_repeat()
 	words_since_frame_context = 0;
 }
 
+// Drain while we still own the entire allocation graph. Returning from a C++ destructor
+// would still destroy every member, including pools with potentially pending commands.
+static bool close_device()
+{
+	if (device && !device->prepare_shutdown())
+	{
+		// Leave reclamation to process exit on this exceptional path.
+		device.release();
+		context.release();
+		return false;
+	}
+	device.reset();
+	context.reset();
+	return true;
+}
+
 void deinit()
 {
 	AGuard::release_all(); // N64_AGUARD_READ=1's shut pages
@@ -8379,8 +8395,7 @@ void deinit()
 	}
 #endif
 	frontend.reset();
-	device.reset();
-	context.reset();
+	close_device();
 	timeline_trace_file.reset();
 }
 
@@ -9627,8 +9642,8 @@ extern "C" __attribute__((visibility("default"))) int joey64_rdp_warmup(PFN_vkGe
 				free(rdram);
 		}
 	}
-	device.reset();
-	context.reset();
+	if (!close_device())
+		return -4;
 	if (destroyDevice && ctx.device)
 		destroyDevice(ctx.device, nullptr);
 	destroyInstance(instance, nullptr);

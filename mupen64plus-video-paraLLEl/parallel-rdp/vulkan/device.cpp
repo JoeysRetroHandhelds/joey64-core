@@ -1941,7 +1941,8 @@ VkResult Device::submit_batches(Helper::BatchComposer &composer, VkQueue queue, 
 	VkResult result = test == 1 ? VK_ERROR_DEVICE_LOST : test == 2 ? VK_SUCCESS :
 	                  queue_submit(queue, uint32_t(submits.size()), submits.data(), fence);
 	joey_note_submit(submits.size(), submits.data(), fence, result);
-	if (result == VK_ERROR_DEVICE_LOST)
+	last_submit = result;
+	if (result != VK_SUCCESS)
 		joey_note_gpu_lost(1, "a submit was refused", result);
 
 	if (ImplementationQuirks::get().queue_wait_on_submission)
@@ -2242,13 +2243,24 @@ bool Device::swapchain_touched() const
 	return wsi.consumed;
 }
 
-Device::~Device()
+bool Device::prepare_shutdown()
 {
 	wsi.acquire.reset();
 	wsi.release.reset();
 	wsi.swapchain.clear();
 
-	wait_idle();
+	DRAIN_FRAME_LOCK();
+	closing = true;
+	const bool safe = wait_idle_nolock();
+	LOGI("Joey64 close: submit %d idle %d timeline %d fences %d (1 unused), %s.\n",
+	     int(last_submit), int(last_idle), int(last_timeline), int(last_fences), safe ? "done" : "retaining device");
+	return safe;
+}
+
+Device::~Device()
+{
+	if (!closing)
+		prepare_shutdown();
 
 	managers.timestamps.log_simple();
 
@@ -2294,7 +2306,8 @@ void Device::deinit_timeline_semaphores()
 void Device::init_frame_contexts(unsigned count)
 {
 	DRAIN_FRAME_LOCK();
-	wait_idle_nolock();
+	if (!wait_idle_nolock() && !per_frame.empty())
+		return;
 
 	// Clear out caches which might contain stale data from now on.
 	framebuffer_allocator.clear();
@@ -2311,8 +2324,9 @@ void Device::init_frame_contexts(unsigned count)
 void Device::init_external_swapchain(const std::vector<ImageHandle> &swapchain_images)
 {
 	DRAIN_FRAME_LOCK();
+	if (!wait_idle_nolock())
+		return;
 	wsi.swapchain.clear();
-	wait_idle_nolock();
 
 	wsi.index = 0;
 	wsi.consumed = false;
@@ -2606,7 +2620,7 @@ void Device::wait_idle()
 	wait_idle_nolock();
 }
 
-void Device::wait_idle_nolock()
+bool Device::wait_idle_nolock()
 {
 	if (!per_frame.empty())
 		end_frame_nolock();
@@ -2615,11 +2629,15 @@ void Device::wait_idle_nolock()
 	{
 		if (queue_lock_callback)
 			queue_lock_callback();
-		auto result = table->vkDeviceWaitIdle(device);
-		if (result != VK_SUCCESS)
-			LOGE("vkDeviceWaitIdle failed with code: %d\n", result);
+		last_idle = table->vkDeviceWaitIdle(device);
 		if (queue_unlock_callback)
 			queue_unlock_callback();
+		if (last_idle != VK_SUCCESS)
+		{
+			LOGE("vkDeviceWaitIdle failed with code: %d\n", int(last_idle));
+			joey_note_gpu_lost(2, "device idle", last_idle);
+			return false;
+		}
 	}
 
 	clear_wait_semaphores();
@@ -2647,7 +2665,9 @@ void Device::wait_idle_nolock()
 
 	for (auto &frame : per_frame)
 	{
-		frame->begin();
+		// A successful device-wide wait already covers every submitted frame. A refused
+		// submission may never signal its timeline value or fence.
+		frame->begin(true);
 		frame->trim_command_pools();
 	}
 
@@ -2655,6 +2675,7 @@ void Device::wait_idle_nolock()
 		LOCK_MEMORY();
 		managers.memory.garbage_collect();
 	}
+	return true;
 }
 
 void Device::promote_read_write_caches_to_read_only()
@@ -2727,7 +2748,8 @@ void Device::next_frame_context()
 
 	promote_read_write_caches_to_read_only();
 
-	frame().begin();
+	if (!frame().begin())
+		return;
 	recalibrate_timestamps();
 	frame_context_begin_ts = write_calibrated_timestamp_nolock();
 }
@@ -2761,7 +2783,8 @@ QueryPoolHandle Device::write_calibrated_timestamp_nolock()
 
 void Device::recalibrate_timestamps_fallback()
 {
-	wait_idle_nolock();
+	if (!wait_idle_nolock())
+		return;
 	auto cmd = request_command_buffer_nolock(0, CommandBuffer::Type::Generic, false);
 	auto ts = write_timestamp_nolock(cmd->get_command_buffer(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
 	if (!ts)
@@ -2771,7 +2794,8 @@ void Device::recalibrate_timestamps_fallback()
 	}
 	auto start_ts = Util::get_current_time_nsecs();
 	submit_nolock(cmd, nullptr, 0, nullptr);
-	wait_idle_nolock();
+	if (!wait_idle_nolock())
+		return;
 	auto end_ts = Util::get_current_time_nsecs();
 	auto host_ts = (start_ts + end_ts) / 2;
 
@@ -2943,7 +2967,7 @@ static inline uint64_t joey_frame_wait_now_ns()
 	return uint64_t(t.tv_sec) * 1000000000ull + uint64_t(t.tv_nsec);
 }
 
-void Device::PerFrame::begin()
+bool Device::PerFrame::begin(bool idle)
 {
 	VkDevice vkdevice = device.get_device();
 	// Joey64: the time this waits for the GPU goes into joey64_rdp_wait_ns (the app's "GPU waits").
@@ -2963,7 +2987,7 @@ void Device::PerFrame::begin()
 		}
 	}
 
-	if (device.get_device_features().vk12_features.timelineSemaphore && has_timeline)
+	if (!idle && device.get_device_features().vk12_features.timelineSemaphore && has_timeline)
 	{
 		VkSemaphoreWaitInfo info = { VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO };
 		VkSemaphore sems[QUEUE_INDEX_COUNT];
@@ -2982,14 +3006,28 @@ void Device::PerFrame::begin()
 		{
 			info.pSemaphores = sems;
 			info.pValues = values;
-			joey_wait_semaphores(table, vkdevice, &info);
+			device.last_timeline = joey_wait_semaphores(table, vkdevice, &info);
+			if (device.last_timeline != VK_SUCCESS)
+			{
+				joey_note_gpu_lost(2, "frame timeline", device.last_timeline);
+				return false;
+			}
 		}
 	}
 
 	// If we're using timeline semaphores, these paths should never be hit (or only for swapchain maintenance1).
 	if (!wait_and_recycle_fences.empty())
 	{
-		joey_wait_fences(table, vkdevice, uint32_t(wait_and_recycle_fences.size()), wait_and_recycle_fences.data());
+		if (!idle)
+		{
+			device.last_fences = joey_wait_fences(table, vkdevice, uint32_t(wait_and_recycle_fences.size()),
+			                                      wait_and_recycle_fences.data());
+			if (device.last_fences != VK_SUCCESS)
+			{
+				joey_note_gpu_lost(2, "frame fences", device.last_fences);
+				return false;
+			}
+		}
 		table.vkResetFences(vkdevice, wait_and_recycle_fences.size(), wait_and_recycle_fences.data());
 		for (auto &fence : wait_and_recycle_fences)
 			managers.fence.recycle_fence(fence);
@@ -3123,6 +3161,7 @@ void Device::PerFrame::begin()
 
 	managers.timestamps.mark_end_of_frame_context();
 	timestamp_intervals.clear();
+	return true;
 }
 
 Device::PerFrame::~PerFrame()
