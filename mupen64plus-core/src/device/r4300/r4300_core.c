@@ -250,13 +250,13 @@ unsigned int* r4300_llbit(struct r4300_core* r4300)
 
 uint32_t* r4300_pc(struct r4300_core* r4300)
 {
+    struct precomp_instr* instr;
 #ifdef NEW_DYNAREC
-    return (r4300->emumode == EMUMODE_DYNAREC && !r4300->drc_interp)
-        ? (uint32_t*)&r4300->new_dynarec_hot_state.pcaddr
-        : &(*r4300_pc_struct(r4300))->addr;
-#else
-    return &(*r4300_pc_struct(r4300))->addr;
+    if (r4300->emumode == EMUMODE_DYNAREC && !r4300->drc_interp)
+        return (uint32_t*)&r4300->new_dynarec_hot_state.pcaddr;
 #endif
+    instr = *r4300_pc_struct(r4300);
+    return instr ? &instr->addr : NULL;
 }
 
 struct precomp_instr** r4300_pc_struct(struct r4300_core* r4300)

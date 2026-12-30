@@ -3136,11 +3136,19 @@ __attribute__((visibility("default"))) void joey64_prepare_ns(uint64_t out[3])
  * with interrupts off says the CPU no longer takes interrupts. Returns how many values were written (at most n). */
 __attribute__((visibility("default"))) int joey64_cpu_probe(uint32_t *out, int n)
 {
+    const uint32_t *pc;
     uint32_t v[6];
     int i, k;
     if (!out || n <= 0)
         return 0;
-    v[0] = *r4300_pc(&g_dev.r4300);
+    pc = r4300_pc(&g_dev.r4300);
+    if (!pc)
+        return 0;
+#ifdef NEW_DYNAREC
+    if (!g_dev.r4300.cp0.new_dynarec_hot_state)
+        return 0;
+#endif
+    v[0] = *pc;
     v[1] = r4300_cp0_regs(&g_dev.r4300.cp0)[CP0_STATUS_REG];
     v[2] = g_dev.mi.regs[MI_INTR_REG];
     v[3] = g_dev.mi.regs[MI_INTR_MASK_REG];
