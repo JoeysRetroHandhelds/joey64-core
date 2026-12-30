@@ -272,6 +272,12 @@ public:
 	unsigned get_current_frame_context() const;
 
 	size_t get_pipeline_cache_size();
+	// The proprietary PowerVR driver accepts its own cache but can render black after import.
+	// Keep the in-memory cache and the portable pipeline lists.
+	bool can_persist_pipeline_cache() const
+	{
+		return ext.driver_id != VK_DRIVER_ID_IMAGINATION_PROPRIETARY;
+	}
 	// On success replace the supplied capacity with the exact serialized length, including the header.
 	bool get_pipeline_cache_data(uint8_t *data, size_t &size);
 	bool init_pipeline_cache(const uint8_t *data, size_t size);

@@ -796,6 +796,11 @@ void Device::init_pipeline_cache()
 #ifdef GRANITE_VULKAN_SYSTEM_HANDLES
 	if (!system_handles.filesystem)
 		return;
+	if (!can_persist_pipeline_cache())
+	{
+		init_pipeline_cache(nullptr, 0);
+		return;
+	}
 	auto file = system_handles.filesystem->open_readonly_mapping("cache://pipeline_cache.bin");
 	if (file)
 	{
@@ -992,7 +997,7 @@ bool Device::resolve_pipeline_record(const PipelineRecord &record, DeferredPipel
 void Device::flush_pipeline_cache()
 {
 #ifdef GRANITE_VULKAN_SYSTEM_HANDLES
-	if (!system_handles.filesystem)
+	if (!system_handles.filesystem || !can_persist_pipeline_cache())
 		return;
 
 	size_t size = get_pipeline_cache_size();

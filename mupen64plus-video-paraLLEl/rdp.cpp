@@ -469,14 +469,10 @@ static void load_pipeline_cache()
 	pipeline_list_path.clear();
 	pipeline_game_path.clear();
 	vector<uint8_t> data;
+	string folder;
 	if (environ_cb(RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY, &dir) && dir)
 	{
-		const string folder = string(dir) + "/Mupen64plus";
-		const auto &uuid = device->get_gpu_properties().pipelineCacheUUID;
-		char hex[2 * VK_UUID_SIZE + 1];
-		for (unsigned i = 0; i < VK_UUID_SIZE; ++i)
-			snprintf(hex + 2 * i, 3, "%02x", uuid[i]);
-		pipeline_cache_path = folder + "/" + kPipelineCachePrefix + hex + ".bin";
+		folder = string(dir) + "/Mupen64plus";
 		pipeline_list_path = folder + "/parallel-rdp-pipelines.bin";
 		if (ROM_HEADER.CRC1 || ROM_HEADER.CRC2)
 		{
@@ -487,6 +483,16 @@ static void load_pipeline_cache()
 			         unsigned(__builtin_bswap32(ROM_HEADER.CRC2)));
 			pipeline_game_path = folder + game;
 		}
+	}
+	if (!device->can_persist_pipeline_cache())
+		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: pipeline cache files disabled on the Imagination proprietary driver.\n");
+	else if (!folder.empty())
+	{
+		const auto &uuid = device->get_gpu_properties().pipelineCacheUUID;
+		char hex[2 * VK_UUID_SIZE + 1];
+		for (unsigned i = 0; i < VK_UUID_SIZE; ++i)
+			snprintf(hex + 2 * i, 3, "%02x", uuid[i]);
+		pipeline_cache_path = folder + "/" + kPipelineCachePrefix + hex + ".bin";
 		data = read_whole_file(pipeline_cache_path);
 		if (data.empty())
 		{
@@ -9459,7 +9465,12 @@ extern "C" __attribute__((visibility("default"))) int joey64_rdp_warmup(PFN_vkGe
 		snprintf(hex + 2 * i, 3, "%02x", uuid[i]);
 	const string path = string(folder) + "/" + kPipelineCachePrefix + hex + ".bin";
 	struct stat st;
-	if (!force && stat(path.c_str(), &st) == 0 && st.st_size > 0)
+	if (!device->can_persist_pipeline_cache())
+	{
+		say("uuid=%s cache-files-disabled", hex);
+		result = 1;
+	}
+	else if (!force && stat(path.c_str(), &st) == 0 && st.st_size > 0)
 	{
 		say("uuid=%s there=%lld", hex, (long long)st.st_size);
 		result = 1;
