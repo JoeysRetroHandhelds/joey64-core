@@ -218,6 +218,47 @@ static size_t pipeline_records_seen;
 // but the known pipelines; its draws ask for what they use, and the next run builds those ahead.
 // N64_RDP_PREBUILD_LIST=all builds the shared list as before.
 static string pipeline_game_path;
+static unsigned depth_frames;
+static RDP::ExactDepth::List depth_saved;
+
+static void depth_list_tick(bool closing)
+{
+	if (!frontend || pipeline_game_path.empty())
+		return;
+	const auto variant = frontend->depth_map_variant();
+	if (variant == RDP::ExactDepth::Disabled)
+		return;
+	if (!closing)
+		++depth_frames;
+	if (depth_frames < 8 || (!closing && depth_frames != 8 && depth_frames % 120))
+		return;
+	const string file = pipeline_game_path + ".depth-" + std::to_string(int(variant));
+	if (depth_frames == 8 && !closing)
+	{
+		if (FILE *f = fopen(file.c_str(), "rb"))
+		{
+			depth_saved.read(f, variant);
+			fclose(f);
+		}
+		frontend->start_depth_maps(depth_saved.bits);
+		return;
+	}
+	RDP::ExactDepth::List data = {};
+	for (unsigned i = 0; i < RDP::ExactDepth::Words; i++)
+		data.bits[i] = frontend->depth_map_bits(i);
+	if (!memcmp(data.bits, depth_saved.bits, sizeof(data.bits)))
+		return;
+	data.seal(variant);
+	const string tmp = file + ".part";
+	if (FILE *f = fopen(tmp.c_str(), "wb"))
+	{
+		bool ok = fwrite(&data, sizeof(data), 1, f) == 1;
+		if (fclose(f) == 0 && ok && rename(tmp.c_str(), file.c_str()) == 0)
+			depth_saved = data;
+		else
+			remove(tmp.c_str());
+	}
+}
 static vector<PipelineRecord> pipeline_game_list;
 static size_t pipeline_game_records_seen;
 // Set when refresh_pipeline_lists rewrote a list (new hashes after a shader update, tags): the next save writes it.
@@ -8123,6 +8164,10 @@ static bool create_frontend()
 	frontend.reset(new CommandProcessor(*device, reinterpret_cast<void *>(frontend_rdram),
 				frontend_offset, frontend_rdram_size, frontend_rdram_size / 2, flags));
 	renderers_made.fetch_add(1, std::memory_order_relaxed);
+	depth_frames = 0;
+	depth_saved = {};
+	if (upscaling == 1 && !pipeline_game_path.empty() && frontend->device_is_supported())
+		frontend->configure_depth_maps(reinterpret_cast<const unsigned char *>(&ROM_HEADER) + 0x3b);
 	active_upscaling = upscaling;
 	TexKeys::init(DRAM, frontend_rdram_size);
 
@@ -8378,6 +8423,7 @@ void deinit()
 {
 	AGuard::release_all(); // N64_AGUARD_READ=1's shut pages
 	Smart::deinit();
+	depth_list_tick(true);
 	save_pipeline_cache(); // waits for a periodic save still running, then the last one here, before the device goes
 	begin_ts.reset();
 	end_ts.reset();
@@ -8639,6 +8685,7 @@ void complete_frame()
 	ItpPack::release(Itp::cp.get());
 #endif
 
+	depth_list_tick(false);
 	// New pipelines show up as the game reaches new effects; save only when there are new ones.
 	// Joey64 (2026-12-07, low-end plan 1): by time, not frames: the first save comes 2 s after the first new pipeline,
 	// then the gap doubles per save up to 32 s. It was every 600 frames (10 s at 60, 25 s at the RG353P's 24 fps cold)

@@ -24,6 +24,7 @@
 
 #include <atomic>
 #include <functional>
+#include "exact_depth.hpp"
 #include "rdp_data_structures.hpp"
 #include "../../joey/tile_hide.h"
 #include "../../joey/tile_cover.h"
@@ -158,6 +159,15 @@ public:
 	void set_native_programs(Vulkan::Program *raster, Vulkan::Program *depth) { native_raster = raster; native_depth = depth; }
 	void set_shader_bank(const ShaderBank *bank);
 	void set_single_bank(unsigned bank);
+	void configure_depth_maps(const unsigned char *game);
+	ExactDepth::Variant depth_map_variant() const { return depth_variant; }
+	void start_depth_maps(const uint32_t *bits)
+	{
+		for (unsigned i = 0; i < ExactDepth::Words; i++)
+			depth_bits[i].store(bits[i], std::memory_order_relaxed);
+		depth_started.store(true, std::memory_order_release);
+	}
+	unsigned depth_map_bits(unsigned i) const { return depth_bits[i].load(std::memory_order_relaxed); }
 	void single_scanout()
 	{
 		if (single_enabled && single_frames.load(std::memory_order_relaxed) < 120)
@@ -751,6 +761,18 @@ private:
 	void set_tile_binning_constants(Vulkan::CommandBuffer &cmd, bool upscale);
 	// fine_dither.h: constant 7 for a pass with any of it, and what this pass has.
 	static constexpr uint32_t FineBitsAny = ((DEPTH_BLEND_FINE_COLOR_BIT | DEPTH_BLEND_FINE_ALPHA_FIRST_BIT | DEPTH_BLEND_FINE_ALPHA_LAST_BIT) >> 9) << 17;
+	ExactDepth::Variant depth_variant = ExactDepth::Disabled;
+	ExactDepth::Key depth_key = {};
+	std::atomic_bool depth_started{false};
+	std::atomic_uint depth_bits[ExactDepth::Words] = {{0}, {0}, {0}};
+	unsigned depth_requested[ExactDepth::Words] = {};
+	Vulkan::Program *depth_programs[ExactDepth::Count] = {};
+	int depth_map_index = -1;
+	bool depth_logged = false;
+	int match_depth_map() const;
+	void prepare_depth_map(Vulkan::CommandBuffer &cmd, unsigned index);
+	bool use_depth_map(Vulkan::CommandBuffer &cmd);
+
 	uint32_t depth_blend_scaling = 0;
 	uint32_t pass_fine_bits() const;
 	bool pass_skips_depth_read() const;

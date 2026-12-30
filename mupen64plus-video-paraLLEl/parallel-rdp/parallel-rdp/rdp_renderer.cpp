@@ -3028,6 +3028,13 @@ void Renderer::draw_shaded_primitive(TriangleSetup &setup, const AttributeSetup 
         memset(fused_tiles, 0, sizeof(fused_tiles));
     if (overlay_program && (raster_state.texture_fmt & 0x80000000u))
         fused_tiles[indices.static_index] += joey_tm_last_tiles;
+    // Capture the assigned state before upload. Reading mapped memory here can stall the CPU.
+    if (depth_variant != ExactDepth::Disabled)
+    {
+        static_assert(sizeof(blend_state) == 16, "depth state layout");
+        depth_key.add(unsigned(stream.state_indices.size()), (unsigned(raster_state.flags) >> 12) & 3,
+                      indices.depth_blend_index, &blend_state);
+    }
     stream.state_indices.add(indices);
 
 	fb.color_write_pending = true;
@@ -5388,6 +5395,125 @@ void Renderer::submit_update_upscaled_domain(Vulkan::CommandBuffer &cmd, Resolve
 	                              fb.width, fb.deduced_height, pixel_size_log2);
 }
 
+namespace
+{
+struct DepthModule
+{
+	const uint8_t *packed;
+	size_t bytes, size;
+};
+
+struct DepthMap
+{
+	unsigned format, alias, modes, mask;
+	uint32_t words[44];
+	DepthModule programs[3];
+};
+
+#include "../../joey/exact_depth.inc"
+static_assert(sizeof(depth_maps) / sizeof(*depth_maps) == ExactDepth::Count, "depth map count");
+}
+
+void Renderer::configure_depth_maps(const unsigned char *game)
+{
+	const char *setting = getenv("N64_EXACT_DEPTH");
+	if ((setting && *setting == '0') || getenv("N64_DB_STRIP") || !pipeline_worker || caps.force_sync ||
+	    caps.upscaling != 1 || caps.scale.any() || caps.ubershader || debug_channel || rdram_size != 8388608 ||
+	    caps.no_storage_8bit != caps.no_storage_16bit ||
+	    (!caps.no_storage_16bit && !caps.supports_small_integer_arithmetic) ||
+	    !device->get_device_features().enabled_features.shaderInt16 || !device->get_device_features().vk12_features.shaderInt8 ||
+	    Limits::MaxWidth != 1024 || ImplementationConstants::TileWidth != 8 || ImplementationConstants::TileHeight != 8)
+		return;
+	const auto &gpu = device->get_gpu_properties();
+	depth_variant = ExactDepth::select(gpu.vendorID, gpu.deviceName, game, caps.no_storage_16bit, is_host_coherent);
+}
+
+int Renderer::match_depth_map() const
+{
+	if (!depth_key.count || depth_key.count != stream.state_indices.size() || !fb.width || !fb.deduced_height ||
+	    stream.span_info_jobs.empty() || texpack_bank || debug_channel)
+		return -1;
+	for (unsigned i = 0; i < ExactDepth::Count; i++)
+	{
+		const auto &map = depth_maps[i];
+		if (map.mask == depth_key.mask && map.modes == depth_key.modes && map.format == unsigned(fb.fmt) &&
+		    map.alias == unsigned(fb.addr == fb.depth_addr) && !memcmp(map.words, depth_key.words, sizeof(map.words)))
+			return ExactDepth::allowed(depth_variant, i) ? int(i) : -1;
+	}
+	return -1;
+}
+
+// The command thread owns the programs. Only the requested map bits cross to the cache writer.
+void Renderer::prepare_depth_map(Vulkan::CommandBuffer &cmd, unsigned index)
+{
+	const unsigned word = index / 32, bit = 1u << (index % 32);
+	if (!(depth_bits[word].load(std::memory_order_relaxed) & bit))
+		depth_bits[word].fetch_or(bit, std::memory_order_relaxed);
+
+	// Never build a backlog behind the ordinary pipeline jobs. Prefer the current pass over saved hints.
+	if (pipelines_done.load(std::memory_order_acquire) != pipelines_pushed.load(std::memory_order_relaxed))
+		return;
+	if (depth_requested[word] & bit)
+	{
+		index = ExactDepth::Count;
+		for (unsigned n = 0; n < ExactDepth::Words; n++)
+		{
+			unsigned waiting = depth_bits[n].load(std::memory_order_relaxed) & ~depth_requested[n];
+			if (waiting)
+			{
+				index = 32 * n + unsigned(__builtin_ctz(waiting));
+				break;
+			}
+		}
+	}
+	if (!ExactDepth::allowed(depth_variant, index))
+		return;
+	depth_requested[index / 32] |= 1u << (index % 32);
+	const auto &module = depth_maps[index].programs[depth_variant];
+	std::vector<uint32_t> code(module.size / 4);
+	if (ZSTD_decompress(code.data(), module.size, module.packed, module.bytes) != module.size)
+		return;
+	auto layout = shader_bank->depth_blend->get_shader(Vulkan::ShaderStage::Compute)->get_layout();
+	layout.spec_constant_mask = 0;
+	auto *program = device->request_program(code.data(), module.size, &layout);
+	if (!program)
+		return;
+	depth_programs[index] = program;
+	cmd.set_specialization_constant_mask(0);
+	cmd.set_program(program);
+	Vulkan::DeferredPipelineCompile job;
+	cmd.extract_pipeline_state(job);
+	if (!program->get_pipeline(job.hash).pipeline && pending_async_pipelines.insert(job.hash).second)
+	{
+		pipelines_pushed.fetch_add(1, std::memory_order_relaxed);
+		pipeline_worker->push(std::move(job));
+	}
+	cmd.set_specialization_constant_mask(0xff);
+}
+
+bool Renderer::use_depth_map(Vulkan::CommandBuffer &cmd)
+{
+	prepare_depth_map(cmd, depth_map_index);
+	auto *program = depth_programs[depth_map_index];
+	if (!program)
+		return false;
+	cmd.set_specialization_constant_mask(0);
+	cmd.set_program(program);
+	Vulkan::DeferredPipelineCompile probe;
+	cmd.extract_pipeline_state(probe);
+	if (program->get_pipeline(probe.hash).pipeline)
+	{
+		if (!depth_logged)
+		{
+			LOGI("Using exact depth programs (variant %d).\n", int(depth_variant));
+			depth_logged = true;
+		}
+		return true;
+	}
+	cmd.set_specialization_constant_mask(0xff);
+	return false;
+}
+
 void Renderer::submit_depth_blend(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &tmem, bool upscaled, bool force_write_mask)
 {
 	cmd.begin_region("render-pass");
@@ -5488,7 +5614,11 @@ void Renderer::submit_depth_blend(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &tm
 	push.group_mask = (1u << num_primitives_32) - 1;
 	cmd.push_constants(&push, 0, sizeof(push));
 
-	if (caps.ubershader)
+	// Keep the normal path, including its depth-read shortcut, until a matching program is ready.
+	const bool exact = depth_map_index >= 0 && !upscaled && !force_write_mask && pass_max_prims() == 992 &&
+	                   overlay_index < 0 && rg353_index < 0 && depth_blend_scaling == unsigned(!is_host_coherent) &&
+	                   use_depth_map(cmd);
+	if (!exact && caps.ubershader)
 	{
 #ifdef PARALLEL_RDP_SHADER_DIR
 		cmd.set_program("rdp://ubershader.comp", {
@@ -5505,7 +5635,7 @@ void Renderer::submit_depth_blend(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &tm
 		else if (texpack_bank)
 			cmd.set_storage_buffer(1, 13, *texpack_texels);
 	}
-	else
+	else if (!exact)
 	{
 #ifdef PARALLEL_RDP_SHADER_DIR
 		cmd.set_program("rdp://depth_blend.comp", {
@@ -6732,6 +6862,8 @@ void Renderer::flush_queues(bool sync_full)
 
 	if (!is_host_coherent)
 		resolve_coherency_host_to_gpu(*stream.cmd);
+	if (depth_started.load(std::memory_order_acquire))
+		depth_map_index = match_depth_map();
 	instance.upload(*device, stream, *stream.cmd);
 
 	// If we have super-sampled readback, then this is meaningless.
