@@ -272,7 +272,8 @@ public:
 	unsigned get_current_frame_context() const;
 
 	size_t get_pipeline_cache_size();
-	bool get_pipeline_cache_data(uint8_t *data, size_t size);
+	// On success replace the supplied capacity with the exact serialized length, including the header.
+	bool get_pipeline_cache_data(uint8_t *data, size_t &size);
 	bool init_pipeline_cache(const uint8_t *data, size_t size);
 	// Whether the last init_pipeline_cache took the given data (Joey64, scaling 02).
 	bool pipeline_cache_took_data() const { return pipeline_cache_accepted; }

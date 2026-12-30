@@ -823,36 +823,41 @@ size_t Device::get_pipeline_cache_size()
 		return 0;
 	}
 
+	if (!size || size > SIZE_MAX - uuid_size - hash_size)
+		return 0;
 	return size + uuid_size + hash_size;
 }
 
-bool Device::get_pipeline_cache_data(uint8_t *data, size_t size)
+bool Device::get_pipeline_cache_data(uint8_t *data, size_t &size)
 {
 	if (pipeline_cache == VK_NULL_HANDLE)
 		return false;
 
 	static const auto uuid_size = sizeof(gpu_props.pipelineCacheUUID);
 	static const auto hash_size = sizeof(Util::Hash);
-	if (size < uuid_size + hash_size)
+	if (size <= uuid_size + hash_size)
 		return false;
 
 	auto *hash_data = data + uuid_size;
 
-	size -= uuid_size + hash_size;
+	const size_t capacity = size - uuid_size - hash_size;
+	size_t written = capacity;
 	memcpy(data, gpu_props.pipelineCacheUUID, uuid_size);
 	data = hash_data + hash_size;
 
-	if (table->vkGetPipelineCacheData(device, pipeline_cache, &size, data) != VK_SUCCESS)
+	if (table->vkGetPipelineCacheData(device, pipeline_cache, &written, data) != VK_SUCCESS ||
+	    !written || written > capacity)
 	{
 		LOGE("Failed to get pipeline cache data.\n");
 		return false;
 	}
 
 	Util::Hasher h;
-	h.data(data, size);
+	h.data(data, written);
 	auto blob_hash = h.get();
 	memcpy(hash_data, &blob_hash, sizeof(blob_hash));
 
+	size = uuid_size + hash_size + written;
 	return true;
 }
 
@@ -997,20 +1002,18 @@ void Device::flush_pipeline_cache()
 		return;
 	}
 
+	std::vector<uint8_t> blob(size);
+	if (!get_pipeline_cache_data(blob.data(), size))
+		return;
+
 	auto file = system_handles.filesystem->open_transactional_mapping(
 			"cache://pipeline_cache.bin", size);
-
 	if (!file)
 	{
-		LOGE("Failed to get pipeline cache data.\n");
+		LOGE("Failed to map pipeline cache file.\n");
 		return;
 	}
-
-	if (!get_pipeline_cache_data(file->mutable_data<uint8_t>(), size))
-	{
-		LOGE("Failed to get pipeline cache data.\n");
-		return;
-	}
+	memcpy(file->mutable_data<uint8_t>(), blob.data(), size);
 #endif
 }
 

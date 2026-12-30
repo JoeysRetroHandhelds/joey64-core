@@ -125,7 +125,8 @@ static QueryPoolHandle begin_ts, end_ts;
 // Pipelines compiled by the driver, kept between runs so shaders are not recompiled (and the game
 // does not stall on them) every launch. Saved when it grows and at shutdown.
 static string pipeline_cache_path;
-static std::atomic<size_t> pipeline_cache_saved_size;
+// Compare successive driver queries. Some drivers reserve more than they actually serialize.
+static std::atomic<size_t> pipeline_cache_saved_capacity;
 static unsigned frames_since_cache_check;
 // Per-frame GPU memory (command buffers, staging, sync objects) is only recycled when a frame context begins, once
 // per finished frame. A game that floods the RDP without finishing frames (OoT's 2003 GameCube debug dumps going into
@@ -517,7 +518,7 @@ static void load_pipeline_cache()
 	device->init_pipeline_cache(data.empty() ? nullptr : data.data(), data.size());
 	// Only a file Granite took counts as saved (scaling 02): a refused one (another driver's, a bad hash) is written over
 	// at the next save even when the rebuilt cache has its exact length.
-	pipeline_cache_saved_size = device->pipeline_cache_took_data() ? data.size() : 0;
+	pipeline_cache_saved_capacity = device->pipeline_cache_took_data() ? device->get_pipeline_cache_size() : 0;
 	if (!data.empty() && !device->pipeline_cache_took_data())
 		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: pipeline cache file refused (%u bytes), it is written over at the next save.\n", unsigned(data.size()));
 	frames_since_cache_check = 0;
@@ -549,10 +550,11 @@ static bool close_synced(FILE *f)
 static void write_pipeline_cache(Device *dev, const string &path, size_t built)
 {
 	auto start = std::chrono::steady_clock::now();
-	size_t size = dev->get_pipeline_cache_size();
-	if (!size || size == pipeline_cache_saved_size)
+	const size_t capacity = dev->get_pipeline_cache_size();
+	if (!capacity || capacity == pipeline_cache_saved_capacity)
 		return;
-	vector<uint8_t> data(size);
+	vector<uint8_t> data(capacity);
+	size_t size = capacity;
 	if (!dev->get_pipeline_cache_data(data.data(), size))
 		return;
 	// Write a temporary file and rename it, so a kill mid-write can't leave a torn cache.
@@ -564,7 +566,7 @@ static void write_pipeline_cache(Device *dev, const string &path, size_t built)
 	ok = close_synced(f) && ok;
 	if (ok && rename(tmp.c_str(), path.c_str()) == 0)
 	{
-		pipeline_cache_saved_size = size;
+		pipeline_cache_saved_capacity = capacity;
 		double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
 		log_cb(RETRO_LOG_INFO, "paraLLEl-RDP: saved pipeline cache, %u bytes, %.0f ms (%u pipelines compiled this run).\n",
 		       unsigned(size), ms, unsigned(built));
