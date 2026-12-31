@@ -1385,6 +1385,20 @@ static void emit_storereg(int r, int hr)
   output_w32(0xb9000000|((offset>>2)<<10)|(FP<<5)|hr);
 }
 
+// One 64-bit store of the 32-bit value in hr, sign-extended through tmp
+static void emit_storereg64_sx(int r, int hr, int tmp)
+{
+  u_int offset = fp_regs+(r<<3);
+  if(r==HIREG) offset=fp_hi;
+  if(r==LOREG) offset=fp_lo;
+  assert(r>0&&r<=LOREG);
+  assert(offset<32768&&offset%8==0);
+  assem_debug("sxtw %s,%s",regname64[tmp],regname[hr]);
+  output_w32(0x93407c00|(u_int)hr<<5|(u_int)tmp);
+  assem_debug("str %s,fp+%d",regname64[tmp],offset);
+  output_w32(0xf9000000|((offset>>3)<<10)|(FP<<5)|(u_int)tmp);
+}
+
 static void emit_test(int rs, int rt)
 {
   assem_debug("tst %s,%s",regname[rs],regname[rt]);

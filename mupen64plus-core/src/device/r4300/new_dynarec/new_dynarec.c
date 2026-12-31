@@ -2074,6 +2074,8 @@ int new_dynarec_jc_live(void)
 #define JT_MAX_BITS 16
 static uint64_t jump_tab[1<<JT_MAX_BITS];
 static int jt_mode = 0;
+/* N64_DRC_WIDE_STORE=0: a 32-bit register goes to memory as two words (value, sign) instead of one sign-extended store. */
+static int wide_store = 0;
 static int jt_bits = 14;
 static uint64_t jt_slow, jt_filled, jt_dropped;
 static int jt_hash = 0;
@@ -2112,6 +2114,8 @@ static void jt_init(void)
 #if NEW_DYNAREC == NEW_DYNAREC_ARM64
   const char *e=getenv("N64_DRC_JUMPTAB"),*b=getenv("N64_DRC_JUMPTAB_BITS");
   jt_mode=e&&*e?atoi(e):-1;
+  const char *w=getenv("N64_DRC_WIDE_STORE");
+  wide_store=!(w&&*w=='0');
   if(jt_mode<0||jt_mode>3) jt_mode=jt_little_cores()?3:0;
   const char *h=getenv("N64_DRC_JUMPTAB_HASH");
   jt_hash=h&&*h=='1';
@@ -2123,7 +2127,7 @@ static void jt_init(void)
   jt_slow=jt_filled=jt_dropped=0;
   g_dev.r4300.new_dynarec_hot_state.jump_tab=jump_tab;
   g_dev.r4300.new_dynarec_hot_state.jump_code=(uintptr_t)base_addr_rx;
-  DebugMessage(M64MSG_INFO,"dynarec: jump table mode %d, %d entries, spread %d",jt_mode,1<<jt_bits,jt_hash);
+  DebugMessage(M64MSG_INFO,"dynarec: jump table mode %d, %d entries, spread %d, wide stores %d",jt_mode,1<<jt_bits,jt_hash,wide_store);
 }
 
 static void remove_hash(u_int vaddr)
@@ -4997,6 +5001,22 @@ static void pagespan_alloc(struct regstat *current,int i)
   //else ...
 }
 
+// Write a 32-bit register out with its sign as the upper half. tmp may be hr when hr isn't used again.
+#ifdef DESTRUCTIVE_WRITEBACK
+#define SX_TEMP hr
+#else
+#define SX_TEMP HOST_TEMPREG
+#endif
+static void emit_storereg_sx(int r,int hr,int tmp)
+{
+#if NEW_DYNAREC == NEW_DYNAREC_ARM64
+  if(wide_store&&r!=FSREG) { emit_storereg64_sx(r,hr,tmp); return; }
+#endif
+  emit_storereg(r,hr);
+  emit_sarimm(hr,31,tmp);
+  emit_storereg(r|64,tmp);
+}
+
 /**** Assembler utils ****/
 static void wb_invalidate(signed char pre[],signed char entry[],uint64_t dirty,uint64_t is32,uint64_t u,uint64_t uu)
 {
@@ -5009,11 +5029,8 @@ static void wb_invalidate(signed char pre[],signed char entry[],uint64_t dirty,u
             if(get_reg(entry,pre[hr])<0) {
               if(pre[hr]<64) {
                 if(!((u>>pre[hr])&1)) {
-                  emit_storereg(pre[hr],hr);
-                  if( ((is32>>pre[hr])&1) && !((uu>>pre[hr])&1) ) {
-                    emit_sarimm(hr,31,hr);
-                    emit_storereg(pre[hr]|64,hr);
-                  }
+                  if(((is32>>pre[hr])&1) && !((uu>>pre[hr])&1)) emit_storereg_sx(pre[hr],hr,hr);
+                  else emit_storereg(pre[hr],hr);
                 }
               }else{
                 if(!((uu>>(pre[hr]&63))&1) && !((is32>>(pre[hr]&63))&1)) {
@@ -5054,16 +5071,8 @@ static void wb_dirtys(signed char i_regmap[],uint64_t i_is32,uint64_t i_dirty)
       if(((i_regmap[hr]&63)>0)&&((i_regmap[hr]&63)<CSREG)) {
         if((i_dirty>>hr)&1) {
           if(i_regmap[hr]<64) {
-            emit_storereg(i_regmap[hr],hr);
-            if(((i_is32>>i_regmap[hr])&1)) {
-              #ifdef DESTRUCTIVE_WRITEBACK
-              emit_sarimm(hr,31,hr);
-              emit_storereg(i_regmap[hr]|64,hr);
-              #else
-              emit_sarimm(hr,31,HOST_TEMPREG);
-              emit_storereg(i_regmap[hr]|64,HOST_TEMPREG);
-              #endif
-            }
+            if(((i_is32>>i_regmap[hr])&1)) emit_storereg_sx(i_regmap[hr],hr,SX_TEMP);
+            else emit_storereg(i_regmap[hr],hr);
           }else{
             if(!((i_is32>>(i_regmap[hr]&63))&1)) {
               emit_storereg(i_regmap[hr],hr);
@@ -5087,16 +5096,8 @@ static void wb_needed_dirtys(signed char i_regmap[],uint64_t i_is32,uint64_t i_d
         if(i_regmap[hr]==regs[t].regmap_entry[hr] && ((regs[t].dirty>>hr)&1) && !(((i_is32&~regs[t].was32&~unneeded_reg_upper[t])>>(i_regmap[hr]&63))&1)) {
           if((i_dirty>>hr)&1) {
             if(i_regmap[hr]<64) {
-              emit_storereg(i_regmap[hr],hr);
-              if(((i_is32>>i_regmap[hr])&1)) {
-                #ifdef DESTRUCTIVE_WRITEBACK
-                emit_sarimm(hr,31,hr);
-                emit_storereg(i_regmap[hr]|64,hr);
-                #else
-                emit_sarimm(hr,31,HOST_TEMPREG);
-                emit_storereg(i_regmap[hr]|64,HOST_TEMPREG);
-                #endif
-              }
+              if(((i_is32>>i_regmap[hr])&1)) emit_storereg_sx(i_regmap[hr],hr,SX_TEMP);
+              else emit_storereg(i_regmap[hr],hr);
             }else{
               if(!((i_is32>>(i_regmap[hr]&63))&1)) {
                 emit_storereg(i_regmap[hr],hr);
@@ -5145,11 +5146,8 @@ static void wb_valid(signed char pre[],signed char entry[],u_int dirty_pre,u_int
         if(((reg&63)>0)&&((reg&63)<CSREG)) {
           if(((dirty_pre&~dirty)>>hr)&1) {
             if(reg<64) {
-              emit_storereg(reg,hr);
-              if( ((is32_pre&~uu)>>reg)&1 ) {
-                emit_sarimm(hr,31,HOST_TEMPREG);
-                emit_storereg(reg|64,HOST_TEMPREG);
-              }
+              if(((is32_pre&~uu)>>reg)&1) emit_storereg_sx(reg,hr,HOST_TEMPREG);
+              else emit_storereg(reg,hr);
             } else {
               emit_storereg(reg,hr);
             }
@@ -5170,11 +5168,8 @@ static void wb_register(signed char r,signed char regmap[],uint64_t dirty,uint64
       if((regmap[hr]&63)==r) {
         if((dirty>>hr)&1) {
           if(regmap[hr]<64) {
-            emit_storereg(r,hr);
-            if((is32>>regmap[hr])&1) {
-              emit_sarimm(hr,31,hr);
-              emit_storereg(r|64,hr);
-            }
+            if((is32>>regmap[hr])&1) emit_storereg_sx(r,hr,hr);
+            else emit_storereg(r,hr);
           }else{
             emit_storereg(r|64,hr);
           }
@@ -5198,16 +5193,8 @@ static void store_regs_bt(signed char i_regmap[],uint64_t i_is32,uint64_t i_dirt
             if((i_dirty>>hr)&1) {
               if(i_regmap[hr]<64) {
                 if(!((unneeded_reg[t]>>i_regmap[hr])&1)) {
-                  emit_storereg(i_regmap[hr],hr);
-                  if(((i_is32>>i_regmap[hr])&1) && !((unneeded_reg_upper[t]>>i_regmap[hr])&1)) {
-                    #ifdef DESTRUCTIVE_WRITEBACK
-                    emit_sarimm(hr,31,hr);
-                    emit_storereg(i_regmap[hr]|64,hr);
-                    #else
-                    emit_sarimm(hr,31,HOST_TEMPREG);
-                    emit_storereg(i_regmap[hr]|64,HOST_TEMPREG);
-                    #endif
-                  }
+                  if(((i_is32>>i_regmap[hr])&1) && !((unneeded_reg_upper[t]>>i_regmap[hr])&1)) emit_storereg_sx(i_regmap[hr],hr,SX_TEMP);
+                  else emit_storereg(i_regmap[hr],hr);
                 }
               }else{
                 if(!((i_is32>>(i_regmap[hr]&63))&1) && !((unneeded_reg_upper[t]>>(i_regmap[hr]&63))&1)) {
