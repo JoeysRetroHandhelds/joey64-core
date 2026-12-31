@@ -142,7 +142,7 @@ static void init_subframes_v1(musyx_t *musyx);
 static void init_subframes_v2(musyx_t *musyx);
 
 static uint32_t voice_stage(struct hle_t* hle, musyx_t *musyx,
-                            uint32_t voice_ptr, uint32_t last_sample_ptr);
+                            uint32_t voice_ptr, uint32_t last_sample_ptr, bool split_e50);
 
 static void dma_cat8(struct hle_t* hle, uint8_t *dst, uint32_t catsrc_ptr);
 static void dma_cat16(struct hle_t* hle, uint16_t *dst, uint32_t catsrc_ptr);
@@ -163,7 +163,8 @@ static void adpcm_predict_frame(int16_t *dst, const uint8_t *src,
 
 static void mix_voice_samples(struct hle_t* hle, musyx_t *musyx,
                               uint32_t voice_ptr, const int16_t *samples,
-                              unsigned segbase, unsigned offset, uint32_t last_sample_ptr);
+                              unsigned segbase, unsigned offset, uint32_t last_sample_ptr,
+                              bool split_e50);
 
 static void sfx_stage(struct hle_t* hle,
                       mix_sfx_with_main_subframes_t mix_sfx_with_main_subframes,
@@ -205,6 +206,9 @@ void musyx_v1_task(struct hle_t* hle)
     uint32_t sfd_count = *dmem_u32(hle, TASK_DATA_SIZE);
     uint32_t state_ptr;
     musyx_t musyx;
+    /* The first release has VADD v19,v19,v21[3] and VADDC v18,v18,v20[3] where later
+     * ones have VADDC and VADD. */
+    const bool split_e50 = *dram_u32(hle, *dmem_u32(hle, TASK_UCODE) + 0x51c) == 0x4b759cd0;
 
     HleVerboseMessage(hle->user_defined,
                       "musyx_v1_task: *data=%x, #SF=%d",
@@ -233,7 +237,7 @@ void musyx_v1_task(struct hle_t* hle)
         init_subframes_v1(&musyx);
 
         /* active voices get mixed into L,R,cc0,e50 subframes (optional) */
-        output_ptr = voice_stage(hle, &musyx, voice_ptr, last_sample_ptr);
+        output_ptr = voice_stage(hle, &musyx, voice_ptr, last_sample_ptr, split_e50);
 
         /* apply delay-based effects (optional) */
         sfx_stage(hle, mix_sfx_with_main_subframes_v1,
@@ -310,7 +314,7 @@ void musyx_v2_task(struct hle_t* hle)
         }
 
         /* active voices get mixed into L,R,cc0,e50 subframes (optional) */
-        output_ptr = voice_stage(hle, &musyx, voice_ptr, last_sample_ptr);
+        output_ptr = voice_stage(hle, &musyx, voice_ptr, last_sample_ptr, false);
 
         /* apply delay-based effects (optional) */
         sfx_stage(hle, mix_sfx_with_main_subframes_v2,
@@ -456,7 +460,7 @@ static void init_subframes_v2(musyx_t *musyx)
 
 /* Process voices, and returns interleaved subframe destination address */
 static uint32_t voice_stage(struct hle_t* hle, musyx_t *musyx,
-                            uint32_t voice_ptr, uint32_t last_sample_ptr)
+                            uint32_t voice_ptr, uint32_t last_sample_ptr, bool split_e50)
 {
     uint32_t output_ptr;
     int i = 0;
@@ -482,7 +486,7 @@ static uint32_t voice_stage(struct hle_t* hle, musyx_t *musyx,
 
             /* mix them with each internal subframes */
             mix_voice_samples(hle, musyx, voice_ptr, samples, segbase, offset,
-                              last_sample_ptr + i * 8);
+                              last_sample_ptr + i * 8, split_e50);
 
             /* check break condition */
             output_ptr = *dram_u32(hle, voice_ptr + VOICE_INTERLEAVED_PTR);
@@ -668,7 +672,8 @@ static void adpcm_predict_frame(int16_t *dst, const uint8_t *src,
 
 static void mix_voice_samples(struct hle_t* hle, musyx_t *musyx,
                               uint32_t voice_ptr, const int16_t *samples,
-                              unsigned segbase, unsigned offset, uint32_t last_sample_ptr)
+                              unsigned segbase, unsigned offset, uint32_t last_sample_ptr,
+                              bool split_e50)
 {
     int i, k;
 
@@ -695,6 +700,7 @@ static void mix_voice_samples(struct hle_t* hle, musyx_t *musyx,
     int32_t  v4_env_step[4];
     int16_t *v4_dst[4];
     int16_t  v4[4];
+    uint32_t lanes[8];
 
     dram_load_u32(hle, (uint32_t *)v4_env,      voice_ptr + VOICE_ENV_BEGIN, 4);
     dram_load_u32(hle, (uint32_t *)v4_env_step, voice_ptr + VOICE_ENV_STEP,  4);
@@ -718,6 +724,11 @@ static void mix_voice_samples(struct hle_t* hle, musyx_t *musyx,
                       v4_env[0],      v4_env[1],      v4_env[2],      v4_env[3],
                       v4_env_step[0], v4_env_step[1], v4_env_step[2], v4_env_step[3]);
 
+    if (split_e50) {
+        for (k = 0; k < 8; ++k)
+            lanes[k] = v4_env[3] + k * v4_env_step[3];
+    }
+
     for (i = 0; i < SUBFRAME_SIZE; ++i) {
         /* update sample and lut pointers and then pitch_accu */
         const int16_t *lut = (RESAMPLE_LUT + ((pitch_accu & 0xfc00) >> 8));
@@ -738,6 +749,14 @@ static void mix_voice_samples(struct hle_t* hle, musyx_t *musyx,
 
         for (k = 0; k < 4; ++k) {
             /* envmix */
+            if (k == 3 && split_e50) {
+                /* The fraction of each lane saturates and never carries into the integer. */
+                uint32_t step = (uint32_t)v4_env_step[3] << 3;
+                uint32_t *lane = &lanes[i & 7];
+                v4_env[3] = *lane;
+                *lane = (((*lane >> 16) + (step >> 16)) << 16) |
+                        (uint16_t)clamp_s16((int16_t)*lane + (int16_t)step);
+            }
             int32_t accu = vmulf(v, (int16_t)(v4_env[k] >> 16));
             v4[k] = clamp_s16(accu);
             *(v4_dst[k]) = clamp_s16(accu + *(v4_dst[k]));
