@@ -23,6 +23,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "alist.h"
 #include "common.h"
@@ -46,6 +47,16 @@ static void UNKNOWN(struct hle_t* hle, uint32_t w1, uint32_t w2)
                    acmd, w1, w2);
 }
 
+
+/* The add mixer uses VADDC v31,v31,v31 before its first VADD. The first eight
+ * sums consume the high bits of v31, including values left by a preceding
+ * task. ADPCM and MIXER load the constants at DMEM 0, RESAMPLE leaves a vector
+ * of ones and FILTER seven zeros and its first coefficient. */
+static void load_constants(struct hle_t* hle)
+{
+    uint32_t data = *dmem_u32(hle, TASK_UCODE_DATA);
+    dram_load_u16(hle, hle->alist_nead.v31, data, 8);
+}
 
 static void SPNOOP(struct hle_t* UNUSED(hle), uint32_t UNUSED(w1), uint32_t UNUSED(w2))
 {
@@ -76,6 +87,7 @@ static void ADPCM(struct hle_t* hle, uint32_t w1, uint32_t w2)
     uint8_t  flags   = (w1 >> 16);
     uint32_t address = (w2 & 0xffffff);
 
+    load_constants(hle);
     alist_adpcm(
             hle,
             flags & 0x1,
@@ -98,7 +110,7 @@ static void CLEARBUFF(struct hle_t* hle, uint32_t w1, uint32_t w2)
     if (count == 0)
         return;
 
-    alist_clear(hle, dmem, count);
+    alist_clear(hle, dmem, align(count, 16));
 }
 
 static void LOADBUFF(struct hle_t* hle, uint32_t w1, uint32_t w2)
@@ -126,7 +138,8 @@ static void MIXER(struct hle_t* hle, uint32_t w1, uint32_t w2)
     uint16_t dmemi = (w2 >> 16);
     uint16_t dmemo = w2;
 
-    alist_mix(hle, dmemo, dmemi, count, gain);
+    load_constants(hle);
+    alist_mix(hle, dmemo, dmemi, count ? align(count, 32) : 32, gain);
 }
 
 
@@ -139,12 +152,15 @@ static void RESAMPLE(struct hle_t* hle, uint32_t w1, uint32_t w2)
     alist_resample(
             hle,
             flags & 0x1,
-            false,          /* TODO: check which ABI supports it */
+            flags & 0x6,
             hle->alist_nead.out,
             hle->alist_nead.in,
             (hle->alist_nead.count + 0xf) & ~0xf,
             pitch << 1,
             address);
+
+    for (unsigned i = 0; i < 8; i++)
+        hle->alist_nead.v31[i] = 1;
 }
 
 static void RESAMPLE_ZOH(struct hle_t* hle, uint32_t w1, uint32_t w2)
@@ -170,7 +186,19 @@ static void DMEMMOVE(struct hle_t* hle, uint32_t w1, uint32_t w2)
     if (count == 0)
         return;
 
-    alist_move(hle, dmemo, dmemi, (count + 3) & ~3);
+    alist_move16(hle, dmemo, dmemi, align(count, 16));
+}
+
+/* Later lists copy the remainder by samples. */
+static void DMEMMOVE_EXACT(struct hle_t* hle, uint32_t w1, uint32_t w2)
+{
+    uint16_t dmemi = w1;
+    uint16_t dmemo = (w2 >> 16);
+    uint16_t count = w2;
+    uint16_t blocks = count & ~15;
+
+    alist_move16(hle, dmemo, dmemi, blocks);
+    alist_move(hle, dmemo + blocks, dmemi + blocks, align(count & 15, 2));
 }
 
 static void ENVSETUP1_MK(struct hle_t* hle, uint32_t w1, uint32_t w2)
@@ -216,7 +244,7 @@ static void ENVMIXER_MK(struct hle_t* hle, uint32_t w1, uint32_t w2)
             false,  /* unsupported by this ucode */
             dmem_dl, dmem_dr,
             dmem_wl, dmem_wr,
-            dmemi, count,
+            dmemi, count ? count : 8,
             hle->alist_nead.env_values,
             hle->alist_nead.env_steps,
             xors);
@@ -244,7 +272,7 @@ static void envmixer(struct hle_t* hle, uint32_t w1, uint32_t w2, bool early)
             swap_wet_LR,
             dmem_dl, dmem_dr,
             dmem_wl, dmem_wr,
-            dmemi, count,
+            dmemi, count ? align(count, 16) : 16,
             hle->alist_nead.env_values,
             hle->alist_nead.env_steps,
             xors);
@@ -267,7 +295,7 @@ static void DUPLICATE(struct hle_t* hle, uint32_t w1, uint32_t w2)
     uint16_t dmemi = w1;
     uint16_t dmemo = (w2 >> 16);
 
-    alist_repeat64(hle, dmemo, dmemi, count);
+    alist_repeat64(hle, dmemo, dmemi, count ? count : 1);
 }
 
 static void INTERL(struct hle_t* hle, uint32_t w1, uint32_t w2)
@@ -276,7 +304,7 @@ static void INTERL(struct hle_t* hle, uint32_t w1, uint32_t w2)
     uint16_t dmemi = (w2 >> 16);
     uint16_t dmemo = w2;
 
-    alist_copy_every_other_sample(hle, dmemo, dmemi, count);
+    alist_copy_every_other_sample(hle, dmemo, dmemi, count ? align(count, 8) : 8);
 }
 
 static void INTERLEAVE_MK(struct hle_t* hle, uint32_t UNUSED(w1), uint32_t w2)
@@ -305,34 +333,58 @@ static void ADDMIXER(struct hle_t* hle, uint32_t w1, uint32_t w2)
     uint16_t count = (w1 >> 12) & 0xff0;
     uint16_t dmemi = (w2 >> 16);
     uint16_t dmemo = w2;
+    uint16_t *v31 = hle->alist_nead.v31;
 
-    alist_add(hle, dmemo, dmemi, count, NULL);
+    alist_add(hle, dmemo, dmemi, count ? align(count, 64) : 64, v31);
+    for (unsigned i = 0; i < 8; i++)
+        v31[i] <<= 1;
 }
 
 static void HILOGAIN(struct hle_t* hle, uint32_t w1, uint32_t w2)
 {
-    int8_t   gain  = (w1 >> 16); /* Q4.4 signed */
-    uint16_t count = w1 & 0xfff;
+    uint8_t  gain  = (w1 >> 16); /* Q4.4 */
+    uint16_t count = w1;
     uint16_t dmem  = (w2 >> 16);
 
-    alist_multQ44(hle, dmem, count, gain);
+    alist_multQ44(hle, dmem, count ? align(count, 32) : 32, gain);
+}
+
+static void MULT_TABLE(struct hle_t* hle, uint32_t w1, uint32_t w2)
+{
+    uint16_t count = w1;
+    uint16_t dmem  = (w2 >> 16);
+    uint16_t table = (uint16_t)w2 + ((w1 >> 16) & 0xff);
+
+    alist_mult_table(hle, dmem, table, count ? align(count, 64) : 64);
+}
+
+static void filter(struct hle_t* hle, uint32_t w1, uint32_t w2, bool smooth)
+{
+    uint8_t  flags   = (w1 >> 16);
+    uint32_t address = (w2 & 0xffffff);
+    int16_t *h = hle->alist_nead.filter_table;
+
+    if (flags > 1) {
+        hle->alist_nead.filter_count = w1;
+        dram_load_u16(hle, (uint16_t*)h, address & ~7, 8);
+    }
+    else {
+        alist_filter(hle, flags != 0, smooth, w1, hle->alist_nead.filter_count, h, address);
+
+        memset(hle->alist_nead.v31, 0, sizeof(hle->alist_nead.v31));
+        hle->alist_nead.v31[7] = h[0];
+    }
 }
 
 static void FILTER(struct hle_t* hle, uint32_t w1, uint32_t w2)
 {
-    uint8_t  flags   = (w1 >> 16);
-    uint32_t address = (w2 & 0xffffff);
+    filter(hle, w1, w2, true);
+}
 
-    if (flags > 1) {
-        hle->alist_nead.filter_count          = w1;
-        hle->alist_nead.filter_lut_address[0] = address; /* t6 */
-    }
-    else {
-        uint16_t dmem = w1;
-
-        hle->alist_nead.filter_lut_address[1] = address + 0x10; /* t5 */
-        alist_filter(hle, dmem, hle->alist_nead.filter_count, address, hle->alist_nead.filter_lut_address);
-    }
+/* This list keeps only the input history and uses the coefficients as they are. */
+static void FILTER_WRJ(struct hle_t* hle, uint32_t w1, uint32_t w2)
+{
+    filter(hle, w1, w2, false);
 }
 
 static void SEGMENT(struct hle_t* UNUSED(hle), uint32_t UNUSED(w1), uint32_t UNUSED(w2))
@@ -358,6 +410,8 @@ static void POLEF(struct hle_t* hle, uint32_t w1, uint32_t w2)
     if (hle->alist_nead.count == 0)
         return;
 
+    load_constants(hle);
+    hle->alist_nead.v31[5] = gain;
     alist_polef(
             hle,
             flags & A_INIT,
@@ -387,53 +441,16 @@ void alist_process_nead_mk(struct hle_t* hle)
     rsp_break(hle, SP_STATUS_TASKDONE);
 }
 
-/* This command list uses VADDC v31,v31,v31 before its first VADD. The
- * first eight sums consume the high bits of v31, including values left
- * by a preceding task. ADPCM and MIXER load the constants at DMEM 0.
- * RESAMPLE leaves a vector of ones. */
-static void load_sf_constants(struct hle_t* hle)
-{
-    uint32_t data = *dmem_u32(hle, TASK_UCODE_DATA);
-    dram_load_u16(hle, hle->alist_nead.v31, data, 8);
-}
-
-static void ADPCM_SF(struct hle_t* hle, uint32_t w1, uint32_t w2)
-{
-    load_sf_constants(hle);
-    ADPCM(hle, w1, w2);
-}
-
-static void MIXER_SF(struct hle_t* hle, uint32_t w1, uint32_t w2)
-{
-    load_sf_constants(hle);
-    MIXER(hle, w1, w2);
-}
-
-static void RESAMPLE_SF(struct hle_t* hle, uint32_t w1, uint32_t w2)
-{
-    RESAMPLE(hle, w1, w2);
-    for (unsigned i = 0; i < 8; i++)
-        hle->alist_nead.v31[i] = 1;
-}
-
-static void ADDMIXER_SF(struct hle_t* hle, uint32_t w1, uint32_t w2)
-{
-    uint16_t *v31 = hle->alist_nead.v31;
-    alist_add(hle, (uint16_t)w2, w2 >> 16, (w1 >> 12) & 0xff0, v31);
-    for (unsigned i = 0; i < 8; i++)
-        v31[i] <<= 1;
-}
-
 void alist_process_nead_sf(struct hle_t* hle)
 {
     static const acmd_callback_t ABI[0x20] = {
-        SPNOOP,         ADPCM_SF,       CLEARBUFF,      SPNOOP,
-        ADDMIXER_SF,    RESAMPLE_SF,    RESAMPLE_ZOH,   SPNOOP,
+        SPNOOP,         ADPCM,          CLEARBUFF,      SPNOOP,
+        ADDMIXER,       RESAMPLE,       RESAMPLE_ZOH,   SPNOOP,
         SETBUFF,        SPNOOP,         DMEMMOVE,       LOADADPCM,
-        MIXER_SF,       INTERLEAVE_MK,  POLEF,          SETLOOP,
+        MIXER,          INTERLEAVE_MK,  POLEF,          SETLOOP,
         NEAD_16,        INTERL,         ENVSETUP1,      ENVMIXER_EARLY,
         LOADBUFF,       SAVEBUFF,       ENVSETUP2,      SPNOOP,
-        HILOGAIN,       UNKNOWN,        DUPLICATE,      SPNOOP,
+        HILOGAIN,       MULT_TABLE,     DUPLICATE,      SPNOOP,
         SPNOOP,         SPNOOP,         SPNOOP,         SPNOOP
     };
 
@@ -444,13 +461,13 @@ void alist_process_nead_sf(struct hle_t* hle)
 void alist_process_nead_sfj(struct hle_t* hle)
 {
     static const acmd_callback_t ABI[0x20] = {
-        SPNOOP,         ADPCM_SF,       CLEARBUFF,      SPNOOP,
-        ADDMIXER_SF,    RESAMPLE_SF,    RESAMPLE_ZOH,   SPNOOP,
+        SPNOOP,         ADPCM,          CLEARBUFF,      SPNOOP,
+        ADDMIXER,       RESAMPLE,       RESAMPLE_ZOH,   SPNOOP,
         SETBUFF,        SPNOOP,         DMEMMOVE,       LOADADPCM,
-        MIXER_SF,       INTERLEAVE_MK,  POLEF,          SETLOOP,
+        MIXER,          INTERLEAVE_MK,  POLEF,          SETLOOP,
         NEAD_16,        INTERL,         ENVSETUP1,      ENVMIXER_EARLY,
         LOADBUFF,       SAVEBUFF,       ENVSETUP2,      UNKNOWN,
-        HILOGAIN,       UNKNOWN,        DUPLICATE,      SPNOOP,
+        HILOGAIN,       MULT_TABLE,     DUPLICATE,      SPNOOP,
         SPNOOP,         SPNOOP,         SPNOOP,         SPNOOP
     };
 
@@ -484,7 +501,7 @@ void alist_process_nead_wrjb(struct hle_t* hle)
         MIXER,          INTERLEAVE,     SPNOOP,         SETLOOP,
         NEAD_16,        INTERL,         ENVSETUP1,      ENVMIXER_EARLY,
         LOADBUFF,       SAVEBUFF,       ENVSETUP2,      UNKNOWN,
-        HILOGAIN,       UNKNOWN,        DUPLICATE,      FILTER,
+        HILOGAIN,       MULT_TABLE,     DUPLICATE,      FILTER_WRJ,
         SPNOOP,         SPNOOP,         SPNOOP,         SPNOOP
     };
 
@@ -542,7 +559,7 @@ void alist_process_nead_mm(struct hle_t* hle)
     static const acmd_callback_t ABI[0x18] = {
         UNKNOWN,        ADPCM,          CLEARBUFF,      SPNOOP,
         ADDMIXER,       RESAMPLE,       RESAMPLE_ZOH,   FILTER,
-        SETBUFF,        DUPLICATE,      DMEMMOVE,       LOADADPCM,
+        SETBUFF,        DUPLICATE,      DMEMMOVE_EXACT, LOADADPCM,
         MIXER,          INTERLEAVE,     HILOGAIN,       SETLOOP,
         NEAD_16,        INTERL,         ENVSETUP1,      ENVMIXER,
         LOADBUFF,       SAVEBUFF,       ENVSETUP2,      UNKNOWN
@@ -557,7 +574,7 @@ void alist_process_nead_mmb(struct hle_t* hle)
     static const acmd_callback_t ABI[0x18] = {
         SPNOOP,         ADPCM,          CLEARBUFF,      SPNOOP,
         ADDMIXER,       RESAMPLE,       RESAMPLE_ZOH,   FILTER,
-        SETBUFF,        DUPLICATE,      DMEMMOVE,       LOADADPCM,
+        SETBUFF,        DUPLICATE,      DMEMMOVE_EXACT, LOADADPCM,
         MIXER,          INTERLEAVE,     HILOGAIN,       SETLOOP,
         NEAD_16,        INTERL,         ENVSETUP1,      ENVMIXER,
         LOADBUFF,       SAVEBUFF,       ENVSETUP2,      UNKNOWN
@@ -572,7 +589,7 @@ void alist_process_nead_ac(struct hle_t* hle)
     static const acmd_callback_t ABI[0x18] = {
         UNKNOWN,        ADPCM,          CLEARBUFF,      SPNOOP,
         ADDMIXER,       RESAMPLE,       RESAMPLE_ZOH,   FILTER,
-        SETBUFF,        DUPLICATE,      DMEMMOVE,       LOADADPCM,
+        SETBUFF,        DUPLICATE,      DMEMMOVE_EXACT, LOADADPCM,
         MIXER,          INTERLEAVE,     HILOGAIN,       SETLOOP,
         NEAD_16,        INTERL,         ENVSETUP1,      ENVMIXER,
         LOADBUFF,       SAVEBUFF,       ENVSETUP2,      UNKNOWN

@@ -37,6 +37,7 @@ void alist_clear(struct hle_t* hle, uint16_t dmem, uint16_t count);
 void alist_load(struct hle_t* hle, uint16_t dmem, uint32_t address, uint16_t count);
 void alist_save(struct hle_t* hle, uint16_t dmem, uint32_t address, uint16_t count);
 void alist_move(struct hle_t* hle, uint16_t dmemo, uint16_t dmemi, uint16_t count);
+void alist_move16(struct hle_t* hle, uint16_t dmemo, uint16_t dmemi, uint16_t count);
 void alist_copy_every_other_sample(struct hle_t* hle, uint16_t dmemo, uint16_t dmemi, uint16_t count);
 void alist_repeat64(struct hle_t* hle, uint16_t dmemo, uint16_t dmemi, uint8_t count);
 void alist_copy_blocks(struct hle_t* hle, uint16_t dmemo, uint16_t dmemi, uint16_t block_size, uint8_t count);
@@ -94,7 +95,8 @@ void alist_envmix_nead(
         const int16_t *xors);
 
 void alist_mix(struct hle_t* hle, uint16_t dmemo, uint16_t dmemi, uint16_t count, int16_t gain);
-void alist_multQ44(struct hle_t* hle, uint16_t dmem, uint16_t count, int8_t gain);
+void alist_multQ44(struct hle_t* hle, uint16_t dmem, uint16_t count, uint8_t gain);
+void alist_mult_table(struct hle_t* hle, uint16_t dmem, uint16_t dmemt, uint16_t count);
 void alist_add(struct hle_t* hle, uint16_t dmemo, uint16_t dmemi, uint16_t count, const uint16_t *carry);
 
 void alist_adpcm(
@@ -113,7 +115,7 @@ void alist_adpcm(
 void alist_resample(
         struct hle_t* hle, 
         bool init,
-        bool flag2,
+        unsigned history,
         uint16_t dmemo, uint16_t dmemi, uint16_t count,
         uint32_t pitch, uint32_t address);
 
@@ -127,10 +129,12 @@ void alist_resample_zoh(
 
 void alist_filter(
         struct hle_t* hle,
+        bool init,
+        bool smooth,
         uint16_t dmem,
         uint16_t count,
-        uint32_t address,
-        const uint32_t* lut_address);
+        int16_t* h,
+        uint32_t address);
 
 void alist_polef(
         struct hle_t* hle,
