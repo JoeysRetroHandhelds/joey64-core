@@ -633,19 +633,24 @@ void alist_resample_zoh(
         uint32_t pitch,
         uint32_t pitch_accu)
 {
-    uint16_t ipos = dmemi >> 1;
+    /* The position is a byte address in 16.16 and moves by four times the pitch. Four samples
+     * are read before they are written. */
+    uint32_t pos  = ((uint32_t)dmemi << 16) | (pitch_accu & 0xffff);
     uint16_t opos = dmemo >> 1;
-    count >>= 1;
+    int left = count;
 
-    while(count != 0) {
+    do {
+        int16_t x[4];
 
-        *sample(hle, opos++) = *sample(hle, ipos);
+        for (unsigned i = 0; i < 4; ++i) {
+            x[i] = *sample(hle, pos >> 17);
+            pos += pitch << 1;
+        }
+        for (unsigned i = 0; i < 4; ++i)
+            *sample(hle, opos++) = x[i];
 
-        pitch_accu += pitch;
-        ipos += (pitch_accu >> 16);
-        pitch_accu &= 0xffff;
-        --count;
-    }
+        left -= 8;
+    } while (left > 0);
 }
 
 typedef unsigned int (*adpcm_predict_frame_t)(struct hle_t* hle,
@@ -845,7 +850,7 @@ void alist_polef(
             accu += (int64_t)h1[i]*l1 + (int64_t)h2_before[i]*l2;
             for (unsigned k = 0; k < i; ++k)
                 accu += (int32_t)h2[i - 1 - k] * frame[k];
-            accu >>= 14;
+            accu = (int32_t)accu >> 14; /* only the sum's low 32 bits are kept */
             dst[i^S] = (accu > 32767) ? 32767 : (accu < -32768) ? -32768 : accu;
         }
 
