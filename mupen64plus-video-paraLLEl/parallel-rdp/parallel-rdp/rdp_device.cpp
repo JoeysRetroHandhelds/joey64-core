@@ -481,6 +481,20 @@ void CommandProcessor::init_renderer()
 		else
 			LOGI("texel data: not used (the GPU has 16-bit storage)\n");
 	}
+	// The combiner's inputs sign-extended only where that can change them (joey/sign_source_shaders.py), at 1x on the
+	// GPUs it was measured faster on. The same bindings, and the same pictures. N64_RDP_SIGN_SOURCE=0 leaves it off.
+	if (const int sign = factor.up() || group < 0 ? -1 : sign_source_module(device.get_gpu_properties().vendorID,
+	                                                          device.get_gpu_properties().deviceName, group); sign >= 0)
+	{
+		auto sl = shader_bank->rasterizer->get_shader(Vulkan::ShaderStage::Compute)->get_layout();
+		size_t size = 0;
+		const std::vector<uint32_t> code = sign_source_code(sign, size);
+		auto *r = code.empty() ? nullptr : device.request_program(code.data(), size, &sl);
+		const bool ok = r && r->get_shader(Vulkan::ShaderStage::Compute)->get_module();
+		if (ok)
+			shader_bank->rasterizer = r;
+		LOGI("combiner sign extension at the source: %s (module %d)\n", ok ? "on" : "failed, stock kept", sign);
+	}
 	renderer.set_shader_bank(shader_bank.get());
 	renderer.set_single_bank(group);
 	if (factor.any())

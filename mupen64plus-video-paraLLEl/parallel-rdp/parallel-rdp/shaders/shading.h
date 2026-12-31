@@ -439,7 +439,7 @@ bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded)
 	{
 		CombinerInputs combined_inputs =
 				CombinerInputs(derived.constant_muladd0, derived.constant_mulsub0, derived.constant_mul0, derived.constant_add0,
-				               shade, u8x4(0), texel0, texel1, lod_frac, noise_get_combiner());
+				               shade, u8x4(0), texel0, texel1, lod_frac, noise_get_combiner() SIGN_CONVERTED);
 
 		combined_inputs.combined = combiner_cycle0(combined_inputs,
 		                                           combiner_inputs_rgb0,
@@ -478,7 +478,7 @@ bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded)
 	{
 		CombinerInputs combined_inputs =
 				CombinerInputs(derived.constant_muladd1, derived.constant_mulsub1, derived.constant_mul1, derived.constant_add1,
-				               shade, u8x4(0), texel0, texel1, lod_frac, noise_get_combiner());
+				               shade, u8x4(0), texel0, texel1, lod_frac, noise_get_combiner() SIGN_CONVERTED);
 
 		combined = u8x4(combiner_cycle1(combined_inputs,
 		                                combiner_inputs_rgb1,

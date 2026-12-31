@@ -25,6 +25,33 @@ struct AnyModule
 #include "../../joey/fine_dither.inc"
 #include "../../joey/simple_blend.inc"
 #include "../../joey/depth_skip.inc"
+#include "../../joey/sign_source.inc"
+
+// Which sign_source.inc module takes the 1x rasterizer's place, or -1. [group]: the rasterizer in use (any_scale.py's
+// order): 1 small arithmetic with 16-bit storage, 6 small arithmetic reading texel buffers.
+static int sign_source_module(uint32_t vendor, const char *name, int group)
+{
+	const char *e = getenv("N64_RDP_SIGN_SOURCE");
+	if (e && e[0] == '0')
+		return -1;
+	if (group == 1 && vendor == 0x13b5 && !strncmp(name, "Mali-G52", 8) && (!name[8] || name[8] == ' '))
+		return 0;
+	const int adreno = vendor == 0x5143 ? joey_adreno_model(name) : 0;
+	return group == 6 && (adreno == 610 || adreno == 613) ? 1 : -1;
+}
+
+static std::vector<uint32_t> sign_source_code(int module, size_t &size)
+{
+	std::vector<uint32_t> all(sign_source_size / 4);
+	if (ZSTD_decompress(all.data(), sign_source_size, sign_source_packed, sign_source_packed_size) != sign_source_size)
+	{
+		LOGE("The sign extension modules don't unpack.\n");
+		return {};
+	}
+	const auto &m = sign_source_modules[module];
+	size = m.size;
+	return std::vector<uint32_t>(all.begin() + m.word, all.begin() + m.word + m.size / 4);
+}
 
 static const uint32_t *any_code()
 {

@@ -30,6 +30,13 @@ ivec4 special_expand(ivec4 value)
 	return bitfieldExtract(value - 0x80, 0, 9) + 0x80;
 }
 
+#if SIGN_AT_SOURCE
+int special_expand(int value)
+{
+	return bitfieldExtract(value - 0x80, 0, 9) + 0x80;
+}
+
+#endif
 ivec3 special_expand(ivec3 value)
 {
 	// Special sign-extend without explicit clamp.
@@ -38,6 +45,7 @@ ivec3 special_expand(ivec3 value)
 
 i16x4 combiner_equation(ivec4 a, ivec4 b, ivec4 c, ivec4 d)
 {
+#if !SIGN_AT_SOURCE
 	// Sign-extend multiplier to 9 bits.
 	c = bitfieldExtract(c, 0, 9);
 
@@ -46,6 +54,7 @@ i16x4 combiner_equation(ivec4 a, ivec4 b, ivec4 c, ivec4 d)
 	b = special_expand(b);
 	d = special_expand(d);
 
+#endif
 	ivec4 color = (a - b) * c;
 	color += 0x80;
 	return i16x4(color >> 8) + i16x4(d);
@@ -74,7 +83,31 @@ struct CombinerInputs
 	i16x4 texel1;
 	i16 lod_frac;
 	i16 noise;
+#if SIGN_AT_SOURCE
+	bool converted_texels; // texels come from the color conversion and may leave [-128, 383]
+#endif
 };
+
+// SIGN_AT_SOURCE=1 (joey/sign_source_shaders.py) sign-extends an input where it is selected, and only one that can leave
+// the range in which the extension changes nothing: -128 to 383 for a, b and d, -256 to 255 for the multiplier c.
+// Shade, constants and filtered texels never do.
+#if SIGN_AT_SOURCE
+#define SIGN_ABD3(v) special_expand(ivec3(v))
+#define SIGN_ABD1(v) special_expand(int(v))
+#define SIGN_C3(v) bitfieldExtract(ivec3(v), 0, 9)
+#define SIGN_C1(v) bitfieldExtract(int(v), 0, 9)
+#define SIGN_ABD_TEXEL(v) if (inputs.converted_texels) v = special_expand(v);
+#define SIGN_C_TEXEL(v) if (inputs.converted_texels) v = bitfieldExtract(v, 0, 9);
+#define SIGN_CONVERTED , convert_one || !bilerp0 || !bilerp1 // shade_pixel()'s, for converted_texels
+#else
+#define SIGN_ABD3(v) v
+#define SIGN_ABD1(v) v
+#define SIGN_C3(v) v
+#define SIGN_C1(v) v
+#define SIGN_ABD_TEXEL(v)
+#define SIGN_C_TEXEL(v)
+#define SIGN_CONVERTED
+#endif
 
 const int RGB_MULADD_COMBINED = 0;
 const int RGB_MULADD_TEXEL0 = 1;
@@ -122,11 +155,11 @@ ivec4 select_muladd(CombinerInputs inputs, int selector_rgb, int selector_alpha)
 	ivec3 res;
 	switch (selector_rgb)
 	{
-	case RGB_MULADD_COMBINED: res = inputs.combined.rgb; break;
-	case RGB_MULADD_TEXEL0: res = inputs.texel0.rgb; break;
-	case RGB_MULADD_TEXEL1: res = inputs.texel1.rgb; break;
+	case RGB_MULADD_COMBINED: res = SIGN_ABD3(inputs.combined.rgb); break;
+	case RGB_MULADD_TEXEL0: res = inputs.texel0.rgb; SIGN_ABD_TEXEL(res) break;
+	case RGB_MULADD_TEXEL1: res = inputs.texel1.rgb; SIGN_ABD_TEXEL(res) break;
 	case RGB_MULADD_SHADE: res = inputs.shade.rgb; break;
-	case RGB_MULADD_NOISE: res = ivec3(inputs.noise); break;
+	case RGB_MULADD_NOISE: res = ivec3(SIGN_ABD1(inputs.noise)); break;
 	case RGB_MULADD_ONE: res = ivec3(0x100); break;
 	default: res = inputs.constant_muladd.rgb; break;
 	}
@@ -134,9 +167,9 @@ ivec4 select_muladd(CombinerInputs inputs, int selector_rgb, int selector_alpha)
 	int alpha;
 	switch (selector_alpha)
 	{
-	case ALPHA_ADDSUB_COMBINED: alpha = inputs.combined.a; break;
-	case ALPHA_ADDSUB_TEXEL0_ALPHA: alpha = inputs.texel0.a; break;
-	case ALPHA_ADDSUB_TEXEL1_ALPHA: alpha = inputs.texel1.a; break;
+	case ALPHA_ADDSUB_COMBINED: alpha = SIGN_ABD1(inputs.combined.a); break;
+	case ALPHA_ADDSUB_TEXEL0_ALPHA: alpha = inputs.texel0.a; SIGN_ABD_TEXEL(alpha) break;
+	case ALPHA_ADDSUB_TEXEL1_ALPHA: alpha = inputs.texel1.a; SIGN_ABD_TEXEL(alpha) break;
 	case ALPHA_ADDSUB_SHADE_ALPHA: alpha = inputs.shade.a; break;
 	case ALPHA_ADDSUB_ONE: alpha = 0x100; break;
 	default: alpha = inputs.constant_muladd.a; break;
@@ -149,20 +182,20 @@ ivec4 select_mulsub(CombinerInputs inputs, int selector_rgb, int selector_alpha)
 	ivec3 res;
 	switch (selector_rgb)
 	{
-	case RGB_MULSUB_COMBINED: res = inputs.combined.rgb; break;
-	case RGB_MULSUB_TEXEL0: res = inputs.texel0.rgb; break;
-	case RGB_MULSUB_TEXEL1: res = inputs.texel1.rgb; break;
+	case RGB_MULSUB_COMBINED: res = SIGN_ABD3(inputs.combined.rgb); break;
+	case RGB_MULSUB_TEXEL0: res = inputs.texel0.rgb; SIGN_ABD_TEXEL(res) break;
+	case RGB_MULSUB_TEXEL1: res = inputs.texel1.rgb; SIGN_ABD_TEXEL(res) break;
 	case RGB_MULSUB_SHADE: res = inputs.shade.rgb; break;
-	case RGB_MULSUB_K4: res = ivec3((int(inputs.constant_mulsub.g) << 8) | inputs.constant_mulsub.b); break;
+	case RGB_MULSUB_K4: res = ivec3(SIGN_ABD1((int(inputs.constant_mulsub.g) << 8) | inputs.constant_mulsub.b)); break;
 	default: res = inputs.constant_mulsub.rgb; break;
 	}
 
 	int alpha;
 	switch (selector_alpha)
 	{
-	case ALPHA_ADDSUB_COMBINED: alpha = inputs.combined.a; break;
-	case ALPHA_ADDSUB_TEXEL0_ALPHA: alpha = inputs.texel0.a; break;
-	case ALPHA_ADDSUB_TEXEL1_ALPHA: alpha = inputs.texel1.a; break;
+	case ALPHA_ADDSUB_COMBINED: alpha = SIGN_ABD1(inputs.combined.a); break;
+	case ALPHA_ADDSUB_TEXEL0_ALPHA: alpha = inputs.texel0.a; SIGN_ABD_TEXEL(alpha) break;
+	case ALPHA_ADDSUB_TEXEL1_ALPHA: alpha = inputs.texel1.a; SIGN_ABD_TEXEL(alpha) break;
 	case ALPHA_ADDSUB_SHADE_ALPHA: alpha = inputs.shade.a; break;
 	case ALPHA_ADDSUB_ONE: alpha = 0x100; break;
 	default: alpha = inputs.constant_mulsub.a; break;
@@ -175,25 +208,25 @@ ivec4 select_mul(CombinerInputs inputs, int selector_rgb, int selector_alpha)
 	ivec3 res;
 	switch (selector_rgb)
 	{
-	case RGB_MUL_COMBINED: res = inputs.combined.rgb; break;
-	case RGB_MUL_COMBINED_ALPHA: res = inputs.combined.aaa; break;
-	case RGB_MUL_TEXEL0: res = inputs.texel0.rgb; break;
-	case RGB_MUL_TEXEL1: res = inputs.texel1.rgb; break;
+	case RGB_MUL_COMBINED: res = SIGN_C3(inputs.combined.rgb); break;
+	case RGB_MUL_COMBINED_ALPHA: res = SIGN_C3(inputs.combined.aaa); break;
+	case RGB_MUL_TEXEL0: res = inputs.texel0.rgb; SIGN_C_TEXEL(res) break;
+	case RGB_MUL_TEXEL1: res = inputs.texel1.rgb; SIGN_C_TEXEL(res) break;
 	case RGB_MUL_SHADE: res = inputs.shade.rgb; break;
-	case RGB_MUL_TEXEL0_ALPHA: res = inputs.texel0.aaa; break;
-	case RGB_MUL_TEXEL1_ALPHA: res = inputs.texel1.aaa; break;
+	case RGB_MUL_TEXEL0_ALPHA: res = inputs.texel0.aaa; SIGN_C_TEXEL(res) break;
+	case RGB_MUL_TEXEL1_ALPHA: res = inputs.texel1.aaa; SIGN_C_TEXEL(res) break;
 	case RGB_MUL_SHADE_ALPHA: res = inputs.shade.aaa; break;
-	case RGB_MUL_LOD_FRAC: res = ivec3(inputs.lod_frac); break;
-	case RGB_MUL_K5: res = ivec3((int(inputs.constant_mul.g) << 8) | inputs.constant_mul.b); break;
+	case RGB_MUL_LOD_FRAC: res = ivec3(SIGN_C1(inputs.lod_frac)); break;
+	case RGB_MUL_K5: res = ivec3(SIGN_C1((int(inputs.constant_mul.g) << 8) | inputs.constant_mul.b)); break;
 	default: res = inputs.constant_mul.rgb; break;
 	}
 
 	int alpha;
 	switch (selector_alpha)
 	{
-	case ALPHA_MUL_LOD_FRAC: alpha = inputs.lod_frac; break;
-	case ALPHA_MUL_TEXEL0_ALPHA: alpha = inputs.texel0.a; break;
-	case ALPHA_MUL_TEXEL1_ALPHA: alpha = inputs.texel1.a; break;
+	case ALPHA_MUL_LOD_FRAC: alpha = SIGN_C1(inputs.lod_frac); break;
+	case ALPHA_MUL_TEXEL0_ALPHA: alpha = inputs.texel0.a; SIGN_C_TEXEL(alpha) break;
+	case ALPHA_MUL_TEXEL1_ALPHA: alpha = inputs.texel1.a; SIGN_C_TEXEL(alpha) break;
 	case ALPHA_MUL_SHADE_ALPHA: alpha = inputs.shade.a; break;
 	default: alpha = inputs.constant_mul.a; break;
 	}
@@ -205,9 +238,9 @@ ivec4 select_add(CombinerInputs inputs, int selector_rgb, int selector_alpha)
 	ivec3 res;
 	switch (selector_rgb)
 	{
-	case RGB_ADD_COMBINED: res = inputs.combined.rgb; break;
-	case RGB_ADD_TEXEL0: res = inputs.texel0.rgb; break;
-	case RGB_ADD_TEXEL1: res = inputs.texel1.rgb; break;
+	case RGB_ADD_COMBINED: res = SIGN_ABD3(inputs.combined.rgb); break;
+	case RGB_ADD_TEXEL0: res = inputs.texel0.rgb; SIGN_ABD_TEXEL(res) break;
+	case RGB_ADD_TEXEL1: res = inputs.texel1.rgb; SIGN_ABD_TEXEL(res) break;
 	case RGB_ADD_SHADE: res = inputs.shade.rgb; break;
 	case RGB_ADD_ONE: res = ivec3(0x100); break;
 	default: res = inputs.constant_add.rgb; break;
@@ -216,9 +249,9 @@ ivec4 select_add(CombinerInputs inputs, int selector_rgb, int selector_alpha)
 	int alpha;
 	switch (selector_alpha)
 	{
-	case ALPHA_ADDSUB_COMBINED: alpha = inputs.combined.a; break;
-	case ALPHA_ADDSUB_TEXEL0_ALPHA: alpha = inputs.texel0.a; break;
-	case ALPHA_ADDSUB_TEXEL1_ALPHA: alpha = inputs.texel1.a; break;
+	case ALPHA_ADDSUB_COMBINED: alpha = SIGN_ABD1(inputs.combined.a); break;
+	case ALPHA_ADDSUB_TEXEL0_ALPHA: alpha = inputs.texel0.a; SIGN_ABD_TEXEL(alpha) break;
+	case ALPHA_ADDSUB_TEXEL1_ALPHA: alpha = inputs.texel1.a; SIGN_ABD_TEXEL(alpha) break;
 	case ALPHA_ADDSUB_SHADE_ALPHA: alpha = inputs.shade.a; break;
 	case ALPHA_ADDSUB_ONE: alpha = 0x100; break;
 	default: alpha = inputs.constant_add.a; break;
