@@ -839,8 +839,10 @@ static void pause_loop(void)
  * Allow the core to perform various things */
 int g_at_frame_edge = 0;
 
+static void dd_change_tick(void);
 void new_vi(void)
 {
+    dd_change_tick();
 #if defined(PROFILE)
     timed_sections_refresh();
 #endif
@@ -1090,10 +1092,10 @@ no_dd:
 
 extern char* retro_dd_path_img;
 extern char* retro_dd_path_rom;
-static int load_dd_disk(struct dd_disk* dd_disk, const struct storage_backend_interface** dd_idisk)
+static int load_dd_disk(struct dd_disk* dd_disk, const struct storage_backend_interface** dd_idisk, const char* other)
 {
-    /* ask the core loader for DD disk filename */
-    char* dd_disk_filename = (g_media_loader.get_dd_disk == NULL)
+    /* ask the core loader for DD disk filename (Joey64: [other] is another disk, put in while the game runs) */
+    char* dd_disk_filename = other ? strdup(other) : (g_media_loader.get_dd_disk == NULL)
         ? (retro_dd_path_img ? strdup(retro_dd_path_img) : NULL)
         : g_media_loader.get_dd_disk(g_media_loader.cb_data);
 
@@ -1284,6 +1286,102 @@ static void close_dd_disk(struct dd_disk* disk)
     }
 }
 
+/* Joey64: the 64DD disk is changed while the game runs. joey64_dd_change asks (a path, or "" for an empty drive); from the
+ * next VI the old disk is saved and comes out, and the new one goes in 60 VIs later, so the game sees an empty drive in
+ * between, as on the N64. A disk that can't be opened: the old one goes back in. joey64_dd_status tells how it went. */
+enum { DD_IDLE, DD_WORKING, DD_DONE, DD_BUSY, DD_NOT_OPENED, DD_NOT_SAVED };
+static char dd_next[PATH_MAX], dd_now[PATH_MAX]; /* dd_now: "" until a first change (the disk the game started from) */
+static int dd_status, dd_wait, dd_tries;
+
+/* What the game wrote is in the disk's save file, and the file is what the disk holds: 1. Written again first, once, when not. */
+static int dd_disk_saved(struct dd_controller* dd)
+{
+    struct file_storage* f = (dd->idisk == NULL || dd->disk == NULL) ? NULL : ((struct dd_disk*)dd->disk)->storage;
+    int go;
+    if (f == NULL || f->data == NULL || f->filename == NULL || f->first_access) return 1; /* nothing written */
+    for (go = 0; go < 2; ++go) {
+        void* back = NULL;
+        size_t size = 0;
+        int same = load_file(f->filename, &back, &size) == file_ok && size == f->size && memcmp(back, f->data, size) == 0;
+        free(back);
+        if (same) return 1;
+        if (go == 0 && write_chunk_to_file(f->filename, f->data, f->size, 0) != file_ok) break; /* in place: never emptied first */
+    }
+    DebugMessage(M64MSG_ERROR, "64DD: the disk's save can't be read back, the disk stays in");
+    return 0;
+}
+
+/* [path] into the emptied drive; the last one goes back when it can't be opened. */
+static int dd_put(struct dd_controller* dd, const char* path, const struct storage_backend_interface** idisk)
+{
+    int ok;
+    close_dd_disk(dd->disk);
+    *idisk = NULL;
+    if (*path == '\0') { strcpy(dd_now, path); return 1; }
+    ok = load_dd_disk(dd->disk, idisk, path);
+    if (ok) { strcpy(dd_now, path); return 1; }
+    DebugMessage(M64MSG_ERROR, "64DD: the disk can't be opened, the last one goes back in");
+    if (!load_dd_disk(dd->disk, idisk, dd_now)) *idisk = NULL;
+    return 0;
+}
+
+static void dd_change_tick(void)
+{
+    struct dd_controller* dd = &g_dev.dd;
+    const struct storage_backend_interface* idisk;
+    int ok;
+    if (__atomic_load_n(&dd_status, __ATOMIC_ACQUIRE) != DD_WORKING) return; /* asked for on another thread */
+    if (dd_tries > 0) {
+        if (dd_transferring(dd)) { if (--dd_tries == 0) dd_status = DD_BUSY; return; }
+        if (!dd_disk_saved(dd)) { dd_status = DD_NOT_SAVED; return; }
+        dd_eject_disk(dd);
+        dd_tries = 0;
+        dd_wait = 60;
+        return;
+    }
+    if (--dd_wait > 0) return;
+    ok = dd_put(dd, dd_next, &idisk);
+    if (idisk != NULL) dd_insert_disk(dd, idisk);
+    __atomic_store_n(&dd_status, ok ? DD_DONE : DD_NOT_OPENED, __ATOMIC_RELEASE);
+    DebugMessage(M64MSG_INFO, "64DD: %s", idisk != NULL ? "a disk went in" : "the drive is empty");
+}
+
+/* The disk in the drive when the game started: [start] is its path, for the way back. */
+__attribute__((visibility("default"))) int joey64_dd_change(const char* start, const char* path)
+{
+    if (g_dev.dd.rom_size == 0 || g_dev.dd.disk == NULL || path == NULL || strlen(path) >= PATH_MAX || dd_status == DD_WORKING) return 0;
+    if (dd_now[0] == '\0' && g_dev.dd.idisk != NULL && start != NULL && strlen(start) < PATH_MAX) strcpy(dd_now, start);
+    strcpy(dd_next, path);
+    dd_tries = 600;
+    __atomic_store_n(&dd_status, DD_WORKING, __ATOMIC_RELEASE);
+    return 1;
+}
+
+__attribute__((visibility("default"))) int joey64_dd_status(void) { return __atomic_load_n(&dd_status, __ATOMIC_ACQUIRE); }
+
+/* At once, between two frames, for a save state made with another disk in: the drive's own state comes with it. 1: it's in. */
+__attribute__((visibility("default"))) int joey64_dd_put_now(const char* start, const char* path)
+{
+    struct dd_controller* dd = &g_dev.dd;
+    const struct storage_backend_interface* idisk;
+    int ok;
+    if (dd->rom_size == 0 || dd->disk == NULL || path == NULL || strlen(path) >= PATH_MAX) return 0;
+    if (dd_status == DD_WORKING) dd_status = DD_IDLE; /* the state counts, not a change still under way */
+    if (dd_now[0] == '\0' && dd->idisk != NULL && start != NULL && strlen(start) < PATH_MAX) strcpy(dd_now, start);
+    if (!dd_disk_saved(dd)) return 0;
+    ok = dd_put(dd, path, &idisk);
+    dd->idisk = idisk;
+    return ok;
+}
+
+/* The 4 characters a disk is known by, of the disk in the drive ("----": none), into [id] (5 bytes). 0: no 64DD. */
+__attribute__((visibility("default"))) int joey64_dd_disk_id(char* id)
+{
+    if (g_dev.dd.rom_size == 0 || g_dev.dd.disk == NULL) return 0;
+    memcpy(id, g_dev.dd.idisk != NULL ? (const char*)g_dev.dd.idisk->data(g_dev.dd.disk) + DD_DISK_ID_OFFSET : "----", 4);
+    id[4] = '\0';
+    return 1;
+}
 
 struct gb_cart_data
 {
@@ -1631,7 +1729,9 @@ m64p_error main_run(void)
     memset(&dd_disk, 0, sizeof(dd_disk));
 
     /* try to load DD disk first, if that succeeds, pass the region to load_dd_rom */
-    if (load_dd_disk(&dd_disk, &dd_idisk))
+    dd_now[0] = '\0';
+    dd_status = DD_IDLE;
+    if (load_dd_disk(&dd_disk, &dd_idisk, NULL))
     {
         dd_rtc_iclock = &g_iclock_ctime_plus_delta;
         load_dd_rom((uint8_t*)mem_base_u32(g_mem_base, MM_DD_ROM), &dd_rom_size, &dd_disk.region);

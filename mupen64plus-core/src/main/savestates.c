@@ -71,9 +71,24 @@
 enum { GB_CART_FINGERPRINT_SIZE = 0x1c };
 enum { GB_CART_FINGERPRINT_OFFSET = 0x134 };
 
-enum { DD_DISK_ID_OFFSET = 0x43670 };
 
 static const char* savestate_magic = "M64+SAVE";
+/* Joey64: the id a state has for an empty 64DD drive (its registers are in it too), and where a state (1.4 and up) has the id */
+static const uint32_t dd_no_disk[1] = { 0x2d2d2d2d };
+#define SS_DISK_ID_AT 16789831
+
+/* The id of the disk that was in the 64DD's drive when [data], a whole state, was made, into [id] (5 bytes; "----": an empty
+ * drive). 0: not known (no 64DD, or a state older than 1.4). */
+__attribute__((visibility("default"))) int joey64_dd_state_id(const void* data, size_t size, char* id)
+{
+    const unsigned char* h = (const unsigned char*)data;
+    if (size < SS_DISK_ID_AT + 4 || memcmp(h, "M64+SAVE", 8) != 0) return 0;
+    if ((((uint32_t)h[8] << 24) | ((uint32_t)h[9] << 16) | ((uint32_t)h[10] << 8) | h[11]) < 0x00010400) return 0;
+    memcpy(id, h + SS_DISK_ID_AT, 4);
+    id[4] = '\0';
+    return memcmp(id, "\0\0\0\0", 4) != 0;
+}
+
 static const int savestate_latest_version = 0x00010C00;  /* 1.12 */
 /* rsp_core.c: what the coming SP event does. Marked in the file: the field held 0 or 1 before. */
 extern int joey64_rsp_task_intr;
@@ -1548,9 +1563,9 @@ int savestates_load_m64p(struct device* dev, const void *data)
             /* verify if DD data is present (and matches what's currently loaded) */
             uint32_t disk_id = GETDATA(curr, uint32_t);
 
-            uint32_t* current_disk_id = ((dev->dd.rom_size > 0) && dev->dd.idisk != NULL)
+            uint32_t* current_disk_id = (dev->dd.rom_size == 0) ? NULL : (dev->dd.idisk != NULL)
                 ? (uint32_t*)(dev->dd.idisk->data(dev->dd.disk) + DD_DISK_ID_OFFSET)
-                : NULL;
+                : (uint32_t*)dd_no_disk;
 
             if (current_disk_id != NULL && *current_disk_id == disk_id) {
                 dev->dd.regs[DD_ASIC_DATA] = GETDATA(curr, uint32_t);
@@ -2817,9 +2832,11 @@ int savestates_save_m64p(const struct device* dev, void *data)
         PUTDATA(curr, uint32_t, dev->rdram.regs[i][RDRAM_DEVICE_MANUF_REG]);
     }
 
-    uint32_t* disk_id = ((dev->dd.rom_size > 0) && dev->dd.idisk != NULL)
+    uint32_t* disk_id = (dev->dd.rom_size == 0) ? NULL : (dev->dd.idisk != NULL)
         ? (uint32_t*)(dev->dd.idisk->data(dev->dd.disk) + DD_DISK_ID_OFFSET)
-        : NULL;
+        : (uint32_t*)dd_no_disk;
+    if (disk_id != NULL && (size_t)(curr - save->data) != SS_DISK_ID_AT)
+        DebugMessage(M64MSG_ERROR, "savestate: the disk's id is at %u", (unsigned)(curr - save->data));
 
     if (disk_id == NULL) {
         PUTDATA(curr, uint32_t, 0);

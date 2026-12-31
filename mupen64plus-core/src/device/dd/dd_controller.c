@@ -235,7 +235,8 @@ static uint8_t* seek_sector(struct dd_controller* dd, size_t length)
     unsigned int block = sector / 90;
     sector %= 90;
 
-    uint8_t* sector_base = get_sector_base(dd->disk, head, track, block, sector, length);
+    /* Joey64: no sector to find while the drive is empty (dd_eject_disk) */
+    uint8_t* sector_base = (dd->idisk == NULL) ? NULL : get_sector_base(dd->disk, head, track, block, sector, length);
     if (sector_base == NULL) {
         dd->regs[DD_ASIC_BM_STATUS_CTL] |= DD_BM_STATUS_MICRO;
     }
@@ -430,6 +431,34 @@ void poweron_dd(struct dd_controller* dd)
         if (dd->disk->development)
             dd->regs[DD_ASIC_ID_REG] = 0x00040000;
     }
+}
+
+/* Joey64: the drive reads or writes the disk right now. */
+int dd_transferring(const struct dd_controller* dd)
+{
+    return dd->idisk != NULL && (dd->regs[DD_ASIC_BM_STATUS_CTL] & DD_BM_STATUS_RUNNING) != 0;
+}
+
+/* Joey64: the disk is taken out while the game runs. Not in the middle of a transfer: 0 then, try again later. A command
+ * may be under way: a game waiting for a disk holds the motor with one every frame (Kyojin no Doshin: Kaihou Sensen). The motor
+ * stops, and the game reads "no disk" and "the disk was changed" until it clears the second one (commands 0x08, 0x09). */
+int dd_eject_disk(struct dd_controller* dd)
+{
+    if ((dd->regs[DD_ASIC_BM_STATUS_CTL] & DD_BM_STATUS_RUNNING) != 0) {
+        return 0;
+    }
+    dd_dv_sleep(dd);
+    dd->idisk = NULL;
+    dd->regs[DD_ASIC_CMD_STATUS] &= ~DD_STATUS_DISK_PRES;
+    dd->regs[DD_ASIC_CMD_STATUS] |= DD_STATUS_DISK_CHNG;
+    return 1;
+}
+
+/* Joey64: another disk goes in; dd->disk holds it already. */
+void dd_insert_disk(struct dd_controller* dd, const struct storage_backend_interface* idisk)
+{
+    dd->idisk = idisk;
+    dd->regs[DD_ASIC_CMD_STATUS] |= DD_STATUS_DISK_PRES | DD_STATUS_DISK_CHNG;
 }
 
 void read_dd_regs(void* opaque, uint32_t address, uint32_t* value)

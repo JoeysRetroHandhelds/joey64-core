@@ -116,6 +116,12 @@ void init_dd(struct dd_controller* dd,
 
 void poweron_dd(struct dd_controller* dd);
 
+/* where a disk has its 4-character id */
+enum { DD_DISK_ID_OFFSET = 0x43670 };
+int dd_transferring(const struct dd_controller* dd);
+int dd_eject_disk(struct dd_controller* dd);
+void dd_insert_disk(struct dd_controller* dd, const struct storage_backend_interface* idisk);
+
 void read_dd_regs(void* opaque, uint32_t address, uint32_t* value);
 void write_dd_regs(void* opaque, uint32_t address, uint32_t value, uint32_t mask);
 
