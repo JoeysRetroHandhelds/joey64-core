@@ -9,7 +9,13 @@ namespace RDP
 {
 namespace ExactDepth
 {
-enum Variant { Disabled = -1, Narrow, Wide, Coherent, ScaledNarrow, ScaledWide, ScaledCoherent };
+// The scaled ones are in the order of scaled_depth.py's columns. The last three have programs for whole scales only.
+enum Variant
+{
+	Disabled = -1, Narrow, Wide, Coherent,
+	ScaledNarrow, ScaledWide, ScaledCoherent, ScaledMerged, ScaledNo8, ScaledPlanes, VariantEnd
+};
+constexpr unsigned ScaledColumns = VariantEnd - ScaledNarrow, RectangularColumns = ScaledMerged - ScaledNarrow;
 
 inline Variant scaled(Variant v)
 {
@@ -40,6 +46,30 @@ inline Variant select(unsigned vendor, const char *name, bool wide, bool coheren
 			return Coherent;
 	}
 	return Disabled;
+}
+
+// GPUs that take fixed programs in upscaled passes only. The write marks merged over a subgroup win on each of these.
+// The Mali-G615 gains at 4x, but loses at 2x.
+inline Variant select_scaled(unsigned vendor, const char *name, unsigned scale)
+{
+	if (!name || scale < 2)
+		return Disabled;
+	if (vendor == 0x13b5)
+		return scale >= 4 && !strncmp(name, "Mali-G615", 9) && (!name[9] || name[9] == ' ') ? ScaledMerged : Disabled;
+	if (vendor != 0x5143)
+		return Disabled;
+	switch (joey_adreno_model(name))
+	{
+	case 650: return ScaledPlanes;
+	case 740:
+	case 830: return ScaledNo8;
+	default: return Disabled;
+	}
+}
+
+inline bool merges(Variant variant)
+{
+	return variant >= ScaledCoherent;
 }
 
 inline bool allowed(Variant variant, unsigned i)

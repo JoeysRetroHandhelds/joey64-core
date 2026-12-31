@@ -767,7 +767,9 @@ private:
 	void set_tile_binning_constants(Vulkan::CommandBuffer &cmd, bool upscale);
 	// fine_dither.h: constant 7 for a pass with any of it, and what this pass has.
 	static constexpr uint32_t FineBitsAny = ((DEPTH_BLEND_FINE_COLOR_BIT | DEPTH_BLEND_FINE_ALPHA_FIRST_BIT | DEPTH_BLEND_FINE_ALPHA_LAST_BIT) >> 9) << 17;
+	bool subgroup_merge = false; // the driver can merge write marks, whether or not the general blender does
 	ExactDepth::Variant depth_variant = ExactDepth::Disabled;
+	std::vector<uint32_t> depth_code; // the scaled programs of this GPU's column
 	ExactDepth::Key depth_key = {};
 	std::atomic_bool depth_started{false};
 	std::atomic_uint depth_bits[ExactDepth::Words] = {{0}, {0}, {0}};

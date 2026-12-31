@@ -44,6 +44,17 @@ int main()
 	assert(allowed(ScaledWide, 3) && !allowed(ScaledCoherent, 3));
 	assert(allowed(ScaledCoherent, 6) && !allowed(ScaledCoherent, Count));
 	assert(scaled(Disabled) == Disabled);
+	for (unsigned s = 0; s < 9; s++)
+	{
+		assert(select_scaled(0x13b5, "Mali-G615 MC6", s) == (s >= 4 ? ScaledMerged : Disabled));
+		assert(select_scaled(0x5143, "Turnip Adreno (TM) 740", s) == (s >= 2 ? ScaledNo8 : Disabled));
+		assert(select_scaled(0x5143, "Adreno (TM) 830", s) == (s >= 2 ? ScaledNo8 : Disabled));
+		assert(select_scaled(0x5143, "Turnip Adreno (TM) 650", s) == (s >= 2 ? ScaledPlanes : Disabled));
+	}
+	assert(select_scaled(0x13b5, "Mali-G6150", 4) == Disabled && select_scaled(0x13b5, "Mali-G52", 4) == Disabled);
+	assert(select_scaled(0x5143, "Adreno 735", 4) == Disabled && select_scaled(0x1010, "Adreno 740", 4) == Disabled);
+	assert(select_scaled(0x5143, nullptr, 4) == Disabled);
+	assert(!merges(ScaledNarrow) && !merges(ScaledWide) && merges(ScaledCoherent) && merges(ScaledPlanes));
 
 	List list = {};
 	list.bits[0] = 1;

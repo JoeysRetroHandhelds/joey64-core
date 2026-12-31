@@ -667,6 +667,13 @@ bool Renderer::init_caps()
 			(features.vk11_props.subgroupSupportedOperations & required) == required &&
 			(features.vk11_props.subgroupSupportedOperations & VK_SHADER_STAGE_COMPUTE_BIT) != 0;
 
+	// Qualcomm's Adreno 830 driver draws edges wrong with the merged write marks of the general blender (one state
+	// group of five states, 1.7% of a 4x picture). The fixed programs merge them right.
+	subgroup_merge = caps.subgroup_depth_blend;
+	if (features.driver_id == VK_DRIVER_ID_QUALCOMM_PROPRIETARY_KHR &&
+	    joey_adreno_model(device->get_gpu_properties().deviceName) == 830)
+		caps.subgroup_depth_blend = false;
+
 	return true;
 }
 
@@ -5466,11 +5473,17 @@ struct DepthMap
 	DepthModule programs[3];
 };
 
+// A program's place in its unpacked column, in bytes.
+struct DepthPlace
+{
+	uint32_t offset, size;
+};
+
 struct ScaledDepthMap
 {
 	unsigned format, alias, modes, mask;
 	uint32_t words[44];
-	DepthModule programs[2], rectangular[2];
+	DepthPlace programs[ExactDepth::ScaledColumns], rectangular[ExactDepth::RectangularColumns];
 	bool snap;
 };
 
@@ -5484,18 +5497,39 @@ void Renderer::configure_depth_maps()
 {
 	const char *setting = getenv("N64_EXACT_DEPTH");
 	if (half_tiles() || (setting && *setting == '0') || getenv("N64_DB_STRIP") || !pipeline_worker || caps.force_sync ||
-	    caps.ubershader || debug_channel || rdram_size != 8388608 || use_planes ||
+	    caps.ubershader || debug_channel || rdram_size != 8388608 ||
 	    Limits::MaxWidth != 1024 || ImplementationConstants::TileWidth != 8 || ImplementationConstants::TileHeight != 8)
 		return;
 	const auto &gpu = device->get_gpu_properties();
 	auto selected = ExactDepth::select(gpu.vendorID, gpu.deviceName, caps.no_storage_16bit, is_host_coherent);
-	if (selected == ExactDepth::Disabled || (caps.no_storage_8bit && !caps.no_storage_16bit))
+	if (selected != ExactDepth::Disabled && caps.upscaling > 1)
+		selected = ExactDepth::scaled(selected);
+	else if (selected == ExactDepth::Disabled && !caps.scale.any())
+		selected = ExactDepth::select_scaled(gpu.vendorID, gpu.deviceName, caps.upscaling);
+	if (selected == ExactDepth::Disabled || use_planes != (selected == ExactDepth::ScaledPlanes) ||
+	    (ExactDepth::merges(selected) && !subgroup_merge))
 		return;
-	if ((!caps.no_storage_16bit && !caps.supports_small_integer_arithmetic) ||
-	    !device->get_device_features().enabled_features.shaderInt16 ||
+	// The storage layout and small types each program was built for.
+	const bool no8 = selected == ExactDepth::ScaledNo8 || selected == ExactDepth::ScaledPlanes;
+	if (no8 ? !caps.no_storage_8bit || caps.no_storage_16bit || caps.supports_small_integer_arithmetic :
+	          (caps.no_storage_8bit && !caps.no_storage_16bit) ||
+	          (!caps.no_storage_16bit && !caps.supports_small_integer_arithmetic))
+		return;
+	if (!device->get_device_features().enabled_features.shaderInt16 ||
 	    !device->get_device_features().vk12_features.shaderInt8)
 		return;
-	depth_variant = caps.upscaling == 1 ? selected : ExactDepth::scaled(selected);
+	if (selected >= ExactDepth::ScaledNarrow)
+	{
+		const unsigned column = selected - ExactDepth::ScaledNarrow;
+		const auto &module = caps.scale.any() ? rect_columns[column] : scaled_columns[column];
+		depth_code.resize(module.size / 4);
+		if (ZSTD_decompress(depth_code.data(), module.size, module.packed, module.bytes) != module.size)
+		{
+			depth_code.clear();
+			return;
+		}
+	}
+	depth_variant = selected;
 }
 
 template <typename Map>
@@ -5548,7 +5582,7 @@ int Renderer::match_depth_map() const
 		const unsigned i = n - 1;
 		if (scaled)
 		{
-			if (scaled_depth[i].snap == pass_snap && depth_matches(scaled_depth[i], depth_key, format, alias))
+			if ((scaled_depth[i].snap == pass_snap || depth_variant == ExactDepth::ScaledPlanes) && depth_matches(scaled_depth[i], depth_key, format, alias))
 				return ExactDepth::allowed(depth_variant, i) ? int(i) : -1;
 		}
 		else if (depth_matches(depth_maps[i], depth_key, format, alias))
@@ -5587,20 +5621,33 @@ void Renderer::prepare_depth_map(Vulkan::CommandBuffer &cmd, unsigned index)
 	const auto &map = scaled_depth[index];
 	if (scaled && caps.scale.any() && map.snap)
 		return;
-	const auto &module = scaled ? (caps.scale.any() ? map.rectangular : map.programs)[depth_variant == ExactDepth::ScaledNarrow ? 0 : 1] :
-	                     depth_maps[index].programs[depth_variant];
-	std::vector<uint32_t> code(module.size / 4);
-	if (ZSTD_decompress(code.data(), module.size, module.packed, module.bytes) != module.size)
-		return;
+	std::vector<uint32_t> native;
+	const uint32_t *code;
+	size_t code_size;
+	if (scaled)
+	{
+		const auto &place = (caps.scale.any() ? map.rectangular : map.programs)[depth_variant - ExactDepth::ScaledNarrow];
+		code = depth_code.data() + place.offset / 4;
+		code_size = place.size;
+	}
+	else
+	{
+		const auto &module = depth_maps[index].programs[depth_variant];
+		native.resize(module.size / 4);
+		if (ZSTD_decompress(native.data(), module.size, module.packed, module.bytes) != module.size)
+			return;
+		code = native.data();
+		code_size = module.size;
+	}
 	auto layout = shader_bank->depth_blend->get_shader(Vulkan::ShaderStage::Compute)->get_layout();
 	// Width and scale remain specialization constants on the multi-resolution programs.
 	layout.spec_constant_mask = depth_variant >= ExactDepth::ScaledNarrow ? 0xc0 : 0;
-	if (scaled && map.snap)
+	if (scaled && map.snap && depth_variant != ExactDepth::ScaledPlanes)
 	{
 		layout.sets[1].storage_buffer_mask |= 1;
 		layout.sets[1].array_size[0] = 1;
 	}
-	auto *program = device->request_program(code.data(), module.size, &layout);
+	auto *program = device->request_program(code, code_size, &layout);
 	if (!program)
 		return;
 	depth_programs[index] = program;
@@ -5746,7 +5793,7 @@ void Renderer::submit_depth_blend(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &tm
 		        overlay_index < 0 && rg353_index < 0 && depth_blend_scaling == unsigned(!is_host_coherent) &&
 		        use_depth_map(cmd);
 	else if (upscaled && force_write_mask && !pass_single && (!pass_snap || snap_d) &&
-	         fine_dither == (depth_variant == ExactDepth::ScaledNarrow) &&
+	         fine_dither == (depth_variant != ExactDepth::ScaledWide && depth_variant != ExactDepth::ScaledCoherent) &&
 	         pass_max_prims() == 992 && depth_started.load(std::memory_order_acquire))
 	{
 		// The grouped rasterizer is chosen during this pass, after uploading the state indices.
