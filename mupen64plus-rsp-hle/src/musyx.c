@@ -188,13 +188,12 @@ static void interleave_stage_v2(struct hle_t* hle, musyx_t *musyx,
 
 static int32_t dot4(const int16_t *x, const int16_t *y)
 {
-    size_t i;
-    int32_t accu = 0;
+    /* The RSP rounds each product, then adds adjacent lanes with saturation. */
+    int16_t terms[4];
+    for (unsigned i = 0; i < 4; i++)
+        terms[i] = clamp_s16(vmulf(x[i], y[i]));
 
-    for (i = 0; i < 4; ++i)
-        accu = clamp_s16(accu + (((int32_t)x[i] * (int32_t)y[i]) >> 15));
-
-    return accu;
+    return clamp_s16(clamp_s16(terms[0] + terms[1]) + clamp_s16(terms[2] + terms[3]));
 }
 
 /**************************************************************************
@@ -404,7 +403,7 @@ static void update_base_vol(struct hle_t* hle, int32_t *base_vol,
 
     /* apply 3% decay */
     for (k = 0; k < 4; ++k)
-        base_vol[k] = (base_vol[k] * 0x0000f850) >> 16;
+        base_vol[k] = (int32_t)(((int64_t)base_vol[k] * 0xf850) >> 16);
 
     HleVerboseMessage(hle->user_defined,
                       "AFTER: base_vol = %08x %08x %08x %08x",
@@ -739,7 +738,7 @@ static void mix_voice_samples(struct hle_t* hle, musyx_t *musyx,
 
         for (k = 0; k < 4; ++k) {
             /* envmix */
-            int32_t accu = (v * (v4_env[k] >> 16)) >> 15;
+            int32_t accu = vmulf(v, (int16_t)(v4_env[k] >> 16));
             v4[k] = clamp_s16(accu);
             *(v4_dst[k]) = clamp_s16(accu + *(v4_dst[k]));
 
@@ -895,15 +894,12 @@ static void mix_subframes(int16_t *y, const int16_t *x, int16_t hgain)
 static void mix_fir4(int16_t *y, const int16_t *x, int16_t hgain, const int16_t *hcoeffs)
 {
     unsigned int i;
-    int32_t h[4];
-
-    h[0] = (hgain * hcoeffs[0]) >> 15;
-    h[1] = (hgain * hcoeffs[1]) >> 15;
-    h[2] = (hgain * hcoeffs[2]) >> 15;
-    h[3] = (hgain * hcoeffs[3]) >> 15;
+    int16_t h[4];
+    for (i = 0; i < 4; i++)
+        h[i] = clamp_s16(vmulf(hgain, hcoeffs[i]));
 
     for (i = 0; i < SUBFRAME_SIZE; ++i) {
-        int32_t v = (h[0] * x[i] + h[1] * x[i + 1] + h[2] * x[i + 2] + h[3] * x[i + 3]) >> 15;
+        int32_t v = dot4(h, x + i);
         y[i] = clamp_s16(y[i] + v);
     }
 }
@@ -932,7 +928,7 @@ static void interleave_stage_v1(struct hle_t* hle, musyx_t *musyx, uint32_t outp
         uint16_t l = clamp_s16(*(left++)  + base_left);
         uint16_t r = clamp_s16(*(right++) + base_right);
 
-        *(dst++) = (l << 16) | r;
+        *(dst++) = ((uint32_t)l << 16) | r;
     }
 }
 
@@ -980,7 +976,7 @@ static void interleave_stage_v2(struct hle_t* hle, musyx_t *musyx,
     for(i = 0; i < SUBFRAME_SIZE; ++i) {
         uint16_t l = musyx->left[i];
         uint16_t r = musyx->right[i];
-        *(dst++) = (l << 16) | r;
+        *(dst++) = ((uint32_t)l << 16) | r;
     }
 
     /* writeback subframe @ptr_1c */
