@@ -2065,14 +2065,19 @@ int new_dynarec_jc_live(void)
  * for the address and the code offset together. An entry is (code offset << 32 | vaddr) at vaddr bits 2 and up. It is
  * filled only from a hash table hit (get_addr_ht), and dropped wherever the hash table loses or replaces that address,
  * so it never answers anything the hash table wouldn't. An address it doesn't have goes to jump_vaddr as before.
- * N64_DRC_JUMPTAB=0 turns it off, 1 keeps the 32-entry return table in front of it for jr ra, 2 (the default) uses
- * it for returns too. N64_DRC_JUMPTAB_BITS sets its size. */
+ * A return (jr ra) looks in the 32-entry return table first: that one stays in the first-level cache, and reading the
+ * large table for every return made code with many returns slower on a Cortex-A55.
+ * It is on where every core is a little one (jt_little_cores): on larger cores it gained nothing.
+ * N64_DRC_JUMPTAB=0 turns it off, 1 uses it for other jumps only, 2 uses it alone for returns too, 3 (the default where
+ * it is on) uses it for returns the return table misses. N64_DRC_JUMPTAB_BITS sets its size, N64_DRC_JUMPTAB_HASH=1
+ * mixes higher address bits into the index. */
 #define JT_MAX_BITS 16
 static uint64_t jump_tab[1<<JT_MAX_BITS];
 static int jt_mode = 0;
 static int jt_bits = 14;
 static uint64_t jt_slow, jt_filled, jt_dropped;
-#define JT_INDEX(vaddr) (((vaddr)>>2)&((1u<<jt_bits)-1))
+static int jt_hash = 0;
+#define JT_INDEX(vaddr) ((((jt_hash?(vaddr)>>jt_bits:0)^(vaddr))>>2)&((1u<<jt_bits)-1))
 /* Address 0 is looked up in slot 0, so an empty slot 0 holds an address of slot 1. */
 #define JT_EMPTY(n) ((n)==0?(uint64_t)4:(uint64_t)0)
 
@@ -2083,13 +2088,33 @@ static void jt_drop(u_int vaddr)
   if((u_int)jump_tab[n]==vaddr&&jump_tab[n]!=JT_EMPTY(n)) { jump_tab[n]=JT_EMPTY(n); jt_dropped++; }
 }
 
+/* Every core online is a Cortex-A32, A35, A53 or A55 */
+static int jt_little_cores(void)
+{
+  FILE *f=fopen("/proc/cpuinfo","r");
+  char line[256];
+  int little=0,other=0;
+  if(!f) return 0;
+  while(fgets(line,sizeof(line),f)) {
+    unsigned part;
+    const char *v=strchr(line,':');
+    if(strncmp(line,"CPU part",8)||!v||sscanf(v+1," %x",&part)!=1) continue;
+    if(part==0xd01||part==0xd03||part==0xd04||part==0xd05) little++;
+    else other++;
+  }
+  fclose(f);
+  return little&&!other;
+}
+
 static void jt_init(void)
 {
   jt_mode=0;
 #if NEW_DYNAREC == NEW_DYNAREC_ARM64
   const char *e=getenv("N64_DRC_JUMPTAB"),*b=getenv("N64_DRC_JUMPTAB_BITS");
-  jt_mode=e&&*e?atoi(e):2;
-  if(jt_mode<0||jt_mode>2) jt_mode=2;
+  jt_mode=e&&*e?atoi(e):-1;
+  if(jt_mode<0||jt_mode>3) jt_mode=jt_little_cores()?3:0;
+  const char *h=getenv("N64_DRC_JUMPTAB_HASH");
+  jt_hash=h&&*h=='1';
   jt_bits=b&&*b?atoi(b):14;
   if(jt_bits<8||jt_bits>JT_MAX_BITS) jt_bits=14;
 #endif
@@ -2098,7 +2123,7 @@ static void jt_init(void)
   jt_slow=jt_filled=jt_dropped=0;
   g_dev.r4300.new_dynarec_hot_state.jump_tab=jump_tab;
   g_dev.r4300.new_dynarec_hot_state.jump_code=(uintptr_t)base_addr_rx;
-  DebugMessage(M64MSG_INFO,"dynarec: jump table mode %d, %d entries",jt_mode,1<<jt_bits);
+  DebugMessage(M64MSG_INFO,"dynarec: jump table mode %d, %d entries, spread %d",jt_mode,1<<jt_bits,jt_hash);
 }
 
 static void remove_hash(u_int vaddr)

@@ -4570,8 +4570,12 @@ static void do_jumptab_jump(int rs,int bits) {
   assert((fp_jump_tab&7)==0&&fp_jump_tab<512&&fp_jump_code==fp_jump_tab+8);
   assem_debug("ldp x2,x3,[fp+%d]",(int)fp_jump_tab);
   output_w32(0xa9400000|(u_int)(fp_jump_tab>>3)<<15|3<<10|FP<<5|2);
-  assem_debug("ubfx w1,w0,#2,#%d",bits);
-  output_w32(0x53000000|2<<16|(u_int)(bits+1)<<10|0<<5|1);
+  if(jt_hash) {
+    assem_debug("eor w1,w0,w0,lsr #%d",bits);
+    output_w32(0x4a400000|0<<16|(u_int)bits<<10|0<<5|1);
+  }
+  assem_debug("ubfx w1,w%d,#2,#%d",jt_hash?1:0,bits);
+  output_w32(0x53000000|2<<16|(u_int)(bits+1)<<10|(jt_hash?1:0)<<5|1);
   assem_debug("ldr x1,[x2,x1,lsl #3]");
   output_w32(0xf8607800|1<<16|2<<5|1);
   emit_cmp(1,0);
@@ -4593,7 +4597,8 @@ static void do_miniht_jump(int rs,int rh,int ht) {
     emit_mov(rs,0);
     rs=0;
   }
-  emit_jmp(jump_vaddr_reg[rs]);
+  if(jt_mode==3) do_jumptab_jump(rs,jt_bits);
+  else emit_jmp(jump_vaddr_reg[rs]);
   set_jump_target(jaddr,(intptr_t)out);
   assem_debug("ldr %s,[%s,#8]",regname64[ht],regname64[ht]);
   output_w32(0xf9400000|(8>>3)<<10|ht<<5|ht);
