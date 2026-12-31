@@ -344,7 +344,7 @@ private:
 	unsigned pack_report_index = 0;
 	std::unordered_map<uint64_t, unsigned> pack_skip;
 	void read_pack_report();
-	unsigned pack_min = 0, pack_limit = 85, pack_every = 3000, pack_seen[4] = {};
+	unsigned pack_min = 0, pack_limit = 80, pack_every = 3000, pack_seen[4] = {};
 	void set_raster_state_constants(Vulkan::CommandBuffer &cmd, const StaticRasterizationState &state);
 	uint64_t prepare_pack(Vulkan::CommandBuffer &cmd);
 	void dispatch_pack(Vulkan::CommandBuffer &cmd, unsigned i);

@@ -18,7 +18,7 @@ void Renderer::init_pack(int module)
 		return;
 	}
 	pack_min = least ? unsigned(atoi(least)) : 0u;
-	pack_limit = limit && atoi(limit) > 0 ? unsigned(atoi(limit)) : 85u;
+	pack_limit = limit && atoi(limit) > 0 ? unsigned(atoi(limit)) : 80u;
 	pack_every = every && atoi(every) > 0 ? unsigned(atoi(every)) : 3000u;
 
 	std::vector<uint32_t> code(pack_size / 4);
