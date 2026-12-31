@@ -9,7 +9,7 @@ namespace RDP
 {
 namespace ExactDepth
 {
-enum Variant { Disabled = -1, Narrow, Wide, Coherent, Half, ScaledNarrow, ScaledWide, ScaledHalf };
+enum Variant { Disabled = -1, Narrow, Wide, Coherent, ScaledNarrow, ScaledWide };
 
 inline Variant scaled(Variant v)
 {
@@ -18,7 +18,6 @@ inline Variant scaled(Variant v)
 	case Narrow: return ScaledNarrow;
 	case Wide:
 	case Coherent: return ScaledWide;
-	case Half: return ScaledHalf;
 	default: return Disabled;
 	}
 }
@@ -32,10 +31,6 @@ inline Variant select(unsigned vendor, const char *name, bool wide, bool coheren
 	if (vendor == 0x13b5 && !strncmp(name, "Mali-G52", 8) && (!name[8] || name[8] == ' ') &&
 	    !wide && !coherent)
 		return Narrow;
-	if (vendor == 0x13b5 && !strncmp(name, "Mali-G615", 9) && (!name[9] || name[9] == ' ') && !wide)
-		return Narrow;
-	if (vendor == 0x5143 && !wide && joey_adreno_model(name) == 735)
-		return Half;
 	if (vendor == 0x5143 && wide)
 	{
 		const int model = joey_adreno_model(name);
@@ -82,7 +77,7 @@ struct Key
 struct List
 {
 	uint32_t version, variant, bits[Words], check[Words];
-	static constexpr uint32_t Version = 3;
+	static constexpr uint32_t Version = 4;
 
 	void seal(Variant v)
 	{

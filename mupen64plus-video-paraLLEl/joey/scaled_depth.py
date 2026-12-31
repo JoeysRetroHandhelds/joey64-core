@@ -1,4 +1,4 @@
-"""Generate native 16-bit and scaled depth programs. Same tools as exact_depth.py."""
+"""Generate scaled depth programs. Same tools as exact_depth.py."""
 from concurrent.futures import ThreadPoolExecutor
 import json
 import subprocess
@@ -10,14 +10,14 @@ scaled = json.loads((here / 'scaled_depth.json').read_text())
 assert len(scaled) == len(maps)
 # The scaled table holds state combinations, independent of game or resolution.
 # For rectangular and intermediate scales the rasterizer never groups samples.
-layouts = [(0, 0, 1), (1, 1, 1), (1, 0, 0)]
+layouts = [(0, 0, 1), (1, 1, 1)]
 
 
 def compile_one(job):
-    name, entry, layout, snap, any_scale, native = job
+    name, entry, layout, snap, any_scale = job
     no8, no16, small = layout
     flags = [f'-DNO_STORAGE_8BIT={no8}', f'-DNO_STORAGE_16BIT={no16}', f'-DSMALL_TYPES={small}',
-             '-DSUBGROUP=0', '-DDEBUG_ENABLE=0', f'-DSNAP={int(snap)}', f'-DFINE_DITHER={int(not native)}']
+             '-DSUBGROUP=0', '-DDEBUG_ENABLE=0', f'-DSNAP={int(snap)}', '-DFINE_DITHER=1']
     if any_scale:
         flags.append('-DSCALE_ANY=1')
     # Strip 10 is the register-cut blender on 610 and 613. Keep the width
@@ -37,12 +37,12 @@ def compile_one(job):
 
 
 def build(out):
-    jobs = [(f'half_{i}', entry, layouts[2], False, False, True) for i, entry in enumerate(maps)]
+    jobs = []
     for i, (snap, *entry) in enumerate(scaled):
         for v, layout in enumerate(layouts):
-            jobs.append((f'scaled_{i}_{v}', entry, layout, snap, False, False))
+            jobs.append((f'scaled_{i}_{v}', entry, layout, snap, False))
             if not snap:
-                jobs.append((f'rect_{i}_{v}', entry, layout, False, True, False))
+                jobs.append((f'rect_{i}_{v}', entry, layout, False, True))
     records = {}
     with ThreadPoolExecutor(4) as pool:
         for name, data, size in pool.map(compile_one, jobs):
@@ -51,10 +51,7 @@ def build(out):
                 print(','.join(map(str, data[j:j+48])) + ',', file=out)
             print('};', file=out)
             records[name] = '{%s, sizeof(%s), %d}' % (name, name, size)
-    print('static const DepthModule half_depth[] = {', file=out)
-    for i in range(len(maps)):
-        print(records[f'half_{i}'] + ',', file=out)
-    print('};\nstatic const ScaledDepthMap scaled_depth[] = {', file=out)
+    print('static const ScaledDepthMap scaled_depth[] = {', file=out)
     for i, (snap, fmt, alias, slots, modes) in enumerate(scaled):
         words = [0] * 44
         mask = 0
@@ -62,8 +59,8 @@ def build(out):
             assert 0 <= index < 11 and not mask & (1 << index) and len(state) == 4 and state[3] < 65536
             mask |= 1 << index
             words[4*index:4*index+4] = state
-        modules = ','.join(records[f'scaled_{i}_{v}'] for v in range(3))
-        rect = '' if snap else ','.join(records[f'rect_{i}_{v}'] for v in range(3))
+        modules = ','.join(records[f'scaled_{i}_{v}'] for v in range(len(layouts)))
+        rect = '' if snap else ','.join(records[f'rect_{i}_{v}'] for v in range(len(layouts)))
         print('{%d,%d,%d,%d,{%s},{%s},{%s},%s},' % (fmt, alias, sum(1 << m for m in modes), mask,
               numbers(words), modules, rect, str(snap).lower()), file=out)
     print('};', file=out)

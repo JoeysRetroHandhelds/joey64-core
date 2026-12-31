@@ -34,12 +34,12 @@ int main()
 	assert(select(0x5143, "Adreno 610", true, true) == Disabled);
 	assert(select(0x5143, "Adreno 650", true, false) == Disabled);
 
-	assert(select(0x13b5, "Mali-G615 MC6", false, false) == Narrow);
+	assert(select(0x13b5, "Mali-G615 MC6", false, false) == Disabled);
 	assert(select(0x13b5, "Mali-G6150", false, false) == Disabled);
-	assert(select(0x5143, "Turnip Adreno (TM) 735", false, false) == Half);
+	assert(select(0x5143, "Turnip Adreno (TM) 735", false, false) == Disabled);
 	assert(select(0x5143, "Adreno 740", false, false) == Disabled);
 	assert(select(0x5143, "Adreno 830", false, false) == Disabled);
-	assert(scaled(Half) == ScaledHalf && scaled(Narrow) == ScaledNarrow);
+	assert(scaled(Narrow) == ScaledNarrow);
 	assert(scaled(Wide) == ScaledWide && scaled(Coherent) == ScaledWide);
 	assert(scaled(Disabled) == Disabled);
 
