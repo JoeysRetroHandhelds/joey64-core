@@ -61,13 +61,24 @@ typedef struct cheat {
 } cheat_t;
 
 /* private functions */
+/* Codes can name addresses past the installed RDRAM (4 MiB without the Expansion Pak). As on the CPU's bus, those
+ * read as 0 and a write there is lost. */
+static int address_installed(const struct r4300_core* r4300, uint32_t address)
+{
+    return (address & 0xFFFFFF) < r4300->rdram->dram_size;
+}
+
 static uint16_t read_address_16bit(struct r4300_core* r4300, uint32_t address)
 {
+    if (!address_installed(r4300, address))
+        return 0;
     return *(uint16_t*)(((unsigned char*)r4300->rdram->dram + ((address & 0xFFFFFF)^S16)));
 }
 
 static uint8_t read_address_8bit(struct r4300_core* r4300, uint32_t address)
 {
+    if (!address_installed(r4300, address))
+        return 0;
     return *(uint8_t*)(((unsigned char*)r4300->rdram->dram + ((address & 0xFFFFFF)^S8)));
 }
 
@@ -265,6 +276,8 @@ static void update_address_16bit(struct r4300_core* r4300, uint32_t address, uin
     uint16_t* p = (uint16_t*)(((unsigned char*)r4300->rdram->dram + ((address & 0xFFFFFF)^S16)));
     /* mask out bit 24 which is used by GS codes to specify 8/16 bits */
     uint32_t inv_address = address & 0xfeffffff;
+    if (!address_installed(r4300, address))
+        return;
     if (*p == new_value) {
         if (cheat_stats_on()) cheat_stat_write(r4300, inv_address, 2, 1);
         return;
@@ -280,6 +293,8 @@ static void update_address_16bit(struct r4300_core* r4300, uint32_t address, uin
 static void update_address_8bit(struct r4300_core* r4300, uint32_t address, uint8_t new_value)
 {
     uint8_t* p = (uint8_t*)(((unsigned char*)r4300->rdram->dram + ((address & 0xFFFFFF)^S8)));
+    if (!address_installed(r4300, address))
+        return;
     if (*p == new_value) {
         if (cheat_stats_on()) cheat_stat_write(r4300, address, 1, 1);
         return;
@@ -293,16 +308,12 @@ static void update_address_8bit(struct r4300_core* r4300, uint32_t address, uint
 
 static int address_equal_to_8bit(struct r4300_core* r4300, uint32_t address, uint8_t value)
 {
-    uint8_t value_read;
-    value_read = *(uint8_t*)(((unsigned char*)r4300->rdram->dram + ((address & 0xFFFFFF)^S8)));
-    return value_read == value;
+    return read_address_8bit(r4300, address) == value;
 }
 
 static int address_equal_to_16bit(struct r4300_core* r4300, uint32_t address, uint16_t value)
 {
-    uint16_t value_read;
-    value_read = *(unsigned short *)(((unsigned char*)r4300->rdram->dram + ((address & 0xFFFFFF)^S16)));
-    return value_read == value;
+    return read_address_16bit(r4300, address) == value;
 }
 
 /* individual application - returns 0 if we are supposed to skip the next cheat
@@ -555,7 +566,7 @@ static cheat_word_t* cheat_word_find(uint32_t index)
 static int cheat_word_free(struct r4300_core* r4300, uint32_t index)
 {
     uint32_t i, first = index < 4 ? 0 : index - 4;
-    for (i = first; i <= index + 4 && i < (0x1000000 >> 2); ++i) {
+    for (i = first; i <= index + 4 && i < (r4300->rdram->dram_size >> 2); ++i) {
         cheat_word_t* e = cheat_word_find(i);
         uint32_t v = r4300->rdram->dram[i];
         if (e != NULL)

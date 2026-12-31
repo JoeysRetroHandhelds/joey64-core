@@ -57,6 +57,10 @@ static void copy_pif_rdram(struct si_controller* si)
     /* DRAM address must be word-aligned */
     uint32_t dram_addr = si->regs[SI_DRAM_ADDR_REG] & ~UINT32_C(3);
 
+    /* Words past the installed RDRAM read as 0 and are not written, as on the CPU's bus. */
+    size_t first = rdram_dram_address(dram_addr), total = si->ri->rdram->dram_size / 4;
+    size_t count = (first >= total) ? 0 : (total - first < PIF_RAM_SIZE / 4) ? total - first : PIF_RAM_SIZE / 4;
+
     uint32_t* pif_ram = (uint32_t*)si->pif->ram;
     uint32_t* dram = (uint32_t*)(&si->ri->rdram->dram[rdram_dram_address(dram_addr)]);
     /* Smart sync: the 64 bytes miss what the RDP drew (OoT's sit in the depth buffer's first page): no wait. */
@@ -66,13 +70,16 @@ static void copy_pif_rdram(struct si_controller* si)
 
     if (si->dma_dir == SI_DMA_WRITE) {
         if (rdram_read_guard) rdram_read_guard(dram_addr, PIF_RAM_SIZE); /* dev, N64_AGUARD_READ */
-        for(i = 0; i < (PIF_RAM_SIZE / 4); ++i) {
+        for(i = 0; i < count; ++i) {
             pif_ram[i] = fromhl(dram[i]);
+        }
+        for(; i < (PIF_RAM_SIZE / 4); ++i) {
+            pif_ram[i] = 0;
         }
     }
     else if (si->dma_dir == SI_DMA_READ) {
         if (rdram_dma_guard) rdram_dma_guard(dram_addr, PIF_RAM_SIZE);
-        for(i = 0; i < (PIF_RAM_SIZE / 4); ++i) {
+        for(i = 0; i < count; ++i) {
             dram[i] = tohl(pif_ram[i]);
         }
     }
