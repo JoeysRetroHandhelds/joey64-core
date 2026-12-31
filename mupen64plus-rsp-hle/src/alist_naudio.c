@@ -186,7 +186,7 @@ static void LOADADPCM(struct hle_t* hle, uint32_t w1, uint32_t w2)
     uint16_t count   = w1;
     uint32_t address = (w2 & 0xffffff);
 
-    dram_load_u16(hle, (uint16_t*)hle->alist_naudio.table, address, count >> 1);
+    dram_load_u16(hle, (uint16_t*)hle->alist_naudio.table, address & ~7, count >> 1);
 }
 
 static void DMEMMOVE(struct hle_t* hle, uint32_t w1, uint32_t w2)
@@ -230,6 +230,7 @@ static void ADPCM(struct hle_t* hle, uint32_t w1, uint32_t w2)
             dmemi,
             (count + 0x1f) & ~0x1f,
             hle->alist_naudio.table,
+            hle->alist_naudio.book_dmem,
             hle->alist_naudio.loop,
             address,
             hle->alist_naudio.v30);
@@ -296,6 +297,7 @@ void alist_process_naudio(struct hle_t* hle)
     };
 
     hle->alist_naudio.surround = 0;
+    hle->alist_naudio.book_dmem = 0x3f0;
     alist_process(hle, ABI, 0x10);
     rsp_break(hle, SP_STATUS_TASKDONE);
 }
@@ -311,6 +313,7 @@ void alist_process_naudio_bk(struct hle_t* hle)
     };
 
     hle->alist_naudio.surround = 0;
+    hle->alist_naudio.book_dmem = 0x3f0;
     alist_process(hle, ABI, 0x10);
     rsp_break(hle, SP_STATUS_TASKDONE);
 }
@@ -326,6 +329,7 @@ void alist_process_naudio_dk(struct hle_t* hle)
     };
 
     hle->alist_naudio.surround = 1;
+    hle->alist_naudio.book_dmem = 0x3f0;
     alist_process(hle, ABI, 0x10);
     rsp_break(hle, SP_STATUS_TASKDONE);
 }
@@ -341,6 +345,7 @@ void alist_process_naudio_mp3(struct hle_t* hle)
 
     hle->alist_naudio.mp3_history = 0;
     hle->alist_naudio.surround = 1;
+    hle->alist_naudio.book_dmem = 0x400;
     alist_process(hle, ABI, 0x10);
     rsp_break(hle, SP_STATUS_TASKDONE);
 }
@@ -356,6 +361,7 @@ void alist_process_naudio_cbfd(struct hle_t* hle)
 
     hle->alist_naudio.mp3_history = 0;
     hle->alist_naudio.surround = 2;
+    hle->alist_naudio.book_dmem = 0x400;
     alist_process(hle, ABI, 0x10);
     rsp_break(hle, SP_STATUS_TASKDONE);
 }

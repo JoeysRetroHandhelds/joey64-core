@@ -31,7 +31,7 @@
 #include "memory.h"
 #include "ucodes.h"
 
-enum { DMEM_BASE = 0x5c0 };
+enum { DMEM_BASE = 0x5c0, BOOK_DMEM = 0x4c0 };
 
 /* helper functions */
 static uint32_t get_address(struct hle_t* hle, uint32_t so)
@@ -47,6 +47,15 @@ static void set_address(struct hle_t* hle, uint32_t so)
 static void clear_segments(struct hle_t* hle)
 {
     memset(hle->alist_audio.segments, 0, N_SEGMENTS*sizeof(hle->alist_audio.segments[0]));
+}
+
+/* ENVMIXER, RESAMPLE and POLEF keep the state they load and save at 0xf90. A starting
+ * POLEF clears only the first word there and takes its history from the second. */
+enum { STATE_HISTORY = 0xf94 };
+
+static void keep_history(struct hle_t* hle, uint32_t address)
+{
+    *dmem_u32(hle, STATE_HISTORY) = *dram_u32(hle, (address & ~7) + 4);
 }
 
 /* audio commands definition */
@@ -82,6 +91,7 @@ static void ENVMIXER(struct hle_t* hle, uint32_t w1, uint32_t w2)
             hle->alist_audio.target,
             hle->alist_audio.rate,
             address);
+    keep_history(hle, address);
 }
 
 static void ENVMIXER_GE(struct hle_t* hle, uint32_t w1, uint32_t w2)
@@ -101,6 +111,7 @@ static void ENVMIXER_GE(struct hle_t* hle, uint32_t w1, uint32_t w2)
             hle->alist_audio.target,
             hle->alist_audio.rate,
             address);
+    keep_history(hle, address);
 }
 
 static void RESAMPLE(struct hle_t* hle, uint32_t w1, uint32_t w2)
@@ -118,6 +129,7 @@ static void RESAMPLE(struct hle_t* hle, uint32_t w1, uint32_t w2)
             align(hle->alist_audio.count, 16),
             pitch << 1,
             address);
+    keep_history(hle, address);
 }
 
 static void SETVOL(struct hle_t* hle, uint32_t w1, uint32_t w2)
@@ -159,6 +171,7 @@ static void ADPCM(struct hle_t* hle, uint32_t w1, uint32_t w2)
             hle->alist_audio.in,
             align(hle->alist_audio.count, 32),
             hle->alist_audio.table,
+            BOOK_DMEM,
             hle->alist_audio.loop,
             address,
             NULL);
@@ -216,7 +229,7 @@ static void LOADADPCM(struct hle_t* hle, uint32_t w1, uint32_t w2)
     uint16_t count   = w1;
     uint32_t address = get_address(hle, w2);
 
-    dram_load_u16(hle, (uint16_t*)hle->alist_audio.table, address, align(count, 8) >> 1);
+    dram_load_u16(hle, (uint16_t*)hle->alist_audio.table, address & ~7, align(count, 8) >> 1);
 }
 
 static void INTERLEAVE(struct hle_t* hle, uint32_t UNUSED(w1), uint32_t w2)
@@ -256,9 +269,13 @@ static void POLEF(struct hle_t* hle, uint32_t w1, uint32_t w2)
     if (hle->alist_audio.count == 0)
         return;
 
+    if (!(flags & A_INIT))
+        keep_history(hle, address);
+
     alist_polef(
             hle,
-            flags & A_INIT,
+            *dmem_u16(hle, STATE_HISTORY),
+            *dmem_u16(hle, STATE_HISTORY + 2),
             hle->alist_audio.out,
             hle->alist_audio.in,
             align(hle->alist_audio.count, 16),

@@ -67,7 +67,7 @@ static void LOADADPCM(struct hle_t* hle, uint32_t w1, uint32_t w2)
     uint16_t count   = w1;
     uint32_t address = (w2 & 0xffffff);
 
-    dram_load_u16(hle, (uint16_t*)hle->alist_nead.table, address, count >> 1);
+    dram_load_u16(hle, (uint16_t*)hle->alist_nead.table, address & ~7, count >> 1);
 }
 
 static void SETLOOP(struct hle_t* hle, uint32_t UNUSED(w1), uint32_t w2)
@@ -97,6 +97,7 @@ static void ADPCM(struct hle_t* hle, uint32_t w1, uint32_t w2)
             hle->alist_nead.in,
             (hle->alist_nead.count + 0x1f) & ~0x1f,
             hle->alist_nead.table,
+            hle->alist_nead.book_dmem,
             hle->alist_nead.loop,
             address,
             NULL);
@@ -414,7 +415,8 @@ static void POLEF(struct hle_t* hle, uint32_t w1, uint32_t w2)
     hle->alist_nead.v31[5] = gain;
     alist_polef(
             hle,
-            flags & A_INIT,
+            (flags & A_INIT) ? 0 : *dram_u16(hle, address + 4),
+            (flags & A_INIT) ? 0 : *dram_u16(hle, address + 6),
             hle->alist_nead.out,
             hle->alist_nead.in,
             hle->alist_nead.count,
@@ -437,6 +439,7 @@ void alist_process_nead_mk(struct hle_t* hle)
         SPNOOP,         SPNOOP,         SPNOOP,         SPNOOP
     };
 
+    hle->alist_nead.book_dmem = 0x3d0;
     alist_process(hle, ABI, 0x20);
     rsp_break(hle, SP_STATUS_TASKDONE);
 }
@@ -454,6 +457,7 @@ void alist_process_nead_sf(struct hle_t* hle)
         SPNOOP,         SPNOOP,         SPNOOP,         SPNOOP
     };
 
+    hle->alist_nead.book_dmem = 0x3c0;
     alist_process(hle, ABI, 0x20);
     rsp_break(hle, SP_STATUS_TASKDONE);
 }
@@ -471,6 +475,7 @@ void alist_process_nead_sfj(struct hle_t* hle)
         SPNOOP,         SPNOOP,         SPNOOP,         SPNOOP
     };
 
+    hle->alist_nead.book_dmem = 0x3c0;
     alist_process(hle, ABI, 0x20);
     rsp_break(hle, SP_STATUS_TASKDONE);
 }
@@ -488,6 +493,7 @@ void alist_process_nead_fz(struct hle_t* hle)
         SPNOOP,         SPNOOP,         SPNOOP,         SPNOOP
     };
 
+    hle->alist_nead.book_dmem = 0x340;
     alist_process(hle, ABI, 0x20);
     rsp_break(hle, SP_STATUS_TASKDONE);
 }
@@ -505,6 +511,7 @@ void alist_process_nead_wrjb(struct hle_t* hle)
         SPNOOP,         SPNOOP,         SPNOOP,         SPNOOP
     };
 
+    hle->alist_nead.book_dmem = 0x3c0;
     alist_process(hle, ABI, 0x20);
     rsp_break(hle, SP_STATUS_TASKDONE);
 }
@@ -520,6 +527,7 @@ void alist_process_nead_ys(struct hle_t* hle)
         LOADBUFF,       SAVEBUFF,       ENVSETUP2,      UNKNOWN
     };
 
+    hle->alist_nead.book_dmem = 0x340;
     alist_process(hle, ABI, 0x18);
     rsp_break(hle, SP_STATUS_TASKDONE);
 }
@@ -535,6 +543,7 @@ void alist_process_nead_1080(struct hle_t* hle)
         LOADBUFF,       SAVEBUFF,       ENVSETUP2,      UNKNOWN
     };
 
+    hle->alist_nead.book_dmem = 0x340;
     alist_process(hle, ABI, 0x18);
     rsp_break(hle, SP_STATUS_TASKDONE);
 }
@@ -550,6 +559,7 @@ void alist_process_nead_oot(struct hle_t* hle)
         LOADBUFF,       SAVEBUFF,       ENVSETUP2,      UNKNOWN
     };
 
+    hle->alist_nead.book_dmem = 0x330;
     alist_process(hle, ABI, 0x18);
     rsp_break(hle, SP_STATUS_TASKDONE);
 }
@@ -565,6 +575,7 @@ void alist_process_nead_mm(struct hle_t* hle)
         LOADBUFF,       SAVEBUFF,       ENVSETUP2,      UNKNOWN
     };
 
+    hle->alist_nead.book_dmem = 0x330;
     alist_process(hle, ABI, 0x18);
     rsp_break(hle, SP_STATUS_TASKDONE);
 }
@@ -580,6 +591,7 @@ void alist_process_nead_mmb(struct hle_t* hle)
         LOADBUFF,       SAVEBUFF,       ENVSETUP2,      UNKNOWN
     };
 
+    hle->alist_nead.book_dmem = 0x330;
     alist_process(hle, ABI, 0x18);
     rsp_break(hle, SP_STATUS_TASKDONE);
 }
@@ -595,6 +607,7 @@ void alist_process_nead_ac(struct hle_t* hle)
         LOADBUFF,       SAVEBUFF,       ENVSETUP2,      UNKNOWN
     };
 
+    hle->alist_nead.book_dmem = 0x300;
     alist_process(hle, ABI, 0x18);
     rsp_break(hle, SP_STATUS_TASKDONE);
 }

@@ -101,6 +101,7 @@ struct alist_naudio_t {
 
     /* storage for ADPCM table and polef coefficients */
     int16_t table[16 * 8];
+    uint16_t book_dmem; /* where this microcode keeps the table */
 
     /* first lanes of v30, written to memory by the pole filter */
     int16_t v30[4];
@@ -131,6 +132,7 @@ struct alist_nead_t {
 
     /* storage for ADPCM table and polef coefficients */
     int16_t table[16 * 8];
+    uint16_t book_dmem; /* where this microcode keeps the table */
 
     /* filter audio command state */
     uint16_t filter_count;

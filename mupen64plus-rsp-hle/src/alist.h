@@ -108,6 +108,7 @@ void alist_adpcm(
         uint16_t dmemi,
         uint16_t count,
         const int16_t* codebook,
+        uint16_t codebook_dmem,
         uint32_t loop_address,
         uint32_t last_frame_address,
         int16_t* residual);
@@ -138,7 +139,8 @@ void alist_filter(
 
 void alist_polef(
         struct hle_t* hle,
-        bool init,
+        int16_t l1,
+        int16_t l2,
         uint16_t dmemo,
         uint16_t dmemi,
         uint16_t count,

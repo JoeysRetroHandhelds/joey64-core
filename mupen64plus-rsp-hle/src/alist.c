@@ -599,19 +599,27 @@ void alist_resample(
     }
 
     while (count != 0) {
-        const int16_t* lut = RESAMPLE_LUT + ((pitch_accu & 0xfc00) >> 8);
+        /* The inputs of eight samples are read before any of the eight is written, which
+         * shows when input and output overlap. */
+        int16_t out[8];
+        unsigned n = (count < 8) ? count : 8;
 
-        /* VMULF rounds each lane before the two saturating VADD reductions. */
-        int16_t taps[4];
-        for (unsigned k = 0; k < 4; k++)
-            taps[k] = clamp_s16(vmulf(*sample(hle, ipos + k), lut[k]));
-        *sample(hle, opos++) = clamp_s16(clamp_s16(taps[0] + taps[2]) +
-                                         clamp_s16(taps[1] + taps[3]));
+        for (unsigned i = 0; i < n; i++) {
+            const int16_t* lut = RESAMPLE_LUT + ((pitch_accu & 0xfc00) >> 8);
 
-        pitch_accu += pitch;
-        ipos += (pitch_accu >> 16);
-        pitch_accu &= 0xffff;
-        --count;
+            /* VMULF rounds each lane before the two saturating VADD reductions. */
+            int16_t taps[4];
+            for (unsigned k = 0; k < 4; k++)
+                taps[k] = clamp_s16(vmulf(*sample(hle, ipos + k), lut[k]));
+            out[i] = clamp_s16(clamp_s16(taps[0] + taps[2]) + clamp_s16(taps[1] + taps[3]));
+
+            pitch_accu += pitch;
+            ipos += (pitch_accu >> 16);
+            pitch_accu &= 0xffff;
+        }
+        for (unsigned i = 0; i < n; i++)
+            *sample(hle, opos++) = out[i];
+        count -= n;
     }
 
     alist_resample_save(hle, address, ipos, pitch_accu);
@@ -677,6 +685,22 @@ static unsigned int adpcm_predict_frame_2bits(struct hle_t* hle,
     return 4;
 }
 
+/* Read one frame and its predictors. The book has room for eight predictors; higher
+ * numbers read on into the DMEM behind it. */
+static unsigned adpcm_read_frame(struct hle_t* hle, adpcm_predict_frame_t predict_frame,
+                                 const int16_t* codebook, uint16_t codebook_dmem,
+                                 uint16_t dmemi, int16_t* frame, int16_t* book)
+{
+    uint8_t code = *alist_u8(hle, dmemi);
+    unsigned predictor = (code & 0xf) << 4;
+
+    for (unsigned i = 0; i < 16; ++i)
+        book[i] = (predictor < 16 * 8) ? codebook[predictor + i]
+                                       : *alist_s16(hle, codebook_dmem + (predictor + i) * 2);
+
+    return 1 + predict_frame(hle, frame, dmemi + 1, code >> 4);
+}
+
 void alist_adpcm(
         struct hle_t* hle,
         bool init,
@@ -686,11 +710,15 @@ void alist_adpcm(
         uint16_t dmemi,
         uint16_t count,
         const int16_t* codebook,
+        uint16_t codebook_dmem,
         uint32_t loop_address,
         uint32_t last_frame_address,
         int16_t* residual)
 {
     int16_t last_frame[16];
+    int16_t frame[2][16];
+    int16_t book[2][16];
+    unsigned now = 0;
     size_t i;
 
     adpcm_predict_frame_t predict_frame = (two_bit_per_sample)
@@ -702,32 +730,35 @@ void alist_adpcm(
     if (init)
         memset(last_frame, 0, 16*sizeof(last_frame[0]));
     else
-        dram_load_u16(hle, (uint16_t*)last_frame, (loop) ? loop_address : last_frame_address, 16);
+        dram_load_u16(hle, (uint16_t*)last_frame, ((loop) ? loop_address : last_frame_address) & ~7, 16);
 
     for(i = 0; i < 16; ++i, dmemo += 2)
         *alist_s16(hle, dmemo) = last_frame[i];
 
+    if (count != 0)
+        dmemi += adpcm_read_frame(hle, predict_frame, codebook, codebook_dmem, dmemi, frame[0], book[0]);
+
     while (count != 0) {
-        int16_t frame[16];
-        uint8_t code = *alist_u8(hle, dmemi++);
-        unsigned char scale = (code & 0xf0) >> 4;
-        const int16_t* const cb_entry = codebook + ((code & 0xf) << 4);
+        /* The next frame is read before this one is written, which shows when input and
+         * output overlap. */
+        if (count > 32)
+            dmemi += adpcm_read_frame(hle, predict_frame, codebook, codebook_dmem, dmemi,
+                                      frame[now ^ 1], book[now ^ 1]);
 
-        dmemi += predict_frame(hle, frame, dmemi, scale);
-
-        adpcm_compute_residuals(last_frame    , frame    , cb_entry, last_frame + 14, 8);
-        adpcm_compute_residuals(last_frame + 8, frame + 8, cb_entry, last_frame + 6 , 8);
+        adpcm_compute_residuals(last_frame    , frame[now]    , book[now], last_frame + 14, 8);
+        adpcm_compute_residuals(last_frame + 8, frame[now] + 8, book[now], last_frame + 6 , 8);
 
         for(i = 0; i < 16; ++i, dmemo += 2)
             *alist_s16(hle, dmemo) = last_frame[i];
 
         if (residual)
-            memcpy(residual, frame, 4 * sizeof(frame[0]));
+            memcpy(residual, frame[now], 4 * sizeof(frame[0][0]));
 
+        now ^= 1;
         count -= 32;
     }
 
-    dram_store_u16(hle, (uint16_t*)last_frame, last_frame_address, 16);
+    dram_store_u16(hle, (uint16_t*)last_frame, last_frame_address & ~7, 16);
 }
 
 
@@ -778,7 +809,8 @@ void alist_filter(
 
 void alist_polef(
         struct hle_t* hle,
-        bool init,
+        int16_t l1,
+        int16_t l2,
         uint16_t dmemo,
         uint16_t dmemi,
         uint16_t count,
@@ -792,19 +824,9 @@ void alist_polef(
           int16_t* const h2 = table + 8;
 
     unsigned i;
-    int16_t l1, l2;
     int16_t h2_before[8];
 
     count = align(count, 16);
-
-    if (init) {
-        l1 = 0;
-        l2 = 0;
-    }
-    else {
-        l1 = *dram_u16(hle, address + 4);
-        l2 = *dram_u16(hle, address + 6);
-    }
 
     for(i = 0; i < 8; ++i) {
         h2_before[i] = h2[i];
