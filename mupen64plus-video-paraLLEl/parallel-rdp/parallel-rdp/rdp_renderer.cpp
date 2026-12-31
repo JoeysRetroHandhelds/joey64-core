@@ -5451,6 +5451,34 @@ static bool depth_matches(const Map &map, const ExactDepth::Key &key, unsigned f
 	       map.alias == unsigned(alias) && !memcmp(map.words, key.words, sizeof(map.words));
 }
 
+// Keep the common misses away from the full table. A bucket only narrows
+// the search. Compare the entire key and preserve the original map order.
+struct DepthIndex
+{
+	uint8_t head[256] = {}, next[ExactDepth::Count] = {};
+
+	template <typename Key>
+	static unsigned bucket(const Key &key)
+	{
+		unsigned h = key.mask * 31u + key.modes;
+		for (unsigned i = 0; i < 4; i++)
+			h = (h * 33u) ^ key.words[i];
+		return (h * 2654435761u) >> 24;
+	}
+
+	template <typename Map>
+	explicit DepthIndex(const Map (&maps)[ExactDepth::Count])
+	{
+		static_assert(ExactDepth::Count <= 255, "one-based depth index");
+		for (unsigned n = ExactDepth::Count; n; --n)
+		{
+			auto &first = head[bucket(maps[n - 1])];
+			next[n - 1] = first;
+			first = uint8_t(n);
+		}
+	}
+};
+
 int Renderer::match_depth_map() const
 {
 	if (!depth_key.count || depth_key.count != stream.state_indices.size() || !fb.width || !fb.deduced_height ||
@@ -5458,16 +5486,18 @@ int Renderer::match_depth_map() const
 		return -1;
 	const auto format = unsigned(fb.fmt);
 	const bool alias = fb.addr == fb.depth_addr;
-	if (depth_variant >= ExactDepth::ScaledNarrow)
+	static const DepthIndex native_index(depth_maps), scaled_index(scaled_depth);
+	const bool scaled = depth_variant >= ExactDepth::ScaledNarrow;
+	const auto &index = scaled ? scaled_index : native_index;
+	for (unsigned n = index.head[DepthIndex::bucket(depth_key)]; n; n = index.next[n - 1])
 	{
-		for (unsigned i = 0; i < ExactDepth::Count; i++)
+		const unsigned i = n - 1;
+		if (scaled)
+		{
 			if (scaled_depth[i].snap == pass_snap && depth_matches(scaled_depth[i], depth_key, format, alias))
 				return int(i);
-		return -1;
-	}
-	for (unsigned i = 0; i < ExactDepth::Count; i++)
-	{
-		if (depth_matches(depth_maps[i], depth_key, format, alias))
+		}
+		else if (depth_matches(depth_maps[i], depth_key, format, alias))
 			return ExactDepth::allowed(depth_variant, i) ? int(i) : -1;
 	}
 	return -1;
