@@ -504,6 +504,7 @@ void CommandProcessor::init_renderer()
 		gl.sets[1].array_size[1] = 1;
 		renderer.init_group(bank_device.request_extra(AnyExtra(int(AnyExtra::GroupRasterizer0) + group), nullptr, 0, &gl));
 	}
+	renderer.init_pack(group == 1 ? 0 : group == 6 ? 1 : -1);
 	renderer.init_fine_blend(small_depth);
 	renderer.init_tile_hide();
 	vi.set_shader_bank(shader_bank.get());

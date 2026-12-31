@@ -4185,6 +4185,12 @@ namespace
 #include "../../joey/single_any.inc"
 }
 
+namespace
+{
+#include "../../joey/pack.inc"
+}
+#include "pack.inc"
+
 void Renderer::set_single_bank(unsigned bank)
 {
 	// N64_RDP_SINGLE_FALLBACK_AT=<factors> as N64_RDP_LEAN_AT: at these scales. The app sets it by GPU (GpuRules).
@@ -4421,6 +4427,8 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 		            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
 	}
 
+	const uint64_t packed = pack_raster && !upscaling && !texpack_bank ? prepare_pack(cmd) : 0;
+
 	// The bank's rasterizer takes typed texel buffers with texel_data; every other program here keeps storage buffers.
 	const auto bind_inputs = [&](bool texel) {
 	if (texel)
@@ -4567,6 +4575,11 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 		}
 #endif
 		if (int(i) == rg353_index || int(i) == overlay_index) continue;
+		if (packed >> i & 1)
+		{
+			dispatch_pack(cmd, unsigned(i));
+			continue;
+		}
         cmd.set_storage_buffer(1, 0, *tile_work_list,
 		                       VkDeviceSize(joey_work_base[i]) * sizeof(TileRasterWork),
 		                       VkDeviceSize(joey_work_base[i + 1] - joey_work_base[i]) * sizeof(TileRasterWork));

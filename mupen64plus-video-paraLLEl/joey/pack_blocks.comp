@@ -1,0 +1,56 @@
+#version 450
+// Lists the covered 4x2 blocks of one raster state's 8x8 tiles, at 1x (joey/pack.py). The blocks no span touches are
+// marked "not covered" here, as the rasterizer would have.
+// Joey64 is GPL-3.0-or-later.
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint COVERAGE_BYTES = 1u; // one pixel's element in the coverage buffer
+layout(set = 0, binding = 0, std430) readonly buffer Records { uvec4 elems[]; } records;
+layout(set = 0, binding = 1, std430) buffer Groups { uvec4 elems[]; } groups;
+layout(set = 0, binding = 2, std430) readonly buffer Spans { ivec4 elems[]; } spans; // SpanSetup: four a row
+layout(set = 0, binding = 3, std430) readonly buffer Offsets { ivec4 elems[]; } offsets; // offset, first row, last row
+layout(set = 0, binding = 4, std430) writeonly buffer Coverage { uint elems[]; } coverage;
+layout(set = 1, binding = 0, std430) readonly buffer Work { uvec4 elems[]; } work_list; // tile x, tile y, slot, primitive
+layout(set = 1, binding = 1, std430) writeonly buffer Blocks { uvec2 elems[]; } blocks;
+layout(push_constant, std430) uniform Registers { uint state; } registers;
+
+void main()
+{
+    if (gl_GlobalInvocationID.x >= records.elems[registers.state].x)
+        return;
+    uvec4 job = work_list.elems[gl_GlobalInvocationID.x];
+    ivec4 rows = offsets.elems[job.w];
+    ivec2 corner = ivec2(job.xy) * 8;
+    uint covered = 0u;
+    for (int y = max(rows.y, corner.y), last = min(rows.z, corner.y + 7); y <= last; y++)
+    {
+        ivec4 s = spans.elems[(rows.x + y - rows.y) * 4 + 3]; // interpolation base, first x, last x, valid
+        if (s.w != 0 && s.y <= s.z && s.y <= corner.x + 7 && s.z >= corner.x)
+        {
+            uint from = uint(max(s.y - corner.x, 0)) >> 2u, to = uint(min(s.z - corner.x, 7)) >> 2u;
+            covered |= ((2u << to) - (1u << from)) << ((uint(y - corner.y) >> 1u) * 2u);
+        }
+    }
+
+    const uint words = COVERAGE_BYTES; // four pixels
+    const uint none = COVERAGE_BYTES == 4u ? 0xffu : COVERAGE_BYTES == 2u ? 0x00ff00ffu : 0xffffffffu;
+    for (uint empty = ~covered & 0xffu; empty != 0u; empty &= empty - 1u)
+    {
+        uint k = uint(findLSB(empty));
+        uint at = (job.z * 64u + (k >> 1u) * 16u + (k & 1u) * 4u) / 4u * words;
+        for (uint i = 0u; i < words; i++)
+        {
+            coverage.elems[at + i] = none;
+            coverage.elems[at + 2u * words + i] = none;
+        }
+    }
+    if (covered == 0u)
+        return;
+
+    uint at = atomicAdd(groups.elems[registers.state].w, uint(bitCount(covered)));
+    uint where = job.x | (job.y << 11u) | (job.w << 22u);
+    for (; covered != 0u; covered &= covered - 1u)
+    {
+        uint k = uint(findLSB(covered));
+        blocks.elems[at++] = uvec2((job.z << 6u) | ((k >> 1u) << 4u) | ((k & 1u) << 2u), where);
+    }
+}

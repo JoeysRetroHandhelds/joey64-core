@@ -1,0 +1,17 @@
+#version 450
+// Dispatch sizes for packed shading (joey/pack.py). Phase 0: one lane a tile record of each raster state, block counts
+// cleared. Phase 1: one group of 64 lanes for each eight covered 4x2 blocks.
+// Joey64 is GPL-3.0-or-later.
+layout(local_size_x = 64) in; // Limits::MaxStaticRasterizationStates
+layout(set = 0, binding = 0, std430) readonly buffer Records { uvec4 elems[]; } records;
+layout(set = 0, binding = 1, std430) buffer Groups { uvec4 elems[]; } groups;
+layout(push_constant, std430) uniform Registers { uint phase; } registers;
+
+void main()
+{
+    uint i = gl_LocalInvocationIndex;
+    if (registers.phase == 0u)
+        groups.elems[i] = uvec4((records.elems[i].x + 63u) >> 6u, 1u, 1u, 0u);
+    else
+        groups.elems[i].x = (groups.elems[i].w + 7u) >> 3u;
+}
