@@ -107,7 +107,8 @@ void alist_adpcm(
         uint16_t count,
         const int16_t* codebook,
         uint32_t loop_address,
-        uint32_t last_frame_address);
+        uint32_t last_frame_address,
+        int16_t* residual);
 
 void alist_resample(
         struct hle_t* hle, 
@@ -141,13 +142,22 @@ void alist_polef(
         int16_t* table,
         uint32_t address);
 
+void alist_polef_naudio(
+        struct hle_t* hle,
+        uint16_t dmem,
+        uint16_t count,
+        uint16_t gain,
+        int16_t* table,
+        int16_t* v30,
+        uint32_t address);
+
 void alist_iirf(
         struct hle_t* hle,
         bool init,
-        uint16_t dmemo,
-        uint16_t dmemi,
+        uint16_t dmem,
         uint16_t count,
-        int16_t* table,
+        const int16_t* table,
+        int16_t* v30,
         uint32_t address);
 
 void alist_overload(

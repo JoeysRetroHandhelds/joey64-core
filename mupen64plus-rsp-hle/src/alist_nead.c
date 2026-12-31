@@ -86,7 +86,8 @@ static void ADPCM(struct hle_t* hle, uint32_t w1, uint32_t w2)
             (hle->alist_nead.count + 0x1f) & ~0x1f,
             hle->alist_nead.table,
             hle->alist_nead.loop,
-            address);
+            address,
+            NULL);
 }
 
 static void CLEARBUFF(struct hle_t* hle, uint32_t w1, uint32_t w2)

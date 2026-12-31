@@ -23,6 +23,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "alist.h"
 #include "common.h"
@@ -76,32 +77,23 @@ static void NAUDIO_14(struct hle_t* hle, uint32_t w1, uint32_t w2)
     uint16_t gain        = w1;
     uint8_t  select_main = (w2 >> 24);
     uint32_t address     = (w2 & 0xffffff);
+    int16_t *table       = hle->alist_naudio.table;
+    int16_t *v30         = hle->alist_naudio.v30;
 
     uint16_t dmem = (select_main == 0) ? NAUDIO_MAIN : NAUDIO_MAIN2;
 
-    if (hle->alist_naudio.table[0] == 0 && hle->alist_naudio.table[1] == 0) {
-        alist_polef(
-                hle,
-                flags & A_INIT,
-                dmem,
-                dmem,
-                NAUDIO_COUNT,
-                gain,
-                hle->alist_naudio.table,
-                address);
+    if (table[0] == 0 && table[1] == 0) {
+        alist_polef_naudio(hle, dmem, NAUDIO_COUNT, gain, table, v30, address);
+
+        /* The block before the main buffer is the end of the coefficient table. */
+        if (dmem == NAUDIO_MAIN) {
+            const int16_t *block = (int16_t*)(hle->alist_buffer + NAUDIO_MAIN - 16);
+            for (unsigned i = 0; i < 8; ++i)
+                table[120 + i] = block[i^S];
+        }
     }
     else
-    {
-        alist_iirf(
-                hle,
-                flags & A_INIT,
-                dmem,
-                dmem,
-                NAUDIO_COUNT,
-                hle->alist_naudio.table,
-                address);
-    }
-
+        alist_iirf(hle, flags & A_INIT, dmem, NAUDIO_COUNT, table, v30, address);
 }
 
 static void SETVOL(struct hle_t* hle, uint32_t w1, uint32_t w2)
@@ -147,14 +139,18 @@ static void ENVMIXER(struct hle_t* hle, uint32_t w1, uint32_t w2)
             hle->alist_naudio.target,
             hle->alist_naudio.rate,
             address);
+
+    for (unsigned i = 0; i < 4; ++i)
+        hle->alist_naudio.v30[i] = (i + 1) * 0x2000;
 }
 
 static void CLEARBUFF(struct hle_t* hle, uint32_t w1, uint32_t w2)
 {
     uint16_t dmem  = w1 + NAUDIO_MAIN;
-    uint16_t count = w2 & 0xfff;
+    uint16_t count = w2;
 
-    alist_clear(hle, dmem, count);
+    /* Whole 16-byte blocks, at least one. */
+    alist_clear(hle, dmem, count ? (count + 15) & 0xff0 : 16);
 }
 
 static void MIXER(struct hle_t* hle, uint32_t w1, uint32_t w2)
@@ -164,6 +160,7 @@ static void MIXER(struct hle_t* hle, uint32_t w1, uint32_t w2)
     uint16_t dmemo = w2 + NAUDIO_MAIN;
 
     alist_mix(hle, dmemo, dmemi, NAUDIO_COUNT, gain);
+    hle->alist_naudio.v30[0] = gain;
 }
 
 static void LOADBUFF(struct hle_t* hle, uint32_t w1, uint32_t w2)
@@ -198,7 +195,17 @@ static void DMEMMOVE(struct hle_t* hle, uint32_t w1, uint32_t w2)
     uint16_t dmemo = (w2 >> 16) + NAUDIO_MAIN;
     uint16_t count = w2;
 
-    alist_move(hle, dmemo, dmemi, (count + 3) & ~3);
+    /* Whole 16-byte blocks, at least one. */
+    do {
+        uint8_t block[16];
+        for (unsigned i = 0; i < 16; ++i)
+            block[i] = hle->alist_buffer[((dmemi + i) ^ S8) & 0xfff];
+        for (unsigned i = 0; i < 16; ++i)
+            hle->alist_buffer[((dmemo + i) ^ S8) & 0xfff] = block[i];
+        dmemi += 16;
+        dmemo += 16;
+        count = (count > 16) ? count - 16 : 0;
+    } while (count != 0);
 }
 
 static void SETLOOP(struct hle_t* hle, uint32_t UNUSED(w1), uint32_t w2)
@@ -224,7 +231,8 @@ static void ADPCM(struct hle_t* hle, uint32_t w1, uint32_t w2)
             (count + 0x1f) & ~0x1f,
             hle->alist_naudio.table,
             hle->alist_naudio.loop,
-            address);
+            address,
+            hle->alist_naudio.v30);
 }
 
 static void RESAMPLE(struct hle_t* hle, uint32_t w1, uint32_t w2)
@@ -244,6 +252,9 @@ static void RESAMPLE(struct hle_t* hle, uint32_t w1, uint32_t w2)
             NAUDIO_COUNT,
             pitch << 1,
             address);
+
+    static const int16_t constants[4] = {0, 0x20, 2, 0x800};
+    memcpy(hle->alist_naudio.v30, constants, sizeof(constants));
 }
 
 static void INTERLEAVE(struct hle_t* hle, uint32_t UNUSED(w1), uint32_t UNUSED(w2))
@@ -344,7 +355,7 @@ void alist_process_naudio_cbfd(struct hle_t* hle)
     };
 
     hle->alist_naudio.mp3_history = 0;
-    hle->alist_naudio.surround = 1;
+    hle->alist_naudio.surround = 2;
     alist_process(hle, ABI, 0x10);
     rsp_break(hle, SP_STATUS_TASKDONE);
 }

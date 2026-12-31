@@ -86,7 +86,7 @@ void alist_process_audio_bc(struct hle_t* hle);
 /* audio list ucodes - naudio */
 struct alist_naudio_t {
     uint32_t mp3_history;
-    int surround;
+    int surround; /* input phase in the envelope mixer: 0 none, 1 VXOR, 2 VMULF with a fade */
     /* gains */
     int16_t dry;
     int16_t wet;
@@ -101,6 +101,9 @@ struct alist_naudio_t {
 
     /* storage for ADPCM table and polef coefficients */
     int16_t table[16 * 8];
+
+    /* first lanes of v30, written to memory by the pole filter */
+    int16_t v30[4];
 };
 
 void alist_process_naudio     (struct hle_t* hle);

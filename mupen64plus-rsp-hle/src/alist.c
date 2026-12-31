@@ -216,7 +216,7 @@ void alist_interleave(struct hle_t* hle, uint16_t dmemo, uint16_t left, uint16_t
 
 /* RSP envelope state consists of two eight-lane gains, each split into
  * its integer and fractional vectors, followed by the target/rate vector. */
-static void mix_envelope(struct hle_t *hle, bool init, bool aux, bool linear, bool surround,
+static void mix_envelope(struct hle_t *hle, bool init, bool aux, bool linear, int surround,
         uint16_t dl, uint16_t dr, uint16_t wl, uint16_t wr,
         uint16_t input, uint16_t count, int16_t dry, int16_t wet,
         const int16_t *vol, const int16_t *target, const int32_t *rate,
@@ -247,9 +247,12 @@ static void mix_envelope(struct hle_t *hle, bool init, bool aux, bool linear, bo
         uint16_t *lo = hi + 8;
         int16_t limit = state[32 + c*3];
         int32_t step = (int32_t)((uint32_t)state[33 + c*3] << 16 | state[34 + c*3]);
-        int16_t sign = (state[38+c] & 1) ? -32768 : 32767;
-        /* A phase transition ramps the first eight input samples. */
+        /* Bit 0 of the dry and wet gains inverts the left and right input, with VXOR
+         * in mode 1. Mode 2 multiplies by the sign instead, and bit 1 fades the first
+         * eight samples over from the opposite sign. */
         static const int16_t fade[8] = {-26214,-19660,-13107,-6553,6553,13107,19660,26214};
+        const int16_t invert = (surround == 1) ? -(state[38 + c] & 1) : 0;
+        const int16_t sign = (state[38 + c] & 1) ? -32768 : 32767;
         for (unsigned i = 0; i < count / 2; i++) {
             unsigned lane = i & 7;
             int64_t value;
@@ -274,11 +277,11 @@ static void mix_envelope(struct hle_t *hle, bool init, bool aux, bool linear, bo
             else
                 lo[lane] = value;
 
-            int sample = src[i ^ S];
-            if (surround) {
-                int phase = sign;
-                if (init && i < 8)
-                    phase = clamp_s16(vmulf(sign, state[38+c] & 2 ? fade[lane] : 32767));
+            int16_t sample = src[i ^ S] ^ invert;
+            if (surround == 2) {
+                int16_t phase = sign;
+                if (i < 8)
+                    phase = clamp_s16(vmulf((state[38 + c] & 2) ? fade[i] : 32767, sign));
                 sample = clamp_s16(vmulf(sample, phase));
             }
             for (unsigned j = 0; j < (aux ? 2u : 1u); j++) {
@@ -596,7 +599,8 @@ void alist_adpcm(
         uint16_t count,
         const int16_t* codebook,
         uint32_t loop_address,
-        uint32_t last_frame_address)
+        uint32_t last_frame_address,
+        int16_t* residual)
 {
     int16_t last_frame[16];
     size_t i;
@@ -628,6 +632,9 @@ void alist_adpcm(
 
         for(i = 0; i < 16; ++i, dmemo += 2)
             *alist_s16(hle, dmemo) = last_frame[i];
+
+        if (residual)
+            memcpy(residual, frame, 4 * sizeof(frame[0]));
 
         count -= 32;
     }
@@ -809,62 +816,96 @@ void alist_polef(
     dram_store_u32(hle, (uint32_t*)(dst - 4), address, 2);
 }
 
+/* Pole filter of the naudio command lists with MP3 support. Two effects of its
+ * register use are kept: the start flag is tested after the command word was shifted
+ * left by two, so gain bit 14 selects a cleared history, and the first pass writes
+ * v30 to the block before the filtered one. v30 holds the first four lanes left by the
+ * preceding command. */
+void alist_polef_naudio(
+        struct hle_t* hle,
+        uint16_t dmem,
+        uint16_t count,
+        uint16_t gain,
+        int16_t* table,
+        int16_t* v30,
+        uint32_t address)
+{
+    int16_t *dst = (int16_t*)(hle->alist_buffer + dmem);
+    int16_t* const h2 = table + 8;
+    const uint16_t scale = gain << 2;
+    int16_t h2_before[8];
+    int16_t before[8] = {0};
+    int16_t l2;
+    unsigned i;
+
+    if (!(gain & 0x4000)) {
+        memcpy(before, v30, 4 * sizeof(before[0]));
+        dram_load_u16(hle, (uint16_t*)before + 4, address, 4);
+    }
+    for (i = 0; i < 8; ++i)
+        dst[(int)(i^S) - 8] = before[i];
+    l2 = before[7];
+
+    for (i = 0; i < 8; ++i) {
+        h2_before[i] = h2[i];
+        h2[i] = ((int32_t)h2[i] * scale) >> 16;
+    }
+
+    for (; count != 0; count -= 16, dst += 8) {
+        int16_t frame[8];
+
+        for (i = 0; i < 8; ++i)
+            frame[i] = dst[i^S];
+
+        for (i = 0; i < 8; ++i) {
+            int64_t accu = (int64_t)frame[i] * (int16_t)gain;
+            accu += (int64_t)h2_before[i] * l2;
+            for (unsigned k = 0; k < i; ++k)
+                accu += (int32_t)h2[i - 1 - k] * frame[k];
+            before[i] = clamp_s16(accu >> 14);
+        }
+        for (i = 0; i < 8; ++i)
+            dst[i^S] = before[i];
+
+        l2 = before[7];
+    }
+
+    memcpy(v30, before, 4 * sizeof(before[0]));
+    dram_store_u16(hle, (uint16_t*)before + 4, address, 4);
+}
+
+/* Two zeros and two poles. Every product is rounded and every addition saturates. */
 void alist_iirf(
         struct hle_t* hle,
         bool init,
-        uint16_t dmemo,
-        uint16_t dmemi,
+        uint16_t dmem,
         uint16_t count,
-        int16_t* table,
+        const int16_t* table,
+        int16_t* v30,
         uint32_t address)
 {
-    int16_t *dst = (int16_t*)(hle->alist_buffer + dmemo);
-    int32_t i, prev;
-    int16_t frame[8];
-    int16_t ibuf[4];
-    uint16_t index = 7;
+    int16_t *dst = (int16_t*)(hle->alist_buffer + dmem);
+    int16_t h[4] = {0}; /* x[-2], x[-1], y[-2], y[-1] */
 
+    if (!init)
+        dram_load_u16(hle, (uint16_t*)h, address, 4);
 
-    count = align(count, 16);
-
-    if(init)
-    {
-        for(i = 0; i < 8; ++i)
-            frame[i] = 0;
-        ibuf[1] = 0;
-        ibuf[2] = 0;
-    }
-    else
-    {
-        frame[6] = *dram_u16(hle, address + 4);
-        frame[7] = *dram_u16(hle, address + 6);
-        ibuf[1] = (int16_t)*dram_u16(hle, address);
-        ibuf[2] = (int16_t)*dram_u16(hle, address + 2);
+    for (unsigned i = 0; i < count / 2u; ++i) {
+        int16_t x = dst[i^S];
+        int16_t v = clamp_s16(clamp_s16(vmulf(x, table[0])) + clamp_s16(vmulf(h[1], table[1])));
+        v = clamp_s16(v + clamp_s16(vmulf(h[0], table[0])));
+        v = clamp_s16(v + clamp_s16(2 * clamp_s16(vmulf(h[2], table[9]))));
+        v = clamp_s16(v + clamp_s16(2 * clamp_s16(vmulf(h[3], table[8]))));
+        h[0] = h[1];
+        h[1] = x;
+        h[2] = h[3];
+        h[3] = v;
+        dst[i^S] = v;
     }
 
-    prev = vmulf(table[9], frame[6]) * 2;
-    do
-    {
-        for(i = 0; i < 8; ++i)
-        {
-            int32_t accu;
-            ibuf[index&3] = *alist_s16(hle, dmemi);
-
-            accu = prev + vmulf(table[0], ibuf[index&3]) + vmulf(table[1], ibuf[(index-1)&3]) + vmulf(table[0], ibuf[(index-2)&3]);
-            accu += vmulf(table[8], frame[index]) * 2;
-            prev = vmulf(table[9], frame[index]) * 2;
-            dst[i^S] = frame[i] = clamp_s16(accu);
-
-            index=(index+1)&7;
-            dmemi += 2;
-        }
-        dst += 8;
-        count -= 0x10;
-    } while (count > 0);
-
-    dram_store_u16(hle, (uint16_t*)&frame[6], address + 4, 2);
-    dram_store_u16(hle, (uint16_t*)&ibuf[(index-2)&3], address, 1);
-    dram_store_u16(hle, (uint16_t*)&ibuf[(index-1)&3], address + 2, 1);
+    for (unsigned i = 0; i < 4; ++i)
+        v30[i] = clamp_s16(vmulf(dst[(count / 2u + i)^S], table[0]));
+    dram_store_u16(hle, (uint16_t*)h, address, 4);
 }
 
 /* Perform a clamped gain, then attenuate it back by an amount */

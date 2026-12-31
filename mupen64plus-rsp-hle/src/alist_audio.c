@@ -160,7 +160,8 @@ static void ADPCM(struct hle_t* hle, uint32_t w1, uint32_t w2)
             align(hle->alist_audio.count, 32),
             hle->alist_audio.table,
             hle->alist_audio.loop,
-            address);
+            address,
+            NULL);
 }
 
 static void LOADBUFF(struct hle_t* hle, uint32_t UNUSED(w1), uint32_t w2)
