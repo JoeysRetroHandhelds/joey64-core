@@ -520,7 +520,7 @@ void alist_process_nead_ys(struct hle_t* hle)
 {
     static const acmd_callback_t ABI[0x18] = {
         UNKNOWN,        ADPCM,          CLEARBUFF,      UNKNOWN,
-        ADDMIXER,       RESAMPLE,       RESAMPLE_ZOH,   FILTER,
+        ADDMIXER,       RESAMPLE,       RESAMPLE_ZOH,   FILTER_WRJ,
         SETBUFF,        DUPLICATE,      DMEMMOVE,       LOADADPCM,
         MIXER,          INTERLEAVE,     HILOGAIN,       SETLOOP,
         NEAD_16,        INTERL,         ENVSETUP1,      ENVMIXER,
