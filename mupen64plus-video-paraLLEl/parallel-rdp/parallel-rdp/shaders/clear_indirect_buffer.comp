@@ -29,5 +29,9 @@ layout(set = 0, binding = 0, std430) writeonly buffer ClearIndirectBuffer
 
 void main()
 {
+#if GE8300_HALF_TILE
+    indirects[gl_GlobalInvocationID.x] = uvec4(0, 2, 1, 0);
+#else
     indirects[gl_GlobalInvocationID.x] = uvec4(0, 1, 1, 0);
+#endif
 }

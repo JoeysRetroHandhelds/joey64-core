@@ -474,9 +474,16 @@ void main()
 void main()
 {
     uvec4 work = tile_work_list.elems[gl_WorkGroupID.x];
+#if GE8300_HALF_TILE
+    // Two 32-lane groups share one tile list entry and its 64 consecutive slots.
+    uint lane = gl_WorkGroupID.y * 32u + gl_LocalInvocationIndex;
+    shade_and_store(int(work.x * 8u + (lane & 7u)), int(work.y * 8u + (lane >> 3u)),
+                    work.z * 64u + lane, work.w);
+#else
     int x = int(work.x * gl_WorkGroupSize.x + gl_LocalInvocationID.x);
     int y = int(work.y * gl_WorkGroupSize.y + gl_LocalInvocationID.y);
     uint index = work.z * (gl_WorkGroupSize.x * gl_WorkGroupSize.y) + gl_LocalInvocationIndex;
     shade_and_store(x, y, index, work.w);
+#endif
 }
 #endif

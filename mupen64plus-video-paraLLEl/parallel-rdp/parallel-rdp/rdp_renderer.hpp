@@ -345,6 +345,10 @@ private:
 	bool horizontal_seen = false;
 	unsigned blend_seen = 0;
 	const ShaderBank *shader_bank = nullptr;
+	const ShaderBank *stock_bank = nullptr;
+	std::unique_ptr<ShaderBank> half_tile_bank;
+	bool half_tiles() const { return half_tile_bank && shader_bank == half_tile_bank.get(); }
+	unsigned group_height() const { return half_tiles() ? 4u : ImplementationConstants::TileHeight; }
 	const TexpackShaderBank *texpack_bank = nullptr;
 	bool pack_image_programs_only = false; // shaders-only processor has no image to bind
 	Vulkan::BufferHandle texpack_texels;
