@@ -46,6 +46,7 @@ void main()
     if (covered == 0u)
         return;
 
+    atomicAdd(groups.elems[64u + registers.state].w, 1u);
     uint at = atomicAdd(groups.elems[registers.state].w, uint(bitCount(covered)));
     uint where = job.x | (job.y << 11u) | (job.w << 22u);
     for (; covered != 0u; covered &= covered - 1u)

@@ -2,11 +2,12 @@
 // Packed shading at 1x (joey/pack.py, dev N64_PACK=1, off otherwise): the binning's tile records of a raster state become
 // a list of their covered 4x2 blocks, and a group of 64 lanes shades eight blocks from any tiles. Every result goes to the
 // slot it went to before, and blocks no span touches are marked uncovered by the list step, so depth and blending don't
-// change. A state is packed only once its program is built; the others are drawn as before.
+// change. The GPU packs a state only where that takes clearly fewer groups (N64_PACK_LIMIT, in percent) and only once
+// both programs are built; the others are drawn as before.
 void Renderer::init_pack(int module)
 {
 	pack_raster = nullptr;
-	const char *e = getenv("N64_PACK"), *least = getenv("N64_PACK_MIN"), *every = getenv("N64_PACK_LOG");
+	const char *e = getenv("N64_PACK"), *least = getenv("N64_PACK_MIN"), *every = getenv("N64_PACK_LOG"), *limit = getenv("N64_PACK_LIMIT");
 	if (!e || e[0] != '1')
 		return;
 	if (module < 0 || caps.upscaling != 1 || caps.scale.any() || caps.ubershader || half_tiles() || debug_channel || !joey_work_packed ||
@@ -17,6 +18,7 @@ void Renderer::init_pack(int module)
 		return;
 	}
 	pack_min = least ? unsigned(atoi(least)) : 0u;
+	pack_limit = limit && atoi(limit) > 0 ? unsigned(atoi(limit)) : 85u;
 	pack_every = every && atoi(every) > 0 ? unsigned(atoi(every)) : 3000u;
 
 	std::vector<uint32_t> code(pack_size / 4);
@@ -52,7 +54,7 @@ void Renderer::init_pack(int module)
 	Vulkan::BufferCreateInfo info = {};
 	info.domain = Vulkan::BufferDomain::Device;
 	info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
-	info.size = 16 * Limits::MaxStaticRasterizationStates;
+	info.size = 2 * PackPlainArgs;
 	pack_groups = device->create_buffer(info);
 	info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
 	info.size = tile_work_list->get_create_info().size / sizeof(TileRasterWork) * PackRecordBytes;
@@ -99,7 +101,7 @@ uint64_t Renderer::prepare_pack(Vulkan::CommandBuffer &cmd)
 			if (int(i) == rg353_index || int(i) == overlay_index || (native_raster && (raster_states()[i].dither & 192u)))
 				continue;
 			set_raster_state_constants(cmd, raster_states()[i]);
-			if (program_ready(cmd, pack_raster))
+			if (program_ready(cmd, shader_bank->rasterizer) && program_ready(cmd, pack_raster))
 			{
 				picked |= uint64_t(1) << i;
 				count++;
@@ -118,12 +120,12 @@ uint64_t Renderer::prepare_pack(Vulkan::CommandBuffer &cmd)
 		return 0;
 
 	auto &instance = buffer_instances[buffer_instance];
-	const auto sizes = [&](uint32_t phase) {
+	const auto sizes = [&](uint32_t limit) {
 		cmd.set_program(pack_args);
 		cmd.set_specialization_constant_mask(0);
 		cmd.set_storage_buffer(0, 0, *indirect_dispatch_buffer);
 		cmd.set_storage_buffer(0, 1, *pack_groups);
-		cmd.push_constants(&phase, 0, sizeof(phase));
+		cmd.push_constants(&limit, 0, sizeof(limit));
 		cmd.dispatch(1, 1, 1);
 		cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
 		            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
@@ -150,7 +152,7 @@ uint64_t Renderer::prepare_pack(Vulkan::CommandBuffer &cmd)
 	}
 	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
 	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-	sizes(1);
+	sizes(pack_limit);
 	return picked;
 }
 
@@ -164,4 +166,8 @@ void Renderer::dispatch_pack(Vulkan::CommandBuffer &cmd, unsigned i)
 	cmd.push_constants(&i, 0, sizeof(i));
 	cmd.dispatch_indirect(*pack_groups, 16 * i);
 	cmd.set_program(shader_bank->rasterizer);
+	set_raster_state_constants(cmd, raster_states()[i]);
+	cmd.set_storage_buffer(1, 0, *tile_work_list, VkDeviceSize(joey_work_base[i]) * sizeof(TileRasterWork),
+	                       VkDeviceSize(joey_work_base[i + 1] - joey_work_base[i]) * sizeof(TileRasterWork));
+	cmd.dispatch_indirect(*pack_groups, PackPlainArgs + 16 * i);
 }

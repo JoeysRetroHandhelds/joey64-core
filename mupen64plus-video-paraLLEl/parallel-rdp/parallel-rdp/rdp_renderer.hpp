@@ -335,9 +335,10 @@ private:
 	Vulkan::Program *native_raster = nullptr;
 	// Packed shading (pack.inc): eight covered 4x2 blocks a workgroup at 1x. Dev N64_PACK=1.
 	static constexpr VkDeviceSize PackRecordBytes = 64; // a tile record has at most eight blocks of 8 bytes
+	static constexpr VkDeviceSize PackPlainArgs = 16 * Limits::MaxStaticRasterizationStates;
 	Vulkan::Program *pack_args = nullptr, *pack_blocks = nullptr, *pack_raster = nullptr;
 	Vulkan::BufferHandle pack_groups, pack_list;
-	unsigned pack_min = 0, pack_every = 3000, pack_seen[4] = {};
+	unsigned pack_min = 0, pack_limit = 85, pack_every = 3000, pack_seen[4] = {};
 	void set_raster_state_constants(Vulkan::CommandBuffer &cmd, const StaticRasterizationState &state);
 	uint64_t prepare_pack(Vulkan::CommandBuffer &cmd);
 	void dispatch_pack(Vulkan::CommandBuffer &cmd, unsigned i);
