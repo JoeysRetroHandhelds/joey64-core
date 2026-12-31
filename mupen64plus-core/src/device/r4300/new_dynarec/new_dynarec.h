@@ -60,6 +60,8 @@ struct new_dynarec_hot_state
     int pcaddr;
     int stop;
     char* invc_ptr;
+    uint64_t* jump_tab;   /* jump_tab and jump_code: read together by an indirect jump (do_jumptab_jump) */
+    uintptr_t jump_code;
     uint32_t address;
     uint64_t rdword;
     uint64_t wdword;
