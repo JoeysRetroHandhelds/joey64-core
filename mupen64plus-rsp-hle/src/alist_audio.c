@@ -112,7 +112,7 @@ static void RESAMPLE(struct hle_t* hle, uint32_t w1, uint32_t w2)
     alist_resample(
             hle,
             flags & A_INIT,
-            flags & 0x2,
+            0,
             hle->alist_audio.out,
             hle->alist_audio.in,
             align(hle->alist_audio.count, 16),

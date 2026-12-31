@@ -282,11 +282,14 @@ static void mix_envelope(struct hle_t *hle, bool init, bool aux, enum envelope k
                 value = linear ? value + step : (value * step) >> 16;
             }
             int gain = clamp_s16(value >> 16);
-            if (kind == ENV_GE && step >= 65536) {
-                /* VCL compares unsigned here, so a negative gain also takes the target. */
-                if ((uint16_t)gain >= (uint16_t)limit)
-                    gain = limit;
-            } else if ((kind != ENV_GE && step >= (linear ? 0 : 65536)) ? gain > limit : gain < limit)
+            bool take;
+            if (kind >= ENV_LINEAR)
+                take = (step >= 0) ? gain > limit : gain < limit;
+            else if (step >= 65536) /* VCL compares unsigned: a negative gain also takes the target. */
+                take = (uint16_t)gain > (uint16_t)limit;
+            else
+                take = gain < limit;
+            if (take)
                 gain = limit;
             hi[lane] = gain;
             /* VMADN saturates the low half when initialization overflows. */
