@@ -181,7 +181,13 @@ bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded)
 	bool interlace_en = (static_state_flags & RASTERIZATION_INTERLACE_FIELD_BIT) != 0;
 	bool fill_en = (static_state_flags & RASTERIZATION_FILL_BIT) != 0;
 	bool copy_en = (static_state_flags & RASTERIZATION_COPY_BIT) != 0;
+#if GE8300_ALPHA_EXTRACT
+	// GE8300 driver 0x542d78 misreads the dynamic bit-15 mask in the
+	// general rasterizer. Keep the unsigned extract explicit in SPIR-V.
+	bool alpha_test = bitfieldExtract(static_state_flags, 15, 1) == 1u;
+#else
 	bool alpha_test = (static_state_flags & RASTERIZATION_ALPHA_TEST_BIT) != 0;
+#endif
 	bool alpha_test_dither = (static_state_flags & RASTERIZATION_ALPHA_TEST_DITHER_BIT) != 0;
 	bool mid_texel = (static_state_flags & RASTERIZATION_SAMPLE_MID_TEXEL_BIT) != 0;
 	bool uses_texel0 = (static_state_flags & RASTERIZATION_USES_TEXEL0_BIT) != 0;

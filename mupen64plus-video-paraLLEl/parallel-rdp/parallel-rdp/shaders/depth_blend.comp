@@ -116,8 +116,14 @@ void main()
     // rides in the high 16 bits of fb_width / fb_height (0 for the whole framebuffer, as before).
     uint fb_width = registers.fb_width & 0xffffu;
     uint fb_height = registers.fb_height & 0xffffu;
+#if GE8300_HALF_TILE
+    // The box offset and primitive masks still count whole 8x8 tiles.
+    uvec2 tile_u = uvec2(gl_WorkGroupID.x, gl_WorkGroupID.y >> 1u) + uvec2(registers.fb_width >> 16u, registers.fb_height >> 16u);
+    uvec2 coord = tile_u * 8u + gl_LocalInvocationID.xy + uvec2(0u, (gl_WorkGroupID.y & 1u) * 4u);
+#else
     uvec2 tile_u = gl_WorkGroupID.xy + uvec2(registers.fb_width >> 16u, registers.fb_height >> 16u);
     uvec2 coord = tile_u * gl_WorkGroupSize.xy + gl_LocalInvocationID.xy;
+#endif
     int x = int(coord.x);
     int y = int(coord.y);
     ivec2 tile = ivec2(tile_u);
@@ -155,6 +161,8 @@ void main()
             if ((uint(triangle_setup_flags(primitive_index)) & TRIANGLE_SETUP_DISABLE_UPSCALING_BIT) != 0u)
                 slot = (gl_LocalInvocationID.y >> SCALING_LOG2) * (8u >> SCALING_LOG2) + (gl_LocalInvocationID.x >> SCALING_LOG2);
             uint index = tile_instance * 64u + slot;
+#elif GE8300_HALF_TILE
+            uint index = tile_instance * 64u + (gl_LocalInvocationIndex + 32u * (gl_WorkGroupID.y & 1u));
 #else
             uint index = tile_instance * (gl_WorkGroupSize.x * gl_WorkGroupSize.y) + gl_LocalInvocationIndex;
 #endif

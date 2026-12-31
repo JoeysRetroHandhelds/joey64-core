@@ -158,6 +158,9 @@ void Renderer::set_texpack(const TexpackShaderBank *bank, Vulkan::BufferHandle t
 	pack_image_programs_only = image_programs_only;
 	tag_texpack_bank(device, bank);
 	texpack_bank = bank;
+	// Replacement texture rasterizers require one 64-lane group per tile.
+	if (half_tile_bank)
+		shader_bank = bank ? stock_bank : half_tile_bank.get();
 	texpack_texels = std::move(texels);
 	texpack_image = std::move(image);
 }
@@ -182,7 +185,51 @@ void Renderer::set_tile_replace(uint32_t tile, bool present, uint32_t offset, ui
 
 void Renderer::set_shader_bank(const ShaderBank *bank)
 {
-	shader_bank = bank;
+	stock_bank = shader_bank = bank;
+#ifndef PARALLEL_RDP_SHADER_DIR
+	const auto &gpu = device->get_gpu_properties();
+	ge8300 = gpu.vendorID == 0x1010 && strcmp(gpu.deviceName, "PowerVR Rogue GE8300") == 0;
+	if (!ge8300 || caps.ubershader || debug_channel ||
+	    !caps.supports_small_integer_arithmetic || caps.no_storage_8bit || caps.no_storage_16bit ||
+	    caps.subgroup_depth_blend || ImplementationConstants::TileWidth != 8 || ImplementationConstants::TileHeight != 8)
+		return;
+
+	// An 8x8 workgroup runs slowly on this GPU. Keep every tile and buffer stride
+	// intact, and switch both consumers and the indirect dispatch dimensions together.
+#include "../../joey/ge8300.inc"
+	auto program = [&](Vulkan::Program *original, const uint32_t *code, size_t size) {
+		auto layout = original->get_shader(Vulkan::ShaderStage::Compute)->get_layout();
+		return device->request_program(code, size, &layout);
+	};
+	if (caps.upscaling != 1 || caps.scale.any() || texpack_bank || getenv("N64_GE8300_FULL_TILE"))
+	{
+		auto *full = program(bank->rasterizer, ge8300_full_rasterizer, sizeof(ge8300_full_rasterizer));
+		if (full)
+		{
+			full_tile_bank.reset(new ShaderBank(*bank));
+			full_tile_bank->rasterizer = full;
+			shader_bank = full_tile_bank.get();
+			device->tag_program(full, "joey.ge8300.full_rasterizer");
+		}
+		return;
+	}
+	auto *r = program(bank->rasterizer, ge8300_rasterizer, sizeof(ge8300_rasterizer));
+	auto *d = program(bank->depth_blend, ge8300_depth_blend, sizeof(ge8300_depth_blend));
+	auto *c = program(bank->clear_indirect_buffer, ge8300_clear_indirect_buffer, sizeof(ge8300_clear_indirect_buffer));
+	if (!r || !d || !c)
+		return;
+	// These shortcuts prepare and consume full 64-lane tiles, including rectangle setup.
+	rg353_program = overlay_program = texel_program = lod_program = nullptr;
+	half_tile_bank.reset(new ShaderBank(*bank));
+	half_tile_bank->rasterizer = r;
+	half_tile_bank->depth_blend = d;
+	half_tile_bank->clear_indirect_buffer = c;
+	shader_bank = half_tile_bank.get();
+	device->tag_program(r, "joey.ge8300.rasterizer");
+	device->tag_program(d, "joey.ge8300.depth_blend");
+	device->tag_program(c, "joey.ge8300.clear_indirect_buffer");
+	LOGI("GE8300: native raster and depth use 8x4 groups.\n");
+#endif
 }
 
 // Dev N64_TILE_PACK_SLACK: 0 when unset or not a positive number (init and the bases read it the same way).
@@ -3809,7 +3856,7 @@ void Renderer::init_depth_skip(bool small_depth)
 		p = nullptr;
 	const char *e = getenv("N64_RDP_DEPTH_SKIP"), *at = getenv("N64_RDP_DEPTH_SKIP_AT");
 	const bool on = e && *e ? *e == '1' : at && *at && joey_scale_listed(at, caps.scale.x, caps.scale.y);
-	if (!on || caps.scale.any() || caps.ubershader || debug_channel || (native_blend && !native_depth))
+	if (!on || half_tiles() || caps.scale.any() || caps.ubershader || debug_channel || (native_blend && !native_depth))
 		return;
 	const unsigned storage = caps.no_storage_16bit ? 3 : caps.no_storage_8bit ? 2 : caps.supports_small_integer_arithmetic ? 0 : 1;
 	auto layout = shader_bank->depth_blend->get_shader(Vulkan::ShaderStage::Compute)->get_layout();
@@ -3965,7 +4012,7 @@ void Renderer::init_group(Vulkan::Program *program)
 {
 	group_r = nullptr;
 	const char *e = getenv("N64_SNAP");
-	if (!program || (e && e[0] == '0') || caps.ubershader || debug_channel || ImplementationConstants::TileWidth != 8 ||
+	if (half_tiles() || !program || (e && e[0] == '0') || caps.ubershader || debug_channel || ImplementationConstants::TileWidth != 8 ||
 	    ImplementationConstants::TileHeight != 8)
 		return;
 	// With two samples a pixel there is too little to share: Perfect Dark at 1x2 on an Adreno 613 shades 17.6 ms a frame
@@ -4136,7 +4183,7 @@ void Renderer::queue_single_fallbacks(Vulkan::CommandBuffer &cmd, bool upscaling
 	const char *tags[] = { "joey.single", "joey.single_r", "joey.single_p" };
 	cmd.set_specialization_constant_mask(7);
 	cmd.set_specialization_constant(0, ImplementationConstants::TileWidth);
-	cmd.set_specialization_constant(1, ImplementationConstants::TileHeight);
+	cmd.set_specialization_constant(1, group_height());
 	cmd.set_specialization_constant(2, raster_scale_log2_bits(upscaling));
 	for (unsigned i = 0; i < 3; i++)
 	{
@@ -4182,7 +4229,7 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 	// the binning pass's counts, before this pass's own bindings (it uses set 0's first two).
 	const bool quad = upscaling && quad_ready();
     if (upscaling && !use_planes && !quad && !snap_checked) init_snap();
-	if (single_enabled && !single_started && !quad)
+	if (single_enabled && !ge8300 && !single_started && !quad)
 		queue_single_fallbacks(cmd, upscaling);
 
     const auto *classes = stream.snap_states;
@@ -4419,7 +4466,7 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 		cmd.set_storage_buffer(0, 13, *texpack_texels);
 
 	cmd.set_specialization_constant(0, ImplementationConstants::TileWidth);
-	cmd.set_specialization_constant(1, ImplementationConstants::TileHeight);
+	cmd.set_specialization_constant(1, group_height());
 
 	Vulkan::QueryPoolHandle start_ts, end_ts;
 	if (caps.timestamp >= 2)
@@ -4571,7 +4618,16 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
             --cbef_probe_left;
         }
 		Vulkan::Program *restore_single = nullptr;
-        if (!caps.force_sync && !cmd.flush_pipeline_state_without_blocking())
+		// Only the GE8300 bank reads a run-time bit 15 safely. Any other program there (replacement textures,
+		// scaled helpers, other storage layouts) waits for its specialized pipeline, where the bit is constant.
+		bool require_specialized = false;
+		if (ge8300)
+		{
+			Vulkan::DeferredPipelineCompile current;
+			cmd.extract_pipeline_state(current);
+			require_specialized = shader_bank == stock_bank || current.program != shader_bank->rasterizer;
+		}
+        if (!caps.force_sync && !require_specialized && !cmd.flush_pipeline_state_without_blocking())
 		{
 			Vulkan::DeferredPipelineCompile compile;
 			cmd.extract_pipeline_state(compile);
@@ -5427,7 +5483,7 @@ static_assert(sizeof(depth_maps) / sizeof(*depth_maps) == ExactDepth::Count, "de
 void Renderer::configure_depth_maps()
 {
 	const char *setting = getenv("N64_EXACT_DEPTH");
-	if ((setting && *setting == '0') || getenv("N64_DB_STRIP") || !pipeline_worker || caps.force_sync ||
+	if (half_tiles() || (setting && *setting == '0') || getenv("N64_DB_STRIP") || !pipeline_worker || caps.force_sync ||
 	    caps.ubershader || debug_channel || rdram_size != 8388608 || use_planes ||
 	    Limits::MaxWidth != 1024 || ImplementationConstants::TileWidth != 8 || ImplementationConstants::TileHeight != 8)
 		return;
@@ -5834,6 +5890,7 @@ void Renderer::submit_depth_blend(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &tm
 			joey_dbox_disp = joey_dbox_disp_up = joey_dbox_full = joey_dbox_box = joey_dbox_states = joey_dbox_prims = 0;
 		}
 	}
+	const unsigned groups_per_tile = half_tiles() ? 2u : 1u;
 	bool joey_dispatched = false;
 	if (joey_dbox_on() && !caps.ubershader)
 	{
@@ -5844,12 +5901,12 @@ void Renderer::submit_depth_blend(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &tm
 			boxed.fb_width |= tx0 << 16;
 			boxed.fb_height |= ty0 << 16;
 			cmd.push_constants(&boxed, 0, sizeof(boxed));
-			cmd.dispatch(tx1 - tx0 + 1, ty1 - ty0 + 1, 1);
+			cmd.dispatch(tx1 - tx0 + 1, groups_per_tile * (ty1 - ty0 + 1), 1);
 		}
 		joey_dispatched = true;
 	}
 	if (!joey_dispatched)
-		cmd.dispatch((push.fb_width + 7) / 8, (push.fb_height + 7) / 8, 1);
+		cmd.dispatch((push.fb_width + 7) / 8, groups_per_tile * ((push.fb_height + 7) / 8), 1);
 
 	if (caps.timestamp >= 2)
 	{
@@ -8280,7 +8337,7 @@ void Renderer::set_depth_blend_constants(Vulkan::CommandBuffer &cmd, uint32_t fm
 	cmd.set_specialization_constant(1, fmt);
 	cmd.set_specialization_constant(2, int(same_addr));
 	cmd.set_specialization_constant(3, ImplementationConstants::TileWidth);
-	cmd.set_specialization_constant(4, ImplementationConstants::TileHeight);
+	cmd.set_specialization_constant(4, group_height());
 	cmd.set_specialization_constant(5, pass_max_prims());
 	cmd.set_specialization_constant(6, upscaled ? caps.max_width : Limits::MaxWidth);
 	// Bit 8: the flat upscaled RDRAM layout (memory_interfacing.h JOEY_UP_FLAT).
@@ -8431,16 +8488,17 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 			const uint32_t scale_any_bits = raster_scale_any_bits(upscaled != 0);
 			cmd.set_specialization_constant_mask(scale_any_bits ? 0x87 : 7);
 			cmd.set_specialization_constant(0, ImplementationConstants::TileWidth);
-			cmd.set_specialization_constant(1, ImplementationConstants::TileHeight);
+			cmd.set_specialization_constant(1, group_height());
 			cmd.set_specialization_constant(2, raster_scale_log2_bits(upscaled != 0));
 			if (scale_any_bits)
 				cmd.set_specialization_constant(7, scale_any_bits);
 			add();
-			// Same tile size and scale constants, a different shader for draws
+			// The pack always uses full tiles, even beside GE8300 half tiles for draws
 			// using a replacement. Queue both before the game needs either.
 			if (warm_pack_rasterizer)
 			{
 				cmd.set_program(warm_pack_rasterizer);
+				cmd.set_specialization_constant(1, ImplementationConstants::TileHeight);
 				add();
 			}
 		}
@@ -8599,7 +8657,7 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 				cmd.set_program(program);
 				cmd.set_specialization_constant_mask(7);
 				cmd.set_specialization_constant(0, ImplementationConstants::TileWidth);
-				cmd.set_specialization_constant(1, ImplementationConstants::TileHeight);
+				cmd.set_specialization_constant(1, group_height());
 				cmd.set_specialization_constant(2, Util::trailing_zeroes(caps.upscaling) << RASTERIZATION_UPSCALING_LOG2_BIT_OFFSET);
 				add();
 			}
