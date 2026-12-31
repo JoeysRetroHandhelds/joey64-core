@@ -5689,7 +5689,8 @@ void Renderer::submit_depth_blend(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &tm
 		exact = depth_map_index >= 0 && !upscaled && !force_write_mask && pass_max_prims() == 992 &&
 		        overlay_index < 0 && rg353_index < 0 && depth_blend_scaling == unsigned(!is_host_coherent) &&
 		        use_depth_map(cmd);
-	else if (upscaled && force_write_mask && fine_dither && !pass_single && (!pass_snap || snap_d) &&
+	else if (upscaled && force_write_mask && !pass_single && (!pass_snap || snap_d) &&
+	         fine_dither == (depth_variant == ExactDepth::ScaledNarrow) &&
 	         pass_max_prims() == 992 && depth_started.load(std::memory_order_acquire))
 	{
 		// The grouped rasterizer is chosen during this pass, after uploading the state indices.

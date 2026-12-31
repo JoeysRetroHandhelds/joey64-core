@@ -17,7 +17,7 @@ def compile_one(job):
     name, entry, layout, snap, any_scale = job
     no8, no16, small = layout
     flags = [f'-DNO_STORAGE_8BIT={no8}', f'-DNO_STORAGE_16BIT={no16}', f'-DSMALL_TYPES={small}',
-             '-DSUBGROUP=0', '-DDEBUG_ENABLE=0', f'-DSNAP={int(snap)}', '-DFINE_DITHER=1']
+             '-DSUBGROUP=0', '-DDEBUG_ENABLE=0', f'-DSNAP={int(snap)}', f'-DFINE_DITHER={1 - no16}']
     if any_scale:
         flags.append('-DSCALE_ANY=1')
     # Strip 10 is the register-cut blender on 610 and 613. Keep the width
