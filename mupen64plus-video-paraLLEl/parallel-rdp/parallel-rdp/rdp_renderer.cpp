@@ -4229,7 +4229,7 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 	// the binning pass's counts, before this pass's own bindings (it uses set 0's first two).
 	const bool quad = upscaling && quad_ready();
     if (upscaling && !use_planes && !quad && !snap_checked) init_snap();
-	if (single_enabled && !half_tiles() && !single_started && !quad)
+	if (single_enabled && !ge8300 && !single_started && !quad)
 		queue_single_fallbacks(cmd, upscaling);
 
     const auto *classes = stream.snap_states;
@@ -4618,9 +4618,15 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
             --cbef_probe_left;
         }
 		Vulkan::Program *restore_single = nullptr;
-		// Replacement textures and other storage layouts use separate shaders.
-		// Wait for their specialized pipeline on GE8300 so bit 15 is constant.
-		const bool require_specialized = ge8300 && (texpack_bank || shader_bank == stock_bank);
+		// Only the GE8300 bank reads a run-time bit 15 safely. Any other program there (replacement textures,
+		// scaled helpers, other storage layouts) waits for its specialized pipeline, where the bit is constant.
+		bool require_specialized = false;
+		if (ge8300)
+		{
+			Vulkan::DeferredPipelineCompile current;
+			cmd.extract_pipeline_state(current);
+			require_specialized = shader_bank == stock_bank || current.program != shader_bank->rasterizer;
+		}
         if (!caps.force_sync && !require_specialized && !cmd.flush_pipeline_state_without_blocking())
 		{
 			Vulkan::DeferredPipelineCompile compile;
