@@ -28,6 +28,8 @@
 #define fp_rounding_modes      (offsetof(struct new_dynarec_hot_state, rounding_modes))
 #define fp_fake_pc             (offsetof(struct new_dynarec_hot_state, fake_pc))
 #define fp_ram_offset          (offsetof(struct new_dynarec_hot_state, ram_offset))
+#define fp_jump_tab            (offsetof(struct new_dynarec_hot_state, jump_tab))
+#define fp_jump_code           (offsetof(struct new_dynarec_hot_state, jump_code))
 #define fp_mini_ht             (offsetof(struct new_dynarec_hot_state, mini_ht))
 #define fp_memory_map          (offsetof(struct new_dynarec_hot_state, memory_map))
 
@@ -1381,6 +1383,20 @@ static void emit_storereg(int r, int hr)
   assert(offset%4 == 0); /* 4 bytes aligned */
   assem_debug("str %s,fp+%d",regname[hr],offset);
   output_w32(0xb9000000|((offset>>2)<<10)|(FP<<5)|hr);
+}
+
+// One 64-bit store of the 32-bit value in hr, sign-extended through tmp
+static void emit_storereg64_sx(int r, int hr, int tmp)
+{
+  u_int offset = fp_regs+(r<<3);
+  if(r==HIREG) offset=fp_hi;
+  if(r==LOREG) offset=fp_lo;
+  assert(r>0&&r<=LOREG);
+  assert(offset<32768&&offset%8==0);
+  assem_debug("sxtw %s,%s",regname64[tmp],regname[hr]);
+  output_w32(0x93407c00|(u_int)hr<<5|(u_int)tmp);
+  assem_debug("str %s,fp+%d",regname64[tmp],offset);
+  output_w32(0xf9000000|((offset>>3)<<10)|(FP<<5)|(u_int)tmp);
 }
 
 static void emit_test(int rs, int rt)
@@ -4562,6 +4578,30 @@ static void do_miniht_load(int ht,int rh) {
   output_w32(0xb9400000|ht<<5|rh);
 }
 
+// Jump to the vaddr in rs through the jump table (jt_init in new_dynarec.c), else through jump_vaddr
+static void do_jumptab_jump(int rs,int bits) {
+  if(rs!=0) emit_mov(rs,0);
+  assert((fp_jump_tab&7)==0&&fp_jump_tab<512&&fp_jump_code==fp_jump_tab+8);
+  assem_debug("ldp x2,x3,[fp+%d]",(int)fp_jump_tab);
+  output_w32(0xa9400000|(u_int)(fp_jump_tab>>3)<<15|3<<10|FP<<5|2);
+  if(jt_hash) {
+    assem_debug("eor w1,w0,w0,lsr #%d",bits);
+    output_w32(0x4a400000|0<<16|(u_int)bits<<10|0<<5|1);
+  }
+  assem_debug("ubfx w1,w%d,#2,#%d",jt_hash?1:0,bits);
+  output_w32(0x53000000|2<<16|(u_int)(bits+1)<<10|(jt_hash?1:0)<<5|1);
+  assem_debug("ldr x1,[x2,x1,lsl #3]");
+  output_w32(0xf8607800|1<<16|2<<5|1);
+  emit_cmp(1,0);
+  intptr_t jaddr=(intptr_t)out;
+  emit_jne(0);
+  assem_debug("add x2,x3,x1,lsr #32");
+  output_w32(0x8b400000|1<<16|32<<10|3<<5|2);
+  emit_jmpreg(2);
+  set_jump_target(jaddr,(intptr_t)out);
+  emit_jmp(jump_vaddr_reg[0]);
+}
+
 static void do_miniht_jump(int rs,int rh,int ht) {
   emit_cmp(rh,rs);
   intptr_t jaddr=(intptr_t)out;
@@ -4571,7 +4611,8 @@ static void do_miniht_jump(int rs,int rh,int ht) {
     emit_mov(rs,0);
     rs=0;
   }
-  emit_jmp(jump_vaddr_reg[rs]);
+  if(jt_mode==3) do_jumptab_jump(rs,jt_bits);
+  else emit_jmp(jump_vaddr_reg[rs]);
   set_jump_target(jaddr,(intptr_t)out);
   assem_debug("ldr %s,[%s,#8]",regname64[ht],regname64[ht]);
   output_w32(0xf9400000|(8>>3)<<10|ht<<5|ht);

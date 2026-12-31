@@ -2061,10 +2061,80 @@ int new_dynarec_jc_live(void)
   return n;
 }
 
+/* The jump table: an indirect jump looks its target up in the block itself (do_jumptab_jump in assem_arm64.c), one load
+ * for the address and the code offset together. An entry is (code offset << 32 | vaddr) at vaddr bits 2 and up. It is
+ * filled only from a hash table hit (get_addr_ht), and dropped wherever the hash table loses or replaces that address,
+ * so it never answers anything the hash table wouldn't. An address it doesn't have goes to jump_vaddr as before.
+ * A return (jr ra) looks in the 32-entry return table first: that one stays in the first-level cache, and reading the
+ * large table for every return made code with many returns slower on a Cortex-A55.
+ * It is on where every core is a little one (jt_little_cores): on larger cores it gained nothing.
+ * N64_DRC_JUMPTAB=0 turns it off, 1 uses it for other jumps only, 2 uses it alone for returns too, 3 (the default where
+ * it is on) uses it for returns the return table misses. N64_DRC_JUMPTAB_BITS sets its size, N64_DRC_JUMPTAB_HASH=1
+ * mixes higher address bits into the index. */
+#define JT_MAX_BITS 16
+static uint64_t jump_tab[1<<JT_MAX_BITS];
+static int jt_mode = 0;
+/* N64_DRC_WIDE_STORE=0: a 32-bit register goes to memory as two words (value, sign) instead of one sign-extended store. */
+static int wide_store = 0;
+static int jt_bits = 14;
+static uint64_t jt_slow, jt_filled, jt_dropped;
+static int jt_hash = 0;
+#define JT_INDEX(vaddr) ((((jt_hash?(vaddr)>>jt_bits:0)^(vaddr))>>2)&((1u<<jt_bits)-1))
+/* Address 0 is looked up in slot 0, so an empty slot 0 holds an address of slot 1. */
+#define JT_EMPTY(n) ((n)==0?(uint64_t)4:(uint64_t)0)
+
+static void jt_drop(u_int vaddr)
+{
+  if(!jt_mode) return;
+  u_int n=JT_INDEX(vaddr);
+  if((u_int)jump_tab[n]==vaddr&&jump_tab[n]!=JT_EMPTY(n)) { jump_tab[n]=JT_EMPTY(n); jt_dropped++; }
+}
+
+/* Every core online is a Cortex-A32, A35, A53 or A55 */
+static int jt_little_cores(void)
+{
+  FILE *f=fopen("/proc/cpuinfo","r");
+  char line[256];
+  int little=0,other=0;
+  if(!f) return 0;
+  while(fgets(line,sizeof(line),f)) {
+    unsigned part;
+    const char *v=strchr(line,':');
+    if(strncmp(line,"CPU part",8)||!v||sscanf(v+1," %x",&part)!=1) continue;
+    if(part==0xd01||part==0xd03||part==0xd04||part==0xd05) little++;
+    else other++;
+  }
+  fclose(f);
+  return little&&!other;
+}
+
+static void jt_init(void)
+{
+  jt_mode=0;
+#if NEW_DYNAREC == NEW_DYNAREC_ARM64
+  const char *e=getenv("N64_DRC_JUMPTAB"),*b=getenv("N64_DRC_JUMPTAB_BITS");
+  jt_mode=e&&*e?atoi(e):-1;
+  const char *w=getenv("N64_DRC_WIDE_STORE");
+  wide_store=!(w&&*w=='0');
+  if(jt_mode<0||jt_mode>3) jt_mode=jt_little_cores()?3:0;
+  const char *h=getenv("N64_DRC_JUMPTAB_HASH");
+  jt_hash=h&&*h=='1';
+  jt_bits=b&&*b?atoi(b):14;
+  if(jt_bits<8||jt_bits>JT_MAX_BITS) jt_bits=14;
+#endif
+  memset(jump_tab,0,sizeof(jump_tab));
+  jump_tab[0]=JT_EMPTY(0);
+  jt_slow=jt_filled=jt_dropped=0;
+  g_dev.r4300.new_dynarec_hot_state.jump_tab=jump_tab;
+  g_dev.r4300.new_dynarec_hot_state.jump_code=(uintptr_t)base_addr_rx;
+  DebugMessage(M64MSG_INFO,"dynarec: jump table mode %d, %d entries, spread %d, wide stores %d",jt_mode,1<<jt_bits,jt_hash,wide_store);
+}
+
 static void remove_hash(u_int vaddr)
 {
   //DebugMessage(M64MSG_VERBOSE, "remove hash: %x",vaddr);
   jc_bump();
+  jt_drop(vaddr);
   struct ll_entry **ht_bin=hash_table[(((vaddr)>>16)^vaddr)&0xFFFF];
   if(ht_bin[1]&&ht_bin[1]->vaddr==vaddr) {
     ht_bin[1]=NULL;
@@ -3630,7 +3700,7 @@ void *dynamic_linker(void * src, u_int vaddr)
 #ifdef DISABLE_BLOCK_LINKING
   head=get_clean(r4300,vaddr,~0);
   if(head!=NULL){
-    if(ht_bin[1]) jc_bump();
+    if(ht_bin[1]) { jc_bump(); jt_drop(ht_bin[1]->vaddr); }
     ht_bin[1]=ht_bin[0];
     ht_bin[0]=head;
     return (void*)(((intptr_t)head->addr-(intptr_t)base_addr)+(intptr_t)base_addr_rx);
@@ -3641,11 +3711,12 @@ void *dynamic_linker(void * src, u_int vaddr)
   if(head!=NULL){
     if(ht_bin[0]&&ht_bin[0]->vaddr==vaddr) {
       jc_bump();
+      jt_drop(vaddr);
       ht_bin[0]=head; // Replace existing entry
     }
     else
     {
-      if(ht_bin[1]) jc_bump();
+      if(ht_bin[1]) { jc_bump(); jt_drop(ht_bin[1]->vaddr); }
     ht_bin[1]=ht_bin[0];
       ht_bin[0]=head;
     }
@@ -3697,7 +3768,7 @@ void *dynamic_linker_ds(void * src, u_int vaddr)
 #ifdef DISABLE_BLOCK_LINKING
   head=get_clean(r4300,vaddr,~0);
   if(head!=NULL){
-    if(ht_bin[1]) jc_bump();
+    if(ht_bin[1]) { jc_bump(); jt_drop(ht_bin[1]->vaddr); }
     ht_bin[1]=ht_bin[0];
     ht_bin[0]=head;
     return (void*)(((intptr_t)head->addr-(intptr_t)base_addr)+(intptr_t)base_addr_rx);
@@ -3708,11 +3779,12 @@ void *dynamic_linker_ds(void * src, u_int vaddr)
   if(head!=NULL){
     if(ht_bin[0]&&ht_bin[0]->vaddr==vaddr) {
       jc_bump();
+      jt_drop(vaddr);
       ht_bin[0]=head; // Replace existing entry
     }
     else
     {
-      if(ht_bin[1]) jc_bump();
+      if(ht_bin[1]) { jc_bump(); jt_drop(ht_bin[1]->vaddr); }
     ht_bin[1]=ht_bin[0];
       ht_bin[0]=head;
     }
@@ -3742,7 +3814,7 @@ void *get_addr(u_int vaddr)
 
   head=get_clean(r4300,vaddr,~0);
   if(head!=NULL){
-    if(ht_bin[1]) jc_bump();
+    if(ht_bin[1]) { jc_bump(); jt_drop(ht_bin[1]->vaddr); }
     ht_bin[1]=ht_bin[0];
     ht_bin[0]=head;
     return (void*)(((intptr_t)head->addr-(intptr_t)base_addr)+(intptr_t)base_addr_rx);
@@ -3752,11 +3824,12 @@ void *get_addr(u_int vaddr)
   if(head!=NULL){
     if(ht_bin[0]&&ht_bin[0]->vaddr==vaddr) {
       jc_bump();
+      jt_drop(vaddr);
       ht_bin[0]=head; // Replace existing entry
     }
     else
     {
-      if(ht_bin[1]) jc_bump();
+      if(ht_bin[1]) { jc_bump(); jt_drop(ht_bin[1]->vaddr); }
     ht_bin[1]=ht_bin[0];
       ht_bin[0]=head;
     }
@@ -3780,14 +3853,19 @@ void *get_addr(u_int vaddr)
 void *get_addr_ht(u_int vaddr)
 {
   struct jc_entry *jc=&jc_tab[((vaddr>>2)^(vaddr>>14))&((1<<JC_BITS)-1)];
-  if(jc->vaddr==vaddr&&jc->gen==jc_gen) return jc->addr;
+  if(!jt_mode&&jc->vaddr==vaddr&&jc->gen==jc_gen) return jc->addr;
   struct ll_entry **ht_bin=hash_table[((vaddr>>16)^vaddr)&0xFFFF];
   struct ll_entry *hit;
+  jt_slow++;
   if(ht_bin[0]&&ht_bin[0]->vaddr==vaddr) hit=ht_bin[0];
   else if(ht_bin[1]&&ht_bin[1]->vaddr==vaddr) hit=ht_bin[1];
   else return get_addr(vaddr);
   void *a=(void *)(((intptr_t)hit->addr-(intptr_t)base_addr)+(intptr_t)base_addr_rx);
-  if(jc_on) { jc->vaddr=vaddr; jc->gen=jc_gen; jc->addr=a; }
+  if(jt_mode) {
+    jump_tab[JT_INDEX(vaddr)]=(uint64_t)((intptr_t)hit->addr-(intptr_t)base_addr)<<32|vaddr;
+    jt_filled++;
+  }
+  else if(jc_on) { jc->vaddr=vaddr; jc->gen=jc_gen; jc->addr=a; }
   return a;
 }
 
@@ -3863,11 +3941,13 @@ static void *check_addr(u_int vaddr)
       // Update existing entry with current address
       if(ht_bin[0]&&ht_bin[0]->vaddr==vaddr) {
         jc_bump();
+        jt_drop(vaddr);
         ht_bin[0]=head;
         return head->addr;
       }
       if(ht_bin[1]&&ht_bin[1]->vaddr==vaddr) {
         jc_bump();
+        jt_drop(vaddr);
         ht_bin[1]=head;
         return head->addr;
       }
@@ -4167,10 +4247,12 @@ void clean_blocks(u_int page)
               if(!head->reg32) {
                 if(ht_bin[0]&&ht_bin[0]->vaddr==head->vaddr) {
                   jc_bump();
+                  jt_drop(head->vaddr);
                   ht_bin[0]=clean_head; // Replace existing entry
                 }
                 if(ht_bin[1]&&ht_bin[1]->vaddr==head->vaddr) {
                   jc_bump();
+                  jt_drop(head->vaddr);
                   ht_bin[1]=clean_head; // Replace existing entry
                 }
               }
@@ -4919,6 +5001,22 @@ static void pagespan_alloc(struct regstat *current,int i)
   //else ...
 }
 
+// Write a 32-bit register out with its sign as the upper half. tmp may be hr when hr isn't used again.
+#ifdef DESTRUCTIVE_WRITEBACK
+#define SX_TEMP hr
+#else
+#define SX_TEMP HOST_TEMPREG
+#endif
+static void emit_storereg_sx(int r,int hr,int tmp)
+{
+#if NEW_DYNAREC == NEW_DYNAREC_ARM64
+  if(wide_store&&r!=FSREG) { emit_storereg64_sx(r,hr,tmp); return; }
+#endif
+  emit_storereg(r,hr);
+  emit_sarimm(hr,31,tmp);
+  emit_storereg(r|64,tmp);
+}
+
 /**** Assembler utils ****/
 static void wb_invalidate(signed char pre[],signed char entry[],uint64_t dirty,uint64_t is32,uint64_t u,uint64_t uu)
 {
@@ -4931,11 +5029,8 @@ static void wb_invalidate(signed char pre[],signed char entry[],uint64_t dirty,u
             if(get_reg(entry,pre[hr])<0) {
               if(pre[hr]<64) {
                 if(!((u>>pre[hr])&1)) {
-                  emit_storereg(pre[hr],hr);
-                  if( ((is32>>pre[hr])&1) && !((uu>>pre[hr])&1) ) {
-                    emit_sarimm(hr,31,hr);
-                    emit_storereg(pre[hr]|64,hr);
-                  }
+                  if(((is32>>pre[hr])&1) && !((uu>>pre[hr])&1)) emit_storereg_sx(pre[hr],hr,hr);
+                  else emit_storereg(pre[hr],hr);
                 }
               }else{
                 if(!((uu>>(pre[hr]&63))&1) && !((is32>>(pre[hr]&63))&1)) {
@@ -4976,16 +5071,8 @@ static void wb_dirtys(signed char i_regmap[],uint64_t i_is32,uint64_t i_dirty)
       if(((i_regmap[hr]&63)>0)&&((i_regmap[hr]&63)<CSREG)) {
         if((i_dirty>>hr)&1) {
           if(i_regmap[hr]<64) {
-            emit_storereg(i_regmap[hr],hr);
-            if(((i_is32>>i_regmap[hr])&1)) {
-              #ifdef DESTRUCTIVE_WRITEBACK
-              emit_sarimm(hr,31,hr);
-              emit_storereg(i_regmap[hr]|64,hr);
-              #else
-              emit_sarimm(hr,31,HOST_TEMPREG);
-              emit_storereg(i_regmap[hr]|64,HOST_TEMPREG);
-              #endif
-            }
+            if(((i_is32>>i_regmap[hr])&1)) emit_storereg_sx(i_regmap[hr],hr,SX_TEMP);
+            else emit_storereg(i_regmap[hr],hr);
           }else{
             if(!((i_is32>>(i_regmap[hr]&63))&1)) {
               emit_storereg(i_regmap[hr],hr);
@@ -5009,16 +5096,8 @@ static void wb_needed_dirtys(signed char i_regmap[],uint64_t i_is32,uint64_t i_d
         if(i_regmap[hr]==regs[t].regmap_entry[hr] && ((regs[t].dirty>>hr)&1) && !(((i_is32&~regs[t].was32&~unneeded_reg_upper[t])>>(i_regmap[hr]&63))&1)) {
           if((i_dirty>>hr)&1) {
             if(i_regmap[hr]<64) {
-              emit_storereg(i_regmap[hr],hr);
-              if(((i_is32>>i_regmap[hr])&1)) {
-                #ifdef DESTRUCTIVE_WRITEBACK
-                emit_sarimm(hr,31,hr);
-                emit_storereg(i_regmap[hr]|64,hr);
-                #else
-                emit_sarimm(hr,31,HOST_TEMPREG);
-                emit_storereg(i_regmap[hr]|64,HOST_TEMPREG);
-                #endif
-              }
+              if(((i_is32>>i_regmap[hr])&1)) emit_storereg_sx(i_regmap[hr],hr,SX_TEMP);
+              else emit_storereg(i_regmap[hr],hr);
             }else{
               if(!((i_is32>>(i_regmap[hr]&63))&1)) {
                 emit_storereg(i_regmap[hr],hr);
@@ -5067,11 +5146,8 @@ static void wb_valid(signed char pre[],signed char entry[],u_int dirty_pre,u_int
         if(((reg&63)>0)&&((reg&63)<CSREG)) {
           if(((dirty_pre&~dirty)>>hr)&1) {
             if(reg<64) {
-              emit_storereg(reg,hr);
-              if( ((is32_pre&~uu)>>reg)&1 ) {
-                emit_sarimm(hr,31,HOST_TEMPREG);
-                emit_storereg(reg|64,HOST_TEMPREG);
-              }
+              if(((is32_pre&~uu)>>reg)&1) emit_storereg_sx(reg,hr,HOST_TEMPREG);
+              else emit_storereg(reg,hr);
             } else {
               emit_storereg(reg,hr);
             }
@@ -5092,11 +5168,8 @@ static void wb_register(signed char r,signed char regmap[],uint64_t dirty,uint64
       if((regmap[hr]&63)==r) {
         if((dirty>>hr)&1) {
           if(regmap[hr]<64) {
-            emit_storereg(r,hr);
-            if((is32>>regmap[hr])&1) {
-              emit_sarimm(hr,31,hr);
-              emit_storereg(r|64,hr);
-            }
+            if((is32>>regmap[hr])&1) emit_storereg_sx(r,hr,hr);
+            else emit_storereg(r,hr);
           }else{
             emit_storereg(r|64,hr);
           }
@@ -5120,16 +5193,8 @@ static void store_regs_bt(signed char i_regmap[],uint64_t i_is32,uint64_t i_dirt
             if((i_dirty>>hr)&1) {
               if(i_regmap[hr]<64) {
                 if(!((unneeded_reg[t]>>i_regmap[hr])&1)) {
-                  emit_storereg(i_regmap[hr],hr);
-                  if(((i_is32>>i_regmap[hr])&1) && !((unneeded_reg_upper[t]>>i_regmap[hr])&1)) {
-                    #ifdef DESTRUCTIVE_WRITEBACK
-                    emit_sarimm(hr,31,hr);
-                    emit_storereg(i_regmap[hr]|64,hr);
-                    #else
-                    emit_sarimm(hr,31,HOST_TEMPREG);
-                    emit_storereg(i_regmap[hr]|64,HOST_TEMPREG);
-                    #endif
-                  }
+                  if(((i_is32>>i_regmap[hr])&1) && !((unneeded_reg_upper[t]>>i_regmap[hr])&1)) emit_storereg_sx(i_regmap[hr],hr,SX_TEMP);
+                  else emit_storereg(i_regmap[hr],hr);
                 }
               }else{
                 if(!((i_is32>>(i_regmap[hr]&63))&1) && !((unneeded_reg_upper[t]>>(i_regmap[hr]&63))&1)) {
@@ -8386,7 +8451,7 @@ static void ujump_assemble(int i,struct regstat *i_regs)
     return_address=start+i*4+8;
     if(rt>=0) {
       #ifdef USE_MINI_HT
-      if(internal_branch(branch_regs[i].is32,return_address)) {
+      if(jt_mode!=2&&internal_branch(branch_regs[i].is32,return_address)) {
         int temp=-1; //x86 doesn't need a temp reg
         #ifdef HOST_TEMPREG
         if(temp<0) temp=HOST_TEMPREG;
@@ -8434,6 +8499,15 @@ static void ujump_assemble(int i,struct regstat *i_regs)
   }
 }
 
+// Jump to the vaddr in host register rs. All N64 registers are written back here, so x0-x3 are free.
+static void emit_jump_vaddr(int rs)
+{
+#if NEW_DYNAREC == NEW_DYNAREC_ARM64
+  if(jt_mode) { do_jumptab_jump(rs,jt_bits); return; }
+#endif
+  emit_jmp(jump_vaddr_reg[rs]);
+}
+
 static void rjump_assemble(int i,struct regstat *i_regs)
 {
   #ifdef REG_PREFETCH
@@ -8464,7 +8538,7 @@ static void rjump_assemble(int i,struct regstat *i_regs)
   #ifdef USE_MINI_HT
   if(rs1[i]==31) {
     int rh=get_reg(regs[i].regmap,RHASH);
-    if(rh>=0) do_preload_rhash(rh);
+    if(rh>=0&&jt_mode!=2) do_preload_rhash(rh);
   }
   #endif
   ds_assemble(i+1,i_regs);
@@ -8501,7 +8575,7 @@ static void rjump_assemble(int i,struct regstat *i_regs)
   #ifdef USE_MINI_HT
   int rh=get_reg(branch_regs[i].regmap,RHASH);
   int ht=get_reg(branch_regs[i].regmap,RHTBL);
-  if(rs1[i]==31) {
+  if(rs1[i]==31&&jt_mode!=2) {
     if(regs[i].regmap[rh]!=RHASH) do_preload_rhash(rh);
     do_preload_rhtbl(ht);
     do_rhash(rs,rh);
@@ -8519,7 +8593,7 @@ static void rjump_assemble(int i,struct regstat *i_regs)
   if(rt1[i]==31&&temp>=0) emit_prefetchreg(temp);
   #endif
   #ifdef USE_MINI_HT
-  if(rs1[i]==31) {
+  if(rs1[i]==31&&jt_mode!=2) {
     do_miniht_load(ht,rh);
   }
   #endif
@@ -8531,7 +8605,7 @@ static void rjump_assemble(int i,struct regstat *i_regs)
   emit_jns(0);
   //load_regs_bt(branch_regs[i].regmap,branch_regs[i].is32,branch_regs[i].dirty,-1);
   #ifdef USE_MINI_HT
-  if(rs1[i]==31) {
+  if(rs1[i]==31&&jt_mode!=2) {
     do_miniht_jump(rs,rh,ht);
   }
   else
@@ -8544,7 +8618,7 @@ static void rjump_assemble(int i,struct regstat *i_regs)
     rs=0;
   }
 #endif
-    emit_jmp(jump_vaddr_reg[rs]);
+    emit_jump_vaddr(rs);
   }
   #ifdef CORTEX_A8_BRANCH_PREDICTION_HACK
   if(rt1[i]!=31&&i<slen-2&&(((uintptr_t)out)&7)) emit_mov(13,13);
@@ -9927,7 +10001,7 @@ static void pagespan_ds(void)
     btaddr=0;
   }
 #endif
-  emit_jmp(jump_vaddr_reg[btaddr]);
+  emit_jump_vaddr(btaddr);
   set_jump_target(branch,(intptr_t)out);
   store_regs_bt(regs[0].regmap,regs[0].is32,regs[0].dirty,start+4);
   load_regs_bt(regs[0].regmap,regs[0].is32,regs[0].dirty,start+4);
@@ -10039,6 +10113,7 @@ void new_dynarec_init(void)
   for(n=0;n<65536;n++)
     hash_table[n][0]=hash_table[n][1]=NULL;
   jc_bump();
+  jt_init();
   {
     const char* e = getenv("N64_DRC_JCACHE");
     jc_on = !(e && e[0] == '0');
@@ -10188,6 +10263,8 @@ int new_recompile_block_worker(int addr)
     if (t1 - window_start >= 5000) {
       DebugMessage(M64MSG_INFO, "dynarec: code %llu bytes, sum %016llx", (unsigned long long)code_bytes, (unsigned long long)code_sum);
       code_bytes = code_sum = 0;
+      if(jt_mode) DebugMessage(M64MSG_INFO, "dynarec: jump table missed %llu, filled %llu, dropped %llu", (unsigned long long)jt_slow, (unsigned long long)jt_filled, (unsigned long long)jt_dropped);
+      jt_slow=jt_filled=jt_dropped=0;
       DebugMessage(M64MSG_INFO, "dynarec: %u blocks compiled in the last %.0f ms, %.2f ms total, worst %.2f ms; %u blocks invalidated, %u full flushes, %u expiry steps; interpreted %u stretches, %u instructions, %u compiled at once; thread %u queued, %u waited for (%.1f ms), %u dropped",
                    blocks, t1 - window_start, total_ms, worst_ms, drc_stat_inv_blocks, drc_stat_inv_all, drc_stat_expire, DRC_STAT_RUNS, DRC_STAT_INS, DRC_STAT_FORCED, DRC_STAT_TASYNC, DRC_STAT_TSYNC, DRC_STAT_TWAIT, DRC_STAT_TDROP);
       drc_stat_inv_blocks = drc_stat_inv_all = drc_stat_expire = 0;
@@ -13399,10 +13476,12 @@ static int new_recompile_block_once(int addr)
           struct ll_entry **ht_bin=hash_table[((vaddr>>16)^vaddr)&0xFFFF];
           if(ht_bin[0]&&ht_bin[0]->vaddr==vaddr) {
             jc_bump();
+            jt_drop(vaddr);
             ht_bin[0]=head;
           }
           if(ht_bin[1]&&ht_bin[1]->vaddr==vaddr) {
             jc_bump();
+            jt_drop(vaddr);
             ht_bin[1]=head;
           }
         }
@@ -13515,12 +13594,14 @@ static int new_recompile_block_once(int addr)
              (((uintptr_t)ht_bin[1]->addr-(uintptr_t)base_addr-MAX_OUTPUT_BLOCK_SIZE)>>shift)==((base-(uintptr_t)base_addr)>>shift))) {
             inv_debug("EXP: Remove hash %x -> %x\n",ht_bin[1]->vaddr,ht_bin[1]->addr);
             jc_bump();
+            jt_drop(ht_bin[1]->vaddr);
             ht_bin[1]=NULL;
           }
           if(ht_bin[0]&&((((uintptr_t)ht_bin[0]->addr-(uintptr_t)base_addr)>>shift)==((base-(uintptr_t)base_addr)>>shift) ||
              (((uintptr_t)ht_bin[0]->addr-(uintptr_t)base_addr-MAX_OUTPUT_BLOCK_SIZE)>>shift)==((base-(uintptr_t)base_addr)>>shift))) {
             inv_debug("EXP: Remove hash %x -> %x\n",ht_bin[0]->vaddr,ht_bin[0]->addr);
             jc_bump();
+            jt_drop(ht_bin[0]->vaddr);
             ht_bin[0]=ht_bin[1];
             ht_bin[1]=NULL;
           }
