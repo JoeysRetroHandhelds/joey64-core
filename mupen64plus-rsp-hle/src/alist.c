@@ -231,6 +231,45 @@ void alist_interleave(struct hle_t* hle, uint16_t dmemo, uint16_t left, uint16_t
  * its integer and fractional vectors, followed by the target/rate vector. */
 enum envelope { ENV_EXP, ENV_GE, ENV_LINEAR, ENV_LINEAR_XOR, ENV_LINEAR_FADE };
 
+/* The eight gains are consecutive steps along one ramp, so they never turn around. */
+static bool is_ramp(const uint16_t *lanes)
+{
+    bool up = true, down = true;
+    for (unsigned i = 1; i < 8; i++) {
+        up = up && (int16_t)lanes[i] >= (int16_t)lanes[i - 1];
+        down = down && (int16_t)lanes[i] <= (int16_t)lanes[i - 1];
+    }
+    return up || down;
+}
+
+/* Save states made before the mixer kept the RSP's envelope state hold wet, dry, targets, steps
+ * and the last gains as host words instead. Rebuild the eight lanes behind the last gain. */
+static void convert_old_envelope(struct hle_t *hle, enum envelope kind, uint32_t address, uint16_t *state)
+{
+    const int32_t *old = (const int32_t *)dram_u32(hle, address);
+    for (unsigned c = 0; c < 2; c++) {
+        int16_t target = (kind >= ENV_LINEAR) ? (int16_t)old[2 + c] : old[2 + c] >> 16;
+        int64_t last = old[8 + c], step = old[4 + c], back = step;
+        if (kind == ENV_EXP) {
+            /* step is the rate of each eight samples */
+            back = 0;
+            if (last != (int32_t)((uint32_t)target << 16) && step > 0)
+                back = (((int64_t)old[6 + c] * 65536) / step - old[6 + c]) / -8;
+        } else
+            step *= 8;
+        for (unsigned i = 0; i < 8; i++) {
+            int64_t value = last - back * (7 - i);
+            state[c*16 + i] = clamp_s16(value >> 16);
+            state[c*16 + 8 + i] = value;
+        }
+        state[32 + c*3] = target;
+        state[33 + c*3] = step >> 16;
+        state[34 + c*3] = step;
+    }
+    state[38] = old[1];
+    state[39] = old[0];
+}
+
 static void mix_envelope(struct hle_t *hle, bool init, bool aux, enum envelope kind,
         uint16_t dl, uint16_t dr, uint16_t wl, uint16_t wr,
         uint16_t input, uint16_t count, int16_t dry, int16_t wet,
@@ -253,8 +292,11 @@ static void mix_envelope(struct hle_t *hle, bool init, bool aux, enum envelope k
         }
         state[38] = dry;
         state[39] = wet;
-    } else
+    } else {
         dram_load_u16(hle, state, address, 40);
+        if (!is_ramp(state) || !is_ramp(state + 16))
+            convert_old_envelope(hle, kind, address, state);
+    }
 
     /* Each lane advances once per eight samples. The first group interpolates
      * the initial step with the last phase just below 1.0 (unsigned Q16). */
