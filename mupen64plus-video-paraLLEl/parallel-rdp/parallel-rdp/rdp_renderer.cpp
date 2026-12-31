@@ -188,8 +188,8 @@ void Renderer::set_shader_bank(const ShaderBank *bank)
 	stock_bank = shader_bank = bank;
 #ifndef PARALLEL_RDP_SHADER_DIR
 	const auto &gpu = device->get_gpu_properties();
-	if (gpu.vendorID != 0x1010 || strcmp(gpu.deviceName, "PowerVR Rogue GE8300") != 0 ||
-	    caps.upscaling != 1 || caps.scale.any() || caps.ubershader || debug_channel || texpack_bank ||
+	ge8300 = gpu.vendorID == 0x1010 && strcmp(gpu.deviceName, "PowerVR Rogue GE8300") == 0;
+	if (!ge8300 || caps.ubershader || debug_channel ||
 	    !caps.supports_small_integer_arithmetic || caps.no_storage_8bit || caps.no_storage_16bit ||
 	    caps.subgroup_depth_blend || ImplementationConstants::TileWidth != 8 || ImplementationConstants::TileHeight != 8)
 		return;
@@ -201,6 +201,18 @@ void Renderer::set_shader_bank(const ShaderBank *bank)
 		auto layout = original->get_shader(Vulkan::ShaderStage::Compute)->get_layout();
 		return device->request_program(code, size, &layout);
 	};
+	if (caps.upscaling != 1 || caps.scale.any() || texpack_bank || getenv("N64_GE8300_FULL_TILE"))
+	{
+		auto *full = program(bank->rasterizer, ge8300_full_rasterizer, sizeof(ge8300_full_rasterizer));
+		if (full)
+		{
+			full_tile_bank.reset(new ShaderBank(*bank));
+			full_tile_bank->rasterizer = full;
+			shader_bank = full_tile_bank.get();
+			device->tag_program(full, "joey.ge8300.full_rasterizer");
+		}
+		return;
+	}
 	auto *r = program(bank->rasterizer, ge8300_rasterizer, sizeof(ge8300_rasterizer));
 	auto *d = program(bank->depth_blend, ge8300_depth_blend, sizeof(ge8300_depth_blend));
 	auto *c = program(bank->clear_indirect_buffer, ge8300_clear_indirect_buffer, sizeof(ge8300_clear_indirect_buffer));
@@ -4606,7 +4618,10 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
             --cbef_probe_left;
         }
 		Vulkan::Program *restore_single = nullptr;
-        if (!caps.force_sync && !cmd.flush_pipeline_state_without_blocking())
+		// Replacement textures and other storage layouts use separate shaders.
+		// Wait for their specialized pipeline on GE8300 so bit 15 is constant.
+		const bool require_specialized = ge8300 && (texpack_bank || shader_bank == stock_bank);
+        if (!caps.force_sync && !require_specialized && !cmd.flush_pipeline_state_without_blocking())
 		{
 			Vulkan::DeferredPipelineCompile compile;
 			cmd.extract_pipeline_state(compile);

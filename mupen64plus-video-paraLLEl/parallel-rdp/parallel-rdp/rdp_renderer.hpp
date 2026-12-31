@@ -346,6 +346,8 @@ private:
 	unsigned blend_seen = 0;
 	const ShaderBank *shader_bank = nullptr;
 	const ShaderBank *stock_bank = nullptr;
+	bool ge8300 = false;
+	std::unique_ptr<ShaderBank> full_tile_bank;
 	std::unique_ptr<ShaderBank> half_tile_bank;
 	bool half_tiles() const { return half_tile_bank && shader_bank == half_tile_bank.get(); }
 	unsigned group_height() const { return half_tiles() ? 4u : ImplementationConstants::TileHeight; }

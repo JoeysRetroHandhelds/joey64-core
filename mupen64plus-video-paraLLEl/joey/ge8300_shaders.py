@@ -16,10 +16,12 @@ def tools_dir():
 
 TOOLS = tools_dir()
 GLSLC, SPIRV_VAL = os.path.join(TOOLS, 'glslc'), os.path.join(TOOLS, 'spirv-val')
-BASE = [('GE8300_HALF_TILE', 1), ('SMALL_TYPES', 1), ('NO_STORAGE_8BIT', 0),
+BASE = [('GE8300_HALF_TILE', 1), ('GE8300_ALPHA_EXTRACT', 1), ('SMALL_TYPES', 1), ('NO_STORAGE_8BIT', 0),
         ('NO_STORAGE_16BIT', 0), ('SUBGROUP', 0)]
 OUT = [('ge8300_' + name, name + '.comp', BASE)
        for name in ('clear_indirect_buffer', 'rasterizer', 'depth_blend')]
+
+OUT.append(('ge8300_full_rasterizer', 'rasterizer.comp', BASE[1:]))
 
 def compile(src, defines, out):
     subprocess.check_call([GLSLC, '--target-env=vulkan1.1', '-O', '-fshader-stage=compute'] +
