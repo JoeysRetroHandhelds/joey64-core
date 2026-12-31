@@ -8167,7 +8167,7 @@ static bool create_frontend()
 	depth_frames = 0;
 	depth_saved = {};
 	if (upscaling == 1 && !pipeline_game_path.empty() && frontend->device_is_supported())
-		frontend->configure_depth_maps(reinterpret_cast<const unsigned char *>(&ROM_HEADER) + 0x3b);
+		frontend->configure_depth_maps();
 	active_upscaling = upscaling;
 	TexKeys::init(DRAM, frontend_rdram_size);
 

@@ -5414,7 +5414,7 @@ struct DepthMap
 static_assert(sizeof(depth_maps) / sizeof(*depth_maps) == ExactDepth::Count, "depth map count");
 }
 
-void Renderer::configure_depth_maps(const unsigned char *game)
+void Renderer::configure_depth_maps()
 {
 	const char *setting = getenv("N64_EXACT_DEPTH");
 	if ((setting && *setting == '0') || getenv("N64_DB_STRIP") || !pipeline_worker || caps.force_sync ||
@@ -5425,7 +5425,7 @@ void Renderer::configure_depth_maps(const unsigned char *game)
 	    Limits::MaxWidth != 1024 || ImplementationConstants::TileWidth != 8 || ImplementationConstants::TileHeight != 8)
 		return;
 	const auto &gpu = device->get_gpu_properties();
-	depth_variant = ExactDepth::select(gpu.vendorID, gpu.deviceName, game, caps.no_storage_16bit, is_host_coherent);
+	depth_variant = ExactDepth::select(gpu.vendorID, gpu.deviceName, caps.no_storage_16bit, is_host_coherent);
 }
 
 int Renderer::match_depth_map() const

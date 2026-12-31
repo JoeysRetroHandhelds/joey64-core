@@ -226,7 +226,7 @@ public:
 	// Builds the compute pipelines an earlier run listed, ahead of their first
 	// use, and returns once those a draw cannot do without are built (the rest
 	// keep building in the background). Call before the first command is queued.
-	void configure_depth_maps(const unsigned char *game) { renderer.configure_depth_maps(game); }
+	void configure_depth_maps() { renderer.configure_depth_maps(); }
 	ExactDepth::Variant depth_map_variant() const { return renderer.depth_map_variant(); }
 	void start_depth_maps(const uint32_t *bits) { renderer.start_depth_maps(bits); }
 	unsigned depth_map_bits(unsigned i) const { return renderer.depth_map_bits(i); }

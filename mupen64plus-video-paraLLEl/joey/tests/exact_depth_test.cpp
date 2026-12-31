@@ -21,20 +21,18 @@ static bool accepts(List list, size_t length, bool extra, Variant variant)
 
 int main()
 {
-	const unsigned char normal[] = "NWO", tennis[] = "NM8", conker[] = "NFU", kong[] = "NDO";
-	assert(select(0x13b5, "Mali-G52", normal, false, false) == Narrow);
-	assert(select(0x13b5, "Mali-G52 MC2", normal, false, false) == Narrow);
-	assert(select(0x13b5, "Mali-G520", normal, false, false) == Disabled);
-	assert(select(0x13b5, "Mali-G52", tennis, false, false) == Disabled);
-	assert(select(0x13b5, "Mali-G52", conker, false, false) == Disabled);
-	assert(select(0x13b5, "Mali-G52", kong, false, false) == Disabled);
-	assert(select(0x1010, "PowerVR", normal, false, false) == Disabled);
-	assert(select(0x5143, "Turnip Adreno (TM) 610", normal, true, false) == Wide);
-	assert(select(0x5143, "Adreno 613", tennis, true, true) == Coherent);
-	assert(select(0x5143, "Adreno 613", kong, true, true) == Disabled);
-	assert(select(0x5143, "Adreno 613", normal, true, false) == Disabled);
-	assert(select(0x5143, "Adreno 610", normal, true, true) == Disabled);
-	assert(select(0x5143, "Adreno 650", normal, true, false) == Disabled);
+	assert(select(0x13b5, nullptr, false, false) == Disabled);
+	assert(select(0x13b5, "Mali-G52", false, false) == Narrow);
+	assert(select(0x13b5, "Mali-G52", true, false) == Disabled);
+	assert(select(0x13b5, "Mali-G52", false, true) == Disabled);
+	assert(select(0x13b5, "Mali-G52 MC2", false, false) == Narrow);
+	assert(select(0x13b5, "Mali-G520", false, false) == Disabled);
+	assert(select(0x1010, "PowerVR", false, false) == Disabled);
+	assert(select(0x5143, "Turnip Adreno (TM) 610", true, false) == Wide);
+	assert(select(0x5143, "Adreno 613", true, true) == Coherent);
+	assert(select(0x5143, "Adreno 613", true, false) == Disabled);
+	assert(select(0x5143, "Adreno 610", true, true) == Disabled);
+	assert(select(0x5143, "Adreno 650", true, false) == Disabled);
 
 	List list = {};
 	list.bits[0] = 1;

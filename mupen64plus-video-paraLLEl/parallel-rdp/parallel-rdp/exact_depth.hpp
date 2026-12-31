@@ -13,13 +13,12 @@ enum Variant { Disabled = -1, Narrow, Wide, Coherent };
 constexpr unsigned Count = 80;
 constexpr unsigned Words = (Count + 31) / 32;
 
-inline Variant select(unsigned vendor, const char *name, const unsigned char *game, bool wide, bool coherent)
+inline Variant select(unsigned vendor, const char *name, bool wide, bool coherent)
 {
-	// A repeated RAM difference is still unexplained. Never select this path for Donkey Kong 64.
-	if (!game || !name || !memcmp(game, "NDO", 3))
+	if (!name)
 		return Disabled;
 	if (vendor == 0x13b5 && !strncmp(name, "Mali-G52", 8) && (!name[8] || name[8] == ' ') &&
-	    !wide && !coherent && memcmp(game, "NM8", 3) && memcmp(game, "NFU", 3))
+	    !wide && !coherent)
 		return Narrow;
 	if (vendor == 0x5143 && wide)
 	{

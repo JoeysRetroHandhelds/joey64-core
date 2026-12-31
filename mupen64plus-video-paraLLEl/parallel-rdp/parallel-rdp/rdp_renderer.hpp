@@ -159,7 +159,7 @@ public:
 	void set_native_programs(Vulkan::Program *raster, Vulkan::Program *depth) { native_raster = raster; native_depth = depth; }
 	void set_shader_bank(const ShaderBank *bank);
 	void set_single_bank(unsigned bank);
-	void configure_depth_maps(const unsigned char *game);
+	void configure_depth_maps();
 	ExactDepth::Variant depth_map_variant() const { return depth_variant; }
 	void start_depth_maps(const uint32_t *bits)
 	{
