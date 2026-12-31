@@ -37,8 +37,8 @@ void Renderer::init_pack(int module)
 			layout.sets[set].array_size[b] = 1;
 	};
 	Vulkan::ResourceLayout args = {}, blocks = {};
-	buffers(args, 0, 2);
-	args.push_constant_size = 4;
+	buffers(args, 0, 3);
+	args.push_constant_size = 8;
 	buffers(blocks, 0, 5);
 	buffers(blocks, 1, 2);
 	blocks.push_constant_size = 4;
@@ -59,7 +59,14 @@ void Renderer::init_pack(int module)
 	info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
 	info.size = tile_work_list->get_create_info().size / sizeof(TileRasterWork) * PackRecordBytes;
 	pack_list = device->create_buffer(info);
-	if (!pack_args || !pack_blocks || !program || !pack_groups || !pack_list)
+	info.domain = Vulkan::BufferDomain::CachedCoherentHostPreferCached;
+	info.size = sizeof(uint32_t) * PackReports * Limits::MaxStaticRasterizationStates;
+	info.misc = Vulkan::BUFFER_MISC_ZERO_INITIALIZE_BIT;
+	const VkDeviceSize list_size = pack_list ? pack_list->get_create_info().size : 0;
+	pack_report = device->create_buffer(info);
+	pack_skip.clear();
+	memset(pack_asked, 0, sizeof(pack_asked));
+	if (!pack_report || !pack_args || !pack_blocks || !program || !pack_groups || !pack_list)
 	{
 		LOGE("packed shading: failed, off\n");
 		return;
@@ -68,7 +75,7 @@ void Renderer::init_pack(int module)
 	device->tag_program(pack_blocks, "joey.pack_blocks");
 	device->tag_program(program, "joey.pack_rasterizer");
 	pack_raster = program;
-	LOGI("packed shading: on, module %d, list %.1f MB, from %u tiles\n", module, double(info.size) / (1024.0 * 1024.0), pack_min);
+	LOGI("packed shading: on, module %d, list %.1f MB, from %u tiles\n", module, double(list_size) / (1024.0 * 1024.0), pack_min);
 }
 
 void Renderer::set_raster_state_constants(Vulkan::CommandBuffer &cmd, const StaticRasterizationState &state)
@@ -84,6 +91,45 @@ void Renderer::set_raster_state_constants(Vulkan::CommandBuffer &cmd, const Stat
 	cmd.set_specialization_constant(7, state.dither | (state.texture_size << 8u) | (state.texture_fmt << 16u));
 }
 
+static uint64_t pack_key(const StaticRasterizationState &state)
+{
+	uint64_t h = 0xcbf29ce484222325ull;
+	const auto add = [&](const auto &value) {
+		static_assert(sizeof(value) == 4, "a key takes 32 bits at a time");
+		uint32_t v;
+		memcpy(&v, &value, 4);
+		h = (h ^ v) * 0x100000001b3ull;
+	};
+	add(state.flags);
+	for (auto &cycle : state.combiner)
+	{
+		add(cycle.rgb);
+		add(cycle.alpha);
+	}
+	add(uint32_t(state.dither) | (uint32_t(state.texture_size) << 8u) | (uint32_t(state.texture_fmt) << 16u));
+	return h | 1;
+}
+
+// Takes the oldest pass's choices and frees its place for this one. One that isn't in yet reads 0 and is left out; a wrong
+// or late one only costs time, never the picture.
+void Renderer::read_pack_report()
+{
+	pack_report_index = (pack_report_index + 1) % PackReports;
+	auto *asked = pack_asked[pack_report_index];
+	auto *report = static_cast<uint32_t *>(device->map_host_buffer(*pack_report, Vulkan::MEMORY_ACCESS_READ_WRITE_BIT)) +
+	               pack_report_index * Limits::MaxStaticRasterizationStates;
+	if (pack_skip.size() > 4096)
+		pack_skip.clear();
+	for (unsigned i = 0; i < Limits::MaxStaticRasterizationStates; i++)
+	{
+		if (asked[i] && report[i] == 2)
+			pack_skip[asked[i]] = PackSkip;
+		asked[i] = 0;
+		report[i] = 0;
+	}
+	device->unmap_host_buffer(*pack_report, Vulkan::MEMORY_ACCESS_READ_WRITE_BIT);
+}
+
 // Picks the states and makes their block lists, before the rasterizer's own bindings. Returns the picked states.
 uint64_t Renderer::prepare_pack(Vulkan::CommandBuffer &cmd)
 {
@@ -94,16 +140,25 @@ uint64_t Renderer::prepare_pack(Vulkan::CommandBuffer &cmd)
 		total += stream.state_tiles[i];
 	uint64_t picked = 0;
 	unsigned count = 0;
+	read_pack_report();
 	if (total >= pack_min)
 		for (unsigned i = 0; i < states; i++)
 		{
 			// The strip and overlay shortcuts have a program of their own.
 			if (int(i) == rg353_index || int(i) == overlay_index || (native_raster && (raster_states()[i].dither & 192u)))
 				continue;
+			const uint64_t key = pack_key(raster_states()[i]);
+			const auto skip = pack_skip.find(key);
+			if (skip != pack_skip.end() && skip->second)
+			{
+				skip->second--;
+				continue;
+			}
 			set_raster_state_constants(cmd, raster_states()[i]);
 			if (program_ready(cmd, shader_bank->rasterizer) && program_ready(cmd, pack_raster))
 			{
 				picked |= uint64_t(1) << i;
+				pack_asked[pack_report_index][i] = key;
 				count++;
 			}
 		}
@@ -113,7 +168,7 @@ uint64_t Renderer::prepare_pack(Vulkan::CommandBuffer &cmd)
 	pack_seen[3] += count;
 	if (pack_seen[0] == pack_every)
 	{
-		LOGI("packed shading: %u of %u passes, %u of %u states\n", pack_seen[1], pack_seen[0], pack_seen[3], pack_seen[2]);
+		LOGI("packed shading: lists in %u of %u passes, %u of %u states\n", pack_seen[1], pack_seen[0], pack_seen[3], pack_seen[2]);
 		memset(pack_seen, 0, sizeof(pack_seen));
 	}
 	if (!picked)
@@ -125,7 +180,9 @@ uint64_t Renderer::prepare_pack(Vulkan::CommandBuffer &cmd)
 		cmd.set_specialization_constant_mask(0);
 		cmd.set_storage_buffer(0, 0, *indirect_dispatch_buffer);
 		cmd.set_storage_buffer(0, 1, *pack_groups);
-		cmd.push_constants(&limit, 0, sizeof(limit));
+		cmd.set_storage_buffer(0, 2, *pack_report);
+		const uint32_t registers[2] = { limit, pack_report_index * uint32_t(Limits::MaxStaticRasterizationStates) };
+		cmd.push_constants(registers, 0, sizeof(registers));
 		cmd.dispatch(1, 1, 1);
 		cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
 		            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,

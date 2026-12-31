@@ -337,7 +337,13 @@ private:
 	static constexpr VkDeviceSize PackRecordBytes = 64; // a tile record has at most eight blocks of 8 bytes
 	static constexpr VkDeviceSize PackPlainArgs = 16 * Limits::MaxStaticRasterizationStates;
 	Vulkan::Program *pack_args = nullptr, *pack_blocks = nullptr, *pack_raster = nullptr;
-	Vulkan::BufferHandle pack_groups, pack_list;
+	Vulkan::BufferHandle pack_groups, pack_list, pack_report;
+	// The GPU's choices come back some passes later: a state it left plain isn't listed for its next PackSkip uses.
+	static constexpr unsigned PackReports = 32, PackSkip = 32;
+	uint64_t pack_asked[PackReports][Limits::MaxStaticRasterizationStates] = {};
+	unsigned pack_report_index = 0;
+	std::unordered_map<uint64_t, unsigned> pack_skip;
+	void read_pack_report();
 	unsigned pack_min = 0, pack_limit = 85, pack_every = 3000, pack_seen[4] = {};
 	void set_raster_state_constants(Vulkan::CommandBuffer &cmd, const StaticRasterizationState &state);
 	uint64_t prepare_pack(Vulkan::CommandBuffer &cmd);
