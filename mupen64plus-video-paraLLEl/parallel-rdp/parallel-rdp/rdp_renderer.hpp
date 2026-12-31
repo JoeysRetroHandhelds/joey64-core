@@ -333,7 +333,7 @@ private:
 	bool native_strip = false;
 	bool native_math = false;
 	Vulkan::Program *native_raster = nullptr;
-	// Packed shading (pack.inc): eight covered 4x2 blocks a workgroup at 1x. Dev N64_PACK=1.
+	// Packed shading (pack.inc): eight covered 4x2 blocks a workgroup at 1x, on the Adreno 610 and 613.
 	static constexpr VkDeviceSize PackRecordBytes = 64; // a tile record has at most eight blocks of 8 bytes
 	static constexpr VkDeviceSize PackPlainArgs = 16 * Limits::MaxStaticRasterizationStates;
 	Vulkan::Program *pack_args = nullptr, *pack_blocks = nullptr, *pack_raster = nullptr;

@@ -1,4 +1,4 @@
-# pack.py: builds joey/pack.inc, packed shading at 1x (N64_PACK=1, parallel-rdp/pack.inc.cpp): a group of 64 lanes takes
+# pack.py: builds joey/pack.inc, packed shading at 1x (parallel-rdp/parallel-rdp/pack.inc): a group of 64 lanes takes
 # eight covered 4x2 blocks of any tiles of its raster state instead of one 8x8 tile with its uncovered pixels.
 # Modules: the dispatch sizes, the block list, and the rasterizer reading it (PACK_BLOCKS=1) with 8/16-bit storage and,
 # as sign_source.inc's second, with texel buffers over the 32-bit storage fallback (Adreno 610 and 613).

@@ -1,15 +1,26 @@
 // Joey64 is GPL-3.0-or-later.
-// Packed shading at 1x (joey/pack.py, dev N64_PACK=1, off otherwise): the binning's tile records of a raster state become
+// Packed shading at 1x (joey/pack.py): the binning's tile records of a raster state become
 // a list of their covered 4x2 blocks, and a group of 64 lanes shades eight blocks from any tiles. Every result goes to the
 // slot it went to before, and blocks no span touches are marked uncovered by the list step, so depth and blending don't
 // change. The GPU packs a state only where that takes clearly fewer groups (N64_PACK_LIMIT, in percent) and only once
 // both programs are built; the others are drawn as before.
+// On by itself on the Adreno 610 and 613 with Turnip, where it was measured (23 games without a frame limit: median +3.9% and +5.6%). N64_PACK=0 or 1 decides for any GPU.
 void Renderer::init_pack(int module)
 {
 	pack_raster = nullptr;
 	const char *e = getenv("N64_PACK"), *least = getenv("N64_PACK_MIN"), *every = getenv("N64_PACK_LOG"), *limit = getenv("N64_PACK_LIMIT");
-	if (!e || e[0] != '1')
-		return;
+	if (e && *e)
+	{
+		if (e[0] != '1')
+			return;
+	}
+	else
+	{
+		const auto &gpu = device->get_gpu_properties();
+		const int model = gpu.vendorID == 0x5143 ? joey_adreno_model(gpu.deviceName) : 0;
+		if ((model != 610 && model != 613) || device->get_device_features().driver_id != VK_DRIVER_ID_MESA_TURNIP)
+			return;
+	}
 	if (module < 0 || caps.upscaling != 1 || caps.scale.any() || caps.ubershader || half_tiles() || debug_channel || !joey_work_packed ||
 	    !tile_work_list || !indirect_dispatch_buffer || Limits::MaxPrimitives > 1024 ||
 	    ImplementationConstants::TileWidth != 8 || ImplementationConstants::TileHeight != 8)
