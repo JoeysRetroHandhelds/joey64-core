@@ -94,19 +94,12 @@ void Renderer::set_raster_state_constants(Vulkan::CommandBuffer &cmd, const Stat
 static uint64_t pack_key(const StaticRasterizationState &state)
 {
 	uint64_t h = 0xcbf29ce484222325ull;
-	const auto add = [&](const auto &value) {
-		static_assert(sizeof(value) == 4, "a key takes 32 bits at a time");
-		uint32_t v;
-		memcpy(&v, &value, 4);
-		h = (h ^ v) * 0x100000001b3ull;
-	};
-	add(state.flags);
-	for (auto &cycle : state.combiner)
-	{
-		add(cycle.rgb);
-		add(cycle.alpha);
-	}
-	add(uint32_t(state.dither) | (uint32_t(state.texture_size) << 8u) | (uint32_t(state.texture_fmt) << 16u));
+	uint32_t v[6] = { state.flags };
+	static_assert(sizeof(state.combiner) == 16, "four words of combiner");
+	memcpy(v + 1, &state.combiner, 16);
+	v[5] = uint32_t(state.dither) | (uint32_t(state.texture_size) << 8u) | (uint32_t(state.texture_fmt) << 16u);
+	for (uint32_t word : v)
+		h = (h ^ word) * 0x100000001b3ull;
 	return h | 1;
 }
 
