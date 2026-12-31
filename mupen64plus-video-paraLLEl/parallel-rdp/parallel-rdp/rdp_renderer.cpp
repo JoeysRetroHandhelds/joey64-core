@@ -5493,7 +5493,7 @@ int Renderer::match_depth_map() const
 		if (scaled)
 		{
 			if (scaled_depth[i].snap == pass_snap && depth_matches(scaled_depth[i], depth_key, format, alias))
-				return int(i);
+				return ExactDepth::allowed(depth_variant, i) ? int(i) : -1;
 		}
 		else if (depth_matches(depth_maps[i], depth_key, format, alias))
 			return ExactDepth::allowed(depth_variant, i) ? int(i) : -1;
@@ -5531,7 +5531,7 @@ void Renderer::prepare_depth_map(Vulkan::CommandBuffer &cmd, unsigned index)
 	const auto &map = scaled_depth[index];
 	if (scaled && caps.scale.any() && map.snap)
 		return;
-	const auto &module = scaled ? (caps.scale.any() ? map.rectangular : map.programs)[depth_variant - ExactDepth::ScaledNarrow] :
+	const auto &module = scaled ? (caps.scale.any() ? map.rectangular : map.programs)[depth_variant == ExactDepth::ScaledNarrow ? 0 : 1] :
 	                     depth_maps[index].programs[depth_variant];
 	std::vector<uint32_t> code(module.size / 4);
 	if (ZSTD_decompress(code.data(), module.size, module.packed, module.bytes) != module.size)

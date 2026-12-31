@@ -40,7 +40,9 @@ int main()
 	assert(select(0x5143, "Adreno 740", false, false) == Disabled);
 	assert(select(0x5143, "Adreno 830", false, false) == Disabled);
 	assert(scaled(Narrow) == ScaledNarrow);
-	assert(scaled(Wide) == ScaledWide && scaled(Coherent) == ScaledWide);
+	assert(scaled(Wide) == ScaledWide && scaled(Coherent) == ScaledCoherent);
+	assert(allowed(ScaledWide, 3) && !allowed(ScaledCoherent, 3));
+	assert(allowed(ScaledCoherent, 6) && !allowed(ScaledCoherent, Count));
 	assert(scaled(Disabled) == Disabled);
 
 	List list = {};

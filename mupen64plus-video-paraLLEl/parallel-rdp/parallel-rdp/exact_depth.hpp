@@ -9,15 +9,15 @@ namespace RDP
 {
 namespace ExactDepth
 {
-enum Variant { Disabled = -1, Narrow, Wide, Coherent, ScaledNarrow, ScaledWide };
+enum Variant { Disabled = -1, Narrow, Wide, Coherent, ScaledNarrow, ScaledWide, ScaledCoherent };
 
 inline Variant scaled(Variant v)
 {
 	switch (v)
 	{
 	case Narrow: return ScaledNarrow;
-	case Wide:
-	case Coherent: return ScaledWide;
+	case Wide: return ScaledWide;
+	case Coherent: return ScaledCoherent;
 	default: return Disabled;
 	}
 }
@@ -44,7 +44,10 @@ inline Variant select(unsigned vendor, const char *name, bool wide, bool coheren
 
 inline bool allowed(Variant variant, unsigned i)
 {
-	// Zero-based indices. These five programs consistently cost more on the 613.
+	// The native and scaled tables have separate indices. Keep the general blender for
+	// the five-state scaled program that costs more on the 613.
+	if (variant == ScaledCoherent)
+		return i < Count && i != 3;
 	return variant != Disabled && i < Count &&
 	       (variant != Coherent || (i != 6 && i != 11 && i != 13 && i != 63 && i != 69));
 }
