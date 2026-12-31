@@ -85,6 +85,8 @@ void alist_process_audio_bc(struct hle_t* hle);
 
 /* audio list ucodes - naudio */
 struct alist_naudio_t {
+    uint32_t mp3_history;
+    int surround;
     /* gains */
     int16_t dry;
     int16_t wet;

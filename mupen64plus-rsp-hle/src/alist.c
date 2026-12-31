@@ -33,13 +33,6 @@
 #include "hle_internal.h"
 #include "memory.h"
 
-struct ramp_t
-{
-    int64_t value;
-    int64_t step;
-    int64_t target;
-};
-
 /* local functions */
 static void swap(int16_t **a, int16_t **b)
 {
@@ -63,38 +56,6 @@ static int16_t* alist_s16(struct hle_t* hle, uint16_t dmem)
     return (int16_t*)(hle->alist_buffer + ((dmem ^ S16) & 0xfff));
 }
 
-
-static void sample_mix(int16_t* dst, int16_t src, int16_t gain)
-{
-    *dst = clamp_s16(*dst + ((src * gain) >> 15));
-}
-
-static void alist_envmix_mix(size_t n, int16_t** dst, const int16_t* gains, int16_t src)
-{
-    size_t i;
-
-    for(i = 0; i < n; ++i)
-        sample_mix(dst[i], src, gains[i]);
-}
-
-static int16_t ramp_step(struct ramp_t* ramp)
-{
-    bool target_reached;
-
-    ramp->value += ramp->step;
-
-    target_reached = (ramp->step <= 0)
-        ? (ramp->value <= ramp->target)
-        : (ramp->value >= ramp->target);
-
-    if (target_reached)
-    {
-        ramp->value = ramp->target;
-        ramp->step  = 0;
-    }
-
-    return (int16_t)(ramp->value >> 16);
-}
 
 /* global functions */
 void alist_process(struct hle_t* hle, const acmd_callback_t abi[], unsigned int abi_size)
@@ -253,6 +214,84 @@ void alist_interleave(struct hle_t* hle, uint16_t dmemo, uint16_t left, uint16_t
 }
 
 
+/* RSP envelope state consists of two eight-lane gains, each split into
+ * its integer and fractional vectors, followed by the target/rate vector. */
+static void mix_envelope(struct hle_t *hle, bool init, bool aux, bool linear, bool surround,
+        uint16_t dl, uint16_t dr, uint16_t wl, uint16_t wr,
+        uint16_t input, uint16_t count, int16_t dry, int16_t wet,
+        const int16_t *vol, const int16_t *target, const int32_t *rate,
+        uint32_t address)
+{
+    uint16_t state[40] = {0};
+    int16_t *src = (int16_t *)(hle->alist_buffer + input);
+    int16_t *dst[4] = {
+        (int16_t *)(hle->alist_buffer + dl), (int16_t *)(hle->alist_buffer + dr),
+        (int16_t *)(hle->alist_buffer + wl), (int16_t *)(hle->alist_buffer + wr)
+    };
+
+    if (init) {
+        for (unsigned c = 0; c < 2; c++) {
+            state[32 + 3*c] = target[c];
+            state[33 + 3*c] = (uint32_t)rate[c] >> 16;
+            state[34 + 3*c] = rate[c];
+        }
+        state[38] = dry;
+        state[39] = wet;
+    } else
+        dram_load_u16(hle, state, address, 40);
+
+    /* Each lane advances once per eight samples. The first group interpolates
+     * the initial step with the last phase just below 1.0 (unsigned Q16). */
+    for (unsigned c = 0; c < 2; c++) {
+        uint16_t *hi = state + c * 16;
+        uint16_t *lo = hi + 8;
+        int16_t limit = state[32 + c*3];
+        int32_t step = (int32_t)((uint32_t)state[33 + c*3] << 16 | state[34 + c*3]);
+        int16_t sign = (state[38+c] & 1) ? -32768 : 32767;
+        /* A phase transition ramps the first eight input samples. */
+        static const int16_t fade[8] = {-26214,-19660,-13107,-6553,6553,13107,19660,26214};
+        for (unsigned i = 0; i < count / 2; i++) {
+            unsigned lane = i & 7;
+            int64_t value;
+            if (init && i < 8) {
+                int64_t start = (int32_t)vol[c] * 65536;
+                int64_t change = linear ? step : (int64_t)vol[c] * step - start;
+                unsigned phase = lane == 7 ? 65535 : (lane + 1) * 8192;
+                value = start + ((change * phase) >> 16);
+            } else {
+                value = (int16_t)hi[lane] * 65536 + lo[lane];
+                value = linear ? value + step : (value * step) >> 16;
+            }
+            int gain = clamp_s16(value >> 16);
+            if ((linear ? step >= 0 : step >= 65536) ? gain > limit : gain < limit)
+                gain = limit;
+            hi[lane] = gain;
+            /* VMADN saturates the low half when initialization overflows. */
+            if (init && i < 8 && value > INT32_MAX)
+                lo[lane] = 0xffff;
+            else if (init && i < 8 && value < INT32_MIN)
+                lo[lane] = 0;
+            else
+                lo[lane] = value;
+
+            int sample = src[i ^ S];
+            if (surround) {
+                int phase = sign;
+                if (init && i < 8)
+                    phase = clamp_s16(vmulf(sign, state[38+c] & 2 ? fade[lane] : 32767));
+                sample = clamp_s16(vmulf(sample, phase));
+            }
+            for (unsigned j = 0; j < (aux ? 2u : 1u); j++) {
+                int16_t *out = dst[c + 2*j] + (i ^ S);
+                int g = clamp_s16(vmulf(gain, state[38+j]));
+                *out = clamp_s16((*out * 32767 + sample * g + 0x4000) >> 15);
+            }
+        }
+    }
+    dram_store_u16(hle, state, address, 40);
+}
+
+
 void alist_envmix_exp(
         struct hle_t* hle,
         bool init,
@@ -266,95 +305,8 @@ void alist_envmix_exp(
         const int32_t *rate,
         uint32_t address)
 {
-    size_t n = (aux) ? 4 : 2;
-
-    const int16_t* const in = (int16_t*)(hle->alist_buffer + dmemi);
-    int16_t* const dl = (int16_t*)(hle->alist_buffer + dmem_dl);
-    int16_t* const dr = (int16_t*)(hle->alist_buffer + dmem_dr);
-    int16_t* const wl = (int16_t*)(hle->alist_buffer + dmem_wl);
-    int16_t* const wr = (int16_t*)(hle->alist_buffer + dmem_wr);
-
-    struct ramp_t ramps[2];
-    int32_t exp_seq[2];
-    int32_t exp_rates[2];
-
-    uint32_t ptr = 0;
-    int x, y;
-    short save_buffer[40];
-
-    memcpy((uint8_t *)save_buffer, (hle->dram + address), sizeof(save_buffer));
-    if (init) {
-        ramps[0].value  = (vol[0] << 16);
-        ramps[1].value  = (vol[1] << 16);
-        ramps[0].target = (target[0] << 16);
-        ramps[1].target = (target[1] << 16);
-        exp_rates[0]    = rate[0];
-        exp_rates[1]    = rate[1];
-        exp_seq[0]      = (vol[0] * rate[0]);
-        exp_seq[1]      = (vol[1] * rate[1]);
-    } else {
-        wet             = *(int16_t *)(save_buffer +  0); /* 0-1 */
-        dry             = *(int16_t *)(save_buffer +  2); /* 2-3 */
-        ramps[0].target = *(int32_t *)(save_buffer +  4); /* 4-5 */
-        ramps[1].target = *(int32_t *)(save_buffer +  6); /* 6-7 */
-        exp_rates[0]    = *(int32_t *)(save_buffer +  8); /* 8-9 (save_buffer is a 16bit pointer) */
-        exp_rates[1]    = *(int32_t *)(save_buffer + 10); /* 10-11 */
-        exp_seq[0]      = *(int32_t *)(save_buffer + 12); /* 12-13 */
-        exp_seq[1]      = *(int32_t *)(save_buffer + 14); /* 14-15 */
-        ramps[0].value  = *(int32_t *)(save_buffer + 16); /* 12-13 */
-        ramps[1].value  = *(int32_t *)(save_buffer + 18); /* 14-15 */
-    }
-
-    /* init which ensure ramp.step != 0 iff ramp.value == ramp.target */
-    ramps[0].step = ramps[0].target - ramps[0].value;
-    ramps[1].step = ramps[1].target - ramps[1].value;
-
-    for (y = 0; y < count; y += 16) {
-
-        if (ramps[0].step != 0)
-        {
-            exp_seq[0] = ((int64_t)exp_seq[0]*(int64_t)exp_rates[0]) >> 16;
-            ramps[0].step = (exp_seq[0] - ramps[0].value) >> 3;
-        }
-
-        if (ramps[1].step != 0)
-        {
-            exp_seq[1] = ((int64_t)exp_seq[1]*(int64_t)exp_rates[1]) >> 16;
-            ramps[1].step = (exp_seq[1] - ramps[1].value) >> 3;
-        }
-
-        for (x = 0; x < 8; ++x) {
-            int16_t  gains[4];
-            int16_t* buffers[4];
-            int16_t l_vol = ramp_step(&ramps[0]);
-            int16_t r_vol = ramp_step(&ramps[1]);
-
-            buffers[0] = dl + (ptr^S);
-            buffers[1] = dr + (ptr^S);
-            buffers[2] = wl + (ptr^S);
-            buffers[3] = wr + (ptr^S);
-
-            gains[0] = clamp_s16((l_vol * dry + 0x4000) >> 15);
-            gains[1] = clamp_s16((r_vol * dry + 0x4000) >> 15);
-            gains[2] = clamp_s16((l_vol * wet + 0x4000) >> 15);
-            gains[3] = clamp_s16((r_vol * wet + 0x4000) >> 15);
-
-            alist_envmix_mix(n, buffers, gains, in[ptr^S]);
-            ++ptr;
-        }
-    }
-
-    *(int16_t *)(save_buffer +  0) = wet;               /* 0-1 */
-    *(int16_t *)(save_buffer +  2) = dry;               /* 2-3 */
-    *(int32_t *)(save_buffer +  4) = (int32_t)ramps[0].target;   /* 4-5 */
-    *(int32_t *)(save_buffer +  6) = (int32_t)ramps[1].target;   /* 6-7 */
-    *(int32_t *)(save_buffer +  8) = exp_rates[0];      /* 8-9 (save_buffer is a 16bit pointer) */
-    *(int32_t *)(save_buffer + 10) = exp_rates[1];      /* 10-11 */
-    *(int32_t *)(save_buffer + 12) = exp_seq[0];        /* 12-13 */
-    *(int32_t *)(save_buffer + 14) = exp_seq[1];        /* 14-15 */
-    *(int32_t *)(save_buffer + 16) = (int32_t)ramps[0].value;    /* 12-13 */
-    *(int32_t *)(save_buffer + 18) = (int32_t)ramps[1].value;    /* 14-15 */
-    memcpy(hle->dram + address, (uint8_t *)save_buffer, sizeof(save_buffer));
+    mix_envelope(hle, init, aux, false, false, dmem_dl, dmem_dr, dmem_wl, dmem_wr,
+                 dmemi, count, dry, wet, vol, target, rate, address);
 }
 
 void alist_envmix_ge(
@@ -370,70 +322,8 @@ void alist_envmix_ge(
         const int32_t *rate,
         uint32_t address)
 {
-    unsigned k;
-    size_t n = (aux) ? 4 : 2;
-
-    const int16_t* const in = (int16_t*)(hle->alist_buffer + dmemi);
-    int16_t* const dl = (int16_t*)(hle->alist_buffer + dmem_dl);
-    int16_t* const dr = (int16_t*)(hle->alist_buffer + dmem_dr);
-    int16_t* const wl = (int16_t*)(hle->alist_buffer + dmem_wl);
-    int16_t* const wr = (int16_t*)(hle->alist_buffer + dmem_wr);
-
-    struct ramp_t ramps[2];
-    short save_buffer[40];
-
-    memcpy((uint8_t *)save_buffer, (hle->dram + address), 80);
-    if (init) {
-        ramps[0].value  = (vol[0] << 16);
-        ramps[1].value  = (vol[1] << 16);
-        ramps[0].target = (target[0] << 16);
-        ramps[1].target = (target[1] << 16);
-        ramps[0].step   = rate[0] / 8;
-        ramps[1].step   = rate[1] / 8;
-    } else {
-        wet             = *(int16_t *)(save_buffer +  0);   /* 0-1 */
-        dry             = *(int16_t *)(save_buffer +  2);   /* 2-3 */
-        ramps[0].target = *(int32_t *)(save_buffer +  4);   /* 4-5 */
-        ramps[1].target = *(int32_t *)(save_buffer +  6);   /* 6-7 */
-        ramps[0].step   = *(int32_t *)(save_buffer +  8);   /* 8-9 (save_buffer is a 16bit pointer) */
-        ramps[1].step   = *(int32_t *)(save_buffer + 10);   /* 10-11 */
-        /*                *(int32_t *)(save_buffer + 12);*/ /* 12-13 */
-        /*                *(int32_t *)(save_buffer + 14);*/ /* 14-15 */
-        ramps[0].value  = *(int32_t *)(save_buffer + 16);   /* 12-13 */
-        ramps[1].value  = *(int32_t *)(save_buffer + 18);   /* 14-15 */
-    }
-
-    count >>= 1;
-    for (k = 0; k < count; ++k) {
-        int16_t  gains[4];
-        int16_t* buffers[4];
-        int16_t l_vol = ramp_step(&ramps[0]);
-        int16_t r_vol = ramp_step(&ramps[1]);
-
-        buffers[0] = dl + (k^S);
-        buffers[1] = dr + (k^S);
-        buffers[2] = wl + (k^S);
-        buffers[3] = wr + (k^S);
-
-        gains[0] = clamp_s16((l_vol * dry + 0x4000) >> 15);
-        gains[1] = clamp_s16((r_vol * dry + 0x4000) >> 15);
-        gains[2] = clamp_s16((l_vol * wet + 0x4000) >> 15);
-        gains[3] = clamp_s16((r_vol * wet + 0x4000) >> 15);
-
-        alist_envmix_mix(n, buffers, gains, in[k^S]);
-    }
-
-    *(int16_t *)(save_buffer +  0) = wet;               /* 0-1 */
-    *(int16_t *)(save_buffer +  2) = dry;               /* 2-3 */
-    *(int32_t *)(save_buffer +  4) = (int32_t)ramps[0].target;   /* 4-5 */
-    *(int32_t *)(save_buffer +  6) = (int32_t)ramps[1].target;   /* 6-7 */
-    *(int32_t *)(save_buffer +  8) = (int32_t)ramps[0].step;     /* 8-9 (save_buffer is a 16bit pointer) */
-    *(int32_t *)(save_buffer + 10) = (int32_t)ramps[1].step;     /* 10-11 */
-    /**(int32_t *)(save_buffer + 12);*/                 /* 12-13 */
-    /**(int32_t *)(save_buffer + 14);*/                 /* 14-15 */
-    *(int32_t *)(save_buffer + 16) = (int32_t)ramps[0].value;    /* 12-13 */
-    *(int32_t *)(save_buffer + 18) = (int32_t)ramps[1].value;    /* 14-15 */
-    memcpy(hle->dram + address, (uint8_t *)save_buffer, 80);
+    mix_envelope(hle, init, aux, true, false, dmem_dl, dmem_dr, dmem_wl, dmem_wr,
+                 dmemi, count, dry, wet, vol, target, rate, address);
 }
 
 void alist_envmix_lin(
@@ -448,65 +338,8 @@ void alist_envmix_lin(
         const int32_t *rate,
         uint32_t address)
 {
-    size_t k;
-    struct ramp_t ramps[2];
-    int16_t save_buffer[40];
-
-    const int16_t * const in = (int16_t*)(hle->alist_buffer + dmemi);
-    int16_t* const dl = (int16_t*)(hle->alist_buffer + dmem_dl);
-    int16_t* const dr = (int16_t*)(hle->alist_buffer + dmem_dr);
-    int16_t* const wl = (int16_t*)(hle->alist_buffer + dmem_wl);
-    int16_t* const wr = (int16_t*)(hle->alist_buffer + dmem_wr);
-
-    memcpy((uint8_t *)save_buffer, hle->dram + address, 80);
-    if (init) {
-        ramps[0].step   = rate[0] / 8;
-        ramps[0].value  = (vol[0] << 16);
-        ramps[0].target = (target[0] << 16);
-        ramps[1].step   = rate[1] / 8;
-        ramps[1].value  = (vol[1] << 16);
-        ramps[1].target = (target[1] << 16);
-    }
-    else {
-        wet             = *(int16_t *)(save_buffer +  0); /* 0-1 */
-        dry             = *(int16_t *)(save_buffer +  2); /* 2-3 */
-        ramps[0].target = *(int16_t *)(save_buffer +  4) << 16; /* 4-5 */
-        ramps[1].target = *(int16_t *)(save_buffer +  6) << 16; /* 6-7 */
-        ramps[0].step   = *(int32_t *)(save_buffer +  8); /* 8-9 (save_buffer is a 16bit pointer) */
-        ramps[1].step   = *(int32_t *)(save_buffer + 10); /* 10-11 */
-        ramps[0].value  = *(int32_t *)(save_buffer + 16); /* 16-17 */
-        ramps[1].value  = *(int32_t *)(save_buffer + 18); /* 16-17 */
-    }
-
-    count >>= 1;
-    for(k = 0; k < count; ++k) {
-        int16_t  gains[4];
-        int16_t* buffers[4];
-        int16_t l_vol = ramp_step(&ramps[0]);
-        int16_t r_vol = ramp_step(&ramps[1]);
-
-        buffers[0] = dl + (k^S);
-        buffers[1] = dr + (k^S);
-        buffers[2] = wl + (k^S);
-        buffers[3] = wr + (k^S);
-
-        gains[0] = clamp_s16((l_vol * dry + 0x4000) >> 15);
-        gains[1] = clamp_s16((r_vol * dry + 0x4000) >> 15);
-        gains[2] = clamp_s16((l_vol * wet + 0x4000) >> 15);
-        gains[3] = clamp_s16((r_vol * wet + 0x4000) >> 15);
-
-        alist_envmix_mix(4, buffers, gains, in[k^S]);
-    }
-
-    *(int16_t *)(save_buffer +  0) = wet;            /* 0-1 */
-    *(int16_t *)(save_buffer +  2) = dry;            /* 2-3 */
-    *(int16_t *)(save_buffer +  4) = (int16_t)(ramps[0].target >> 16); /* 4-5 */
-    *(int16_t *)(save_buffer +  6) = (int16_t)(ramps[1].target >> 16); /* 6-7 */
-    *(int32_t *)(save_buffer +  8) = (int32_t)ramps[0].step;  /* 8-9 (save_buffer is a 16bit pointer) */
-    *(int32_t *)(save_buffer + 10) = (int32_t)ramps[1].step;  /* 10-11 */
-    *(int32_t *)(save_buffer + 16) = (int32_t)ramps[0].value; /* 16-17 */
-    *(int32_t *)(save_buffer + 18) = (int32_t)ramps[1].value; /* 18-19 */
-    memcpy(hle->dram + address, (uint8_t *)save_buffer, 80);
+    mix_envelope(hle, init, true, true, hle->alist_naudio.surround, dmem_dl, dmem_dr, dmem_wl, dmem_wr,
+                 dmemi, count, dry, wet, vol, target, rate, address);
 }
 
 void alist_envmix_nead(
@@ -1005,8 +838,8 @@ void alist_iirf(
     {
         frame[6] = *dram_u16(hle, address + 4);
         frame[7] = *dram_u16(hle, address + 6);
-        ibuf[1] = (int16_t)*dram_u16(hle, address + 8);
-        ibuf[2] = (int16_t)*dram_u16(hle, address + 10);
+        ibuf[1] = (int16_t)*dram_u16(hle, address);
+        ibuf[2] = (int16_t)*dram_u16(hle, address + 2);
     }
 
     prev = vmulf(table[9], frame[6]) * 2;
@@ -1020,7 +853,7 @@ void alist_iirf(
             accu = prev + vmulf(table[0], ibuf[index&3]) + vmulf(table[1], ibuf[(index-1)&3]) + vmulf(table[0], ibuf[(index-2)&3]);
             accu += vmulf(table[8], frame[index]) * 2;
             prev = vmulf(table[9], frame[index]) * 2;
-            dst[i^S] = frame[i] = accu;
+            dst[i^S] = frame[i] = clamp_s16(accu);
 
             index=(index+1)&7;
             dmemi += 2;
@@ -1030,8 +863,8 @@ void alist_iirf(
     } while (count > 0);
 
     dram_store_u16(hle, (uint16_t*)&frame[6], address + 4, 2);
-    dram_store_u16(hle, (uint16_t*)&ibuf[(index-2)&3], address+8, 1);
-    dram_store_u16(hle, (uint16_t*)&ibuf[(index-1)&3], address+10, 1);
+    dram_store_u16(hle, (uint16_t*)&ibuf[(index-2)&3], address, 1);
+    dram_store_u16(hle, (uint16_t*)&ibuf[(index-1)&3], address + 2, 1);
 }
 
 /* Perform a clamped gain, then attenuate it back by an amount */

@@ -251,8 +251,9 @@ static void INTERLEAVE(struct hle_t* hle, uint32_t UNUSED(w1), uint32_t UNUSED(w
     alist_interleave(hle, NAUDIO_MAIN, NAUDIO_DRY_LEFT, NAUDIO_DRY_RIGHT, NAUDIO_COUNT);
 }
 
-static void MP3ADDY(struct hle_t* UNUSED(hle), uint32_t UNUSED(w1), uint32_t UNUSED(w2))
+static void MP3ADDY(struct hle_t* hle, uint32_t UNUSED(w1), uint32_t w2)
 {
+    hle->alist_naudio.mp3_history = w2 & 0xfffff8;
 }
 
 static void MP3(struct hle_t* hle, uint32_t w1, uint32_t w2)
@@ -283,6 +284,7 @@ void alist_process_naudio(struct hle_t* hle)
         MIXER,          INTERLEAVE,     NAUDIO_02B0,    SETLOOP
     };
 
+    hle->alist_naudio.surround = 0;
     alist_process(hle, ABI, 0x10);
     rsp_break(hle, SP_STATUS_TASKDONE);
 }
@@ -297,6 +299,7 @@ void alist_process_naudio_bk(struct hle_t* hle)
         MIXER,          INTERLEAVE,     NAUDIO_02B0,    SETLOOP
     };
 
+    hle->alist_naudio.surround = 0;
     alist_process(hle, ABI, 0x10);
     rsp_break(hle, SP_STATUS_TASKDONE);
 }
@@ -311,6 +314,7 @@ void alist_process_naudio_dk(struct hle_t* hle)
         MIXER,          INTERLEAVE,     NAUDIO_02B0,    SETLOOP
     };
 
+    hle->alist_naudio.surround = 1;
     alist_process(hle, ABI, 0x10);
     rsp_break(hle, SP_STATUS_TASKDONE);
 }
@@ -324,24 +328,14 @@ void alist_process_naudio_mp3(struct hle_t* hle)
         MIXER,          INTERLEAVE,     NAUDIO_14,      SETLOOP
     };
 
+    hle->alist_naudio.mp3_history = 0;
+    hle->alist_naudio.surround = 1;
     alist_process(hle, ABI, 0x10);
     rsp_break(hle, SP_STATUS_TASKDONE);
 }
 
 void alist_process_naudio_cbfd(struct hle_t* hle)
 {
-    /* What differs from alist_process_naudio_mp3?
-     *
-     * JoshW: It appears that despite being a newer game, CBFD appears to have a slightly older ucode version
-     * compared to JFG, B.T. et al.
-     * For naudio_mp3, the functions DMEM parameters have an additional protective AND on them
-     * (basically dmem & 0xffff).
-     * But there are minor differences are in the RESAMPLE and ENVMIXER functions.
-     * I don't think it is making any noticeable difference, as it could be just a simplification of the logic.
-     *
-     * bsmiles32: The only difference I could remember between mp3 and cbfd variants is in the MP3ADDY command.
-     * And the MP3 overlay is also different.
-     */
     static const acmd_callback_t ABI[0x10] = {
         OVERLOAD,       ADPCM,          CLEARBUFF,      ENVMIXER,
         LOADBUFF,       RESAMPLE,       SAVEBUFF,       MP3,
@@ -349,6 +343,8 @@ void alist_process_naudio_cbfd(struct hle_t* hle)
         MIXER,          INTERLEAVE,     NAUDIO_14,      SETLOOP
     };
 
+    hle->alist_naudio.mp3_history = 0;
+    hle->alist_naudio.surround = 1;
     alist_process(hle, ABI, 0x10);
     rsp_break(hle, SP_STATUS_TASKDONE);
 }

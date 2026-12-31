@@ -221,6 +221,14 @@ void mp3_task(struct hle_t* hle, unsigned int index, uint32_t address)
     t5 = 0x0AC0;
     t4 = index;
 
+    /* MP3ADDY supplies the two 0x220-byte synthesis banks for this channel.
+     * Internal filter samples use host order, unlike the packed input/output. */
+    const uint32_t history = hle->alist_naudio.mp3_history;
+    const unsigned samples = 0x440 / sizeof(uint16_t);
+    uint16_t *banks = (uint16_t *)(hle->mp3_buffer + 0x8a0);
+    if (history && history <= 0x800000 - 0x440)
+        dram_load_u16(hle, banks, history, samples);
+
     writePtr = readPtr = address;
     /* Just do that for efficiency... may remove and use directly later anyway */
     memcpy(hle->mp3_buffer + 0xCE8, hle->dram + readPtr, 8);
@@ -251,6 +259,9 @@ void mp3_task(struct hle_t* hle, unsigned int index, uint32_t address)
         writePtr += 0x180;
         readPtr  += 0x180;
     }
+    if (history && history <= 0x800000 - 0x440)
+        dram_store_u16(hle, banks, history, samples);
+
 }
 
 static void InnerLoop(struct hle_t* hle,
