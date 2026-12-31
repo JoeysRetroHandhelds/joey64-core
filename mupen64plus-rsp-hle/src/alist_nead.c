@@ -221,20 +221,20 @@ static void ENVMIXER_MK(struct hle_t* hle, uint32_t w1, uint32_t w2)
             xors);
 }
 
-static void ENVMIXER(struct hle_t* hle, uint32_t w1, uint32_t w2)
+static void envmixer(struct hle_t* hle, uint32_t w1, uint32_t w2, bool early)
 {
     int16_t xors[4];
 
     uint16_t dmemi = (w1 >> 12) & 0xff0;
     uint8_t  count = (w1 >>  8) & 0xff;
-    bool     swap_wet_LR = (w1 >> 4) & 0x1;
+    bool     swap_wet_LR = (w1 >> (early ? 2 : 4)) & 0x1;
     uint16_t dmem_dl = (w2 >> 20) & 0xff0;
     uint16_t dmem_dr = (w2 >> 12) & 0xff0;
     uint16_t dmem_wl = (w2 >>  4) & 0xff0;
     uint16_t dmem_wr = (w2 <<  4) & 0xff0;
 
-    xors[2] = 0 - (int16_t)((w1 & 0x8) >> 1);
-    xors[3] = 0 - (int16_t)((w1 & 0x4) >> 1);
+    xors[2] = early ? 0 : -(int16_t)((w1 & 0x8) >> 1);
+    xors[3] = early ? 0 : -(int16_t)((w1 & 0x4) >> 1);
     xors[0] = 0 - (int16_t)((w1 & 0x2) >> 1);
     xors[1] = 0 - (int16_t)((w1 & 0x1)     );
 
@@ -247,6 +247,17 @@ static void ENVMIXER(struct hle_t* hle, uint32_t w1, uint32_t w2)
             hle->alist_nead.env_values,
             hle->alist_nead.env_steps,
             xors);
+}
+
+static void ENVMIXER(struct hle_t* hle, uint32_t w1, uint32_t w2)
+{
+    envmixer(hle, w1, w2, false);
+}
+
+/* Early NEAD uses bit 2 to exchange the wet channels and has no wet phase masks. */
+static void ENVMIXER_EARLY(struct hle_t* hle, uint32_t w1, uint32_t w2)
+{
+    envmixer(hle, w1, w2, true);
 }
 
 static void DUPLICATE(struct hle_t* hle, uint32_t w1, uint32_t w2)
@@ -294,7 +305,7 @@ static void ADDMIXER(struct hle_t* hle, uint32_t w1, uint32_t w2)
     uint16_t dmemi = (w2 >> 16);
     uint16_t dmemo = w2;
 
-    alist_add(hle, dmemo, dmemi, count);
+    alist_add(hle, dmemo, dmemi, count, NULL);
 }
 
 static void HILOGAIN(struct hle_t* hle, uint32_t w1, uint32_t w2)
@@ -375,14 +386,51 @@ void alist_process_nead_mk(struct hle_t* hle)
     rsp_break(hle, SP_STATUS_TASKDONE);
 }
 
+/* This command list uses VADDC v31,v31,v31 before its first VADD. The
+ * first eight sums consume the high bits of v31, including values left
+ * by a preceding task. ADPCM and MIXER load the constants at DMEM 0.
+ * RESAMPLE leaves a vector of ones. */
+static void load_sf_constants(struct hle_t* hle)
+{
+    uint32_t data = *dmem_u32(hle, TASK_UCODE_DATA);
+    dram_load_u16(hle, hle->alist_nead.v31, data, 8);
+}
+
+static void ADPCM_SF(struct hle_t* hle, uint32_t w1, uint32_t w2)
+{
+    load_sf_constants(hle);
+    ADPCM(hle, w1, w2);
+}
+
+static void MIXER_SF(struct hle_t* hle, uint32_t w1, uint32_t w2)
+{
+    load_sf_constants(hle);
+    MIXER(hle, w1, w2);
+}
+
+static void RESAMPLE_SF(struct hle_t* hle, uint32_t w1, uint32_t w2)
+{
+    RESAMPLE(hle, w1, w2);
+    for (unsigned i = 0; i < 8; i++)
+        hle->alist_nead.v31[i] = 1;
+}
+
+static void ADDMIXER_SF(struct hle_t* hle, uint32_t w1, uint32_t w2)
+{
+    uint16_t *v31 = hle->alist_nead.v31;
+    alist_add(hle, (uint16_t)w2, w2 >> 16, (w1 >> 12) & 0xff0, v31);
+    for (unsigned i = 0; i < 8; i++)
+        v31[i] <<= 1;
+}
+
 void alist_process_nead_sf(struct hle_t* hle)
 {
     static const acmd_callback_t ABI[0x20] = {
-        SPNOOP,         ADPCM,          CLEARBUFF,      SPNOOP,
-        ADDMIXER,       RESAMPLE,       RESAMPLE_ZOH,   SPNOOP,
+        SPNOOP,         ADPCM_SF,       CLEARBUFF,      SPNOOP,
+        ADDMIXER_SF,    RESAMPLE_SF,    RESAMPLE_ZOH,   SPNOOP,
         SETBUFF,        SPNOOP,         DMEMMOVE,       LOADADPCM,
-        MIXER,          INTERLEAVE_MK,  POLEF,          SETLOOP,
-        NEAD_16,        INTERL,         ENVSETUP1,      ENVMIXER,
+        MIXER_SF,       INTERLEAVE_MK,  POLEF,          SETLOOP,
+        NEAD_16,        INTERL,         ENVSETUP1,      ENVMIXER_EARLY,
         LOADBUFF,       SAVEBUFF,       ENVSETUP2,      SPNOOP,
         HILOGAIN,       UNKNOWN,        DUPLICATE,      SPNOOP,
         SPNOOP,         SPNOOP,         SPNOOP,         SPNOOP
@@ -395,11 +443,11 @@ void alist_process_nead_sf(struct hle_t* hle)
 void alist_process_nead_sfj(struct hle_t* hle)
 {
     static const acmd_callback_t ABI[0x20] = {
-        SPNOOP,         ADPCM,          CLEARBUFF,      SPNOOP,
-        ADDMIXER,       RESAMPLE,       RESAMPLE_ZOH,   SPNOOP,
+        SPNOOP,         ADPCM_SF,       CLEARBUFF,      SPNOOP,
+        ADDMIXER_SF,    RESAMPLE_SF,    RESAMPLE_ZOH,   SPNOOP,
         SETBUFF,        SPNOOP,         DMEMMOVE,       LOADADPCM,
-        MIXER,          INTERLEAVE_MK,  POLEF,          SETLOOP,
-        NEAD_16,        INTERL,         ENVSETUP1,      ENVMIXER,
+        MIXER_SF,       INTERLEAVE_MK,  POLEF,          SETLOOP,
+        NEAD_16,        INTERL,         ENVSETUP1,      ENVMIXER_EARLY,
         LOADBUFF,       SAVEBUFF,       ENVSETUP2,      UNKNOWN,
         HILOGAIN,       UNKNOWN,        DUPLICATE,      SPNOOP,
         SPNOOP,         SPNOOP,         SPNOOP,         SPNOOP
@@ -416,7 +464,7 @@ void alist_process_nead_fz(struct hle_t* hle)
         ADDMIXER,       RESAMPLE,       SPNOOP,         SPNOOP,
         SETBUFF,        SPNOOP,         DMEMMOVE,       LOADADPCM,
         MIXER,          INTERLEAVE,     SPNOOP,         SETLOOP,
-        NEAD_16,        INTERL,         ENVSETUP1,      ENVMIXER,
+        NEAD_16,        INTERL,         ENVSETUP1,      ENVMIXER_EARLY,
         LOADBUFF,       SAVEBUFF,       ENVSETUP2,      UNKNOWN,
         SPNOOP,         UNKNOWN,        DUPLICATE,      SPNOOP,
         SPNOOP,         SPNOOP,         SPNOOP,         SPNOOP
@@ -433,7 +481,7 @@ void alist_process_nead_wrjb(struct hle_t* hle)
         ADDMIXER,       RESAMPLE,       RESAMPLE_ZOH,   SPNOOP,
         SETBUFF,        SPNOOP,         DMEMMOVE,       LOADADPCM,
         MIXER,          INTERLEAVE,     SPNOOP,         SETLOOP,
-        NEAD_16,        INTERL,         ENVSETUP1,      ENVMIXER,
+        NEAD_16,        INTERL,         ENVSETUP1,      ENVMIXER_EARLY,
         LOADBUFF,       SAVEBUFF,       ENVSETUP2,      UNKNOWN,
         HILOGAIN,       UNKNOWN,        DUPLICATE,      FILTER,
         SPNOOP,         SPNOOP,         SPNOOP,         SPNOOP

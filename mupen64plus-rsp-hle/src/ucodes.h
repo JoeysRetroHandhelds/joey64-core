@@ -115,6 +115,8 @@ struct alist_nead_t {
     uint16_t out;
     uint16_t count;
 
+    uint16_t v31[8]; /* SF add mixer carry source */
+
     /* envmixer ramps */
     uint16_t env_values[3];
     uint16_t env_steps[3];

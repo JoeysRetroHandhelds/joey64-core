@@ -95,7 +95,7 @@ void alist_envmix_nead(
 
 void alist_mix(struct hle_t* hle, uint16_t dmemo, uint16_t dmemi, uint16_t count, int16_t gain);
 void alist_multQ44(struct hle_t* hle, uint16_t dmem, uint16_t count, int8_t gain);
-void alist_add(struct hle_t* hle, uint16_t dmemo, uint16_t dmemi, uint16_t count);
+void alist_add(struct hle_t* hle, uint16_t dmemo, uint16_t dmemi, uint16_t count, const uint16_t *carry);
 
 void alist_adpcm(
         struct hle_t* hle,

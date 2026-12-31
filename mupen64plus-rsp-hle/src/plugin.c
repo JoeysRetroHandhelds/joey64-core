@@ -195,9 +195,13 @@ EXPORT unsigned int CALL hleDoRspCycles(unsigned int Cycles)
 }
 
 /* For an LLE RSP that hands audio tasks to HLE (hleInitiateRSP must have run). */
-EXPORT int CALL hleTryAudioTask(void)
+EXPORT int CALL hleTryAudioTask(uint16_t *v31)
 {
-    return hle_try_audio_task(&g_hle);
+    memcpy(g_hle.alist_nead.v31, v31, sizeof(g_hle.alist_nead.v31));
+    if (!hle_try_audio_task(&g_hle))
+        return 0;
+    memcpy(v31, g_hle.alist_nead.v31, sizeof(g_hle.alist_nead.v31));
+    return 1;
 }
 
 EXPORT void CALL hleInitiateRSP(RSP_INFO Rsp_Info, unsigned int* CycleCount)

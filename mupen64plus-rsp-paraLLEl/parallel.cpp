@@ -37,7 +37,7 @@ extern "C"
 	// HLE audio with LLE graphics (on by default; dev env N64_HLE_AUDIO=0 turns it off): audio tasks with a ucode the HLE plugin
 	// knows run there, everything else on this RSP.
 	void hleInitiateRSP(RSP_INFO Rsp_Info, unsigned int *CycleCount);
-	int hleTryAudioTask(void);
+	int hleTryAudioTask(uint16_t *v31);
 	extern m64p_rom_header ROM_HEADER; // the game's own header, zeroed when it closes (mupen64plus-core main/rom.c)
 	void DebugMessage(int level, const char *message, ...);
 	static bool hle_audio;
@@ -136,7 +136,7 @@ extern "C"
 		*RSP::rsp.SP_STATUS_REG &= ~SP_STATUS_BROKE;
 
 		// Only at a task's start: a task this RSP was already running continues here.
-		if (hle_audio && (*RSP::rsp.SP_PC_REG & 0xfff) == 0 && hleTryAudioTask())
+		if (hle_audio && (*RSP::rsp.SP_PC_REG & 0xfff) == 0 && hleTryAudioTask(RSP::cpu.get_state().cp2.regs[31].e))
 			return cycles;
 
 #ifdef PRSP_NATIVE

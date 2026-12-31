@@ -570,7 +570,10 @@ void alist_mix(struct hle_t* hle, uint16_t dmemo, uint16_t dmemi, uint16_t count
     count >>= 1;
 
     while(count != 0) {
-        sample_mix(dst, *src, gain);
+        /* MIXER starts with VMULF by 0x7fff and adds the source with VMACF.
+         * Round once, keeping the full accumulator until saturation. */
+        int32_t mix = *dst * 0x7fff + *src * gain;
+        *dst = clamp_s16((mix + 0x4000) >> 15);
 
         ++dst;
         ++src;
@@ -592,12 +595,20 @@ void alist_multQ44(struct hle_t* hle, uint16_t dmem, uint16_t count, int8_t gain
     }
 }
 
-void alist_add(struct hle_t* hle, uint16_t dmemo, uint16_t dmemi, uint16_t count)
+void alist_add(struct hle_t* hle, uint16_t dmemo, uint16_t dmemi, uint16_t count, const uint16_t *carry)
 {
     int16_t       *dst = (int16_t*)(hle->alist_buffer + dmemo);
     const int16_t *src = (int16_t*)(hle->alist_buffer + dmemi);
 
     count >>= 1;
+
+    if (carry && count >= 8) {
+        for (unsigned i = 0; i < 8; i++)
+            dst[i^S] = clamp_s16(dst[i^S] + src[i^S] + (carry[i] >> 15));
+        dst += 8;
+        src += 8;
+        count -= 8;
+    }
 
     while(count != 0) {
         *dst = clamp_s16(*dst + *src);
@@ -666,11 +677,12 @@ void alist_resample(
     while (count != 0) {
         const int16_t* lut = RESAMPLE_LUT + ((pitch_accu & 0xfc00) >> 8);
 
-        *sample(hle, opos++) = clamp_s16( (
-            (*sample(hle, ipos    ) * lut[0]) +
-            (*sample(hle, ipos + 1) * lut[1]) +
-            (*sample(hle, ipos + 2) * lut[2]) +
-            (*sample(hle, ipos + 3) * lut[3]) ) >> 15);
+        /* VMULF rounds each lane before the two saturating VADD reductions. */
+        int16_t taps[4];
+        for (unsigned k = 0; k < 4; k++)
+            taps[k] = clamp_s16(vmulf(*sample(hle, ipos + k), lut[k]));
+        *sample(hle, opos++) = clamp_s16(clamp_s16(taps[0] + taps[2]) +
+                                         clamp_s16(taps[1] + taps[3]));
 
         pitch_accu += pitch;
         ipos += (pitch_accu >> 16);
