@@ -360,13 +360,14 @@ bool Renderer::init_renderer(const RendererOptions &options)
 		}
 	}
 
+	BuildParts *parts = options.shaders_only ? &build_parts : nullptr;
 	std::atomic_uint *failed = options.shaders_only ? &pipelines_failed : nullptr;
 #ifdef PARALLEL_RDP_SHADER_DIR
 	pipeline_worker.reset(new WorkerThread<Vulkan::DeferredPipelineCompile, PipelineExecutor>(
-			Granite::Global::create_thread_context(), { device, &pipelines_done, &pipeline_worker_stop, &pipeline_worker_may_idle, &cbef_early_key, failed, &pipelines_known_target }));
+			Granite::Global::create_thread_context(), { device, &pipelines_done, &pipeline_worker_stop, &pipeline_worker_may_idle, &cbef_early_key, parts, failed }));
 #else
 	pipeline_worker.reset(new WorkerThread<Vulkan::DeferredPipelineCompile, PipelineExecutor>(
-			{ device, &pipelines_done, &pipeline_worker_stop, &pipeline_worker_may_idle, &cbef_early_key, failed, &pipelines_known_target }));
+			{ device, &pipelines_done, &pipeline_worker_stop, &pipeline_worker_may_idle, &cbef_early_key, parts, failed }));
 #endif
 
 #ifdef PARALLEL_RDP_SHADER_DIR
@@ -8540,8 +8541,7 @@ void Renderer::PipelineExecutor::perform_work(const Vulkan::DeferredPipelineComp
 	else
 	Vulkan::CommandBuffer::build_compute_pipeline(device, compile, Vulkan::CommandBuffer::CompileMode::AsyncThread);
 	joey_note_worker_build(std::chrono::steady_clock::now() - joey_t0);
-	// One thread takes this list in order, so what is done so far is this one's place in it.
-	if (failed && done->load(std::memory_order_relaxed) < *needed &&
+	if (failed && parts->known(compile.hash) &&
 	    compile.program->get_pipeline(compile.hash).pipeline == VK_NULL_HANDLE)
 		failed->fetch_add(1, std::memory_order_release);
 	auto end_ts = device->write_calibrated_timestamp();
@@ -8562,6 +8562,8 @@ void Renderer::PipelineExecutor::notify_work_locked(const Vulkan::DeferredPipeli
         LOGI("paraLLEl-RDP early: general finished %016llx\n", (unsigned long long)item.hash);
     }
 	done->fetch_add(1, std::memory_order_release);
+	if (parts)
+		parts->done(item.hash);
 }
 
 // The rasterizer's scale: its log2 in constant 2, or with any_scale the factor in constant 7, across in bits 24-27 and
@@ -9131,15 +9133,16 @@ bool Renderer::queue_shaders(uint32_t blends, unsigned &needed, unsigned &rest)
 	wanted_blends = nullptr;
 	const auto wait_for = [this](const Vulkan::DeferredPipelineCompile &c) { return later_pipelines.count(c.hash) == 0; };
 	needed = unsigned(std::stable_partition(list.begin(), list.end(), wait_for) - list.begin());
-	pipelines_known_target = needed;
+	const unsigned known = needed;
 	needed += seen_pipelines(list, needed);
-	pipelines_seen_target = needed;
+	for (size_t i = 0; i < list.size(); i++)
+		build_parts.add(list[i].hash, i < known ? BuildParts::Known : i < needed ? BuildParts::Seen : BuildParts::Rest);
 	rest = unsigned(list.size()) - needed;
 	pipelines_pushed.store(unsigned(list.size()), std::memory_order_relaxed);
 	for (auto &compile : list)
 		pipeline_worker->push(std::move(compile));
 	// A second thread: the play's own variants are many small ones. Where the driver builds one at a time it only takes turns.
-	if (needed > pipelines_known_target && std::thread::hardware_concurrency() > 4)
+	if (needed > known && std::thread::hardware_concurrency() > 4)
 		prebuild_threads.emplace_back([this] {
 			joey_name_thread("j64-rdp-switch");
 			pipeline_worker->help([this] { return pipeline_worker_stop.load(std::memory_order_acquire); });

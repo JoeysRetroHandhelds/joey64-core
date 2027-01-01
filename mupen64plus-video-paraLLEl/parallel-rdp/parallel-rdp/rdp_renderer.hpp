@@ -29,6 +29,7 @@
 #include "../../joey/tile_hide.h"
 #include "../../joey/tile_cover.h"
 #include "../../joey/pass_size.h"
+#include "../../joey/build_parts.h"
 #include "../../joey/seen_shaders.h"
 #include "device.hpp"
 #include "rdp_common.hpp"
@@ -210,9 +211,9 @@ public:
 	// nothing to build. shaders_ready: the needed ones were tried; shaders_enough: those but for the play's own variants,
 	// which the general programs stand in for; shaders_done: all of them, or what was in hand when drop_shaders came.
 	bool queue_shaders(uint32_t blends, unsigned &needed, unsigned &rest);
-	bool shaders_ready() const { return pipelines_done.load(std::memory_order_acquire) >= pipelines_seen_target; }
-	bool shaders_enough() const { return pipelines_done.load(std::memory_order_acquire) >= pipelines_known_target; }
-	bool shaders_done() const { return pipelines_done.load(std::memory_order_acquire) >= pipelines_pushed.load(std::memory_order_relaxed); }
+	bool shaders_ready() const { return build_parts.ready(); }
+	bool shaders_enough() const { return build_parts.enough(); }
+	bool shaders_done() const { return build_parts.all(); }
 	// How many of the needed ones the driver gave no pipeline for (drawing with one tries it again).
 	unsigned shaders_failed() const { return pipelines_failed.load(std::memory_order_acquire); }
 	void drop_shaders() { pipeline_worker_stop.store(true, std::memory_order_release); }
@@ -901,9 +902,9 @@ private:
 		const std::atomic_bool *stop; // set at teardown: queued work is dropped
 		const std::atomic_bool *may_idle; // launch's own list is built: what's left is background (N64_COMPILE_IDLE)
 		std::atomic<uint64_t> *early_key;
-		// queue_shaders' only, else null: how many of the list's first *needed couldn't be built.
+		// queue_shaders' only, else null: which of the list are done, and how many of the known ones couldn't be built.
+		BuildParts *parts;
 		std::atomic_uint *failed;
-		const unsigned *needed;
         bool is_sentinel(const Vulkan::DeferredPipelineCompile &compile) const;
 		void perform_work(const Vulkan::DeferredPipelineCompile &compile) const;
 		void notify_work_locked(const Vulkan::DeferredPipelineCompile &compile) const;
@@ -919,7 +920,7 @@ private:
 	std::atomic_bool pipeline_worker_stop{false};
 	std::atomic_bool pipeline_worker_may_idle{false};
 	unsigned pipelines_ahead_target = 0;
-	unsigned pipelines_seen_target = 0; // queue_shaders: those and the play's own variants
+	BuildParts build_parts; // queue_shaders' list
 	unsigned pipelines_known_target = 0; // the known pipelines are the first this many on the worker
 	// The general rasterizers a start still has to build (find_generals), and launch's wait for them.
 	std::vector<std::pair<Vulkan::Program *, Util::Hash>> generals;
