@@ -4959,7 +4959,13 @@ BufferHandle Device::create_buffer(const BufferCreateInfo &create_info, const vo
 
 	bool need_init = initial || zero_initialize;
 	void *ptr = nullptr;
-	if (need_init && memory_type_is_host_visible(memory_type))
+	// On unified memory a device buffer can also be mapped. Touching every
+	// page of the renderer's large scratch buffers stalls a scale switch.
+	// Use the same fill and queue waits as for non-mappable storage.
+	static const bool gpu_clear = !getenv("N64_GPU_CLEAR") || *getenv("N64_GPU_CLEAR") != '0';
+	const bool fill = gpu_clear && zero_initialize && create_info.domain == BufferDomain::Device &&
+	                  !use_external && create_info.size >= (1u << 20) && !(create_info.size & 3);
+	if (need_init && !fill && memory_type_is_host_visible(memory_type))
 		ptr = managers.memory.map_memory(allocation, MEMORY_ACCESS_WRITE_BIT, 0, allocation.get_size());
 
 	if (need_init && !ptr)
