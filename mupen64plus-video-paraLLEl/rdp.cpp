@@ -3902,7 +3902,7 @@ static void new_renderer()
 }
 
 // True when this refresh would scan out the same picture as the last one.
-static bool same_as_last(bool keep_at_new_scale)
+static bool same_as_last()
 {
 	const uint32_t vi[SamePicture::Regs] = { *GET_GFX_INFO(VI_STATUS_REG), *GET_GFX_INFO(VI_ORIGIN_REG), *GET_GFX_INFO(VI_WIDTH_REG),
 	                          *GET_GFX_INFO(VI_X_SCALE_REG), *GET_GFX_INFO(VI_Y_SCALE_REG), *GET_GFX_INFO(VI_H_START_REG),
@@ -3949,12 +3949,11 @@ static bool same_as_last(bool keep_at_new_scale)
 	const bool no_picture = h_hi <= h_lo || h_lo >= int(RDP::VI_SCANOUT_WIDTH);
 	SamePicture::Refresh now;
 	memcpy(now.vi, vi, sizeof(vi));
-	now.scale = active_upscaling;
 	now.hash = hash;
 	now.drew = drew;
 	now.never = no_picture || (vi[0] & 0x40); // serrate: interlaced fields alternate
 	// timeline_value is signalled for this frame in complete_frame
-	const bool same = seen.same(now, keep_at_new_scale, timeline_value, [](uint64_t value) { return frontend->timeline_reached(value); });
+	const bool same = seen.same(now, timeline_value, [](uint64_t value) { return frontend->timeline_reached(value); });
 	why_vi += !seen.vi_same; why_drew += drew; why_hash += !seen.hash_same;
 	return same;
 }
@@ -9063,7 +9062,7 @@ void complete_frame()
 	bool repeated = false; // the game's own picture is the last one again (a generated one may go out)
 	if (Dup::enabled)
 	{
-		bool same = Dup::same_as_last(itp_can);
+		bool same = Dup::same_as_last();
 		// Run-ahead's automatic native draws: did the shown extra frame show rows it drew itself?
 		// N64_RA_NATIVE_DEBUG=1: count shown extra frames that drew what they showed, per 600, without turning off.
 		static const bool ra_dbg = getenv("N64_RA_NATIVE_DEBUG") && getenv("N64_RA_NATIVE_DEBUG")[0] == '1';

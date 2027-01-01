@@ -14,14 +14,13 @@ struct SamePicture
 	struct Refresh
 	{
 		uint32_t vi[Regs];  // the VI registers that choose the picture
-		uint32_t scale;     // the renderer's resolution
 		uint64_t hash;      // of the shown rows in RDRAM
 		bool drew;          // the RDP drew into them since the refresh before
 		bool never;         // no active picture, or interlaced: never the same
 	};
 
 	bool have_last = false;
-	uint32_t last_vi[Regs] = {}, last_scale = 0;
+	uint32_t last_vi[Regs] = {};
 	uint64_t last_hash = 0;
 	// The RDP's results reach RDRAM (where the hash looks for CPU drawing) only when its GPU work for the frame finishes: right
 	// after a draw into the shown rows the hash still sees the old picture. Until then (settle_until on the timeline) the hash is
@@ -32,14 +31,13 @@ struct SamePicture
 	bool vi_same = false, hash_same = false; // of the last same()
 	bool cpu_drew = false; // and: only the CPU changed the rows on screen. Known, not guessed: false while the RDP's work may still land
 
-	// [keep_at_new_scale]: another resolution alone makes no new picture. The renderer for it has the picture on screen at native
-	// size only, and with interpolation on the one on screen may be a generated one, which it doesn't have at all: the picture
-	// stays until the game draws or shows another. Off: it is scanned out again.
+	// A resolution change alone makes no new picture. The new renderer has the old rows only at native size,
+	// so keep the displayed image until the game draws or selects another one, with or without interpolation.
 	// [timeline]: this frame's work ends there. [reached](value): the GPU has.
 	template <typename Reached>
-	bool same(const Refresh &r, bool keep_at_new_scale, uint64_t timeline, Reached &&reached)
+	bool same(const Refresh &r, uint64_t timeline, Reached &&reached)
 	{
-		vi_same = memcmp(r.vi, last_vi, sizeof(last_vi)) == 0 && (keep_at_new_scale || r.scale == last_scale);
+		vi_same = memcmp(r.vi, last_vi, sizeof(last_vi)) == 0;
 		hash_same = r.hash == last_hash;
 		if (r.drew || !vi_same || !have_last) // a draw into the shown range, or a flip to a buffer drawn earlier
 		{
@@ -55,7 +53,6 @@ struct SamePicture
 		const bool is = have_last && !r.drew && hash_same && vi_same && !r.never;
 		cpu_drew = have_last && !r.drew && !hash_same && !r.never && memcmp(r.vi, last_vi, sizeof(last_vi)) == 0;
 		memcpy(last_vi, r.vi, sizeof(last_vi));
-		last_scale = r.scale;
 		last_hash = r.hash;
 		have_last = true;
 		return is;
