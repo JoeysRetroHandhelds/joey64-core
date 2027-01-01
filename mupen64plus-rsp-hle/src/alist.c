@@ -287,7 +287,7 @@ static inline int16x4_t advance_exp(int32x4_t ramp, int32_t step, uint16x4_t *fr
     return vqmovn_s32(integer);
 }
 
-static inline void mix_exp_output(int16_t *dst, int16x8_t input, int16x8_t gain, int16_t level)
+static inline void mix_output(int16_t *dst, int16x8_t input, int16x8_t gain, int16_t level)
 {
     int16x8_t g = vqrdmulhq_n_s16(gain, level);
     int16x8_t old = vld1q_s16(dst);
@@ -298,26 +298,47 @@ static inline void mix_exp_output(int16_t *dst, int16x8_t input, int16x8_t gain,
     vst1q_s16(dst, vqrshrn_high_n_s32(vqrshrn_n_s32(a, 15), b, 15));
 }
 
-static void mix_exp_blocks(uint16_t *state, unsigned c, int32_t step, int16_t limit,
+static void mix_envelope_blocks(uint16_t *state, unsigned c, enum envelope kind, int32_t step, int16_t limit,
         const int16_t *src, int16_t *dry, int16_t *wet, unsigned first, unsigned end)
 {
     uint16_t *hi = state + c * 16;
     uint16x8_t gain = vld1q_u16(hi);
     uint16x8_t fraction = vld1q_u16(hi + 8);
+    const int16_t invert = -(state[38 + c] & 1);
     for (unsigned i = first; i < end; i += 8) {
-        uint16x4_t lo0, lo1;
-        int16x4_t a = advance_exp(vreinterpretq_s32_u16(vzip1q_u16(fraction, gain)), step, &lo0);
-        int16x4_t b = advance_exp(vreinterpretq_s32_u16(vzip2q_u16(fraction, gain)), step, &lo1);
-        fraction = vcombine_u16(lo0, lo1);
-        int16x8_t next = vcombine_s16(a, b);
-        /* VCL tests the rising ramp as unsigned, the falling ramp as signed. */
-        gain = step >= 65536 ? vminq_u16(vreinterpretq_u16_s16(next), vdupq_n_u16(limit))
-                             : vreinterpretq_u16_s16(vmaxq_s16(next, vdupq_n_s16(limit)));
+        int32x4_t x = vreinterpretq_s32_u16(vzip1q_u16(fraction, gain));
+        int32x4_t y = vreinterpretq_s32_u16(vzip2q_u16(fraction, gain));
+        int16x8_t next;
+        if (kind == ENV_EXP) {
+            uint16x4_t lo0, lo1;
+            int16x4_t a = advance_exp(x, step, &lo0);
+            int16x4_t b = advance_exp(y, step, &lo1);
+            fraction = vcombine_u16(lo0, lo1);
+            next = vcombine_s16(a, b);
+        } else {
+            /* Only the integer half saturates. The low half wraps even if
+             * adding the step would take the whole value past INT32_MAX. */
+            x = vqaddq_s32(x, vdupq_n_s32(step));
+            y = vqaddq_s32(y, vdupq_n_s32(step));
+            next = vshrn_high_n_s32(vshrn_n_s32(x, 16), y, 16);
+            fraction = vaddq_u16(fraction, vdupq_n_u16(step));
+        }
+        /* GE uses a linear step with the exponential envelope's comparison. */
+        if (kind >= ENV_LINEAR && step >= 0)
+            gain = vreinterpretq_u16_s16(vminq_s16(next, vdupq_n_s16(limit)));
+        else if (kind < ENV_LINEAR && step >= 65536)
+            gain = vminq_u16(vreinterpretq_u16_s16(next), vdupq_n_u16(limit));
+        else
+            gain = vreinterpretq_u16_s16(vmaxq_s16(next, vdupq_n_s16(limit)));
         int16x8_t input = vld1q_s16(src + i);
+        if (kind == ENV_LINEAR_XOR)
+            input = veorq_s16(input, vdupq_n_s16(invert));
+        else if (kind == ENV_LINEAR_FADE)
+            input = vqrdmulhq_n_s16(input, invert ? -32768 : 32767);
         int16x8_t g = vrev32q_s16(vreinterpretq_s16_u16(gain));
-        mix_exp_output(dry + i, input, g, state[38]);
+        mix_output(dry + i, input, g, state[38]);
         if (wet)
-            mix_exp_output(wet + i, input, g, state[39]);
+            mix_output(wet + i, input, g, state[39]);
     }
     vst1q_u16(hi, gain);
     vst1q_u16(hi + 8, fraction);
@@ -374,10 +395,10 @@ static void mix_envelope(struct hle_t *hle, bool init, bool aux, enum envelope k
 #if defined(__aarch64__) && S == 1
         /* Preserve sample order for overlapping buffers and the special
          * interpolation on the first eight samples of a new voice. */
-        if (kind == ENV_EXP && count >= 16 && !(count & 15) &&
+        if (count >= 16 && !(count & 15) &&
             separate_blocks(src, dst[c]) && (!aux ||
             (separate_blocks(src, dst[c + 2]) && separate_blocks(dst[c], dst[c + 2]))))
-            scalar_count = init ? 8 : 0;
+            scalar_count = init || kind == ENV_LINEAR_FADE ? 8 : 0;
 #endif
         for (unsigned i = 0; i < scalar_count; i++) {
             unsigned lane = i & 7;
@@ -425,7 +446,7 @@ static void mix_envelope(struct hle_t *hle, bool init, bool aux, enum envelope k
         }
 #if defined(__aarch64__) && S == 1
         if (scalar_count < count / 2)
-            mix_exp_blocks(state, c, step, limit, src, dst[c], aux ? dst[c + 2] : NULL, scalar_count, count / 2);
+            mix_envelope_blocks(state, c, kind, step, limit, src, dst[c], aux ? dst[c + 2] : NULL, scalar_count, count / 2);
 #endif
     }
     dram_store_u16(hle, state, address, 40);
