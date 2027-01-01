@@ -280,6 +280,8 @@ static int fetch_data(struct rare *f, uint32_t addr)
  * matrix without a W column: the same aspect there, the same squeeze. */
 static void wide_rare(struct f3d_vctx *c)
 {
+    if (g_wide_hud == W2_HUD_DIDDY && !c->has_off && wide_hud_split_view(c->vscale[1], c->vtrans[1]))
+        g_w2s.hud.split = 1;
     if (c->has_off && g_wide_k > 0 && wide2d_on()) {
         double n[2] = { 0, 0 }, w = 0;
         for (int r = 0; r < 3; r++) {
@@ -646,11 +648,19 @@ static int cmd_vtx(struct rare *f)
         for (k = 0; k < 4; k++)
             in[i].c[k] = (uint8_t)bb8(&f->buf, o + 6 + k);
     }
+    /* A one-point batch sets the clip-space origin. The actual map and
+     * marker vertices are submitted afterwards, relative to that origin. */
+    if (g_wide_hud == W2_HUD_DIDDY) {
+        if (!c.has_off) g_w2s.hud.anchor = 0;
+        else c.vtrans[0] = (int16_t)(c.vtrans[0] + g_w2s.hud.anchor);
+    }
     if (g_wide_k > 0 && !c.has_off && !g_w2s.psq && !wide_is_perspective(&c.mp)) {      /* (N64_WIDE 2D: a flat batch, by its own place) */
         double v[32][3];
         for (i = 0; i < n; i++) { v[i][0] = in[i].x; v[i][1] = in[i].y; v[i][2] = in[i].z; }
         g_ortho_pending = 1;
         if (wide2d_batch(&c.mp, v, n, NULL)) {
+            if (g_wide_hud == W2_HUD_DIDDY && g_w2s.hud.map && n == 1)
+                g_w2s.hud.anchor = wide_hud_flat(&g_w2s, &c.mp, (const double (*)[3])v, n);
             wide_squeeze_x(&c.mp, g_wide_k);
             c.vtrans[0] = (int16_t)(c.vtrans[0] + g_wide_vt);
         }

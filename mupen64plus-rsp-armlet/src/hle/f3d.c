@@ -288,6 +288,7 @@ int g_wide_ink;                                 /* N64_WIDE_INK: letters drawn c
 int g_wide_wall;                                /* N64_WIDE_WALL=1 (set for a game): panels on a background belong to it (wide2d_wall) */
 int g_wide_panel;                               /* N64_WIDE_PANEL=1 (set for a game): flat panels drawn with the texture's perspective on, on the recompiler (wide_jit.h) */
 int g_wide_bar;                                 /* N64_WIDE_BAR=1 (set for a game): its status bar moves as one item (wide2d_whole) */
+int g_wide_hud;
 int g_wide_edge;                                /* N64_WIDE_EDGE=1 or 2 (set for a game): an item at the picture's side goes on to the wide picture's (wide2d_edge) */
 /* While a squeezed orthographic matrix is in use, point sampling is drawn bilinear: SM64's menu text is textured quads through it,
  * and squeezed to 3/4 point sampling drops every fourth texel column. g_sq2d: that matrix is current; g_om_restore: the game's own
@@ -572,6 +573,8 @@ void armlet_wide_start(void)
     g_ws_kind = WS_NONE;
     { const char *f = getenv("N64_WIDE_FLAT"); g_ws_off = f && *f == '0'; }
     g_wide_code = e && *e == '1';
+    e = getenv("N64_WIDE_HUD");
+    g_wide_hud = e && *e >= '1' && *e <= '8' && !e[1] ? *e - '0' : 0;
     e = getenv("N64_WIDE_EDGE");
     g_wide_edge = e && (*e == '1' || *e == '2') ? *e - '0' : 0;
     e = getenv("N64_WIDE_BAR");

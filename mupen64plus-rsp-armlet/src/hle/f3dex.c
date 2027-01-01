@@ -575,13 +575,22 @@ static int cmd_vtx(struct f3dex_task *f, uint32_t w0, uint32_t w1)
         f3dex_load_mtx(&pj, t->dmem, f->L->proj, 0);
         src.mv = (const struct f3d_mtx *)(const void *)&mv; src.pj = (const struct f3d_mtx *)(const void *)&pj;
         if (wide2d_batch(&mp, v, cnt, &src)) {
+            const int hud = g_wide_hud == W2_HUD_KART && g_wide2d_cur && !g_wide_vt ?
+                wide_hud_flat(&g_w2s, (const struct f3d_mtx *)(const void *)&mp, (const double (*)[3])v, cnt) : 0;
             W2_SQUEEZE(&mp);
             f3dex_store_mtx(&mp, t->dmem, f->L->mvp);
             if (f3dex_load_vctx(&ctx, t->dmem, f->fx))
                 return hle_decline(t, "G_VTX: light state unusual");
+            if (hud) ctx.vtrans[0] = (int16_t)(ctx.vtrans[0] + hud);
             if (wide2d_after_squeeze(f, w2e))
                 return HLE_DECLINE;
         }
+    }
+    if (g_wide_hud == W2_HUD_BANJO && g_wide_k == 49152 && g_wide2d_cur && g_sq2d && (cnt == 4 || cnt == 8)) {
+        double v[8][3];
+        for (i = 0; i < cnt; i++) { v[i][0] = in[i].x; v[i][1] = in[i].y; v[i][2] = in[i].z; }
+        int dx = wide_hud_flat(&g_w2s, (const struct f3d_mtx *)(const void *)&ctx.mp, (const double (*)[3])v, cnt);
+        ctx.vtrans[0] = (int16_t)(ctx.vtrans[0] + dx);
     }
     if (g_w2s.mask && g_sq2d) {
         struct f3dex_mtx mp;

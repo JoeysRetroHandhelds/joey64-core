@@ -26,6 +26,7 @@ static void hle_rdram_write(struct hle_task *t, uint32_t a, const uint32_t *w, u
 
 /* wide2d.h's state (f3d.c's in the core) */
 int32_t g_wide_k = 49152;
+int g_wide_hud;
 int g_wide2d_cur, g_ortho_pending, g_cc_seen, g_om_seen, g_sq2d, g_om_restore, g_wide_down, g_wide_edge, g_wide_panel, g_wide_bar, g_wide_wall, g_wide_ink, g_wide_tiny, g_wide_park;
 uint32_t g_cc0, g_cc1, g_omh, g_oml;
 struct wide2d_counts g_w2;
@@ -2048,8 +2049,156 @@ static void stills(void)
     CHECK(!(m & 15), "tasks without an image after a picture and a small texture: %02x", m);
     ws_still_load(0); g_ws_cam = 0; g_wide_k = g_wide_on; g_w2s = was;
 }
+/* Compare both edges of every output rectangle with the unmodified center path. */
+static void hud_case(const struct tr *q, int count, int profile, unsigned step, const int *dx)
+{
+    double center[24][2];
+    for (int test = 0; test < 6; test++) {
+        game(320, 0, 0, 320, 240);
+        g_wide_hud = test == 0 ? 0 : test == 2 ? (profile == W2_HUD_MARIO ? W2_HUD_KART : W2_HUD_MARIO) : profile;
+        g_w2s.vw[0] = profile == W2_HUD_SMASH ? 40 : 0;
+        g_w2s.vw[2] = test == 3 ? 640 : 1280-g_w2s.vw[0];
+        g_w2s.vw[3] = test == 4 ? 480 : 960;
+        if (test == 5) g_wide2d_cur = 0;
+        run(q, count, 0, step, 0xbf000000u);
+        if (!test) memcpy(center, sent, sizeof(center));
+        for (int i = 0; i < count; i++) {
+            int delta = test == 1 && dx ? dx[i] : 0;
+            CHECK(sent[i][0] == center[i][0]+delta && sent[i][1] == center[i][1]+delta,
+                  "HUD profile %d case %d piece %d: %.2f..%.2f instead of %.2f..%.2f", profile, test, i,
+                  sent[i][0], sent[i][1], center[i][0]+delta, center[i][1]+delta);
+        }
+    }
+    g_wide_hud = 0;
+}
+
+static void hud_groups(void)
+{
+    const struct tr counters[] = {
+        {266,205,281,220},{282,205,297,220},{22,15,37,30},{38,15,53,30},{54,15,69,30},
+        {242,15,257,30},{258,15,273,30},{272,15,287,30},{284,15,299,30},{123,81,139,97}
+    };
+    const int positions[] = {34,34,-34,-34,-34,34,34,34,34,0};
+    hud_case(counters, 10, 1, 4096, positions);
+    hud_case(counters+2, 2, 1, 4096, NULL); /* icon and multiplier without a number */
+    const struct tr timer[] = {
+        {193,17,224,32},{228,17,235,32},{236,17,243,32},{244,17,251,32},{252,17,259,32},
+        {260,17,267,32},{268,17,275,32},{276,17,283,32},{284,17,291,32},{67,24,98,31},{95,17,126,32}
+    };
+    const int clocks[] = {40,40,40,40,40,40,40,40,40,-40,-40};
+    hud_case(timer, 11, 2, 4096, clocks);
+    hud_case(timer, 8, 2, 4096, NULL);
+    struct tr map[9] = {{239,122,303,218}};
+    for (int i = 1; i <= 8; i++) map[i] = (struct tr){280-i,178-i,288-i,186-i};
+    hud_case(timer+9, 2, 2, 4096, NULL); /* results retain lap and map, without the live clock */
+    hud_case(map, 9, 2, 1024, NULL);
+    struct tr race[20];
+    memcpy(race, timer, sizeof(timer));
+    memcpy(race+11, map, sizeof(map));
+    const int racers[] = {40,40,40,40,40,40,40,40,40,-40,-40,16,16,16,16,16,16,16,16,16};
+    hud_case(race, 20, 2, 4096, racers);
+    game(320, 0, 0, 320, 240);
+    g_wide_hud = 2;
+    g_w2s.vw[2] = 1280; g_w2s.vw[3] = 960;
+    g_w2s.vp_sx = g_w2s.vp_tx = 640;
+    struct f3d_mtx mp;
+    ortho(&mp, 0, 320, 240, 0, -1, 1, 1);
+    const double marker[4][3] = {{277,174,0},{285,174,0},{277,182,0},{285,182,0}};
+    const double icon[4][3] = {{157,114,0},{165,114,0},{157,122,0},{165,122,0}};
+    run(timer, 11, 0, 4096, 0xbf000000u);
+    mode(0);
+    run(map, 9, 0, 1024, 0xbf000000u);
+    CHECK(wide_hud_flat(&g_w2s, &mp, marker, 4) == 64, "player marker separated from map");
+    CHECK(!wide_hud_flat(&g_w2s, &mp, marker, 4), "marker offset carried to following batch");
+    run(map, 9, 0, 1024, 0xbf000000u);
+    CHECK(!wide_hud_flat(&g_w2s, &mp, icon, 4), "unrelated quad moved");
+    run(timer, 11, 0, 4096, 0xbf000000u);
+    const double portrait[4][3] = {{24,19,0},{55,19,0},{55,50,0},{24,50,0}};
+    const double badge[4][3] = {{23,130,0},{38,130,0},{38,145,0},{23,145,0}};
+    const double place[4][3] = {{20,184,0},{83,184,0},{83,215,0},{20,215,0}};
+    const double item[4][3] = {{127,23,0},{190,23,0},{190,54,0},{127,54,0}};
+    CHECK(wide_hud_flat(&g_w2s, &mp, portrait, 4) == -160, "portrait detached from lap");
+    const double entering[4][3] = {{-3,115,0},{28,115,0},{28,146,0},{-3,146,0}};
+    CHECK(wide_hud_flat(&g_w2s, &mp, entering, 4) == -160, "entering portrait detached from lap");
+    const double unrelated[4][3] = {{84,115,0},{115,115,0},{115,146,0},{84,146,0}};
+    CHECK(!wide_hud_flat(&g_w2s, &mp, unrelated, 4), "unrelated row sprite moved");
+    CHECK(wide_hud_flat(&g_w2s, &mp, badge, 4) == -160, "badge detached from portrait");
+    CHECK(wide_hud_flat(&g_w2s, &mp, place, 4) == -160, "place number detached from lap");
+    CHECK(!wide_hud_flat(&g_w2s, &mp, item, 4), "item box moved");
+    wide2d_task_begin();
+    CHECK(!wide_hud_flat(&g_w2s, &mp, place, 4), "place number outside a race moved");
+    g_wide_hud = 0;
+    hud_case(map, 8, 2, 1024, NULL);
+    map[7] = (struct tr){150,82,158,90};
+    hud_case(map, 9, 2, 1024, NULL);
+
+    const struct tr panel[] = {{247,172,300,224},{22,197,51,216},{23,204,52,209},{20,194,64,224},
+                               {20,70,100,172},{80,98,88,106},{107,23,169,31}};
+    const int panel_dx[] = {0,-32,-32,-32,-32,-32,0}; /* timer label alone stays */
+    hud_case(panel, 7, 7, 1024, panel_dx);
+    hud_case(panel+1, 6, 7, 1024, NULL);
+    const struct tr lap_time[] = {
+        {247,172,300,224},{171,31,227,39},{228,33,248,39},{228,41,248,47},{249,33,257,39},
+        {257,33,259,39},{259,33,267,39},{267,33,275,39},{275,33,277,39},{277,33,285,39},
+        {285,33,293,39},{293,33,301,39}
+    };
+    const int time_dx[] = {0,32,32,32,32,32,32,32,32,32,32,32};
+    hud_case(lap_time, 12, 7, 1024, time_dx);
+    hud_case(lap_time, 11, 7, 1024, NULL);
+    const struct tr match[] = {{226,21,238,39},{241,21,253,39},{267,21,279,39},
+                               {282,21,294,39},{257,22,263,38},{237,185,245,195}};
+    const int match_dx[] = {39,39,39,39,39,0};
+    hud_case(match, 6, W2_HUD_SMASH, 1024, match_dx);
+    hud_case(match, 4, W2_HUD_SMASH, 1024, NULL);
+    const struct tr ammo[] = {{144,104,176,136},{259,204,264,216},{248,206,254,214},
+                              {268,207,274,215},{150,206,156,214},{268,207,274,215}};
+    const int ammo_dx[] = {0,40,40,40,0,0};
+    hud_case(ammo, 6, 4, 1024, ammo_dx);
+
+    wide2d_task_begin();
+    CHECK(!wide_hud_counters(&g_w2s,3,104,824,64,64), "rupee moved without a HUD");
+    CHECK(wide_hud_counters(&g_w2s,3,98,82,43,43) == -156, "first heart");
+    CHECK(wide_hud_counters(&g_w2s,3,104,824,64,64) == -156, "rupee");
+    CHECK(wide_hud_counters(&g_w2s,3,168,824,32,64) == -156, "rupee digit");
+    CHECK(wide_hud_counters(&g_w2s,3,104,148,192,28) == -156, "magic fill");
+    CHECK(wide_hud_counters(&g_w2s,3,640,68,116,116) == 156, "button");
+    CHECK(wide_hud_counters(&g_w2s,3,912,140,32,32) == 156, "item count");
+    CHECK(wide_hud_counters(&g_w2s,3,936,600,256,288) == 156, "map");
+    g_w2s.hud.cover = 1;
+    CHECK(!wide_hud_counters(&g_w2s,3,98,82,43,43), "pause overlay moved");
+    wide2d_task_begin();
+    CHECK(!wide_hud_counters(&g_w2s,3,912,140,32,32), "button latch across tasks");
+    CHECK(wide_hud_counters(&g_w2s,6,416,64,96,48) == -160, "lap");
+    CHECK(!wide_hud_counters(&g_w2s,6,668,88,64,64), "banana counter moved");
+    CHECK(wide_hud_counters(&g_w2s,6,956,64,96,48) == 160, "time");
+    CHECK(wide_hud_counters(&g_w2s,6,824,124,64,64) == 160, "time digit");
+    wide2d_task_begin();
+    CHECK(!wide_hud_split_view(480,480) && wide_hud_split_view(240,240) && wide_hud_split_view(-240,720),
+          "split viewport detection");
+    g_wide_hud = W2_HUD_DIDDY;
+    scissor(0, 0, 320, 119);
+    scissor(0, 0, 320, 240);
+    CHECK(!wide_hud_counters(&g_w2s,6,116,64,96,120), "top player's position moved");
+    wide2d_task_begin();
+    scissor(0, 121, 320, 239);
+    CHECK(g_w2s.hud.split, "bottom player's clip did not mark a split");
+    wide2d_task_begin();
+    g_wide_hud = 0;
+    CHECK(wide_hud_counters(&g_w2s,6,116,64,96,120) == -160, "split leaked across tasks");
+    game(320, 0, 0, 320, 240);
+    g_w2s.vw[2] = 1280; g_w2s.vw[3] = 960;
+    struct wide2d_win full = wide2d_window();
+    for (int profile = W2_HUD_MARIO; profile <= W2_HUD_SMASH; profile++)
+        CHECK(!wide_hud_shift(&g_w2s,profile,65536,1,&full,W0(0xe4,264,216),W1(259,204)),
+              "4:3 shifted in profile %d", profile);
+    g_w2s.vw[2] = 1168; g_w2s.vw[3] = 864;
+    CHECK(wide_hud_counters(&g_w2s,W2_HUD_BANJO,286,72,52,80) == -144, "life count");
+    CHECK(!wide_hud_counters(&g_w2s,W2_HUD_BANJO,286,700,52,80), "unrelated counter");
+}
+
 int main(void)
 {
+    hud_groups();
     /* what waits beside the 4:3 picture stays there in a game set so */
     g_wide_park = 1;
     CHECK(parked(-1.25, 0.05) && parked(1.02, 0.3), "an item beside the picture is brought in");

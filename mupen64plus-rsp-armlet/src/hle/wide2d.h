@@ -196,6 +196,10 @@ struct wide2d_state {
     uint32_t cov;                       /* of the batch that comes: the 4 vertices of a sky that go back to the picture's sides (wide2d_cover4) */
     int32_t bk;                         /* what the first batch's matrix is to be multiplied by (wide2d_batch) */
     int mask;                           /* the current orthographic matrix's triangles are a mask over the whole picture with a hole in it (wide2d_is_mask) */
+    struct {
+        int n, dx, marker, left, cover, hearts, buttons, map, ammo, anchor, split;
+        struct wide2d_piece bounds, next[10];
+    } hud;
     int eb[4], edx;                     /* N64_WIDE_EDGE: the item at the picture's side, and how far it moves (0: none yet) */
     int bdl, bdr, bdw;                  /* the picture's sides while a painted board was last shown whole, and the image's width (0: not seen) */
     int mv_n, mv_keep;                  /* wide2d_modxy: corners left of the run read ahead, and whether it stays as it is */
@@ -204,6 +208,12 @@ struct wide2d_state {
 };
 extern struct wide2d_state g_w2s;
 extern int g_wide_bd;                   /* a painted board is shown (wide_board.h) */
+/* N64_WIDE_HUD selects an optional layout. Zero leaves all positions alone. */
+enum wide_hud_profile {
+    W2_HUD_CENTER, W2_HUD_MARIO, W2_HUD_KART, W2_HUD_OCARINA, W2_HUD_GOLDENEYE,
+    W2_HUD_BANJO, W2_HUD_DIDDY, W2_HUD_AEROGAUGE, W2_HUD_SMASH
+};
+extern int g_wide_hud;
 extern int g_wide_edge;                 /* N64_WIDE_EDGE=1 or 2, set for a game: wide2d_edge */
 extern int g_wide_panel;                /* N64_WIDE_PANEL=1, set for a game (wide_jit.h) */
 extern int g_wide_bar;                  /* N64_WIDE_BAR=1, set for a game: a low band from side to side is its status bar and moves as one item with what is on it (Goemon); 2: so does a frame drawn in low strips over the 3D (Excitebike 64) */
@@ -1102,6 +1112,9 @@ static inline void wide2d_task_begin(void)
     memset(g_w2s.bar[0], 0, sizeof(g_w2s.bar[0]));
     g_w2s.fw[0] = g_w2s.cw >= W2_FW_MIN && g_w2s.cw <= W2_FW_MAX ? g_w2s.cw : 0;
     g_w2s.rr.i = g_w2s.rr.n = g_w2s.fr.i = g_w2s.fr.n = g_w2s.mv_n = 0;
+    g_w2s.hud.n = g_w2s.hud.marker = g_w2s.hud.left = 0;
+    g_w2s.hud.cover = g_w2s.hud.hearts = g_w2s.hud.buttons = g_w2s.hud.map = g_w2s.hud.ammo = 0;
+    g_w2s.hud.anchor = g_w2s.hud.split = 0;
     g_w2s.edx = g_w2s.zs[0] = g_w2s.zs[1] = 0;
     g_w2s.fx = 0;
     g_w2s.sm[2] = g_w2s.bx[2] = g_w2s.lr[2] = g_w2s.bd[1] = g_w2s.lt[0] = g_w2s.ln = 0;
@@ -1657,6 +1670,13 @@ static inline void wide2d_scissor_eff(uint32_t *e0, uint32_t *e1)
             int n = (wide2d_x(r, w.c) + 3) & ~3;
             *e1 = (*e1 & 0xff000fffu) | (uint32_t)(n > 0xfff ? 0xfff : n) << 12;
         }
+        /* The small action viewport has its own clip rectangle. Move both
+         * edges with the label, preserving the normal squeeze and rounding. */
+        if (g_wide_hud == W2_HUD_OCARINA && g_w2s.hud.buttons && !g_w2s.hud.cover &&
+            l >= 700 && l <= 780 && r >= 884 && r <= 964 && (*e1 & 4095) <= 256) {
+            *e0 += (uint32_t)g_w2s.hud.buttons << 12;
+            *e1 += (uint32_t)g_w2s.hud.buttons << 12;
+        }
         if (*e0 != g_w2s.sc0 || *e1 != g_w2s.sc1)
             g_w2.scissor_sq++;
     }
@@ -1853,6 +1873,11 @@ static inline int wide2d_pass(void *ctx, wide_emit_fn emit, uint32_t w0, uint32_
         w1 &= 0x7fffffffu;
         wide2d_outside(&w0, &w1);
         g_w2s.sc0 = w0; g_w2s.sc1 = w1; g_w2s.have_sc = 1;
+        if (g_wide_hud == W2_HUD_DIDDY) {
+            const int top = w0 & 4095, bottom = w1 & 4095;
+            if ((abs(bottom-480) <= 24 && top <= 64) || (abs(top-480) <= 24 && bottom >= 896))
+                g_w2s.hud.split = 1;
+        }
         wide2d_scratch();
         wide2d_scissor_eff(&g_w2s.se0, &g_w2s.se1);
         if (((g_w2s.se0 ^ w0) >> 12 & 0xfff) && ((g_w2s.se1 ^ w1) >> 12 & 0xfff) && !g_w2s.scr) {
@@ -2438,6 +2463,8 @@ static inline int wide2d_spaced(uint16_t v[W2_GN][16], int n, int h, int x, int 
     return end;
 }
 
+#include "wide_hud.h"
+
 static inline int wide2d_rect0(void *ctx, wide_emit_fn emit, uint32_t w0, uint32_t w1, uint32_t h1, uint32_t h2, uint32_t dm_omh, uint32_t dm_oml, const struct wide2d_src *src)
 {
     unsigned xh = (w0 >> 12) & 0xfff, yh = w0 & 0xfff, xl = (w1 >> 12) & 0xfff;
@@ -2447,6 +2474,8 @@ static inline int wide2d_rect0(void *ctx, wide_emit_fn emit, uint32_t w0, uint32
     struct wide2d_win w;
     int layer;
     wide2d_commit();
+    if (g_wide_hud == W2_HUD_OCARINA && copy && !xl && !(w1 & 4095) && xh == 1276 && yh == 20)
+        g_w2s.hud.cover = 1; /* first strip of the pause background */
     if (g_w2s.scr && !copy && !fill && !xl && !(w1 & 0xfff) && xh && dsdx > 0 && (w0 >> 24) == 0xe4 && (g_w2s.fx = wide2d_mix(src)) != 0) {
         const int nd = (int)(((int64_t)dsdx * 65536) / g_wide_k);
         return emit(ctx, (w0 & 0xff000fffu) | (uint32_t)wide2d_mix_w((int)xh) << 12, w1) || emit(ctx, h1, (uint32_t)(nd > 32767 ? 32767 : nd) << 16 | (h2 & 0xffff));
@@ -2586,6 +2615,10 @@ static inline int wide2d_rect0(void *ctx, wide_emit_fn emit, uint32_t w0, uint32
         {   /* it ends at a whole (upscaled) pixel too: that pixel is drawn anyway, but covered in part it let what is behind through between two pieces (Mario Kart 64's portraits) */
             const int64_t q = fine ? wide2d_unit(wide2d_up()) : 4, e = (nxh + q - 1) & ~(q - 1);
             if (nxh != xh && nxh > nxl && e <= 0xfff) nxh = e;
+        }
+        if (g_wide_hud) {
+            const int dx = wide_hud_shift(&g_w2s, g_wide_hud, g_wide_k, g_wide2d_cur, &w, w0, w1);
+            nxl += dx; nxh += dx; e_ += dx;
         }
         nw0 = (w0 & 0xff000000u) | ((uint32_t)nxh << 12) | (yh & 0xfff);
         nw1 = (w1 & 0xff000fffu) | ((uint32_t)nxl << 12) | (fine ? WIDE2D_FINE : 0);

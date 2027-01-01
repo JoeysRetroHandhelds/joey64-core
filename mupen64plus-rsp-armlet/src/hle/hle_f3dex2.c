@@ -228,7 +228,7 @@ static void do_mtx_mul_mvp(struct f3 *f, uint32_t w0)
 }
 
 /* N64_WIDE 2D: the first G_VTX batch through an orthographic projection (g_ortho_pending). 1: MVP in DMEM was squeezed, 0: left alone, -1: the task declines */
-static int wide_ortho_batch(struct f3 *f, const struct fx2_vin *in, unsigned n)
+static int wide_ortho_batch(struct f3 *f, const struct fx2_vin *in, unsigned n, int *hud)
 {
     struct hle_task *t = f->t;
     struct fx2_mtx mp, mv, pj;
@@ -246,6 +246,8 @@ static int wide_ortho_batch(struct f3 *f, const struct fx2_vin *in, unsigned n)
     if (!wide2d_batch(&mp, v, n, &src))
         return 0;
     _Static_assert(sizeof(mp) == sizeof(struct f3d_mtx), "matrix layout");
+    if (hud && g_wide_hud == W2_HUD_OCARINA && g_w2s.hud.hearts && !g_w2s.hud.cover && g_wide2d_cur)
+        *hud = wide_hud_flat(&g_w2s, (const struct f3d_mtx *)(const void *)&mp, (const double (*)[3])v, n);
     wide_squeeze_x((struct f3d_mtx *)(void *)&mp, g_w2s.bk);
     f2_st_mtx(t, F2_MVP, &mp);
     return wide2d_after_squeeze(f, w2e2) ? -1 : 1;
@@ -256,7 +258,7 @@ int f3_wide_vtx(struct f3 *f, const struct fx2_vin *in, unsigned n)
 {
     if (!hle_dm8(f->t, F2_MVP_VALID))
         do_mtx_mul_mvp(f, f->w0);
-    const int r = g_ortho_pending && wide2d_pending(n) ? wide_ortho_batch(f, in, n) : 0;
+    const int r = g_ortho_pending && wide2d_pending(n) ? wide_ortho_batch(f, in, n, NULL) : 0;
     g_w2s.cov = 0;                                      /* (the points are not changed here) */
     return r < 0 ? HLE_DECLINE : HLE_OK;
 }
@@ -395,11 +397,13 @@ static int cmd_vtx(struct f3 *f)
         for (i = 0; i < n + (n & 1); i++)
             f2_ld_vin(t, s4 + 16 * i, &in[i]);
     if (g_ortho_pending && wide2d_pending(n)) {                              /* (N64_WIDE 2D: the first batch through an orthographic projection) */
-        int sq = wide_ortho_batch(f, in, n);
+        int hud = 0;
+        int sq = wide_ortho_batch(f, in, n, &hud);
         if (sq < 0)
             return HLE_DECLINE;
         if (sq) {
             f2_ld_vctx(t, &c);
+            if (hud) c.trans[0] = (int16_t)(c.trans[0] + hud);
             c.gen204 = f->b->gen204;
             if (lit)
                 f2_ld_lights(t, hle_dm8(t, F2_LIGHTS_SIZE) / F2_LIGHT_STRIDE, &c.L);
@@ -414,6 +418,13 @@ static int cmd_vtx(struct f3 *f)
         struct fx2_mtx mp;
         f2_ld_mtx(t, F2_MVP, &mp);
         wide2d_cover_in(&mp, in, n);
+    }
+    if (g_wide_hud == W2_HUD_OCARINA && g_w2s.hud.hearts && !g_w2s.hud.cover && g_wide2d_cur) {
+        int dx = 0;
+        /* Action button and its caption use their own small viewport. */
+        if (n == 4 && g_w2s.vp_sx == 90 && g_w2s.vp_tx == 834)
+            dx = g_w2s.hud.buttons;
+        c.trans[0] = (int16_t)(c.trans[0] + dx);
     }
     fx2_vtx_xform(&c, in, n, out);
     if (t->gate || t->cmds) {                           /* (the latch policy's data situations) */
