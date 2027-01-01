@@ -37,8 +37,12 @@ uvec4 load_tile_replace(uint index)
 	// dev measurement: never replace, so the sampling code compiles out (what the rest of the variant costs)
 	return uvec4(0u);
 #endif
+#if TB
+	uvec4 raw = texelFetch(tb_tile, int(index) * 2) >> 12u;
+#else
 	uvec4 raw = uvec4(tile_infos.elems[index].slo, tile_infos.elems[index].shi,
 	                  tile_infos.elems[index].tlo, tile_infos.elems[index].thi) >> 12u;
+#endif
 	uint offset = raw.x | ((raw.y & 0xffu) << 20u);
 	uint w = (raw.y >> 8u) + 1u;
 	uint h = (raw.z & 0xfffu) + 1u;

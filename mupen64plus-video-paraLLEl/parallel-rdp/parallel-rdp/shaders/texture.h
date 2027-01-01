@@ -1007,6 +1007,18 @@ vec4 texpack_bilinear(ivec2 origin, ivec2 size, vec2 p, bvec2 repeat, bvec2 mirr
 void texpack_level(ivec2 origin, ivec2 size, int l, out ivec2 lo, out ivec2 ls)
 {
 	ls = max(ivec2(1), size >> l);
+#if TEXPACK_PREFIX
+	// Sum the widths of earlier mip levels. The sum of all right shifts of
+	// a nonnegative integer w, including w itself, is 2*w - bitCount(w).
+	int w = size.x;
+	int tail = w >> l;
+	int dx = 2 * (w - tail) - bitCount(w) + bitCount(tail) + 2 * l;
+	dx += max(0, l - 1 - findMSB(w));
+	bool below = size.y >= 8 && l >= 2;
+	if (below)
+		dx -= max(1, w >> 1) + 2;
+	lo = origin + ivec2(dx, below ? (size.y >> 1) + 2 : 0);
+#else
 	if (l > 0 && size.y >= 8)
 	{
 		int x = origin.x + size.x + 2;
@@ -1019,6 +1031,7 @@ void texpack_level(ivec2 origin, ivec2 size, int l, out ivec2 lo, out ivec2 ls)
 	for (int i = 0; i < l; i++)
 		x += max(1, size.x >> i) + 2;
 	lo = ivec2(x, origin.y);
+#endif
 }
 #endif
 
@@ -1114,7 +1127,14 @@ i16x4 sample_replacement(TileInfo tile, uvec4 rep, ivec2 st, bool bilinear, bool
 		ivec2 o0, s0, o1, s1;
 		texpack_level(origin, size, l0, o0, s0);
 		if (f > 0.0)
+		{
+#if TEXPACK_PREFIX
+			s1 = max(ivec2(1), s0 >> 1);
+			o1 = o0 + (size.y >= 8 && l0 == 1 ? ivec2(0, s0.y + 2) : ivec2(s0.x + 2, 0));
+#else
 			texpack_level(origin, size, l0 + 1, o1, s1);
+#endif
+		}
 		c = vec4(0.0);
 		for (int i = 0; i < n; i++)
 		{

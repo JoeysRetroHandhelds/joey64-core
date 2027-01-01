@@ -157,12 +157,21 @@ void Renderer::set_texpack(const TexpackShaderBank *bank, Vulkan::BufferHandle t
 {
 	pack_image_programs_only = image_programs_only;
 	tag_texpack_bank(device, bank);
+	if (texpack_bank != bank || !(image || image_programs_only))
+		typed_pack_image = typed_pack_blocks = nullptr;
 	texpack_bank = bank;
+	if (bank && (image || image_programs_only) && !typed_pack_image && pack_raster && texel_data)
+		init_pack_image(*bank);
 	// Replacement texture rasterizers require one 64-lane group per tile.
 	if (half_tile_bank)
 		shader_bank = bank ? stock_bank : half_tile_bank.get();
 	texpack_texels = std::move(texels);
 	texpack_image = std::move(image);
+}
+
+Vulkan::Program *Renderer::image_rasterizer() const
+{
+	return typed_pack_image ? typed_pack_image : texpack_bank->rasterizer_img;
 }
 
 // With a pack only the draws that can read a replaced tile take the pack's rasterizer: the others get the ordinary one, and
@@ -174,22 +183,41 @@ static bool pack_plain()
 }
 
 // The tiles shading.h reads: the draw's own, the next one for a second texel, any of the eight with mip levels.
-bool Renderer::pack_tile_used(const TriangleSetup &setup, const StaticRasterizationState &state) const
+uint32_t Renderer::pack_tile_bits(const TriangleSetup &setup, const StaticRasterizationState &state) const
 {
 	const auto flags = state.flags;
-	if (flags & RASTERIZATION_FILL_BIT)
-		return false;
-	if (!(flags & (RASTERIZATION_COPY_BIT | RASTERIZATION_USES_TEXEL0_BIT | RASTERIZATION_USES_TEXEL1_BIT |
+	if ((flags & RASTERIZATION_FILL_BIT) ||
+	    !(flags & (RASTERIZATION_COPY_BIT | RASTERIZATION_USES_TEXEL0_BIT | RASTERIZATION_USES_TEXEL1_BIT |
 	               RASTERIZATION_USES_PIPELINED_TEXEL1_BIT)))
-		return false;
+		return 0;
 	if (flags & RASTERIZATION_TEX_LOD_ENABLE_BIT)
 	{
 		for (auto &r : tile_replace)
 			if (r.bits[3])
-				return true;
-		return false;
+				return RASTERIZATION_DITHER_PACK_TILE_BIT;
+		return 0;
 	}
-	return tile_replace[setup.tile & 7].bits[3] != 0 || tile_replace[(setup.tile + 1) & 7].bits[3] != 0;
+
+	const unsigned tile = setup.tile & 7;
+	const bool first = tile_replace[tile].bits[3] != 0;
+	const bool next = tile_replace[(tile + 1) & 7].bits[3] != 0;
+	if (!first && !next)
+		return 0;
+	if (!typed_pack_image || (flags & (RASTERIZATION_USES_LOD_BIT | RASTERIZATION_COPY_BIT)))
+		return RASTERIZATION_DITHER_PACK_TILE_BIT;
+
+	// Match shading.h. A pipelined fetch advances the coordinates on the first tile.
+	const bool pipe = flags & RASTERIZATION_USES_PIPELINED_TEXEL1_BIT;
+	const bool rep0 = (flags & RASTERIZATION_USES_TEXEL0_BIT) && first;
+	const bool rep1 = (pipe || (flags & RASTERIZATION_USES_TEXEL1_BIT)) &&
+	                  !(flags & RASTERIZATION_CONVERT_ONE_BIT) && (pipe ? first : next);
+
+	// Only this 1x image program can use bits 30 and 29 of constant 7. When the
+	// format is known, omit the unused TMEM path from the specialized pipeline.
+	uint32_t bits = RASTERIZATION_DITHER_PACK_TILE_BIT;
+	if ((flags & RASTERIZATION_USE_STATIC_TEXTURE_SIZE_FORMAT_BIT) && state.texture_fmt != uint32_t(TextureFormat::YUV))
+		bits |= (rep0 ? 1u << 30 : 0u) | (rep1 ? 1u << 29 : 0u);
+	return bits;
 }
 
 void Renderer::set_tile_replace(uint32_t tile, bool present, uint32_t offset, uint32_t size, uint32_t orig, bool mips)
@@ -3006,8 +3034,8 @@ void Renderer::draw_shaded_primitive(TriangleSetup &setup, const AttributeSetup 
             horizontal_seen = true;
         }
     }
-	if (texpack_bank && !caps.ubershader && pack_plain() && pack_tile_used(setup, raster_state))
-		raster_state.dither |= RASTERIZATION_DITHER_PACK_TILE_BIT;
+	if (texpack_bank && !caps.ubershader && pack_plain())
+		raster_state.dither |= pack_tile_bits(setup, raster_state);
     indices.static_index = stream.static_raster_state_cache.add(raster_state);
     if (!use_planes && !caps.ubershader && indices.static_index < Limits::MaxStaticRasterizationStates)
         stream.snap_states[indices.static_index] |= ((setup.flags & TRIANGLE_SETUP_DISABLE_UPSCALING_BIT) ? 1 : 2)
@@ -4608,9 +4636,10 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 		            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
 	}
 
-	const uint64_t packed = pack_raster && !upscaling && !texpack_bank ? prepare_pack(cmd) : 0;
+	const bool can_pack = pack_raster && !upscaling && (!texpack_bank || (texpack_image && typed_pack_blocks));
+	const uint64_t packed = can_pack ? prepare_pack(cmd) : 0;
 
-	// The bank's rasterizer takes typed texel buffers with texel_data; every other program here keeps storage buffers.
+	// The ordinary rasterizer and its typed image variant share the same setup buffer views.
 	const auto bind_inputs = [&](bool texel) {
 	if (texel)
 	{
@@ -4640,7 +4669,7 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 		cmd.set_storage_buffer(0, 8, *instance.gpu.tile_info_state.buffer);
 	}
 	};
-	bind_inputs(texel_data && !quad && !texpack_bank && !snapped);
+	bind_inputs(texel_data && !quad && (!texpack_bank || typed_pack_image) && !snapped);
 	cmd.set_storage_buffer(0, 3, *instance.gpu.static_raster_state.buffer);
 	cmd.set_storage_buffer(0, 4, *instance.gpu.state_indices.buffer);
 
@@ -4692,7 +4721,7 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
     else if (quad)
 		cmd.set_program(quad_program);
 	else
-		cmd.set_program(texpack_bank ? (texpack_image ? texpack_bank->rasterizer_img : texpack_bank->rasterizer) :
+		cmd.set_program(texpack_bank ? (texpack_image ? image_rasterizer() : texpack_bank->rasterizer) :
 		                shader_bank->rasterizer);
 #endif
 	if (texpack_image)
@@ -4713,7 +4742,7 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 	// (the worker builds it at the first such pass, so nothing waits for it), then the pack's.
 	size_t plain_states = 0;
 #ifndef PARALLEL_RDP_SHADER_DIR
-	Vulkan::Program *const pack_program = texpack_bank ? (texpack_image ? texpack_bank->rasterizer_img : texpack_bank->rasterizer) : nullptr;
+	Vulkan::Program *const pack_program = texpack_bank ? (texpack_image ? image_rasterizer() : texpack_bank->rasterizer) : nullptr;
 	if (texpack_bank && pack_plain() && !quad && !snapped)
 	{
 		for (size_t i = 0; i < num_raster_states(); i++)
@@ -4748,7 +4777,7 @@ void Renderer::submit_rasterization(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &
 				if (plain_states == all_states)
 					break;
 				pack_round = true;
-				bind_inputs(false);
+				bind_inputs(typed_pack_image != nullptr);
 				cmd.set_program(pack_program);
 			}
 			if (((raster_states()[i].dither & RASTERIZATION_DITHER_PACK_TILE_BIT) != 0) != pack_round)
@@ -8846,7 +8875,7 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 
 		if (!caps.ubershader)
 		{
-			cmd.set_program(texpack_bank ? ((texpack_image || pack_image_programs_only) ? texpack_bank->rasterizer_img : texpack_bank->rasterizer) :
+			cmd.set_program(texpack_bank ? ((texpack_image || pack_image_programs_only) ? image_rasterizer() : texpack_bank->rasterizer) :
 			                shader_bank->rasterizer);
 			const uint32_t scale_any_bits = raster_scale_any_bits(upscaled != 0);
 			cmd.set_specialization_constant_mask(scale_any_bits ? 0x87 : 7);
@@ -9093,7 +9122,7 @@ std::vector<Vulkan::DeferredPipelineCompile> Renderer::known_pipelines(bool nati
 	static const bool raster_first = [] { const char *e = getenv("N64_RDP_RASTER_FIRST"); return !(e && e[0] == '0'); }();
 	if (raster_first && !caps.ubershader)
 	{
-		const Vulkan::Program *r = texpack_bank ? ((texpack_image || pack_image_programs_only) ? texpack_bank->rasterizer_img : texpack_bank->rasterizer) :
+		const Vulkan::Program *r = texpack_bank ? ((texpack_image || pack_image_programs_only) ? image_rasterizer() : texpack_bank->rasterizer) :
 		                           shader_bank->rasterizer;
 		std::stable_partition(list.begin(), list.end(),
 		                      [r](const Vulkan::DeferredPipelineCompile &c) { return c.program == r; });
@@ -9189,7 +9218,7 @@ unsigned Renderer::find_generals(const std::vector<Vulkan::DeferredPipelineCompi
 #ifndef PARALLEL_RDP_SHADER_DIR
 	if (generals_wait_ms() <= 0 || caps.ubershader)
 		return 0;
-	const Vulkan::Program *plain = texpack_bank ? (texpack_image ? texpack_bank->rasterizer_img : texpack_bank->rasterizer) :
+	const Vulkan::Program *plain = texpack_bank ? (texpack_image ? image_rasterizer() : texpack_bank->rasterizer) :
 	                               shader_bank->rasterizer;
 	for (auto &item : known)
 	{

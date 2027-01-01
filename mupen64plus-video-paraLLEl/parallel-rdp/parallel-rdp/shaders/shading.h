@@ -40,6 +40,20 @@ const int SCALING_FACTOR = 1 << SCALING_LOG2;
 #include "dither.h"
 #include "combiner.h"
 
+#ifdef TEXPACK
+// Renderer::pack_tile_bits reserves the top two available bits of constant 7
+// for fixed replacement reads. The general pipeline still checks each tile.
+bool fixed_replacement(int texel)
+{
+#if defined(RASTERIZER_SPEC_CONSTANT) && TEXPACK_DIRECT
+	return (STATIC_STATE_FLAGS & RASTERIZATION_USE_SPECIALIZATION_CONSTANT_BIT) != 0 &&
+	       (DITHER_TEX_SIZE_TEX_FMT & (1 << (30 - texel))) != 0;
+#else
+	return false;
+#endif
+}
+#endif
+
 // interpolate_stz's depth alone.
 int interpolate_z_only(ivec4 stzw, ivec4 dstzw_dx, ivec4 dstzw_dy, int dx, int coverage)
 {
@@ -361,7 +375,7 @@ bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded)
 		// Filtered only when the game filters (code review 2026-12-08). A point-sampled palette texture also takes the
 		// 2 x 2 path in sample_texture, but reads one texel through the four TLUT banks, so it stays a point read; the
 		// replacement was filtered there (GLideN64 follows the filter mode alone).
-		if (rep0.w != 0u && int(tile_info0.fmt) != TEXTURE_FORMAT_YUV)
+		if (fixed_replacement(0) || (rep0.w != 0u && int(tile_info0.fmt) != TEXTURE_FORMAT_YUV))
 			texel0 = sample_replacement(tile_info0, rep0, st, bilerp0 && sample_quad, !bilerp0, derived.factors,
 			                            (rep0.w & 2u) != 0u ? texpack_st_derivs(span_setup.stzw, attr.dstzw_dx, attr.dstzw_dy, dx, perspective) : vec4(0.0));
 		else
@@ -414,7 +428,7 @@ bool shade_pixel(int x, int y, uint primitive_index, out ShadedData shaded)
 #endif
 #ifdef TEXPACK
 			uvec4 rep1 = load_tile_replace(tile_info_index1);
-			if (rep1.w != 0u && !convert_one && int(tile_info1.fmt) != TEXTURE_FORMAT_YUV)
+			if (fixed_replacement(1) || (rep1.w != 0u && !convert_one && int(tile_info1.fmt) != TEXTURE_FORMAT_YUV))
 				texel1 = sample_replacement(tile_info1, rep1, st, bilerp1 && sample_quad, !bilerp1, derived.factors,
 				                            (rep1.w & 2u) != 0u ? texpack_st_derivs(span_setup.stzw, attr.dstzw_dx, attr.dstzw_dy, dx, perspective) : vec4(0.0));
 			else

@@ -89,6 +89,44 @@ void Renderer::init_pack(int module)
 	LOGI("packed shading: on, module %d, list %.1f MB, from %u tiles\n", module, double(list_size) / (1024.0 * 1024.0), pack_min);
 }
 
+// Extend the same typed reads and 4x2 block lists to replacement images.
+// pack_raster and texel_data together require module 1 at 1x, with small
+// arithmetic and the 32-bit storage layout. N64_PACK=0 keeps the stock bank.
+void Renderer::init_pack_image(const TexpackShaderBank &bank)
+{
+	const auto &gpu = device->get_gpu_properties();
+	if (gpu.vendorID != 0x5143 || joey_adreno_model(gpu.deviceName) != 613 ||
+	    device->get_device_features().driver_id != VK_DRIVER_ID_MESA_TURNIP)
+		return;
+
+#include "../../joey/texpack_setup.inc"
+	std::vector<uint32_t> code(texpack_setup_size / 4);
+	if (ZSTD_decompress(code.data(), texpack_setup_size, texpack_setup_packed,
+	                    texpack_setup_packed_size) != texpack_setup_size)
+		return;
+
+	auto layout = bank.rasterizer_img->get_shader(Vulkan::ShaderStage::Compute)->get_layout();
+	layout.sets[0].storage_buffer_mask &= ~TexelDataMask;
+	layout.sets[0].sampled_texel_buffer_mask |= TexelDataMask;
+	const auto request = [&](unsigned i) {
+		const auto &m = texpack_setup_modules[i];
+		auto *p = device->request_program(code.data() + m.word, m.size, &layout);
+		return p && p->get_shader(Vulkan::ShaderStage::Compute)->get_module() ? p : nullptr;
+	};
+	auto *image = request(0);
+	layout.sets[1].storage_buffer_mask |= 2;
+	layout.sets[1].array_size[1] = 1;
+	layout.push_constant_size = 4;
+	auto *blocks = request(1);
+	if (!image || !blocks)
+		return;
+	device->tag_program(image, "texpack.typed_setup");
+	device->tag_program(blocks, "texpack.typed_blocks");
+	typed_pack_image = image;
+	typed_pack_blocks = blocks;
+	LOGI("texture packs: packed shading with typed setup\n");
+}
+
 void Renderer::set_raster_state_constants(Vulkan::CommandBuffer &cmd, const StaticRasterizationState &state)
 {
 	cmd.set_specialization_constant_mask(0xff);
@@ -99,7 +137,7 @@ void Renderer::set_raster_state_constants(Vulkan::CommandBuffer &cmd, const Stat
 	cmd.set_specialization_constant(4, state.combiner[0].alpha);
 	cmd.set_specialization_constant(5, state.combiner[1].rgb);
 	cmd.set_specialization_constant(6, state.combiner[1].alpha);
-	cmd.set_specialization_constant(7, state.dither | (state.texture_size << 8u) | (state.texture_fmt << 16u));
+	cmd.set_specialization_constant(7, (state.dither & ~RASTERIZATION_DITHER_PACK_TILE_BIT) | (state.texture_size << 8u) | (state.texture_fmt << 16u));
 }
 
 static uint64_t pack_key(const StaticRasterizationState &state)
@@ -148,6 +186,8 @@ uint64_t Renderer::prepare_pack(Vulkan::CommandBuffer &cmd)
 	if (total >= pack_min)
 		for (unsigned i = 0; i < states; i++)
 		{
+			if (texpack_bank && !(raster_states()[i].dither & RASTERIZATION_DITHER_PACK_TILE_BIT))
+				continue;
 			// The strip and overlay shortcuts have a program of their own.
 			if (int(i) == rg353_index || int(i) == overlay_index || (native_raster && (raster_states()[i].dither & 192u)))
 				continue;
@@ -159,7 +199,8 @@ uint64_t Renderer::prepare_pack(Vulkan::CommandBuffer &cmd)
 				continue;
 			}
 			set_raster_state_constants(cmd, raster_states()[i]);
-			if (program_ready(cmd, shader_bank->rasterizer) && program_ready(cmd, pack_raster))
+			if (program_ready(cmd, texpack_bank ? typed_pack_image : shader_bank->rasterizer) &&
+			    program_ready(cmd, texpack_bank ? typed_pack_blocks : pack_raster))
 			{
 				picked |= uint64_t(1) << i;
 				pack_asked[pack_report_index][i] = key;
@@ -219,14 +260,14 @@ uint64_t Renderer::prepare_pack(Vulkan::CommandBuffer &cmd)
 
 void Renderer::dispatch_pack(Vulkan::CommandBuffer &cmd, unsigned i)
 {
-	cmd.set_program(pack_raster);
+	cmd.set_program(texpack_bank ? typed_pack_blocks : pack_raster);
 	set_raster_state_constants(cmd, raster_states()[i]);
 	cmd.set_storage_buffer(1, 0, *pack_list, VkDeviceSize(joey_work_base[i]) * PackRecordBytes,
 	                       VkDeviceSize(joey_work_base[i + 1] - joey_work_base[i]) * PackRecordBytes);
 	cmd.set_storage_buffer(1, 1, *pack_groups);
 	cmd.push_constants(&i, 0, sizeof(i));
 	cmd.dispatch_indirect(*pack_groups, 16 * i);
-	cmd.set_program(shader_bank->rasterizer);
+	cmd.set_program(texpack_bank ? typed_pack_image : shader_bank->rasterizer);
 	set_raster_state_constants(cmd, raster_states()[i]);
 	cmd.set_storage_buffer(1, 0, *tile_work_list, VkDeviceSize(joey_work_base[i]) * sizeof(TileRasterWork),
 	                       VkDeviceSize(joey_work_base[i + 1] - joey_work_base[i]) * sizeof(TileRasterWork));
