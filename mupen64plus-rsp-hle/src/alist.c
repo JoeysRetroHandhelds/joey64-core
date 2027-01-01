@@ -575,27 +575,40 @@ void alist_mix(struct hle_t* hle, uint16_t dmemo, uint16_t dmemi, uint16_t count
     }
 }
 
+/* These commands operate on byte addresses. Only write complete samples
+ * within DMEM. memcpy also handles an odd start without an unaligned cast. */
+static unsigned mult_bytes(uint16_t dmem, uint16_t count)
+{
+    const unsigned remaining = 0x1000u - dmem;
+    return count < remaining ? count : remaining;
+}
+
 void alist_multQ44(struct hle_t* hle, uint16_t dmem, uint16_t count, uint8_t gain)
 {
-    int16_t *dst = (int16_t*)(hle->alist_buffer + dmem);
-
-    count >>= 1;
-
-    while(count != 0) {
-        *dst = clamp_s16(*dst * gain >> 4);
-
-        ++dst;
-        --count;
+    dmem &= 0xfff;
+    unsigned bytes = mult_bytes(dmem, count);
+    for (unsigned i = 0; i + 1 < bytes; i += 2) {
+        int16_t sample;
+        memcpy(&sample, hle->alist_buffer + dmem + i, sizeof(sample));
+        sample = clamp_s16(sample * gain >> 4);
+        memcpy(hle->alist_buffer + dmem + i, &sample, sizeof(sample));
     }
 }
 
 void alist_mult_table(struct hle_t* hle, uint16_t dmem, uint16_t dmemt, uint16_t count)
 {
-    int16_t *dst = (int16_t*)(hle->alist_buffer + dmem);
-    const int16_t *table = (int16_t*)(hle->alist_buffer + dmemt);
-
-    for (unsigned i = 0; i < count / 2u; i++)
-        dst[i] = clamp_s16(dst[i] * table[i % 32]);
+    dmem &= 0xfff;
+    unsigned bytes = mult_bytes(dmem, count);
+    for (unsigned i = 0; i + 1 < bytes; i += 2) {
+        /* The 32 coefficients repeat and can straddle the DMEM boundary. */
+        unsigned addr = (dmemt + (i & 63)) & 0xfff;
+        uint8_t pair[2] = { hle->alist_buffer[addr], hle->alist_buffer[(addr + 1) & 0xfff] };
+        int16_t sample, factor;
+        memcpy(&factor, pair, sizeof(factor));
+        memcpy(&sample, hle->alist_buffer + dmem + i, sizeof(sample));
+        sample = clamp_s16(sample * factor);
+        memcpy(hle->alist_buffer + dmem + i, &sample, sizeof(sample));
+    }
 }
 
 void alist_add(struct hle_t* hle, uint16_t dmemo, uint16_t dmemi, uint16_t count, const uint16_t *carry)
