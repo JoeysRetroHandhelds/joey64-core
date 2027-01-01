@@ -5654,10 +5654,6 @@ void Renderer::configure_depth_maps()
 		selected = ExactDepth::scaled(selected);
 	else if (selected == ExactDepth::Disabled && !caps.scale.any())
 		selected = ExactDepth::select_scaled(gpu.vendorID, gpu.deviceName, caps.upscaling);
-	// Opt in only on the measured interleaved layout. Keep ordinary selection elsewhere.
-	if (selected == ExactDepth::Disabled && setting && !strcmp(setting, "tight") &&
-		caps.upscaling == 4 && !caps.scale.any() && gpu.vendorID == 0x5143 && joey_adreno_model(gpu.deviceName) == 722)
-		selected = ExactDepth::ScaledTight;
 	if (selected == ExactDepth::Disabled || use_planes != (selected == ExactDepth::ScaledPlanes) ||
 	    (ExactDepth::merges(selected) && !subgroup_merge))
 		return;

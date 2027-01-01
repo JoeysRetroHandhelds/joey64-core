@@ -62,6 +62,7 @@ inline Variant select_scaled(unsigned vendor, const char *name, unsigned scale)
 	switch (joey_adreno_model(name))
 	{
 	case 650: return ScaledPlanes;
+	case 722: return scale == 4 ? ScaledTight : Disabled;
 	case 740:
 	case 830: return ScaledNo8;
 	default: return Disabled;

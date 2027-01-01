@@ -50,13 +50,15 @@ int main()
 		assert(select_scaled(0x5143, "Turnip Adreno (TM) 740", s) == (s >= 2 ? ScaledNo8 : Disabled));
 		assert(select_scaled(0x5143, "Adreno (TM) 830", s) == (s >= 2 ? ScaledNo8 : Disabled));
 		assert(select_scaled(0x5143, "Turnip Adreno (TM) 650", s) == (s >= 2 ? ScaledPlanes : Disabled));
+		assert(select_scaled(0x5143, "Turnip Adreno (TM) 722", s) == (s == 4 ? ScaledTight : Disabled));
 	}
 	assert(select_scaled(0x13b5, "Mali-G6150", 4) == Disabled && select_scaled(0x13b5, "Mali-G52", 4) == Disabled);
 	assert(select_scaled(0x5143, "Adreno 735", 4) == Disabled && select_scaled(0x1010, "Adreno 740", 4) == Disabled);
 	assert(select_scaled(0x5143, nullptr, 4) == Disabled);
 	assert(!merges(ScaledNarrow) && !merges(ScaledWide) && merges(ScaledCoherent) && merges(ScaledPlanes));
 
-	assert(select_scaled(0x5143, "Turnip Adreno (TM) 722", 4) == Disabled);
+	assert(select_scaled(0x1010, "Turnip Adreno (TM) 722", 4) == Disabled);
+	assert(select_scaled(0x5143, "Adreno 750", 4) == Disabled);
 	assert(merges(ScaledTight));
 	List list = {};
 	list.bits[0] = 1;
