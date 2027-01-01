@@ -33,6 +33,10 @@
 #include "hle_internal.h"
 #include "memory.h"
 
+#if defined(__aarch64__) && S == 1
+#include <arm_neon.h>
+#endif
+
 /* local functions */
 static void swap(int16_t **a, int16_t **b)
 {
@@ -270,6 +274,61 @@ static void convert_old_envelope(struct hle_t *hle, enum envelope kind, uint32_t
     state[39] = old[0];
 }
 
+#if defined(__aarch64__) && S == 1
+/* Each lane is a signed Q16.16 ramp. Keep the fractional word even if the
+ * integer part saturates or hits the target. */
+static inline int16x4_t advance_exp(int32x4_t ramp, int32_t step, uint16x4_t *fraction)
+{
+    int64x2_t a = vmull_n_s32(vget_low_s32(ramp), step);
+    int64x2_t b = vmull_high_n_s32(ramp, step);
+    int32x4_t integer = vuzp2q_s32(vreinterpretq_s32_s64(a), vreinterpretq_s32_s64(b));
+    int32x4_t value = vshrn_high_n_s64(vshrn_n_s64(a, 16), b, 16);
+    *fraction = vreinterpret_u16_s16(vmovn_s32(value));
+    return vqmovn_s32(integer);
+}
+
+static inline void mix_exp_output(int16_t *dst, int16x8_t input, int16x8_t gain, int16_t level)
+{
+    int16x8_t g = vqrdmulhq_n_s16(gain, level);
+    int16x8_t old = vld1q_s16(dst);
+    int32x4_t a = vmull_n_s16(vget_low_s16(old), 32767);
+    int32x4_t b = vmull_high_n_s16(old, 32767);
+    a = vmlal_s16(a, vget_low_s16(input), vget_low_s16(g));
+    b = vmlal_high_s16(b, input, g);
+    vst1q_s16(dst, vqrshrn_high_n_s32(vqrshrn_n_s32(a, 15), b, 15));
+}
+
+static void mix_exp_blocks(uint16_t *state, unsigned c, int32_t step, int16_t limit,
+        const int16_t *src, int16_t *dry, int16_t *wet, unsigned first, unsigned end)
+{
+    uint16_t *hi = state + c * 16;
+    uint16x8_t gain = vld1q_u16(hi);
+    uint16x8_t fraction = vld1q_u16(hi + 8);
+    for (unsigned i = first; i < end; i += 8) {
+        uint16x4_t lo0, lo1;
+        int16x4_t a = advance_exp(vreinterpretq_s32_u16(vzip1q_u16(fraction, gain)), step, &lo0);
+        int16x4_t b = advance_exp(vreinterpretq_s32_u16(vzip2q_u16(fraction, gain)), step, &lo1);
+        fraction = vcombine_u16(lo0, lo1);
+        int16x8_t next = vcombine_s16(a, b);
+        /* VCL tests the rising ramp as unsigned, the falling ramp as signed. */
+        gain = step >= 65536 ? vminq_u16(vreinterpretq_u16_s16(next), vdupq_n_u16(limit))
+                             : vreinterpretq_u16_s16(vmaxq_s16(next, vdupq_n_s16(limit)));
+        int16x8_t input = vld1q_s16(src + i);
+        int16x8_t g = vrev32q_s16(vreinterpretq_s16_u16(gain));
+        mix_exp_output(dry + i, input, g, state[38]);
+        if (wet)
+            mix_exp_output(wet + i, input, g, state[39]);
+    }
+    vst1q_u16(hi, gain);
+    vst1q_u16(hi + 8, fraction);
+}
+
+static bool separate_blocks(const int16_t *a, const int16_t *b)
+{
+    return a - b >= 8 || b - a >= 8;
+}
+#endif
+
 static void mix_envelope(struct hle_t *hle, bool init, bool aux, enum envelope kind,
         uint16_t dl, uint16_t dr, uint16_t wl, uint16_t wr,
         uint16_t input, uint16_t count, int16_t dry, int16_t wet,
@@ -311,7 +370,16 @@ static void mix_envelope(struct hle_t *hle, bool init, bool aux, enum envelope k
         static const int16_t fade[8] = {-26214,-19660,-13107,-6553,6553,13107,19660,26214};
         const int16_t invert = (kind == ENV_LINEAR_XOR) ? -(state[38 + c] & 1) : 0;
         const int16_t sign = (state[38 + c] & 1) ? -32768 : 32767;
-        for (unsigned i = 0; i < count / 2; i++) {
+        unsigned scalar_count = count / 2;
+#if defined(__aarch64__) && S == 1
+        /* Preserve sample order for overlapping buffers and the special
+         * interpolation on the first eight samples of a new voice. */
+        if (kind == ENV_EXP && count >= 16 && !(count & 15) &&
+            separate_blocks(src, dst[c]) && (!aux ||
+            (separate_blocks(src, dst[c + 2]) && separate_blocks(dst[c], dst[c + 2]))))
+            scalar_count = init ? 8 : 0;
+#endif
+        for (unsigned i = 0; i < scalar_count; i++) {
             unsigned lane = i & 7;
             int64_t value;
             if (init && i < 8) {
@@ -355,6 +423,10 @@ static void mix_envelope(struct hle_t *hle, bool init, bool aux, enum envelope k
                 *out = clamp_s16((*out * 32767 + sample * g + 0x4000) >> 15);
             }
         }
+#if defined(__aarch64__) && S == 1
+        if (scalar_count < count / 2)
+            mix_exp_blocks(state, c, step, limit, src, dst[c], aux ? dst[c + 2] : NULL, scalar_count, count / 2);
+#endif
     }
     dram_store_u16(hle, state, address, 40);
 }
