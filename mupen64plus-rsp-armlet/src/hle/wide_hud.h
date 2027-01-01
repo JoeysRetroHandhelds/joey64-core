@@ -67,7 +67,9 @@ static inline int wide_hud_shift(struct wide2d_state *s, int profile, int scale,
         /* Lives, stars and camera. The last digit of each counter is optional. */
         {W2_HUD_MARIO, -34, 3, 4, {{22,15,16,16},{38,15,16,16},{54,15,16,16},{66,15,16,16}}},
         {W2_HUD_MARIO,  34, 3, 4, {{242,15,16,16},{258,15,16,16},{272,15,16,16},{284,15,16,16}}},
-        {W2_HUD_MARIO,  34, 2, 2, {{266,205,16,16},{282,205,16,16}}},
+        /* Camera with the up arrow, then the pair with an optional down arrow. */
+        {W2_HUD_MARIO,  34, 3, 3, {{266,205,16,16},{282,205,16,16},{270,197,8,8}}},
+        {W2_HUD_MARIO,  34, 2, 3, {{266,205,16,16},{282,205,16,16},{270,221,8,8}}},
         /* Lap and timer. */
         {W2_HUD_KART, -40, 2, 2, {{67,24,32,8},{95,17,32,16}}},
         {W2_HUD_KART,  40, 9, 9, {{193,17,32,16},{228,17,8,16},{236,17,8,16},{244,17,8,16},

@@ -2080,6 +2080,12 @@ static void hud_groups(void)
     };
     const int positions[] = {34,34,-34,-34,-34,34,34,34,34,0};
     hud_case(counters, 10, 1, 4096, positions);
+    struct tr camera[] = {{266,205,281,220},{282,205,297,220},{270,197,277,204}};
+    const int camera_dx[] = {34,34,34};
+    hud_case(camera, 3, W2_HUD_MARIO, 4096, camera_dx);
+    camera[2] = (struct tr){270,221,277,228};
+    hud_case(camera, 3, W2_HUD_MARIO, 4096, camera_dx);
+    hud_case(camera+2, 1, W2_HUD_MARIO, 4096, NULL);
     hud_case(counters+2, 2, 1, 4096, NULL); /* icon and multiplier without a number */
     const struct tr timer[] = {
         {193,17,224,32},{228,17,235,32},{236,17,243,32},{244,17,251,32},{252,17,259,32},
