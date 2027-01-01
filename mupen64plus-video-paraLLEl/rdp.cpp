@@ -7610,7 +7610,8 @@ extern "C" void itr_rdp_cmd(const uint32_t *words, unsigned n);
 // Measures only, changes nothing.
 namespace Gap
 {
-struct Buf { uint32_t addr, bytes; bool drawn, open; unsigned fulls, resumed; uint64_t vi; int64_t ns; };
+struct Buf { uint32_t addr, bytes; bool drawn, open, scratch; unsigned fulls, resumed; uint64_t vi; int64_t ns; };
+static bool sub16;
 static Buf bufs[16];
 static unsigned count, cursor;
 static Buf *cur;
@@ -7661,10 +7662,14 @@ static void command(unsigned op, const uint32_t *w)
 			cur->addr = addr;
 		}
 		cur->bytes = bytes;
+		sub16 = ((w[0] >> 19) & 3) < 2;
 	}
 	else if (cur && ((op >= 8 && op <= 15) || op == 0x24 || op == 0x25 || op == 0x36))
 	{
 		if (cur->fulls && !cur->open) cur->resumed++;
+		// VI can only scan out 16/32-bit pixels. Latch actual scratch draws:
+		// rebinding the address as RGBA before full sync doesn't restore it.
+		if (sub16) cur->scratch = true;
 		cur->drawn = cur->open = true;
 	}
 	else if (op == 0x29)
@@ -7720,6 +7725,7 @@ static void tick()
 			passes = b->fulls;
 		}
 		b->drawn = false;
+		b->scratch = false;
 		b->fulls = b->resumed = 0;
 	}
 	if (++vi % 300 == 0)
@@ -7816,6 +7822,9 @@ static uint32_t find()
 		for (uint32_t d : displays) display |= d && d == b.addr;
 		if (display && b.fulls >= Gap::passes && b.ns > since && (!best || b.ns < best->ns)) best = &b;
 	}
+	// Wait for the actual swap. Offering a later buffer instead would
+	// reorder pictures if the game finishes this one first.
+	if (best && best->scratch) return 0;
 	return best ? best->addr : 0;
 }
 }
