@@ -2717,9 +2717,25 @@ static int rewind_save(void)
    return on;
 }
 
+/* A speculative frame can write to a disk or a Transfer Pak save, or consume
+ * microphone input. Loading the earlier state cannot undo these effects.
+ * Check the frontend's context before touching the state or its side data. */
+extern int joey64_own_files(void);
+static bool ra_external_io(void)
+{
+   int ctx = RETRO_SAVESTATE_CONTEXT_NORMAL;
+   if (!environ_cb(RETRO_ENVIRONMENT_GET_SAVESTATE_CONTEXT, &ctx))
+      return false;
+   if (ctx != RETRO_SAVESTATE_CONTEXT_RUNAHEAD_SAME_INSTANCE &&
+       ctx != RETRO_SAVESTATE_CONTEXT_RUNAHEAD_SAME_BINARY &&
+       (ctx & ~0xff) != KEPT_CONTEXT)
+      return false;
+   return (Controls[3].Present && Controls[3].Type == CONT_TYPE_VRU) || joey64_own_files() != 0;
+}
+
 bool retro_serialize(void *data, size_t size)
 {
-   if (initializing)
+   if (initializing || ra_external_io())
       return false;
    state_hooks();
    savestates_rewind_save = rewind_save();
@@ -2853,9 +2869,9 @@ job:
 
 bool retro_unserialize(const void *data, size_t size)
 {
-   ITP_RESET("state load");
-   if (initializing)
+   if (initializing || ra_external_io())
       return false;
+   ITP_RESET("state load");
    state_hooks();
 
    /* the loader copies a 44-byte header (magic, version, ROM MD5) from data without knowing its size */
