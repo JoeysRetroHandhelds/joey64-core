@@ -57,7 +57,8 @@ int armlet_valid_running(void);
 int armlet_valid_room(void);
 /* The next JIT run of a fresh graphics task (HleForwardTask) is captured for `t`. Returns 0, or -1 (no free slot: nothing armed). */
 int armlet_valid_arm(const struct val_target *t);
-void armlet_valid_drain(void);                  /* Joey64: wait until every captured task has been judged */
+void armlet_valid_drain(void);                  /* Joey64 (N64_ARMLET_DET=1, tests): wait until every captured task has been judged */
+void armlet_valid_kick(void);                   /* wakes the thread: the cache has something to write */
 /* around the JIT's run of the task (hle_glue.c) */
 void armlet_valid_jit_begin(struct armlet_ctx *c);
 void armlet_valid_jit_end(struct armlet_ctx *c);

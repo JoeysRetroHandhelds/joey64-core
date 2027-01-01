@@ -1,7 +1,7 @@
 /*
  * arMLEt - ucache.h: the persistent cache of what the probe learned about a graphics microcode (docs/design.md, "The ucode cache")
  *
- * One file, keyed by (text id, data id) and the tool version; each entry holds the derived record, the verdict, and the probe's result. Entries are checksummed and ignored when bad,
+ * One file, keyed by (text id, data id), the tool version and the build of the core (its build id: the code that was proven); each entry holds the derived record, the verdict, and the probe's result. Entries are checksummed and ignored when bad,
  * a truncated file loses only its tail, writes are atomic (a temporary file and a rename), the number of entries is bounded.
  *
  * Copyright (C) 2026 arMLEt contributors
@@ -19,8 +19,8 @@
 extern "C" {
 #endif
 
-#define UCACHE_FORMAT 8           /* 2: the continuation pcs of S2DEX (pc[]) and the dialect command table (ext); 3: F3DEX 1.x records (f1pc, non, dlx, culldl_off; the layout in lay[]); 4: F3D records (f3pc, the masks, f3[]);
-                                     5: the latch policy's state (latch, strikes, the evidence summary, the validated command kinds); 6: the tier in the key (the loose section), n_x, the numeric mismatches; 8: bz_w */
+#define UCACHE_FORMAT 9           /* 2: the continuation pcs of S2DEX (pc[]) and the dialect command table (ext); 3: F3DEX 1.x records (f1pc, non, dlx, culldl_off; the layout in lay[]); 4: F3D records (f3pc, the masks, f3[]);
+                                     5: the latch policy's state (latch, strikes, the evidence summary, the validated command kinds); 6: the tier in the key (the loose section), n_x, the numeric mismatches; 8: bz_w; 9: unclean */
 #define UCACHE_MAX_ENTRIES 512          /* oldest-used entries go first when the cache is full */
 
 enum { UC_PROBE_NONE = 0, UC_PROBE_PASS = 1, UC_PROBE_FAIL = 2, UC_PROBE_PASS_TOL = 3, UC_PROBE_UNSUPPORTED = 4 };
@@ -41,7 +41,7 @@ struct ucache_entry {
     uint16_t n_x;                       /* format 6: the derivation's unexplained words (a loose entry's admission) */
     uint16_t uflags;                    /* format 6: UC_FL_* */
     uint8_t rej_flags;                  /* the Rej dialect's variant bits (derive_rec.rej_flags; 0 in the entries of before the tool version 5) */
-    uint8_t pad1;
+    uint8_t unclean;                    /* the sessions in a row that ended without closing the ROM while the build was latched */
     int32_t pc[DERIVE_NPC];
     int32_t f2pcs[DERIVE_NF2PCS];
     uint32_t lay[DERIVE_NLAY];
@@ -84,7 +84,11 @@ int ucache_get(uint64_t text_id, uint64_t data_id, struct ucache_entry *out);
 /* the same with the tier in the key (a store puts an entry in the section its `tier` names) */
 const struct ucache_entry *ucache_find_t(uint64_t text_id, uint64_t data_id, unsigned tier);
 int ucache_get_t(uint64_t text_id, uint64_t data_id, unsigned tier, struct ucache_entry *out);
-/* Adds or replaces the entry (key text_id, data_id; crc and tool are set here) and writes the file. Returns 0, or nonzero when the file could not be written (the memory copy is kept).
+/* the idx-th entry of a text in the strict section, copied out (0), or -1: no more */
+int ucache_nth(uint64_t text_id, unsigned idx, struct ucache_entry *out);
+/* writes the file when something was stored since the last time (the validator thread, and ucache_close): never the emulation thread while a game runs. Returns 0, or nonzero when it could not. */
+int ucache_flush(void);
+/* Adds or replaces the entry (key text_id, data_id; crc and tool are set here); ucache_flush writes it. Returns 0, or nonzero without memory.
  * A permanent unlatch is never undone: when the entry in memory or in the file says UC_LATCH_DEAD, the stored one does too, and the strikes are the larger of the two. Thread-safe. */
 int ucache_store(const struct ucache_entry *e);
 

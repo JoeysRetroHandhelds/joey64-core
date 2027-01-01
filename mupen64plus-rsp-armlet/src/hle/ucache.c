@@ -6,7 +6,14 @@
  * Copyright (C) 2026 arMLEt contributors
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <errno.h>
+#ifdef __ELF__
+#include <elf.h>
+#include <link.h>
+#endif
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,7 +43,7 @@ static struct {
     struct ucache_entry *e;
     unsigned n;
     uint32_t seq;
-    int open;
+    int open, dirty;
     uint32_t tool;
 } U;
 
@@ -60,6 +67,45 @@ uint32_t ucache_crc32(const void *p, size_t n)
     return ~c;
 }
 
+/* The build of the core this code is in: a hash of its build id (the linker's, so a changed front-end is another build). 0 where there is none (not ELF). */
+#ifdef __ELF__
+static int build_cb(struct dl_phdr_info *i, size_t n, void *arg)
+{
+    const uintptr_t me = (uintptr_t)&U;
+    int k, here = 0;
+    (void)n;
+    for (k = 0; k < i->dlpi_phnum; k++)
+        here |= i->dlpi_phdr[k].p_type == PT_LOAD && me >= i->dlpi_addr + i->dlpi_phdr[k].p_vaddr && me < i->dlpi_addr + i->dlpi_phdr[k].p_vaddr + i->dlpi_phdr[k].p_memsz;
+    if (!here)
+        return 0;
+    for (k = 0; k < i->dlpi_phnum; k++) {
+        const uint8_t *p = (const uint8_t *)(i->dlpi_addr + i->dlpi_phdr[k].p_vaddr), *e = p + i->dlpi_phdr[k].p_memsz;
+        if (i->dlpi_phdr[k].p_type != PT_NOTE)
+            continue;
+        while (p + 12 <= e) {
+            uint32_t h[3];                              /* name size, content size, type */
+            const uint8_t *d;
+            memcpy(h, p, sizeof(h));
+            d = p + 12 + ((h[0] + 3) & ~3u);
+            if (h[1] > (size_t)(e - p) || d + h[1] > e)
+                break;
+            if (h[2] == NT_GNU_BUILD_ID && h[0] == 4 && !memcmp(p + 12, "GNU", 4))
+                *(uint32_t *)arg = ucache_crc32(d, h[1]);
+            p = d + ((h[1] + 3) & ~3u);
+        }
+    }
+    return 1;
+}
+#endif
+static uint32_t core_build(void)
+{
+    uint32_t b = 0;
+#ifdef __ELF__
+    dl_iterate_phdr(build_cb, &b);
+#endif
+    return b;
+}
+
 uint32_t ucache_tool_version(void)
 {
     /* the reference data is part of the version: a new registered build, or a regenerated file, changes what a derivation can say */
@@ -67,7 +113,7 @@ uint32_t ucache_tool_version(void)
     if (!U.tool) {
         const struct derive_ref *last = &derive_refs[derive_n_refs - 1];
         sig = ucache_crc32(derive_words, ((size_t)last->woff + last->n) * 4);
-        U.tool = sig ^ (uint32_t)(DERIVE_TOOL_VERSION * 0x9e3779b1u) ^ (uint32_t)(UCACHE_FORMAT * 0x85ebca6bu) ^ derive_gen_version;
+        U.tool = sig ^ (uint32_t)(DERIVE_TOOL_VERSION * 0x9e3779b1u) ^ (uint32_t)(UCACHE_FORMAT * 0x85ebca6bu) ^ derive_gen_version ^ core_build();
         if (!U.tool)
             U.tool = 1;
     }
@@ -158,6 +204,7 @@ int ucache_open(const char *path)
 
 void ucache_close(void)
 {
+    (void)ucache_flush();
     pthread_mutex_lock(&l_mu);
     free(U.e);
     memset(&U, 0, sizeof(U));
@@ -189,23 +236,38 @@ const struct ucache_entry *ucache_find_t(uint64_t text_id, uint64_t data_id, uns
     return NULL;
 }
 
+int ucache_nth(uint64_t text_id, unsigned idx, struct ucache_entry *out)
+{
+    unsigned i;
+    int rc = -1;
+    pthread_mutex_lock(&l_mu);
+    for (i = 0; i < U.n && rc; i++)
+        if (U.e[i].text_id == text_id && U.e[i].tier == UC_TIER_STRICT && !idx--) {
+            *out = U.e[i];
+            rc = 0;
+        }
+    pthread_mutex_unlock(&l_mu);
+    return rc;
+}
+
 const struct ucache_entry *ucache_find(uint64_t text_id, uint64_t data_id) { return ucache_find_t(text_id, data_id, UC_TIER_STRICT); }
 
-static int write_file(void)
+/* writes n entries at e as the file path (a copy of both: without the lock) */
+static int write_file(const char *path, struct ucache_entry *e, unsigned n)
 {
     char tmp[1100];
     FILE *f;
     struct hdr h;
     unsigned i;
     int ok = 1;
-    snprintf(tmp, sizeof(tmp), "%s.tmp%ld", U.path, (long)getpid());
+    snprintf(tmp, sizeof(tmp), "%s.tmp%ld", path, (long)getpid());
     if (UMUT(349, 0, 1))
-        snprintf(tmp, sizeof(tmp), "%s", U.path);              /* (not atomic: the file is rewritten in place) */
+        snprintf(tmp, sizeof(tmp), "%s", path);              /* (not atomic: the file is rewritten in place) */
     f = fopen(tmp, "wb");
     if (!f && errno == ENOENT) {                           /* the directory of the file does not exist yet */
         char dir[1100];
         char *sl;
-        snprintf(dir, sizeof(dir), "%s", U.path);
+        snprintf(dir, sizeof(dir), "%s", path);
         sl = strrchr(dir, '/');
         if (sl && sl != dir) {
             *sl = 0;
@@ -220,25 +282,45 @@ static int write_file(void)
     h.bom = 0x01020304u;
     h.format = UCACHE_FORMAT;
     h.tool = ucache_tool_version();
-    h.count = U.n;
+    h.count = n;
     h.esize = sizeof(struct ucache_entry);
     h.crc = ucache_crc32(&h, offsetof(struct hdr, crc));
     ok &= fwrite(&h, sizeof(h), 1, f) == 1;
-    for (i = 0; i < U.n && ok; i++) {
-        U.e[i].crc = entry_crc(&U.e[i]);              /* (a merge may have changed an entry) */
-        ok &= fwrite(&U.e[i], sizeof(U.e[i]), 1, f) == 1;
+    for (i = 0; i < n && ok; i++) {
+        e[i].crc = entry_crc(&e[i]);                  /* (a merge may have changed an entry) */
+        ok &= fwrite(&e[i], sizeof(e[i]), 1, f) == 1;
     }
-    ok &= fflush(f) == 0;
-    if (ok)
-        (void)fsync(fileno(f));
-    ok &= fclose(f) == 0;
+    ok &= fclose(f) == 0;                              /* (no fsync: a file lost to a power cut is only proven again) */
     if (UMUT(349, 0, 1))
         return ok ? 0 : -1;
-    if (!ok || rename(tmp, U.path)) {
+    if (!ok || rename(tmp, path)) {
         unlink(tmp);
         return -1;
     }
     return 0;
+}
+
+int ucache_flush(void)
+{
+    struct ucache_entry *e = NULL;
+    char path[sizeof(U.path)];
+    unsigned n = 0;
+    int rc = 0;
+    pthread_mutex_lock(&l_mu);
+    if (U.open && U.dirty) {
+        load_file();                                   /* another process may have added entries since: merge before writing */
+        n = U.n;
+        memcpy(path, U.path, sizeof(path));
+        e = (struct ucache_entry *)malloc((n ? n : 1) * sizeof(*e));
+        if (e)
+            memcpy(e, U.e, n * sizeof(*e));
+        U.dirty = 0;
+    }
+    pthread_mutex_unlock(&l_mu);
+    if (e)
+        rc = write_file(path, e, n);
+    free(e);
+    return rc;
 }
 
 static int store_locked(const struct ucache_entry *src);
@@ -258,7 +340,6 @@ static int store_locked(const struct ucache_entry *src)
     unsigned i, q;
     if (!U.open)
         return 0;
-    load_file();                                           /* another process may have added entries since: merge before writing */
     q = U.n;
     e.tool = ucache_tool_version();
     e.seq = ++U.seq;
@@ -291,7 +372,8 @@ static int store_locked(const struct ucache_entry *src)
         }
     }
     U.e[q] = e;
-    return write_file();
+    U.dirty = 1;
+    return 0;
 }
 
 void ucache_from_rec(struct ucache_entry *e, const struct derive_rec *r)

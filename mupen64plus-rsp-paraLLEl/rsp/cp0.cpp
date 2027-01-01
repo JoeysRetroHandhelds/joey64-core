@@ -42,6 +42,7 @@ namespace
 {
 const PrspNativeHost *nat_host;
 bool nat_rec, nat_sandbox;
+bool nat_hash; // the recorded DMA writes and command lists are hashed (the listener may take the bytes itself instead)
 uint64_t nat_dma_hash;
 uint32_t nat_dma_a, nat_dma_b, nat_dma_c;
 struct NatUndo
@@ -81,7 +82,7 @@ inline void nat_dma_row_before(RSP::CPUState *rsp, uint32_t addr, uint32_t n)
 }
 inline void nat_dma_row_after(RSP::CPUState *rsp, uint32_t addr, uint32_t n)
 {
-	if (nat_rec)
+	if (nat_rec && nat_hash)
 	{
 		nat_dma_hash = nat_fnv(nat_dma_hash, &addr, 4);
 		nat_dma_hash = nat_fnv(nat_dma_hash, &n, 4);
@@ -535,7 +536,7 @@ extern "C"
 				const uint32_t cur = *rsp->cp0.cr[CP0_REGISTER_CMD_CURRENT], end = val & 0x00fffff8u;
 				const uint32_t st = *rsp->cp0.cr[CP0_REGISTER_CMD_STATUS];
 				uint64_t h = 0xcbf29ce484222325ull;
-				if (end > cur && end - cur <= (1u << 20))
+				if (nat_hash && end > cur && end - cur <= (1u << 20))
 					for (uint32_t a = cur; a < end; a += 4)
 					{
 						const uint32_t w = (st & 1) ? rsp->dmem[(a & 0xfff) >> 2] : rsp->rdram[(a & 0x7ffffc) >> 2];
@@ -603,6 +604,7 @@ extern "C"
 	void prsp_native_record(int on)
 	{
 		nat_rec = on != 0;
+		nat_hash = on != PRSP_RECORD_PLAIN;
 	}
 
 	void prsp_native_sandbox(int on)

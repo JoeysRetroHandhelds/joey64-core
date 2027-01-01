@@ -152,6 +152,7 @@ int prsp_native_oracle(unsigned entry_pc, unsigned stop_pc);
 // Side-effect recording and the sandbox. record(1): every effectful SP register write (PRSP_EV_*) goes to host->event. sandbox(1): SP DMA
 // writes to RDRAM are done but their old bytes are kept; the RDP is not run (no ProcessRdpList, no deferral flush); sandbox(0) puts the
 // RDRAM bytes back. The registers themselves are written as usual (the host saves and restores them with prsp_native_save/load).
+#define PRSP_RECORD_PLAIN 2 // recording with the hashes of DMA writes and command lists left at their start value: a listener that reads the bytes itself
 void prsp_native_record(int on);
 void prsp_native_sandbox(int on);
 void prsp_native_sandbox_commit(void);   // Joey64: off, the writes kept

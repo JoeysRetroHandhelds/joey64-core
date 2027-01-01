@@ -159,15 +159,21 @@ static void parse_ucodes(struct armlet_config *cfg, const char *s)
 }
 
 /* the core's user config directory (--configdir), or $XDG_CONFIG_HOME/mupen64plus, or $HOME/.config/mupen64plus; "" when none of them is known */
+#ifdef JOEY64_ARMLET
+#include "libretro.h"
+extern retro_environment_t environ_cb;
+#endif
 const char *armlet_config_user_path(void)
 {
     static char path[512];
     const char *p = ConfigGetUserConfigPath ? ConfigGetUserConfigPath() : NULL, *x, *h;
 #ifdef JOEY64_ARMLET
-    /* Joey64: no config section and no default directory (the app's files are not where $HOME points): the probe's cache is written only where
-     * ARMLET_UCODE_CACHE names a file, and is skipped when it does not */
+    /* Joey64: no config section, and the app's files are not where $HOME points: beside the other files the core keeps in the system directory */
+    const char *dir = NULL;
     (void)p; (void)x; (void)h;
     path[0] = 0;
+    if (environ_cb && environ_cb(RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY, &dir) && dir && *dir)
+        snprintf(path, sizeof(path), "%s/Mupen64plus", dir);
     return path;
 #endif
     if (p && *p) {

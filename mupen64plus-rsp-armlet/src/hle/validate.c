@@ -3,7 +3,7 @@
  *
  * Threading. One validator thread at SCHED_IDLE (nice 19 where that is refused): the kernel gives it a core only when nothing else wants one, so it uses the spare core when foir's
  * workers are saturated and the workers' idle time when they are not, without arMLEt having to see foir's internals, and it never takes time from the emulation thread or the video
- * plugin. The emulation thread never waits for it: the queue is a fixed set of slots (GfxLatchPolicy queue=, default 4), a capture starts only in a free slot, and a slot moves
+ * plugin. The emulation thread never waits for it: the queue is a fixed set of slots (GfxLatchPolicy queue=, default 4), a capture starts only when all of them are free (the thread is idle), and a slot moves
  * FREE -> ARMED -> CAPTURING -> QUEUED (emulation thread) -> RUNNING -> FREE (validator) through atomics, with a semaphore to wake the thread. The front-ends' own static state is
  * shared: a replay holds the front-end lock, which the emulation thread only tries (hle_core.c: the task then runs on the JIT).
  *
@@ -31,6 +31,7 @@
 
 #include "armlet.h"
 #include "validate.h"
+#include "ucache.h"
 
 #ifdef ARMLET_NATIVE
 #include "hle_internal.h"
@@ -47,6 +48,7 @@
 #endif
 
 #define VAL_ROWS_MAX (2u << 20)                 /* the RDRAM rows a task's DMA read, at most (more: the task is not captured) */
+#define VAL_LIST_MAX (4u << 20)                 /* the RDP command lists it sent, at most */
 #define VAL_WR_MAX (1u << 20)                   /* the RDRAM it wrote outside the ring, at most */
 #define VAL_STREAM_KEEP (1u << 20)              /* RDP stream bytes kept for the near-match tolerance (a longer stream is compared by its hash) */
 #define VAL_WEV_MAX 65536u
@@ -62,6 +64,8 @@ struct vslot {
     size_t rows_n, rows_cap;
     PrspNativeEvent *wev;                       /* the JIT's DMA writes */
     size_t n_wev, cap_wev;
+    uint32_t *list;                             /* the RDP command lists as sent, one after the other (host words); the thread makes st of them */
+    size_t list_n, list_cap;                    /* (bytes) */
     struct hle_stream st;
     struct hle_dx_wr *wr;                       /* the rows written outside the ring, with their bytes at the end of the task in wrb */
     size_t n_wr, cap_wr;
@@ -143,8 +147,9 @@ int armlet_valid_room(void)
     return 0;
 }
 
-/* Joey64 (2026-12-15): the emulation thread waits until every captured task has been judged (its result handed to the owner),
- * so the latch state a task sees depends only on the tasks before it, never on the validator's speed */
+/* N64_ARMLET_DET=1 (tests): the emulation thread waits until every captured task has been judged (its result handed to the owner),
+ * so the latch state a task sees depends only on the tasks before it, never on the validator's speed. It cost more than the JIT does
+ * while a build was on trial (the thread is at idle priority), so a game never does it; a netplay room has no trials instead (probe.c). */
 void armlet_valid_drain(void)
 {
     unsigned i;
@@ -174,6 +179,12 @@ int armlet_valid_arm(const struct val_target *t)
         V.armed->tg = *t;
         return 0;
     }
+    if (!armlet_det())                              /* a task is captured only when the thread has nothing to do: a capture costs the emulation thread, and more of them latch nothing sooner */
+        for (i = 0; i < V.n; i++)
+            if (atomic_load_explicit(&V.slots[i].state, memory_order_acquire) != S_FREE) {
+                V.dropped_busy++;
+                return -1;
+            }
     for (i = 0; i < V.n; i++) {
         int f = S_FREE;
         if (atomic_compare_exchange_strong_explicit(&V.slots[i].state, &f, S_ARMED, memory_order_acquire, memory_order_relaxed)) {
@@ -203,9 +214,48 @@ static void rows_save(struct vslot *s, const PrspNativeEvent *e)
         }
         memcpy(s->rows + s->rows_n, hdr, 8);
         s->rows_n += 8;
-        for (j = 0; j < length; j += 4)
-            memcpy(s->rows + s->rows_n + j, (const uint8_t *)V.v.rdram + ((a + j) & 0x7ffffc), 4);
+        if (a + length <= 0x800000)
+            memcpy(s->rows + s->rows_n, (const uint8_t *)V.v.rdram + a, length);
+        else
+            for (j = 0; j < length; j += 4)
+                memcpy(s->rows + s->rows_n + j, (const uint8_t *)V.v.rdram + ((a + j) & 0x7ffffc), 4);
         s->rows_n += length;
+    }
+}
+
+/* a command list, copied as it lies in memory: hashing it byte by byte (hle_stream_add) is most of what a capture would cost, so the thread does that (list_stream) */
+static void list_save(struct vslot *s, const PrspNativeEvent *e)
+{
+    const uint32_t *src = e->c & 1 ? V.v.dmem : V.v.rdram, mask = e->c & 1 ? 0x3ff : 0x1fffff;
+    uint32_t w = e->a >> 2, left;
+    if (e->b <= e->a || e->b - e->a > (1u << 20))   /* (as hle_stream_add) */
+        return;
+    left = (e->b - e->a) >> 2;
+    if (reserve((void **)&s->list, &s->list_cap, s->list_n + 4 * (size_t)left, VAL_LIST_MAX)) {
+        s->bad = "the task sends more RDP commands than a capture keeps";
+        return;
+    }
+    while (left) {                                  /* up to where the memory wraps */
+        uint32_t at = w & mask, run = mask + 1 - at;
+        if (run > left)
+            run = left;
+        memcpy((uint8_t *)s->list + s->list_n, src + at, 4 * (size_t)run);
+        s->list_n += 4 * (size_t)run;
+        w += run;
+        left -= run;
+    }
+}
+
+/* (the validator thread) the stream of the saved lists, as hle_stream_add makes it of the lists themselves */
+static void list_stream(struct vslot *s)
+{
+    size_t at;
+    hle_stream_reset(&s->st, s->tg.run);
+    s->st.keep = VAL_STREAM_KEEP;
+    for (at = 0; at < s->list_n; at += 1u << 20) {
+        size_t n = s->list_n - at;
+        PrspNativeEvent e = { PRSP_EV_CMD_END, (uint32_t)at, (uint32_t)(at + (n > 1u << 20 ? 1u << 20 : n)), 0, 0 };
+        hle_stream_add(&s->st, &e, NULL, s->list);
     }
 }
 
@@ -225,7 +275,7 @@ static void v_ev(const PrspNativeEvent *e)
             s->wev[s->n_wev++] = *e;
         break;
     case PRSP_EV_CMD_END:
-        hle_stream_add(&s->st, e, V.v.dmem, V.v.rdram);
+        list_save(s, e);
         break;
     default:
         break;
@@ -254,12 +304,16 @@ void armlet_valid_jit_begin(struct armlet_ctx *c)
     s->n_wr = 0;
     s->wrb_n = 0;
     s->bad = NULL;
-    hle_stream_reset(&s->st, s->tg.run);
-    s->st.keep = VAL_STREAM_KEEP;
+    s->list_n = 0;
     atomic_store_explicit(&s->state, S_CAPTURING, memory_order_relaxed);
     V.cur = s;
     armlet_event_listener = v_ev;
-    prsp_native_record(1);
+    {
+        static int dumps = -1;                      /* (a dump keeps the events' hashes) */
+        if (dumps < 0)
+            dumps = getenv("ARMLET_VALID_DUMP") != NULL;
+        prsp_native_record(dumps ? 1 : PRSP_RECORD_PLAIN);
+    }
     V.capture_ns += now_ns() - t0;
 }
 
@@ -403,6 +457,7 @@ static void replay(struct vslot *s)
     uint64_t c0 = cpu_ns();
 
     memset(&r, 0, sizeof(r));
+    list_stream(s);
     /* the rows, the earliest read last: an address read twice (the task wrote it in between) holds what the task found there first */
     {
         size_t *starts = NULL, n = 0, cap = 0;
@@ -522,11 +577,14 @@ static void *v_main(void *arg)
         for (i = 0; i < V.n; i++)
             if (atomic_load_explicit(&V.slots[i].state, memory_order_acquire) == S_QUEUED && (!best || V.slots[i].seq < best->seq))
                 best = &V.slots[i];
-        if (!best)
+        if (!best) {
+            ucache_flush();                         /* (armlet_valid_kick) */
             continue;
+        }
         atomic_store_explicit(&best->state, S_RUNNING, memory_order_relaxed);
         replay(best);
         atomic_store_explicit(&best->state, S_FREE, memory_order_release);
+        ucache_flush();
     }
     V.thread_cpu_ns = cpu_ns() - c0;
     return NULL;
@@ -565,6 +623,12 @@ int armlet_valid_start(const struct latch_cfg *cfg, val_result_fn fn)
     }
     V.on = 1;
     return 0;
+}
+
+void armlet_valid_kick(void)
+{
+    if (V.on)
+        sem_post(&V.sem);
 }
 
 void armlet_valid_stats(struct val_stats *o)
@@ -614,6 +678,7 @@ void armlet_valid_stop(void)
     for (i = 0; V.slots && i < V.n; i++) {
         free(V.slots[i].rows);
         free(V.slots[i].wev);
+        free(V.slots[i].list);
         free(V.slots[i].st.bytes);
         free(V.slots[i].wr);
         free(V.slots[i].wrb);

@@ -499,7 +499,7 @@ it with that image, and runs its canned tasks as tasks that start with that text
 `loaded_build` takes a latched build before the registered ones; it is not bound to the data image (`armlet_probe_gate` only sees task starts). Registered loaded texts are probed only with `ARMLET_PROBE_FORCE`.
 `ARMLET_PROBE_NONE_X=n` probes a NONE derivation that has at most n unexplained plus missing words (an experiment, never cached). `ARMLET_PROBE_FORCE_SELF=1` (with `ARMLET_PROBE_FORCE`, tests) keeps the registered build's own record among the references: the derivation is EXACT with the registered record, and the probe and the latch test the build that `dbuild_make` makes of it.
 
-**The cache** (`ucache.c`): one file, `armlet-ucode.cache` in the core's user config directory (`ConfigGetUserConfigPath`, so `--configdir` is respected; `$XDG_CONFIG_HOME/mupen64plus` or `~/.config/mupen64plus` when the core does not offer it), or the path of `GfxUcodeCache` / `ARMLET_UCODE_CACHE` (`off` for none). Entries are keyed by (text id, data id) and carry the tool version (the derivation's version, the file format and a checksum of the reference data: a new registered build or a changed derivation retires every entry), the derived record (format 5: the latch state; format 4: F3D records; format 3: F3DEX 1.x records; format 2: with an S2DEX record's dialect table), the verdict and the probe's counts and result, and the latch policy's state (latched / unlatched for good, the strikes, the evidence and distinct fingerprints, the validated command kinds, the real tasks equal and different). Each entry has a CRC-32 and a bad one is ignored; a truncated file keeps the entries before the cut; a damaged header makes the file empty; at most 512 entries (the oldest stored go first); writes go to a temporary file that is renamed over the cache, after merging in what another process wrote since the load; the merge and every store keep an unlatch for good (and the larger strike count) whoever wrote last, so no process can latch a build again that one unlatched. The cache has a mutex of its own: the validator thread stores the latch states while the emulation thread looks entries up (`ucache_get` copies an entry out).
+**The cache** (`ucache.c`): one file, `armlet-ucode.cache` in the core's user config directory (`ConfigGetUserConfigPath`, so `--configdir` is respected; `$XDG_CONFIG_HOME/mupen64plus` or `~/.config/mupen64plus` when the core does not offer it), or the path of `GfxUcodeCache` / `ARMLET_UCODE_CACHE` (`off` for none). Entries are keyed by (text id, data id) and carry the tool version (the derivation's version, the file format, a checksum of the reference data and the core's own build id: a new registered build, a changed derivation or another build of the core retires every entry), the derived record (format 5: the latch state; format 4: F3D records; format 3: F3DEX 1.x records; format 2: with an S2DEX record's dialect table), the verdict and the probe's counts and result, and the latch policy's state (latched / unlatched for good, the strikes, the evidence and distinct fingerprints, the validated command kinds, the real tasks equal and different). Each entry has a CRC-32 and a bad one is ignored; a truncated file keeps the entries before the cut; a damaged header makes the file empty; at most 512 entries (the oldest stored go first); a store only changes the copy in memory, and the validator thread writes the file (a temporary one that is renamed over the cache, after merging in what another process wrote since the load), so the emulation thread never waits for the storage; the merge and every store keep an unlatch for good (and the larger strike count) whoever wrote last, so no process can latch a build again that one unlatched. The cache has a mutex of its own: the validator thread stores the latch states while the emulation thread looks entries up (`ucache_get` copies an entry out). In Joey64 the file is `Mupen64plus/armlet-ucode.cache` in the system directory, beside the pipeline caches. A text met again is looked up by each of its entries' own signature before anything is derived.
 
 ## The background validator and the latch policy
 
@@ -531,10 +531,17 @@ statistics, the probe's load notes). `ARMLET_VALID_DUMP=<dir>` writes a capture 
 when nothing else wants one, which is the spare core when the workers are saturated and the workers' idle time when they are not, and it never takes time from the emulation thread or the video
 plugin. Slots move FREE -> ARMED -> CAPTURING -> QUEUED (emulation thread) -> RUNNING -> FREE (validator) through atomics, a semaphore wakes the thread; the emulation thread never waits for it (but for the front-end lock below).
 The front-ends' static state (the F3DEX2 layout pointer, the loaded-text cache, the F3DEX 1.x profile, the dialect buffers) is shared: a replay holds the **front-end lock**, which the emulation
-thread waits for at most 1 ms in `armlet_hle_run` (a replay is a few hundred us, and a task of a registered or latched build that met one is common: the replay of a loaded text is armed at the end of a task and the next task of the host build follows within a frame; the task goes to the JIT only when the wait times out, counted as "the validator held the front-end lock") and only tries in `armlet_probe_offer` (the derivation and the canned tasks wait for a later
+thread only tries in `armlet_hle_run` (the task then goes to the JIT, counted as "the validator held the front-end lock": the thread is at idle priority, so a wait for it has no bound, and the JIT costs less) and in `armlet_probe_offer` (the derivation and the canned tasks wait for a later
 task). The policy's state is under a mutex of its own, written by the validator thread; the emulation thread reads atomics (`lstate`, the sampling interval, the gate's words). RomClosed /
 PluginShutdown stop the thread first (the replay in progress ends), then the pairs are stored and freed. A ThreadSanitizer build ran Donkey Kong 64 and Ocarina of Time without a report; with the
 replay's lock taken out (test build 444) it reports the race on the F3DEX2 layout pointer.
+
+A capture starts only when **every** slot is free, that is when the thread has nothing to do: captures that wait in the queue latch nothing sooner, and each costs the emulation thread. The JIT's
+event stream is recorded without its hashes (`PRSP_RECORD_PLAIN`), the command lists are copied as they lie in memory, and the thread makes the compared stream of them (`list_stream`).
+`N64_ARMLET_DET=1` (tests) makes the emulation thread wait for each verdict instead, so that every task of a candidate is checked and the choices depend on the task count alone; on a Mali-G57
+device that wait and the hashes took 6 ms of a 14 ms frame for as long as a build was on trial, and some builds stay on trial for a whole play (a NEAR build in a scene with little variety).
+
+**A netplay room** (`N64_NETPLAY` set) has no trials, no validator and no cache: every device makes the same choices because a build is a registered or a known one there, or its tasks stay on the JIT.
 
 **Fingerprint and evidence.** A replay counts the command kinds the build under validation ran (`hle_cmd` in each front-end's loop: the opcode byte, 0 .. 255), the risky paths taken
 (`LATCH_K_CLIP` a triangle went to the clipper, `LATCH_K_LIT` lit vertices, `LATCH_K_LOAD` a G_LOAD_UCODE of another text, `LATCH_K_CULLDL` a G_CULLDL that ended its list) and the
@@ -562,7 +569,8 @@ goes back as for any decline).
 stays registered with its gate shut; a replay never takes it over).
 
 **Sampling.** A latched build's tasks are still validated: one in `sample` (32) runs on the JIT and is captured, the rate halving every `decay` (64) matches down to one in `sample_last` (256). It
-starts at one in 32 again in each session and after a suspension.
+starts at one in 32 again after a suspension. A build latched in an earlier session is sampled at `sample_last` until 192 real tasks were equal over all sessions, then no more; a command kind it
+has not been validated for still goes to the JIT and to the validator.
 
 **Registered builds** (the ucode id is a table entry) are not touched by any of this: with `GfxProbe = on` they run natively from their first task, nothing is derived, probed, validated or
 latched for them (`tools/equiv/check_direct.sh`). Only `ARMLET_PROBE_FORCE` makes them act unknown, for tests.
@@ -581,7 +589,12 @@ so those games wait for Rej as a derivation family, but the probe now sees it).
 Stored by the validator thread at a latch, a suspension and an unlatch, and by the emulation thread when a pair starts (the marker set) and at a clean close, RomClosed or PluginShutdown (the
 evidence and kinds of the session, the marker cleared). **Unclean end:** a pair whose entry still has the marker and was suspended (strikes, not latched) when the next session starts is unlatched
 for good: the session that used it ended without closing the ROM (a crash it may have caused). A pair latched in an earlier session starts native at once with
-its validated kinds, under the gate and the sampling; an unlatch for good is never retried.
+its validated kinds, under the gate and the sampling; an unlatch for good is never retried. An app that the system ends leaves the marker too, so a latched build is only put on trial again after
+four such sessions in a row (`UNCLEAN_MAX`).
+
+**The known microcodes** (`ucode_known.c`, made by `tools/known/make_known.py`): cache entries of long runs with every task checked, built in. A text and data signature found there is latched from
+its first task, without a derivation, canned tasks or sampling, in a netplay room too; its kind gate stays, so a task with a kind the runs did not have goes to the JIT and is validated as ever, and
+a mismatch is a strike as ever. A cache entry of the same key with a strike wins over the built-in one. `ARMLET_KNOWN=0` leaves the table out.
 
 **Limits.** Validation is after the fact: a latched build that is wrong only in a situation that none of the kinds above tells apart from validated ones runs those tasks natively until a sampled
 one shows it, and the output differs meanwhile. Before the data kinds, test build 443 on Super Mario 64 (the clip-flag word of vertices behind the eye) did exactly that; with `LATCH_K_WNEG` the first

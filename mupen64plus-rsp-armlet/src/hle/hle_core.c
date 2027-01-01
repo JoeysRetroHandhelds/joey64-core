@@ -33,6 +33,9 @@
 #include "probe.h"
 #include "native/native.h"
 #include "native/native_internal.h"
+#ifdef JOEY64_INTERP_TRACE
+#include "interp_gen.h"
+#endif
 
 #define SP_STATUS_INTR_BREAK 0x40u
 #define DPC_STATUS_XBUS 0x1u
@@ -1304,7 +1307,15 @@ static int native_run(struct armlet_ctx *c, const struct hle_ucode *uc, int reco
 
 static int hle_run_locked(struct armlet_ctx *c, const struct hle_ucode *uc);
 /* FIXME: Look into making the front-end state thread-local instead. */
-#define FE_WAIT_NS 1000000u
+
+static int interp_worker(void)
+{
+#ifdef JOEY64_INTERP_TRACE
+    return itp_started();
+#else
+    return 0;
+#endif
+}
 
 int armlet_hle_run(struct armlet_ctx *c, const struct armlet_ucode_id *u)
 {
@@ -1312,17 +1323,16 @@ int armlet_hle_run(struct armlet_ctx *c, const struct armlet_ucode_id *u)
     int rc;
     if (!uc || !uc->fam || !uc->fam->run)
         return 0;
-    if (armlet_hle_fe_trylock()) {                  /* the validator is replaying a task through the front-ends (they share their statics): a task of a build that runs natively already waits for the replay to end, up to FE_WAIT_NS (a replay is a few hundred us; the JIT takes about a ms for a task), then goes to the JIT */
+    if (armlet_hle_fe_trylock()) {                  /* the validator is replaying a task through the front-ends (they share their statics): this task goes to the JIT, which costs less than the wait for a thread at idle priority can */
         init_once();
         if (*c->rsp.SP_PC_REG & 0xfff)                  /* (a call that continues a task: not counted as a task) */
             return 0;
         if (MUT(491, 0, 1))                             /* (test builds: runs without the lock; the TSan run must report the race) */
             return hle_run_locked(c, uc);
-        /* Joey64 (2026-12-15): wait for the replay to end, however long, so a native task never falls back to the JIT by
-         * timing (see armlet_probe_gate); N64_ARMLET_DET=0: the old FE_WAIT_NS limit. */
-        if (armlet_det()) {
+        /* Waits only for interpolation's worker, which needs every task's native run (and for tests, N64_ARMLET_DET=1). */
+        if (armlet_det() || interp_worker()) {
             armlet_hle_fe_lock();
-        } else if (MUT(490, armlet_hle_fe_wait(FE_WAIT_NS), -1)) {
+        } else {
             K.tasks++;
             K.declined++;
             K.why = "the validator held the front-end lock";
@@ -1996,17 +2006,6 @@ int armlet_hle_fe_trylock(void)
     return -1;
 }
 void armlet_hle_fe_lock(void) { pthread_mutex_lock(&g_fe); }
-int armlet_hle_fe_wait(unsigned ns)
-{
-    struct timespec ts;
-    if (!g_fe_on)
-        return 0;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    ts.tv_nsec += ns;
-    ts.tv_sec += ts.tv_nsec / 1000000000L;
-    ts.tv_nsec %= 1000000000L;
-    return pthread_mutex_timedlock(&g_fe, &ts) == 0 ? 0 : -1;
-}
 void armlet_hle_fe_unlock(void)
 {
     if (g_fe_on)

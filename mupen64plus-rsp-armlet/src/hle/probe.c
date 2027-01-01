@@ -10,6 +10,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include <inttypes.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -34,11 +35,14 @@
 #include "native/native_internal.h"
 #include "probe_cases.h"
 #include "ucache.h"
+#include "ucode_known.h"
 #include "ucode_live.h"
 #include "validate.h"
 
 #define PAIR_MAX 16
 #define MAX_TASKS 128
+#define KEPT_MATCHES 192        /* a kept build is sampled, at the slowest rate, until this many real tasks were equal over all sessions (the NEAR run's length) */
+#define UNCLEAN_MAX 4           /* a kept build is validated again after this many sessions in a row that did not close the ROM (one of its tasks may have ended them) */
 
 enum { PS_NEW, PS_PROBING, PS_DONE };
 
@@ -73,6 +77,9 @@ struct pair {
     uint64_t t_cand;                    /* when it became a candidate (ns) */
     unsigned stored_strikes, prior_matches, prior_mismatches, prior_numeric;
     int near, open;
+    int known;                          /* from ucode_known.c: proven before, never sampled */
+    int kept;                           /* latched in an earlier session: not sampled any more once it has KEPT_MATCHES */
+    unsigned unclean;
     int loose;                          /* the loose tier (docs/design.md, "The loose tier"): a NONE derivation admitted by the word bound; its cache entries are in the loose section */
     unsigned xreg;                      /* bit DERIVE_REG_* per code region with unexplained or missing words: the region gate (LIGHT: lit tasks never run natively; CLIP: clipped ones) */
     int deflt;                          /* (loose) the default-record arm: a NONE derivation outside the word bound, probed with the family's record as derived */
@@ -94,6 +101,8 @@ static struct {
     struct { uint32_t text, data, len; } note[4];          /* G_LOAD_UCODEs the front-end saw since the last offer (armlet_probe_note_load; a task loads S2DEX and its own text back) */
     unsigned n_note;
     struct latch_cfg lc;                                    /* GfxLatchPolicy */
+    int room;                                               /* a netplay room: no trials and no kept verdicts, so that every device makes the same choices: a build is a registered or a known one, or its tasks stay on the JIT */
+    int known;                                              /* ucode_known.c is used (not with ARMLET_KNOWN=0) */
     int validator;                                          /* the validator thread runs (the latch policy decides; else ARMLET_PROBE_LATCH latches a pass at once) */
     int latch_now, tol, ltrace;
     int loose, loose_force;                                 /* GfxProbe = loose; ARMLET_PROBE_LOOSE_FORCE (tests: every derived build is loose tier) */
@@ -149,9 +158,13 @@ void armlet_probe_init(struct armlet_ctx *c)
     P.force_self = (e = getenv("ARMLET_PROBE_FORCE_SELF")) && *e && *e != '0';         /* tests: a forced (registered) ucode is derived with its own record among the references (its record as registered, EXACT) */
     if (!strcmp(path, "off"))
         path = "";
-    (void)ucache_open(path);
     P.lc = c->cfg.latch;
     P.latch_now = c->cfg.probe_latch;
+    P.known = !((e = getenv("ARMLET_KNOWN")) && *e == '0');
+    P.room = !P.latch_now && (e = getenv("N64_NETPLAY")) && *e;
+    if (P.room)
+        path = "";
+    (void)ucache_open(path);
     P.tol = c->cfg.probe_tol;
     P.loose = c->cfg.probe_loose;
     P.loose_force = c->cfg.probe_loose_force;
@@ -165,10 +178,10 @@ void armlet_probe_init(struct armlet_ctx *c)
     P.loose_words = c->cfg.probe_loose_words;
     P.loose_levels = c->cfg.probe_loose_shade;
     P.ltrace = (e = getenv("ARMLET_LATCH_TRACE")) && *e && *e != '0';
-    if (!P.latch_now)
+    if (!P.latch_now && !P.room)
         P.validator = armlet_valid_start(&P.lc, pol_result) == 0;
     armlet_log(M64MSG_INFO, "probe on: unknown graphics ucodes are derived and probed (cache %s%s%s%s%s)", ucache_path()[0] ? ucache_path() : "off",
-               c->cfg.probe_latch ? ", latching a pass at once (ARMLET_PROBE_LATCH)" : P.validator ? ", latching after background validation" : ", no validator: nothing latches",
+               c->cfg.probe_latch ? ", latching a pass at once (ARMLET_PROBE_LATCH)" : P.validator ? ", latching after background validation" : P.room ? ", a netplay room: only the known ones" : ", no validator: nothing latches",
                c->cfg.probe_force ? ", also the registered ucodes" : "", c->cfg.probe_tol ? ", near-match tolerance" : "", P.loose ? ", the loose tier" : "");
     if (P.loose)
         armlet_log(M64MSG_INFO, "loose tier: a NONE derivation with at most %u unexplained + missing words is probed%s; a latched loose build's shade and vertex colours may differ by %u levels without a strike",
@@ -179,6 +192,13 @@ void armlet_probe_init(struct armlet_ctx *c)
 }
 
 static void store_pol(struct pair *p);
+
+/* stores an entry; the validator thread writes the file */
+static void store(const struct ucache_entry *e)
+{
+    (void)ucache_store(e);
+    armlet_valid_kick();
+}
 
 void armlet_probe_reset(void)
 {
@@ -676,7 +696,7 @@ static void store_entry(struct pair *p, int probe_result, unsigned tier)
     e.xreg = (uint8_t)p->xreg;
     e.uflags = p->deflt ? UC_FL_DEFAULT : 0;
     ucache_from_rec(&e, &p->dr.rec);
-    (void)ucache_store(&e);
+    store(&e);
 }
 
 /* the code regions with unexplained or missing words, as bits (after a derivation) */
@@ -712,6 +732,7 @@ static void store_pol(struct pair *p)
     e.strikes = (uint8_t)(p->ls.strikes > 255 ? 255 : p->ls.strikes);
     e.near = (uint8_t)p->near;
     e.open = (uint8_t)p->open;
+    e.unclean = (uint8_t)(p->open ? p->unclean : 0);
     e.matches = p->prior_matches + p->ls.matches;
     e.mismatches = p->prior_mismatches + p->ls.mismatches;
     e.numeric = p->prior_numeric + p->ls.numeric;
@@ -719,8 +740,10 @@ static void store_pol(struct pair *p)
     e.distinct = p->ls.distinct;
     for (k = 0; k < LATCH_KWORDS && k < 5; k++)
         e.kinds[k] = p->ls.kinds[k];
+    if (p->known && !p->stored_strikes && !p->ls.strikes)
+        return;                                     /* (nothing to add to what is known: new command kinds are validated again in the next session) */
     if ((!p->force || P.force_cache) && !p->experiment)
-        (void)ucache_store(&e);
+        store(&e);
 }
 
 static void gate_publish(struct pair *p)
@@ -728,7 +751,7 @@ static void gate_publish(struct pair *p)
     unsigned k;
     for (k = 0; k < LATCH_KWORDS; k++)
         atomic_store_explicit(&p->gate.kinds[k], p->ls.kinds[k], memory_order_relaxed);
-    atomic_store_explicit(&p->interval, latch_sample_interval(&p->ls, &P.lc), memory_order_relaxed);
+    atomic_store_explicit(&p->interval, p->known || (p->kept && p->prior_matches + p->ls.matches >= KEPT_MATCHES) ? UINT_MAX : p->kept ? P.lc.sample_last : latch_sample_interval(&p->ls, &P.lc), memory_order_relaxed);
     atomic_store_explicit(&p->gate.dead, p->ls.state == LATCH_DEAD, memory_order_release);
     atomic_store_explicit(&p->gate.latched, p->ls.state == LATCH_LATCHED, memory_order_release);
     atomic_store_explicit(&p->lstate, p->ls.state, memory_order_release);
@@ -748,7 +771,7 @@ static void pol_start(struct pair *p, const struct ucache_entry *ce)
         d.latch = UC_LATCH_DEAD;
         d.open = 0;
         if (!p->force || P.force_cache)
-            (void)ucache_store(&d);
+            store(&d);
         snprintf(p->note, sizeof(p->note), "unlatched for good: suspended when an earlier session ended uncleanly");
         armlet_log(M64MSG_WARNING, "latch: ucode %016" PRIx64 " data %016" PRIx64 ": suspended when the last session ended without closing the ROM; unlatched for good", p->tid, p->did);
         return;
@@ -758,7 +781,7 @@ static void pol_start(struct pair *p, const struct ucache_entry *ce)
         armlet_log(M64MSG_INFO, "latch: ucode %016" PRIx64 " data %016" PRIx64 ": unlatched for good in an earlier session (%u strikes); not tried again", p->tid, p->did, ce->strikes);
         return;
     }
-    if (!P.latch_now && !P.validator)
+    if (!P.latch_now && !P.validator && !p->known)
         return;
     if (latch_init(&p->ls, &P.lc, p->near, p->loose, ce ? ce->strikes : 0))
         return;
@@ -791,7 +814,12 @@ static void pol_start(struct pair *p, const struct ucache_entry *ce)
         /* a loose build that was latched when the last session ended without closing the ROM (a crash it may have caused, or a killed run: the two cannot be told apart): a candidate again,
          * it has to earn its evidence once more rather than run at once */
         armlet_log(M64MSG_WARNING, "latch: ucode %016" PRIx64 " data %016" PRIx64 ": a loose build latched when the last session ended uncleanly; validating it again before it runs", p->tid, p->did);
+    } else if (ce && ce->latch == UC_LATCH_LATCHED && ce->open && ce->unclean + 1 >= UNCLEAN_MAX) {
+        armlet_log(M64MSG_WARNING, "latch: ucode %016" PRIx64 " data %016" PRIx64 ": the last %u sessions with this build ended without closing the ROM; validating it again before it runs", p->tid, p->did, ce->unclean + 1u);
+        p->prior_matches = 0;
     } else if (ce && ce->latch == UC_LATCH_LATCHED) {
+        p->kept = !p->known;
+        p->unclean = ce->open ? ce->unclean + 1u : 0;
         p->ls.state = LATCH_LATCHED;                /* (latched in an earlier session: native at once, under the gate and the sampling, which starts again at its first rate) */
         p->ls.evidence = ce->evidence_milli / 1000.0;
         p->ls.distinct = ce->distinct;
@@ -820,7 +848,7 @@ static void pol_start(struct pair *p, const struct ucache_entry *ce)
         armlet_log(M64MSG_INFO, "latch: masks %016" PRIx64 ":%s", p->b->uc.id, m);
     }
     armlet_log(M64MSG_INFO, "latch: ucode %016" PRIx64 " data %016" PRIx64 " \"%s\": %s%s", p->tid, p->did, p->b->name,
-               P.latch_now ? "latched at once (ARMLET_PROBE_LATCH)" : p->ls.state == LATCH_LATCHED ? "latched in an earlier session: native under the gate, sampled" :
+               P.latch_now ? "latched at once (ARMLET_PROBE_LATCH)" : p->known ? "known: native under the gate" : p->ls.state == LATCH_LATCHED ? "latched in an earlier session: native under the gate, sampled" :
                p->near ? "a NEAR candidate: validating real tasks" : "a candidate: validating real tasks", p->deflt ? " (loose tier, default record)" : p->loose ? " (loose tier)" : "");
 }
 
@@ -855,8 +883,10 @@ static void pol_result(void *owner, const struct val_result *r)
     } else if (r->outcome == VAL_IRRELEVANT && p->ls.state == LATCH_LATCHED) {
         p->ls.post++;                               /* (a loaded build's sampling decays on the tasks that did not load it too) */
     }
+    if (ev != LATCH_EV_DEAD && ev != LATCH_EV_LATCH && ev != LATCH_EV_NONE)
+        p->known = p->kept = 0;                     /* (suspended: it has to earn its place again, and is sampled then) */
     gate_publish(p);
-    if (ev != LATCH_EV_NONE)
+    if (ev != LATCH_EV_NONE || (r->outcome == VAL_MATCH && p->ls.state == LATCH_LATCHED && !(p->ls.matches % 32)))
         store_pol(p);
     pthread_mutex_unlock(&l_pl);
 }
@@ -947,6 +977,35 @@ static void read_text(const struct armlet_ctx *c, uint32_t ta, uint32_t *text)
         text[i] = *(const uint32_t *)((const uint8_t *)c->rsp.RDRAM + ((ta + 4 * i) & 0x7ffffc));
 }
 
+/* An entry of this text whose static data signature is this image's, without a derivation (the entry's own record says which bytes of the image matter): a known microcode, or what
+ * earlier sessions stored. A build the cache knows to be wrong is not run because it is known. Returns 0 with *e and the signature. */
+static int find_entry(struct pair *p, const uint8_t *data, unsigned ds, struct ucache_entry *e)
+{
+    struct derive_rec r;
+    struct ucache_entry own;
+    unsigned i;
+    for (i = 0; P.known && i < ucode_known_n; i++) {
+        memcpy(e, ucode_known[i], sizeof(*e));
+        if (e->text_id != p->tid)
+            continue;
+        ucache_to_rec(e, &r);
+        if (data_sig(data, ds, &r, e->family) != e->data_id)
+            continue;
+        if (ucache_get(e->text_id, e->data_id, &own) == 0 && (own.latch == UC_LATCH_DEAD || own.strikes)) {
+            *e = own;
+            return 0;
+        }
+        p->known = 1;
+        return 0;
+    }
+    for (i = 0; ucache_nth(p->tid, i, e) == 0; i++) {
+        ucache_to_rec(e, &r);
+        if (data_sig(data, ds, &r, e->family) == e->data_id)
+            return 0;
+    }
+    return -1;
+}
+
 static void first_sight(struct armlet_ctx *c, struct pair *p, const struct armlet_ucode_id *u, uint64_t did, uint32_t da, unsigned ds)
 {
     uint32_t text[1024], ta = p->ta, i;
@@ -959,6 +1018,31 @@ static void first_sight(struct armlet_ctx *c, struct pair *p, const struct armle
     int derived = 0;
 
     (void)u;
+    if (!ce && !p->force && !P.loose_force) {
+        rd_bytes(c, da, data, ds);
+        if (p->loaded)
+            memset(data, 0, 0x180);
+        if (find_entry(p, data, ds, &ce_copy) == 0) {
+            struct pair *q;
+            ce = &ce_copy;
+            p->sig = 1;
+            p->last_fd = did;
+            p->did = did = ce->data_id;
+            for (q = P.pairs; q < P.pairs + PAIR_MAX; q++)   /* (as below: this image is one of a pair there is) */
+                if (q != p && q->state && !q->loaded && !p->loaded && q->tid == p->tid && q->did == did) {
+                    q->last_fd = p->last_fd;
+                    memset(p, 0, sizeof(*p));
+                    return;
+                }
+        }
+    }
+    if (P.room && !p->known) {
+        p->state = PS_DONE;
+        p->outcome = PROBE_OUT_NO_CANDIDATE;
+        snprintf(p->note, sizeof(p->note), "not a known one: on the JIT in a netplay room");
+        armlet_log(M64MSG_INFO, "probe: ucode %016" PRIx64 " data %016" PRIx64 ": %s", p->tid, p->did, p->note);
+        return;
+    }
     read_text(c, ta, text);
     if (!ce || (p->force && !P.force_cache)) {
         /* not known under the hash of the whole image: derive now (the first pair of a text also tells which bytes of the image matter), and look the pair up again under the static data
@@ -1472,7 +1556,7 @@ bool armlet_probe_gate(struct armlet_ctx *c, const struct armlet_ucode_id *u)
     if (!P.init)
         return true;
     if (P.validator && armlet_det())
-        armlet_valid_drain();                       /* (Joey64: the earlier tasks' results are in before this task's choice) */
+        armlet_valid_drain();                       /* (tests: the earlier tasks' results are in before this task's choice) */
     for (i = 0; i < PAIR_MAX; i++)
         if (P.pairs[i].state && !P.pairs[i].loaded && P.pairs[i].tid == u->id && (P.pairs[i].pol || P.pairs[i].force))
             break;
@@ -1490,10 +1574,8 @@ bool armlet_probe_gate(struct armlet_ctx *c, const struct armlet_ucode_id *u)
         if (st != LATCH_LATCHED)
             return false;                           /* (unlatched for good: the JIT) */
         if (P.validator && ++p->tick >= atomic_load_explicit(&p->interval, memory_order_relaxed)) {
-            /* a latched build's sample: this task runs on the JIT and is validated when the validator has a free slot. Joey64
-             * (2026-12-15): the task goes to the JIT whether or not a slot was free, so which tasks run natively depends only
-             * on the task count, never on the validator's timing (with "no free slot: the next task", the Duo's Sin and
-             * Punishment drifted in 3 of 10 launches; netplay replays must make the same choices). N64_ARMLET_DET=0: as before. */
+            /* a latched build's sample: this task runs on the JIT and is validated, when the validator is idle; else it runs natively and the next one is the sample
+             * (N64_ARMLET_DET=1, tests: to the JIT either way, so which tasks run natively depends only on the task count) */
             if (pol_arm(p, &p->b->uc) == 0 || armlet_det()) {
                 p->tick = 0;
                 return false;
@@ -1505,7 +1587,7 @@ bool armlet_probe_gate(struct armlet_ctx *c, const struct armlet_ucode_id *u)
     if (P.validator && (lp = loaded_pair(LATCH_LATCHED)) != NULL) {
         const struct hle_ucode *h = host_build(u);
         if (h && ++lp->tick >= atomic_load_explicit(&lp->interval, memory_order_relaxed) && (pol_arm(lp, h) == 0 || armlet_det())) {
-            lp->tick = 0;                           /* (Joey64: to the JIT with or without a free slot, as above) */
+            lp->tick = 0;
             return false;
         }
     }
