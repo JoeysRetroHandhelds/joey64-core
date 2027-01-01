@@ -6956,6 +6956,13 @@ static uint64_t loaded_seq;
 static ReplayBatch active;
 static uint32_t active_addr;
 static unsigned slots;                         // refreshes from the picture on screen to the next, as the last interval held
+// One bit per picture for the last eight intervals. Only adjust predictions
+// while both one-VI and two-VI pictures occur at twice the VI rate.
+static uint8_t recent_short, recent_double;
+static bool mixed_cadence()
+{
+	return double_refresh && recent_short && recent_double;
+}
 static bool moved;                             // the VI's origin moved this refresh, by a line for the next field when interlaced
 static CpuDrawing cpu;                         // into the picture on screen, since it was shown
 static unsigned st_pic, st_ahead, st_none, st_locked, st_unready, st_wait_n;
@@ -7022,6 +7029,9 @@ static Vulkan::ImageHandle point(unsigned slot, const ScanoutOptions &opts)
 	int wait_us = wait_budget();
 	if (!lock_in_time(lk, wait_us)) { st_locked++; return {}; }
 	ThreadIndex2 ti;
+	const bool pair_wait = slot == 2 && wait_us > 0 && mixed_cadence();
+	std::chrono::steady_clock::time_point deadline;
+	if (pair_wait) deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(wait_us);
 	bool have = load();
 	// Dev, N64_P2_WAIT_US=<us>: a game that finishes its picture just before a refresh (Mario Kart 64: 0-4 ms) has its first
 	// generated one a moment too late for the slot after it. Wait that long at most, only while its replay is in work.
@@ -7032,9 +7042,31 @@ static Vulkan::ImageHandle point(unsigned slot, const ScanoutOptions &opts)
 		st_held_us += unsigned(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
 		st_held_n++;
 	}
-	if (!have) { st_none++; return {}; }
+	if (!have)
+	{
+		// One spare refresh is already gone. If the next replay hasn't started, request
+		// the three points of a two-VI interval, respecting the existing GPU cap.
+		if (slot == 1 && slots == 2 && mixed_cadence() && !itp_in_work(shown_seq + 1))
+			itp_set_points(std::min(3u, busy_cap));
+		st_none++;
+		return {};
+	}
+	// At a transition from two VIs to one, the next midpoint is already here.
+	// Waiting two refreshes for it would lose it at the upcoming real swap.
+	if (slot == 1 && slots == 4 && active.count == 1 && mixed_cadence())
+		slots = 2;
 	const unsigned per = double_refresh ? 2 : 1;
 	if (last_point < 0 && slots) slots = std::max(slots, (slot / per + 1) * per); // up longer than the one before it
+	// The first replay point wakes load(). If this VI can use both remaining
+	// points, spend only the unused part of this same wait on their arrival.
+	if (pair_wait && slots == 4 && active.count == 3 && active.ready < 3 && itp_in_work(loaded_seq))
+	{
+		const auto seq = loaded_seq;
+		queued_cv.wait_until(lk, deadline, [&] {
+			return loaded_seq != seq || active.ready == 3 || !itp_in_work(seq);
+		});
+		if (loaded_seq != seq || !active.count) return {};
+	}
 	const int due = itp_slot_point(slot, slots, active.count), i = std::min(due, int(active.ready) - 1); // the newest one replayed
 	if (i < due) st_unready++;
 	if (i <= last_point || itp_real_seq_for(active_addr) != loaded_seq) return {};
@@ -7081,6 +7113,8 @@ static bool tick()
 		run_prev = run_now;
 		plan_interval(run_prev);
 		run_now = 1;
+		recent_short = uint8_t((recent_short << 1) | (run_prev == 1));
+		recent_double = uint8_t((recent_double << 1) | (run_prev == 2));
 		slots = run_prev <= 3 ? run_prev * (double_refresh ? 2 : 1) : 0;
 		shown_addr = addr;
 		shown_seq = seq;
@@ -7147,6 +7181,7 @@ static void drop()
 	active.release();
 	fields[0].known = fields[1].known = false;
 	loaded_seq = shown_seq = 0;
+	recent_short = recent_double = 0;
 	shown_addr = active_addr = 0;
 	last_point = -1;
 	cpu.shown();
@@ -7599,6 +7634,7 @@ extern "C" void itp_gpu_append(itp_stream *point, unsigned index, uint64_t seq)
 	if (!to || index >= to->count || index != to->ready) return;
 	std::swap(to->points[index], *point);
 	to->ready = index + 1;
+	if (to == &Ahead::active && index == 2 && to->count == 3) Ahead::queued_cv.notify_all();
 }
 
 extern "C" int itr_on;
