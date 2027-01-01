@@ -158,6 +158,7 @@ public:
 	void set_validation_interface(ValidationInterface *iface);
 
 	bool device_is_supported() const;
+	bool is_second() const { return (flags & COMMAND_PROCESSOR_FLAG_SECOND_BIT) != 0; }
 
 	// Synchronization.
 	void flush();

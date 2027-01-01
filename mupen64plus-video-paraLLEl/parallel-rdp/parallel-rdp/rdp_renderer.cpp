@@ -343,7 +343,9 @@ bool Renderer::init_renderer(const RendererOptions &options)
 		const unsigned grid = caps.max_tiles_x * caps.max_tiles_y;
 		if (div > 1)
 		{
-			if (!options.shaders_only) // these two belong to the renderer that draws
+			// The second processor shares the game's tile settings. It can be
+			// starting on another thread while the game is using them.
+			if (!options.shaders_only && !processor.is_second())
 			{
 				joey_tile_cap_div = div;
 				const char *f = getenv("N64_TILE_FIT");

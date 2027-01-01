@@ -6879,32 +6879,37 @@ static std::condition_variable queued_cv;      // a batch was queued
 static unsigned st_held_us, st_held_n;
 }
 
-static void create()
+// The emulation thread owns the job. While it runs, cp stays empty, so
+// submissions cannot use the second processor's RDRAM or thread index.
+static struct
 {
-	ItpPack::forget();
-	// A real picture still to be shown after a generated one was drawn by the renderer before (a new resolution, with no texture
-	// pack for pack_ends to see): the new one has it at native size only. The generated picture stays until the game's next one.
-	const bool held_real = force_next;
-	force_next = next_point = false;
-	CommandProcessorFlags flags = upscale_flags(active_upscaling) | COMMAND_PROCESSOR_FLAG_SECOND_BIT;
-	if (active_upscaling > 1 && super_sampled_read_back)
-		flags |= COMMAND_PROCESSOR_FLAG_SUPER_SAMPLED_READ_BACK_BIT;
-	if (super_sampled_dither)
-		flags |= COMMAND_PROCESSOR_FLAG_SUPER_SAMPLED_DITHER_BIT;
-	if (!mem)
-	{
-		void *p = nullptr;
-		if (posix_memalign(&p, 65536, 8u << 20) != 0)
-			return;
-		memset(p, 0, 8u << 20);
-		mem = static_cast<uint8_t *>(p);
-	}
+	pthread_t thread;
+	bool running = false;
+	std::atomic<bool> done{false};
+	CommandProcessorFlags flags;
+	unique_ptr<CommandProcessor> result;
+	unsigned frames;
+} rebuild;
+
+static void *build_second(void *)
+{
+	joey_name_thread("j64-rdp-second");
+	ThreadIndex2 ti;
 	joey_ring_thread_index = 1;
-	cp.reset(new CommandProcessor(*device, mem, 0, 8u << 20, 4u << 20, flags));
+	rebuild.result.reset(new CommandProcessor(*device, mem, 0, 8u << 20, 4u << 20, rebuild.flags));
 	joey_ring_thread_index = 0;
+	rebuild.done.store(true, std::memory_order_release);
+	return nullptr;
+}
+
+// Attach the current options and texture pack only on the emulation thread,
+// just before the interpolation worker can see the processor.
+static void attach(bool held_real)
+{
 	if (!cp->device_is_supported())
 	{
 		cp.reset();
+		create_failed = true;
 		log_cb(RETRO_LOG_WARN, "interp: the second parallel-RDP is not supported: no generated frames.\n");
 		return;
 	}
@@ -6920,6 +6925,70 @@ static void create()
 	pending_seq = 0;
 	log_cb(RETRO_LOG_INFO, "interp: second parallel-RDP made (%s)%s.\n", upscale_name(active_upscaling).c_str(),
 	       held_real ? ", the real picture still to be shown dropped" : "");
+}
+
+static void finish_rebuild(bool closing)
+{
+	if (!rebuild.running)
+		return;
+	if (!closing && !rebuild.done.load(std::memory_order_acquire))
+	{
+		++rebuild.frames;
+		return;
+	}
+	pthread_join(rebuild.thread, nullptr);
+	rebuild.running = false;
+	std::lock_guard<std::mutex> lk(mtx);
+	ThreadIndex2 ti;
+	if (closing)
+	{
+		rebuild.result.reset();
+		return;
+	}
+	cp = std::move(rebuild.result);
+	attach(false);
+	log_cb(RETRO_LOG_INFO, "interp: %u refreshes on the game's pictures while rebuilding.\n", rebuild.frames);
+}
+
+static void create(bool replacing)
+{
+	ItpPack::forget();
+	// A real picture still to be shown after a generated one was drawn by the renderer before (a new resolution, with no texture
+	// pack for pack_ends to see): the new one has it at native size only. The generated picture stays until the game's next one.
+	const bool held_real = force_next;
+	force_next = next_point = false;
+	CommandProcessorFlags flags = upscale_flags(active_upscaling) | COMMAND_PROCESSOR_FLAG_SECOND_BIT;
+	if (active_upscaling > 1 && super_sampled_read_back)
+		flags |= COMMAND_PROCESSOR_FLAG_SUPER_SAMPLED_READ_BACK_BIT;
+	if (super_sampled_dither)
+		flags |= COMMAND_PROCESSOR_FLAG_SUPER_SAMPLED_DITHER_BIT;
+	if (!mem)
+	{
+		void *p = nullptr;
+		if (posix_memalign(&p, 65536, 8u << 20) != 0)
+		{
+			create_failed = true;
+			return;
+		}
+		memset(p, 0, 8u << 20);
+		mem = static_cast<uint8_t *>(p);
+	}
+	static const bool async = !getenv("N64_P2_REBUILD") || *getenv("N64_P2_REBUILD") != '0';
+	if (replacing && async)
+	{
+		rebuild.flags = flags;
+		rebuild.frames = 1;
+		rebuild.done.store(false, std::memory_order_relaxed);
+		if (pthread_create(&rebuild.thread, nullptr, build_second, nullptr) == 0)
+		{
+			rebuild.running = true;
+			return;
+		}
+	}
+	joey_ring_thread_index = 1;
+	cp.reset(new CommandProcessor(*device, mem, 0, 8u << 20, 4u << 20, flags));
+	joey_ring_thread_index = 0;
+	attach(held_real);
 }
 
 static void log_stats()
@@ -7195,16 +7264,20 @@ static void drop()
 }
 }
 
-static void ensure_processor()
+static bool ensure_processor()
 {
-	if (unavailable() || (cp && cp_upscale == active_upscaling)) return;
+	if (unavailable() || rebuild.running) return false;
+	if (cp && cp_upscale == active_upscaling) return true;
 	std::lock_guard<std::mutex> lk(mtx);
 	ThreadIndex2 ti;
+	const bool replacing = bool(cp);
 	retire_spare();
 	cp.reset();
 	Ahead::drop_replays();
-	create();
-	create_failed = !cp;
+	create(replacing);
+	if (rebuild.running)
+		Ahead::drop();
+	return bool(cp);
 }
 
 // Emulation thread, before a texture pack ends: the second processor goes with it, its GPU work done first. The next refresh
@@ -7235,21 +7308,6 @@ static int decide()
 	uint32_t origin = *GET_GFX_INFO(VI_ORIGIN_REG) & 0xffffff;
 	bool newimg = origin != last_origin;
 	int mode = 0;
-	if (unavailable())
-		return 0;
-	if (!cp || cp_upscale != active_upscaling)
-	{
-		std::lock_guard<std::mutex> lk(mtx);
-		ThreadIndex2 ti;
-		retire_spare();
-		cp.reset();
-		create();
-		if (!cp)
-		{
-			create_failed = true;
-			return 0;
-		}
-	}
 	if (++st_vis >= 600)
 		log_stats();
 	if (newimg)
@@ -8439,6 +8497,12 @@ static bool ready()
 // [new_picture]: this refresh showed one. True when there is another renderer (or, when none could be made, none) now.
 static bool apply_upscaling_change(bool new_picture)
 {
+#ifdef JOEY64_INTERP_TRACE
+	// Keep drawing at the current size. A later request is still pending
+	// and will use the latest target once both processors are ready.
+	if (Itp::rebuild.running)
+		return false;
+#endif
 	// Bit 3: a frame run ahead of the game's own, which is taken back (set_hidden_frame's [av]).
 	const bool taken_back = (RaNative::cur_av & 8) != 0;
 	const bool here = SwitchWait::point.at(taken_back, new_picture);
@@ -8565,6 +8629,9 @@ static bool close_device()
 
 void deinit()
 {
+#ifdef JOEY64_INTERP_TRACE
+	Itp::finish_rebuild(true);
+#endif
 	AGuard::release_all(); // N64_AGUARD_READ=1's shut pages
 	Smart::deinit();
 	depth_list_tick(true);
@@ -8826,6 +8893,7 @@ void complete_frame()
 	if (TexKeys::enabled)
 		TexKeys::on_frame();
 #ifdef JOEY64_INTERP_TRACE
+	Itp::finish_rebuild(false);
 	ItpPack::release(Itp::cp.get());
 #endif
 
@@ -8933,12 +9001,11 @@ void complete_frame()
 		up2 = up2 << 1 | (Gap::new_up >= 2);
 		Itp::waiting = Itp::double_refresh && Gap::choice.hold && __builtin_popcount(up2) >= 16 ? Itp::waiting + 1 : 0;
 	}
-	const bool itp_can = itp_on && !Itp::unavailable(); // without the second processor: repeats and all as with it off
+	const bool itp_can = itp_on && Itp::ensure_processor(); // fall back to real pictures until the second processor is ready
 	const bool nohold = itp_can && itp_nohold();
 	bool ahead_fresh = true;
 	if (nohold)
 	{
-		Itp::ensure_processor();
 		ahead_fresh = Itp::Ahead::tick();
 	}
 	const int itp_mode = nohold ? 4 : itp_can ? Itp::decide() : 0;
