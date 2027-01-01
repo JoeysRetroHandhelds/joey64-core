@@ -7103,6 +7103,13 @@ static Vulkan::ImageHandle point(unsigned slot, const ScanoutOptions &opts)
 	int wait_us = wait_budget();
 	if (!lock_in_time(lk, wait_us)) { st_locked++; return {}; }
 	ThreadIndex2 ti;
+	// With a 60 fps code the next VI normally brings a real picture. If the
+	// previous replay still owns its memory, waiting to reuse it for the spare
+	// refresh can stall that real picture. Leave the batch for a longer interval.
+	static const bool paired = getenv("N64_INTERP_ONLY120") && *getenv("N64_INTERP_ONLY120") == '1' &&
+	                           getenv("N64_P2_THREAD") && *getenv("N64_P2_THREAD") == '1';
+	if (paired && double_refresh && slots == 2 && slot == 1 && last_tl && !cp->timeline_reached(last_tl))
+		return {};
 	const bool pair_wait = slot == 2 && wait_us > 0 && mixed_cadence();
 	std::chrono::steady_clock::time_point deadline;
 	if (pair_wait) deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(wait_us);
