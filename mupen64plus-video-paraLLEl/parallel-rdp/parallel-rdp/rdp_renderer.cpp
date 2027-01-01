@@ -4404,7 +4404,9 @@ void Renderer::queue_single_fallbacks(Vulkan::CommandBuffer &cmd, bool upscaling
 	}
 	const unsigned snap = caps.no_storage_16bit ? 3 : caps.no_storage_8bit ? 2 :
 	                      caps.supports_small_integer_arithmetic ? 0 : 1;
-	const unsigned modules[] = { single_bank, 7 + snap, 11 + snap };
+	// The 16-bit bank can read setup and texture memory through texel buffers.
+	// Its temporary helper must use the same descriptor types as its parent.
+	const unsigned modules[] = { single_bank == 2 && texel_data ? 15u : single_bank, 7 + snap, 11 + snap };
 	Vulkan::Program *sources[] = { shader_bank->rasterizer, snap_r, snap_p };
 	const char *tags[] = { "joey.single", "joey.single_r", "joey.single_p" };
 	cmd.set_specialization_constant_mask(any_bits ? 0x87 : 7);

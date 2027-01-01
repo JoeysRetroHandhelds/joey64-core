@@ -103,7 +103,7 @@ layout(set = 0, binding = 6, std430) readonly buffer SpanSetups
 #endif
 #include "load_span_setup.h"
 
-#if NO_STORAGE_16BIT
+#if NO_STORAGE_16BIT || TB_TMEM
 #if TB_TMEM
 layout(set = 0, binding = 7) uniform usamplerBuffer tb_tmem;
 #define tmem16_load(inst, i) texelFetch(tb_tmem, int((inst) * 2048u + uint(i))).x

@@ -14,7 +14,8 @@ rdp = here.parent / 'parallel-rdp/parallel-rdp'
 tools = Path(sys.argv[1]) if len(sys.argv) > 1 else sorted(
     Path.home().glob('AppData/Local/Android/Sdk/ndk/*/shader-tools/*'))[-1]
 mask = 0x82683f00
-# single_modules: the banks' rasterizers, then snap.inc's (2x, 4x, 8x). single_any_modules: the banks' rasterizers built for
+# single_modules: the banks' rasterizers, then snap.inc's (2x, 4x, 8x), then the typed 16-bit rasterizer.
+# single_any_modules: the banks' rasterizers built for
 # every other step (any_scale.py), which has no snap programs.
 modules, any_modules = [], []
 snap = (rdp / 'snap.inc').read_text()
@@ -71,13 +72,15 @@ with tempfile.TemporaryDirectory() as tmp:
     site = 'uint static_state_flags = static_state.flags;'
     assert text.count(site) == 1
     h.write_text(text.replace(site, site[:-1] + ' & ~0x%xu;' % mask))
-    for i in range(22):
+    for i in range(23):
         out = work / ('helper%d.spv' % i)
         if i < 7 or i >= 15:
-            k = i if i < 7 else i - 15
+            k = 2 if i == 22 else i if i < 7 else i - 15
             defs = dict(SMALL_TYPES=int(k in (1, 4, 6)), NO_STORAGE_8BIT=int(k >= 2),
                         NO_STORAGE_16BIT=int(k >= 3), TB=int(k >= 5), TB_TMEM=int(k >= 5))
-            if i >= 15:
+            if i == 22:
+                defs.update(TB=1, TB_TMEM=1)
+            elif i >= 15:
                 defs['SCALE_ANY'] = 1
             subprocess.run([tools/'glslc', '--target-env=vulkan1.1', '-O', '-fshader-stage=compute',
                             *['-D%s=%d' % x for x in defs.items()], work/'rasterizer.comp', '-o', out], check=True)
@@ -87,7 +90,7 @@ with tempfile.TemporaryDirectory() as tmp:
         data = out.read_bytes()
         if len(sys.argv) > 2:
             (Path(sys.argv[2])/out.name).write_bytes(data)
-        (modules if i < 15 else any_modules).append(data)
+        (any_modules if 15 <= i < 22 else modules).append(data)
 
 js = ("const z=require('zlib');process.stdout.write(z.zstdCompressSync(require('fs').readFileSync(0),"
       "{params:{[z.constants.ZSTD_c_compressionLevel]:19}}))")

@@ -76,6 +76,9 @@
 	atomicAnd(arr[uint(i) >> 2u], ~(0xffu << store_u8_shift_)); \
 	atomicOr(arr[uint(i) >> 2u], (uint(v) & 0xffu) << store_u8_shift_); \
 } while (false)
+// Halfwords of a packed word, element 0 in the low bits.
+#define unpack_mem_u16(w, i) int((uint(w) >> (16u * uint(i))) & 0xffffu)
+#define unpack_mem_i16(w, i) bitfieldExtract(int(w), 16 * int(i), 16)
 #if NO_STORAGE_16BIT
 // Halfword i of a uint array (element 0 in the low bits). Stores replace the
 // lane atomically: the other half may be a pixel another invocation writes.
@@ -90,9 +93,6 @@
 		atomicXor(arr[uint(i) >> 1u], store_u16_diff_ << store_u16_shift_); \
 } while (false)
 #define set_u16_in_u32(arr, i) atomicOr(arr[uint(i) >> 1u], 0xffffu << ((uint(i) & 1u) * 16u))
-// Halfwords of a packed word, element 0 in the low bits.
-#define unpack_mem_u16(w, i) int((uint(w) >> (16u * uint(i))) & 0xffffu)
-#define unpack_mem_i16(w, i) bitfieldExtract(int(w), 16 * int(i), 16)
 // Hidden RDRAM and coverage: one 32-bit element per entry.
 #define mem_hidden uint
 #define mem_cov uint

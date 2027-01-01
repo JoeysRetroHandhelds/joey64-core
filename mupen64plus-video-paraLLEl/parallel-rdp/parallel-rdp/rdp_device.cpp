@@ -26,6 +26,7 @@
 #include "rdp_window.hpp"
 #include "rdp_common.hpp"
 #include <chrono>
+#include <cstring>
 #include <algorithm>
 #include <atomic>
 #include <stdlib.h>
@@ -449,20 +450,51 @@ void CommandProcessor::init_renderer()
 		}
 		LOGI("native blend %s sg=%d mode %d\n", d ? "ready" : "failed", int(sg), nb_mode);
 	}
-	// Joey64 DEV N64_RDP_TEXEL_DATA=1 (Adreno 610/613): the rasterizer reads its setup data through typed texel buffers,
-	// four words a fetch (joey/texel_data.inc). Only where the 32-bit storage fallback runs. Off unless set.
+	// Read setup data four words at a time and texture memory a halfword at a time.
+	// The shader must match the output buffers, including the width of the coverage elements.
 	if (Renderer::texel_data_wanted())
 	{
-		bool on = false;
-		if (no_storage_16bit)
+		const auto &gpu = device.get_gpu_properties();
+		const int model = gpu.vendorID == 0x5143 ? joey_adreno_model(gpu.deviceName) : 0;
+		const char *setting = getenv("N64_RDP_TYPED16");
+		const bool bundled = std::strstr(gpu.deviceName, "Turnip") &&
+		                     std::strstr(device.get_device_features().vk12_props.driverInfo, "git-ours");
+		const bool automatic = (factor.x == 4 && (model == 722 || model == 735)) ||
+		                       (factor.x == 2 && model == 710);
+		const bool trial = (factor.x == 4 && model == 740) || (factor.x == 2 && model == 650);
+		const bool use16 = group == 2 && !factor.any() && bundled &&
+		                   (setting && *setting ? *setting == '1' && (automatic || trial) : automatic);
+		auto texel_layout = [&]() {
+			auto tl = shader_bank->rasterizer->get_shader(Vulkan::ShaderStage::Compute)->get_layout();
+			tl.sets[0].storage_buffer_mask &= ~Renderer::TexelDataMask;
+			tl.sets[0].sampled_texel_buffer_mask |= Renderer::TexelDataMask;
+			return tl;
+		};
+		if (use16)
 		{
+			bool typed16 = false;
+#include "../../joey/typed16.inc"
+			auto tl = texel_layout();
+			std::vector<uint32_t> code(typed16_size / sizeof(uint32_t));
+			if (ZSTD_decompress(code.data(), typed16_size, typed16_packed, sizeof(typed16_packed)) == typed16_size)
+			{
+				auto *r = device.request_program(code.data(), typed16_size, &tl);
+				if (r && r->get_shader(Vulkan::ShaderStage::Compute)->get_module() && renderer.init_texel_data())
+				{
+					shader_bank->rasterizer = r;
+					typed16 = true;
+				}
+			}
+			LOGI("texel data: 16-bit rasterizer %s\n", typed16 ? "on" : "failed, storage buffers kept");
+		}
+		else if (no_storage_16bit)
+		{
+			bool on = false;
+			auto tl = texel_layout();
 #include "../../joey/texel_data.inc"
 			auto &f = device.get_device_features();
 			const char *e = getenv("N64_RDP_SMALL_ARITH");
 			const bool small = e && e[0] == '1' && f.enabled_features.shaderInt16 && f.vk12_features.shaderInt8;
-			auto tl = shader_bank->rasterizer->get_shader(Vulkan::ShaderStage::Compute)->get_layout();
-			tl.sets[0].storage_buffer_mask &= ~Renderer::TexelDataMask;
-			tl.sets[0].sampled_texel_buffer_mask |= Renderer::TexelDataMask;
 			auto *r = small ? bank_device.request_extra(AnyExtra::TexelRasterizer1, td_rasterizer_spirv_st1, sizeof(td_rasterizer_spirv_st1), &tl)
 			                : bank_device.request_extra(AnyExtra::TexelRasterizer0, td_rasterizer_spirv_st0, sizeof(td_rasterizer_spirv_st0), &tl);
 			if (r && renderer.init_texel_data())
