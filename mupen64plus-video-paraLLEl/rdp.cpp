@@ -6874,6 +6874,7 @@ static bool unavailable() { return create_failed; }
 static unsigned st_vis, st_new, st_shown, st_forced, st_late, st_short, st_busy, st_repeat;
 namespace Ahead
 {
+static std::atomic<bool> audio_low{false};
 static std::condition_variable queued_cv;      // a batch was queued
 static unsigned st_held_us, st_held_n;
 }
@@ -7107,8 +7108,13 @@ static Vulkan::ImageHandle point(unsigned slot, const ScanoutOptions &opts)
 	// refresh can stall that real picture. Leave the batch for a longer interval.
 	static const bool paired = getenv("N64_INTERP_ONLY120") && *getenv("N64_INTERP_ONLY120") == '1' &&
 	                           getenv("N64_P2_THREAD") && *getenv("N64_P2_THREAD") == '1';
-	if (paired && double_refresh && slots == 2 && slot == 1 && last_tl && !cp->timeline_reached(last_tl))
-		return {};
+	if (paired && double_refresh && slots == 2 && slot == 1)
+	{
+		// Spend the remaining audio on the real picture if the ring is already low.
+		if (audio_low.exchange(false, std::memory_order_relaxed) ||
+		    (last_tl && !cp->timeline_reached(last_tl)))
+			return {};
+	}
 	const bool pair_wait = slot == 2 && wait_us > 0 && mixed_cadence();
 	std::chrono::steady_clock::time_point deadline;
 	if (pair_wait) deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(wait_us);
@@ -9637,7 +9643,11 @@ void parallel_audio_buffer_status(bool active, unsigned occupancy, bool underrun
 {
 	// Held until the next frame start takes it: a game that draws every second refresh can have its audio run dry
 	// only in the refresh before the one its frames start in (MK64).
-	if (active && (occupancy <= 33 || underrun_likely))
+	const bool low = active && (occupancy <= 33 || underrun_likely);
+#ifdef JOEY64_INTERP_TRACE
+	RDP::Itp::Ahead::audio_low.store(low, std::memory_order_relaxed);
+#endif
+	if (low)
 		RDP::FSkip::behind.store(true, std::memory_order_relaxed);
 	RDP::FSkip::d_cb_calls++;
 	if (active) RDP::FSkip::d_cb_active++;
