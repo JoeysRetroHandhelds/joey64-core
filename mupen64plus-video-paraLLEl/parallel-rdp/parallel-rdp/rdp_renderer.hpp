@@ -155,6 +155,7 @@ public:
 	// N64_RDP_NATIVE_BLEND=4: the bank keeps its programs; these run only for a pass with a primitive the blend shortcuts
 	// take, and for raster states marked for the strip shortcuts.
 	void init_group(Vulkan::Program *program);
+	void init_pack(int module);
 	void init_fine_blend(bool small_depth);
 	void set_native_programs(Vulkan::Program *raster, Vulkan::Program *depth) { native_raster = raster; native_depth = depth; }
 	void set_shader_bank(const ShaderBank *bank);
@@ -332,6 +333,21 @@ private:
 	bool native_strip = false;
 	bool native_math = false;
 	Vulkan::Program *native_raster = nullptr;
+	// Packed shading (pack.inc): eight covered 4x2 blocks a workgroup at 1x, on the Adreno 610 and 613.
+	static constexpr VkDeviceSize PackRecordBytes = 64; // a tile record has at most eight blocks of 8 bytes
+	static constexpr VkDeviceSize PackPlainArgs = 16 * Limits::MaxStaticRasterizationStates;
+	Vulkan::Program *pack_args = nullptr, *pack_blocks = nullptr, *pack_raster = nullptr;
+	Vulkan::BufferHandle pack_groups, pack_list, pack_report;
+	// The GPU's choices come back some passes later: a state it left plain isn't listed for its next PackSkip uses.
+	static constexpr unsigned PackReports = 32, PackSkip = 32;
+	uint64_t pack_asked[PackReports][Limits::MaxStaticRasterizationStates] = {};
+	unsigned pack_report_index = 0;
+	std::unordered_map<uint64_t, unsigned> pack_skip;
+	void read_pack_report();
+	unsigned pack_min = 0, pack_limit = 80, pack_every = 3000, pack_seen[4] = {};
+	void set_raster_state_constants(Vulkan::CommandBuffer &cmd, const StaticRasterizationState &state);
+	uint64_t prepare_pack(Vulkan::CommandBuffer &cmd);
+	void dispatch_pack(Vulkan::CommandBuffer &cmd, unsigned i);
 	Vulkan::Program *native_depth = nullptr;
 	uint32_t native_prims = 0; // in the pass being recorded
 	// N64_RDP_SIMPLE_BLEND_AT, above 1x: shaders/simple_blend.h's path for the simple blends.

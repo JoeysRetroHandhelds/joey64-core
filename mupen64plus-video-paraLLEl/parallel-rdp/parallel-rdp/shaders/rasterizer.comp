@@ -308,10 +308,29 @@ layout(set = 0, binding = 12, std430) writeonly buffer Coverage
 } coverage;
 #endif
 
+#if PACK_BLOCKS
+// Joey64 (joey/pack.py): this raster state's covered 4x2 blocks (slot and position; tile x, tile y and primitive), and
+// each state's number of them in .w.
+layout(set = 1, binding = 0, std430) readonly buffer PackedBlocks
+{
+    uvec2 elems[];
+} packed_blocks;
+
+layout(set = 1, binding = 1, std430) readonly buffer PackedGroups
+{
+    uvec4 elems[];
+} packed_groups;
+
+layout(push_constant, std430) uniform Registers
+{
+    uint state;
+} registers;
+#else
 layout(set = 1, binding = 0, std430) readonly buffer TileWorkList
 {
     uvec4 elems[];
 } tile_work_list;
+#endif
 
 #if QUAD_SHADE
 // This raster state's entry of the indirect dispatch buffer: .x = its work items (the dispatch is a quarter of it).
@@ -469,6 +488,18 @@ void main()
     shade_and_store(x + 1, y, base + uint(ly * 8 + lx + 1), work.w, qs);
     shade_and_store(x, y + 1, base + uint((ly + 1) * 8 + lx), work.w, qs);
     shade_and_store(x + 1, y + 1, base + uint((ly + 1) * 8 + lx + 1), work.w, qs);
+}
+#elif PACK_BLOCKS
+void main()
+{
+    uint block = gl_WorkGroupID.x * 8u + (gl_LocalInvocationIndex >> 3u);
+    if (block >= packed_groups.elems[registers.state].w)
+        return;
+    uvec2 b = packed_blocks.elems[block];
+    uint x = (b.x & 7u) + (gl_LocalInvocationIndex & 3u);
+    uint y = ((b.x >> 3u) & 7u) + ((gl_LocalInvocationIndex >> 2u) & 1u);
+    shade_and_store(int((b.y & 0x7ffu) * 8u + x), int(((b.y >> 11u) & 0x7ffu) * 8u + y),
+                    (b.x & ~63u) + y * 8u + x, b.y >> 22u);
 }
 #else
 void main()

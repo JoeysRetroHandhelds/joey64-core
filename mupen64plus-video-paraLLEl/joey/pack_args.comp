@@ -1,0 +1,27 @@
+#version 450
+// Dispatch sizes for packed shading (joey/pack.py): 64 raster states' packed ones, then their plain ones (a group a tile).
+// Limit 0: one lane a tile record of each state, for the list step, and the counts cleared. Then a state is packed where
+// its covered blocks fill less than limit % of the groups its tiles with any coverage take. The other size becomes 0.
+// Joey64 is GPL-3.0-or-later.
+layout(local_size_x = 64) in; // Limits::MaxStaticRasterizationStates
+layout(set = 0, binding = 0, std430) readonly buffer Records { uvec4 elems[]; } records;
+layout(set = 0, binding = 1, std430) buffer Groups { uvec4 elems[]; } groups;
+layout(set = 0, binding = 2, std430) writeonly buffer Report { uint elems[]; } report; // 1 packed, 2 not worth it
+layout(push_constant, std430) uniform Registers { uint limit, first; } registers;
+
+void main()
+{
+    uint i = gl_LocalInvocationIndex;
+    if (registers.limit == 0u)
+    {
+        groups.elems[i] = uvec4((records.elems[i].x + 63u) >> 6u, 1u, 1u, 0u);
+        groups.elems[64u + i] = uvec4(records.elems[i].x, 1u, 1u, 0u);
+        return;
+    }
+    uint full = (groups.elems[i].w + 7u) >> 3u;
+    bool pack = full == 0u || full * 100u < groups.elems[64u + i].w * registers.limit;
+    groups.elems[i].x = pack ? full : 0u;
+    if (pack)
+        groups.elems[64u + i].x = 0u;
+    report.elems[registers.first + i] = pack ? 1u : 2u;
+}
