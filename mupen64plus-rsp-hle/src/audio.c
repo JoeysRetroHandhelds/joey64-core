@@ -25,6 +25,10 @@
 
 #include "arithmetics.h"
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 const int16_t RESAMPLE_LUT[64 * 4] = {
     (int16_t)0x0c39, (int16_t)0x66ad, (int16_t)0x0d46, (int16_t)0xffdf,
     (int16_t)0x0b39, (int16_t)0x6696, (int16_t)0x0e5f, (int16_t)0xffd8,
@@ -118,6 +122,30 @@ void adpcm_compute_residuals(int16_t* dst, const int16_t* src,
     size_t i;
 
     assert(count <= 8);
+
+#if defined(__aarch64__)
+    if (count == 8) {
+        /* All eight predictions use the original residuals. Shifting the
+         * second predictor one lane per input supplies the reversed dot
+         * products, with zeros in lanes that have no earlier samples. */
+        int16x8_t input = vld1q_s16(src);
+        int16x8_t first = vld1q_s16(book1);
+        int16x8_t coeff = vld1q_s16(book2);
+        int32x4_t lo = vshll_n_s16(vget_low_s16(input), 11);
+        int32x4_t hi = vshll_high_n_s16(input, 11);
+        lo = vmlal_n_s16(lo, vget_low_s16(first), l1);
+        hi = vmlal_high_n_s16(hi, first, l1);
+        lo = vmlal_n_s16(lo, vget_low_s16(coeff), l2);
+        hi = vmlal_high_n_s16(hi, coeff, l2);
+        for (i = 0; i < 7; ++i) {
+            coeff = vextq_s16(vdupq_n_s16(0), coeff, 7);
+            lo = vmlal_n_s16(lo, vget_low_s16(coeff), src[i]);
+            hi = vmlal_high_n_s16(hi, coeff, src[i]);
+        }
+        vst1q_s16(dst, vqshrn_high_n_s32(vqshrn_n_s32(lo, 11), hi, 11));
+        return;
+    }
+#endif
 
     for(i = 0; i < count; ++i) {
         int32_t accu = (int32_t)src[i] << 11;
