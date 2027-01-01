@@ -139,6 +139,7 @@ static unsigned w_prev_nclip, w_clip;
 static const struct rec *w_cur_rec;
 static int path_enabled;
 static int path_lock;
+static int replay_culls, path_trace;
 static unsigned path_locked;
 static struct slot *path_replay;
 static unsigned path_at, path_changed, path_point;
@@ -416,8 +417,12 @@ void itp_init(void)
     if (!e || e[0] != '1')
         return;
     g_ident = (e = getenv("N64_INTERP_IDENT")) && e[0] == '1';
-    path_enabled = getenv("N64_INTERP_CONTROL") && getenv("N64_P2_PATH_TRACE");
-    path_lock = path_enabled && !g_ident && getenv("N64_P2_CULL_CURRENT") && getenv("N64_P2_FRACTION");
+    path_trace = getenv("N64_INTERP_CONTROL") && getenv("N64_P2_PATH_TRACE");
+    path_lock = path_trace && !g_ident && getenv("N64_P2_CULL_CURRENT") && getenv("N64_P2_FRACTION");
+    /* Identity and the camera-only diagnostic must replay their original paths. */
+    e = getenv("N64_INTERP_CONTROL") ? getenv("N64_P2_REPLAY_CULLS") : NULL;
+    replay_culls = !g_ident && !path_lock && (!e || *e != '0');
+    path_enabled = replay_culls || path_trace;
     if (g_ident)
         g_t = 1.0;
     for (i = 0; i < NSLOT; i++)
@@ -2548,17 +2553,18 @@ unsigned itp_path_event(void *dx, uint32_t pc, unsigned depth, unsigned taken)
     const struct path_step *p = path_replay->path + at;
     /* Only shadow display-list visibility. Never force depth branches or
        use a decision from a different command or vertex sequence. */
-    if (path_lock && probe_current && !w_diverged && path_replay->path_n <= ITP_PATH_LIMIT &&
+    if ((replay_culls || (path_lock && probe_current)) && !w_diverged && path_replay->path_n <= ITP_PATH_LIMIT &&
         !depth && !p->depth && p->pc == pc && p->vertices == w_k && p->taken != taken) {
         ++path_locked;
         return p->taken;
     }
     if (p->pc != pc || p->depth != depth || p->vertices != w_k || p->taken != taken) {
         path_changed = at + 1;
-        armlet_log(ITP_INFO, "interp: path job=%llu point=%u ordinal=%u aligned=%u depth=%u real=%u replay=%u vertices=%u prior_miss=%u",
-                   (unsigned long long)atomic_load(&s_jobs), path_point, at,
-                   (unsigned)(p->pc == pc && p->depth == depth && p->vertices == w_k),
-                   depth, p->taken, taken, w_k, !!w_diverged);
+        if (path_trace)
+            armlet_log(ITP_INFO, "interp: path job=%llu point=%u ordinal=%u aligned=%u depth=%u real=%u replay=%u vertices=%u prior_miss=%u",
+                       (unsigned long long)atomic_load(&s_jobs), path_point, at,
+                       (unsigned)(p->pc == pc && p->depth == depth && p->vertices == w_k),
+                       depth, p->taken, taken, w_k, !!w_diverged);
     }
     return taken;
 }
@@ -2801,12 +2807,13 @@ static int replay_point(struct slot *s, unsigned index, unsigned count)
         itp_shadow_dx = NULL;
         path_replay = NULL;
         if (path_locked) {
-            armlet_log(ITP_INFO, "interp: visibility job=%llu seq=%llu point=%u locks=%u aligned=%u",
-                       (unsigned long long)atomic_load(&s_jobs), (unsigned long long)s->seq, index, path_locked,
-                       (unsigned)(!path_changed && path_at == s->path_n && !w_diverged && w_k == w_cur_n));
+            if (path_trace)
+                armlet_log(ITP_INFO, "interp: visibility job=%llu seq=%llu point=%u locks=%u aligned=%u",
+                           (unsigned long long)atomic_load(&s_jobs), (unsigned long long)s->seq, index, path_locked,
+                           (unsigned)(!path_changed && path_at == s->path_n && !w_diverged && w_k == w_cur_n));
             if (path_changed || path_at != s->path_n) w_diverged = 1;
         }
-        if (path_enabled && (path_changed || w_diverged || w_k != w_cur_n ||
+        if (path_trace && (path_changed || w_diverged || w_k != w_cur_n ||
                              s->path_n != path_at || s->path_n > ITP_PATH_LIMIT || path_at > ITP_PATH_LIMIT))
             armlet_log(ITP_INFO,"interp: pathcheck job=%llu point=%u expected=%u seen=%u change=%u",
                        (unsigned long long)atomic_load(&s_jobs), index, s->path_n, path_at, path_changed);
