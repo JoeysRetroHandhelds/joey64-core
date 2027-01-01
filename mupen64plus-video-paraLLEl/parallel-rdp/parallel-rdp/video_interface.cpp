@@ -759,6 +759,11 @@ Vulkan::ImageHandle VideoInterface::vram_fetch_stage(const Registers &regs, Upsc
 		scanout_memory_range(offset, length);
 		// scanout_memory_range gives bytes; the update counts pixels (passing bytes updated, and with paging mapped, 2-4x the scanout).
 		renderer->submit_update_upscaled_domain_external(*async_cmd, offset, length >> pixel_size_log2, pixel_size_log2);
+		if (renderer->hold_upscale_picture())
+		{
+			device->submit(async_cmd);
+			return {};
+		}
 		async_cmd->barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
 		                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
 	}
@@ -1606,6 +1611,32 @@ void VideoInterface::end_vi_register_per_scanline()
 	per_line_state.ended = true;
 }
 
+void VideoInterface::discard_scanout()
+{
+	// The VI advanced even though the previous picture stays on screen.
+	// The scale shader seeds its dither from this counter.
+	++frame_count;
+	image_pool = {};
+	prev_blend_image.reset();
+	clear_per_scanline_state();
+}
+
+Vulkan::ImageHandle VideoInterface::repeat_scanout(VkImageLayout target_layout)
+{
+	if (prev_scanout_image && prev_image_layout != target_layout)
+	{
+		auto cmd = device->request_command_buffer();
+		cmd->image_barrier(*prev_scanout_image, prev_image_layout, target_layout,
+		                   layout_to_stage(prev_image_layout), 0,
+		                   layout_to_stage(target_layout), layout_to_access(target_layout));
+		if (prev_blend_image.get() == prev_scanout_image.get())
+			prev_blend_layout = target_layout;
+		prev_image_layout = target_layout;
+		device->submit(cmd);
+	}
+	return prev_scanout_image;
+}
+
 Vulkan::ImageHandle VideoInterface::scanout(VkImageLayout target_layout, const ScanoutOptions &options, Upscale scale)
 {
 	// A step halves the picture, so an odd factor (3x) has none.
@@ -1679,19 +1710,7 @@ Vulkan::ImageHandle VideoInterface::scanout(VkImageLayout target_layout, const S
 		// and games which legitimately render invalid frames for long stretches where a black screen is expected.
 		if (options.persist_frame_on_invalid_input && (frame_count - last_valid_frame_count < 4))
 		{
-			scanout = prev_scanout_image;
-
-			if (scanout && prev_image_layout != target_layout)
-			{
-				auto cmd = device->request_command_buffer();
-				cmd->image_barrier(*scanout, prev_image_layout, target_layout,
-				                   layout_to_stage(prev_image_layout), 0,
-				                   layout_to_stage(target_layout), layout_to_access(target_layout));
-				if (prev_blend_image.get() == scanout.get())
-					prev_blend_layout = target_layout;
-				prev_image_layout = target_layout;
-				device->submit(cmd);
-			}
+			scanout = repeat_scanout(target_layout);
 		}
 		else
 		{
@@ -1764,6 +1783,8 @@ Vulkan::ImageHandle VideoInterface::scanout(VkImageLayout target_layout, const S
 	}
 	if (!degenerate)
 		vram_image = vram_fetch_stage(regs, scale, direct, dither, dither_here);
+	if (renderer->hold_upscale_picture())
+		return {};
 
 	auto cmd = device->request_command_buffer();
 

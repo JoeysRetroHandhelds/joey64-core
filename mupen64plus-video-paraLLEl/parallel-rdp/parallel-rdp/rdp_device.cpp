@@ -2484,7 +2484,21 @@ Vulkan::ImageHandle CommandProcessor::scanout(const ScanoutOptions &opts, VkImag
 	}
 	renderer.unlock_command_processing();
 
-	auto scanout = vi.scanout(target_layout, opts, renderer.get_upscale());
+	Vulkan::ImageHandle scanout;
+	if (!renderer.hold_upscale_picture())
+		scanout = vi.scanout(target_layout, opts, renderer.get_upscale());
+	// VI fetch can itself be the first use of a new page.
+	if (renderer.hold_upscale_picture())
+	{
+		// The command ring is drained. Waiting inside a draw would wait on its own open command buffer.
+		vi.discard_scanout();
+		if (renderer.reclaim_upscale_memory())
+			device.wait_idle();
+		renderer.lock_command_processing();
+		renderer.retry_upscale_growth();
+		renderer.unlock_command_processing();
+		scanout = vi.repeat_scanout(target_layout);
+	}
 	if (scanout)
 		renderer.single_scanout();
 	return scanout;

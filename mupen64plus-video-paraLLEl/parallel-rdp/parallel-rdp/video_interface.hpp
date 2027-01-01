@@ -111,6 +111,8 @@ public:
 	void set_shader_bank(const ShaderBank *bank);
 	// Called after each Device::next_frame_context().
 	void begin_frame_context();
+	void discard_scanout();
+	Vulkan::ImageHandle repeat_scanout(VkImageLayout target_layout);
 
 	enum PerScanlineRegisterBits
 	{
