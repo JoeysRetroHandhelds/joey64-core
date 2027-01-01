@@ -2528,6 +2528,7 @@ Vulkan::ImageHandle CommandProcessor::scanout(const ScanoutOptions &opts, VkImag
 	// Block idle callbacks triggering while we're doing this.
 	renderer.lock_command_processing();
 	{
+		renderer.tick_upscale_growth();
 		renderer.flush_and_signal_all();
 		if (!is_host_coherent)
 		{

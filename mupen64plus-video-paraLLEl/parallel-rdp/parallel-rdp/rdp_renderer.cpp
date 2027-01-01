@@ -1219,9 +1219,7 @@ bool Renderer::init_internal_upscaling_factor(const RendererOptions &options)
 	use_planes = factor > 1 && !caps.scale.any() && use_sample_planes(device->get_gpu_properties().deviceName);
 	caps.super_sample_readback = options.super_sampled_readback;
 	caps.super_sample_readback_dither = options.super_sampled_readback_dither;
-	joey_up_retry = 0;
-	joey_up_cooldown = 0;
-	joey_up_refilled = false;
+	upscale_growth = {};
 	// Dev: refuse the first N growth allocations, leaving startup allocations alone.
 	const char *fail = getenv("N64_UPSCALE_FAIL_GROW");
 	joey_up_test_failures = fail ? unsigned(std::max(0, atoi(fail))) : 0;
@@ -1391,7 +1389,7 @@ bool Renderer::joey_up_create(uint32_t cap)
 // page the next slot. CPU side only: joey_upscale_flush puts it on the GPU.
 void Renderer::joey_upscale_map(uint32_t addr, uint32_t bytes)
 {
-	if (!upscaling_multisampled_rdram || bytes == 0 || joey_up_pages == 0 || joey_up_retry)
+	if (!upscaling_multisampled_rdram || bytes == 0 || joey_up_pages == 0 || upscale_growth.pending())
 		return;
 	const uint32_t first = (addr & (rdram_size - 1)) / JoeyUpPage;
 	const uint32_t last = uint32_t(((addr & (rdram_size - 1)) + uint64_t(bytes) - 1) / JoeyUpPage);
@@ -1402,6 +1400,8 @@ void Renderer::joey_upscale_map(uint32_t addr, uint32_t bytes)
 		const uint32_t page = (first + i) % joey_up_pages;
 		if (joey_up_header[1 + page] != 0)
 			continue;
+		if (joey_up_used >= joey_up_cap && upscale_growth.deferred())
+			continue; // Unmapped pages already point at the shared scratch slot.
 		if (joey_up_used >= joey_up_cap_max)
 		{
 			// Only when nearly all of RDRAM is drawn upscaled under a small storage buffer range: the page shares the
@@ -1434,7 +1434,7 @@ void Renderer::joey_upscale_flush(Vulkan::CommandBuffer &cmd, uint32_t retry)
 		Vulkan::BufferHandle old_color = upscaling_multisampled_rdram;
 		Vulkan::BufferHandle old_hidden = upscaling_multisampled_hidden_rdram;
 		const uint32_t needed = retry ? retry : joey_up_used;
-		const uint32_t new_cap = (retry || joey_up_cooldown) ? needed :
+		const uint32_t new_cap = (retry || upscale_growth.recovering()) ? needed :
 		                         std::min(joey_up_cap_max, std::max(old_cap * 2, needed));
 		auto grow = [&](uint32_t slots) {
 			if (joey_up_test_failures)
@@ -1452,17 +1452,10 @@ void Renderer::joey_upscale_flush(Vulkan::CommandBuffer &cmd, uint32_t retry)
 		};
 		if (!grow(new_cap) && (needed == new_cap || !grow(needed)))
 		{
-			// Never publish an out-of-range slot. Discard this picture at scanout, when the
-			// command buffer has been submitted and it is safe to reclaim temporary storage.
-			if (!retry)
-				joey_up_retry = needed;
-			else
-			{
-				// A persistent shortage must not drain the whole GPU on every frame.
-				joey_up_cooldown = 30;
-				LOGE("upscaled RDRAM: still short after reclaim (%u -> %u slots, %u samples), holding picture\n",
+			// Keep every published index in range, even when we have to share slot zero.
+			if (upscale_growth.failed(needed, retry != 0))
+				LOGE("upscaled RDRAM: still short (%u -> %u slots, %u samples), continuing with shared pages\n",
 				     old_cap, needed, samples);
-			}
 			for (auto &slot : joey_up_header)
 				if (&slot != &joey_up_header[0] && slot >= old_cap)
 					slot = 0;
@@ -1472,9 +1465,7 @@ void Renderer::joey_upscale_flush(Vulkan::CommandBuffer &cmd, uint32_t retry)
 		{
 			// The new pages may be for a framebuffer drawn during a shortage.
 			// Give it a redraw before showing it, even when VI fetch got the memory.
-			if (joey_up_cooldown)
-				joey_up_refilled = true;
-			joey_up_cooldown = 0;
+			upscale_growth.grew();
 			cmd.fill_buffer(*upscaling_multisampled_hidden_rdram,
 			                caps.no_storage_16bit ? 0x00000003u : caps.no_storage_8bit ? 0x00030003u : 0x03030303u);
 			cmd.barrier(VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
@@ -1515,16 +1506,9 @@ void Renderer::joey_upscale_flush(Vulkan::CommandBuffer &cmd, uint32_t retry)
 
 void Renderer::retry_upscale_growth()
 {
-	joey_up_refilled = false;
-	if (!joey_up_retry)
+	const uint32_t needed = upscale_growth.take_retry();
+	if (!needed)
 		return;
-	const uint32_t needed = joey_up_retry;
-	joey_up_retry = 0;
-	if (joey_up_cooldown)
-	{
-		--joey_up_cooldown;
-		return;
-	}
 	LOGI("upscaled RDRAM: retrying %u -> %u slots after reclaim, holding picture\n", joey_up_cap, needed);
 	auto cmd = device->request_command_buffer(Vulkan::CommandBuffer::Type::AsyncCompute);
 	joey_upscale_flush(*cmd, needed);
@@ -5599,7 +5583,7 @@ void Renderer::submit_update_upscaled_domain(Vulkan::CommandBuffer &cmd, Resolve
 	if (depth_addr != addr)
 		joey_upscale_map(depth_addr & ~3u, (width * height + 4u) * 2u);
 	joey_upscale_flush(cmd);
-	if (joey_up_retry)
+	if (upscale_growth.pending())
 		return;
 
 #ifdef PARALLEL_RDP_SHADER_DIR

@@ -25,6 +25,7 @@
 #include <atomic>
 #include <functional>
 #include "exact_depth.hpp"
+#include "upscale_growth.hpp"
 #include "rdp_data_structures.hpp"
 #include "../../joey/tile_hide.h"
 #include "../../joey/tile_cover.h"
@@ -302,8 +303,9 @@ public:
 	static bool texel_data_wanted();
 	bool init_texel_data();
 	bool joey_upscale_flat() const { return joey_up_flat; }
-	bool hold_upscale_picture() const { return joey_up_retry || joey_up_refilled; }
-	bool reclaim_upscale_memory() const { return joey_up_retry && !joey_up_cooldown; }
+	bool hold_upscale_picture() const { return upscale_growth.hold(); }
+	bool reclaim_upscale_memory() const { return upscale_growth.reclaim(); }
+	void tick_upscale_growth() { upscale_growth.tick(); }
 	void retry_upscale_growth();
 	void init_tile_hide();
 	const Vulkan::Buffer *get_upscaled_hidden_rdram_buffer() const;
@@ -526,9 +528,7 @@ private:
 	uint32_t joey_up_used = 0;              // slots handed out, slot 0 included
 	uint32_t joey_up_hidden_entry = 1;      // hidden RDRAM bytes per 16-bit half-word
 	bool joey_up_dirty = false;
-	uint32_t joey_up_retry = 0;
-	uint32_t joey_up_cooldown = 0;
-	bool joey_up_refilled = false;
+	UpscaleGrowth upscale_growth;
 	unsigned joey_up_test_failures = 0;
 	bool use_planes = false;
 	bool joey_up_flat = false;               // flat layout: plain RDRAM planes, no header or scratch, no page lookups
