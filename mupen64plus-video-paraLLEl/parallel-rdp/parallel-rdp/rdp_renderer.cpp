@@ -1639,6 +1639,24 @@ void Renderer::ra_copy(Vulkan::Buffer &dst, Vulkan::Buffer &src)
 	device->submit(cmd);
 }
 
+bool Renderer::ra_prepare(unsigned slot)
+{
+	RaSaved saved;
+	auto make = [&](Vulkan::BufferHandle &h, const Vulkan::Buffer &like) {
+		Vulkan::BufferCreateInfo info = {};
+		info.size = like.get_create_info().size;
+		info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+		info.domain = Vulkan::BufferDomain::Device;
+		h = device->create_buffer(info);
+	};
+	make(saved.hidden_rdram, *hidden_rdram);
+	make(saved.tmem, *tmem);
+	if (!saved.hidden_rdram || !saved.tmem)
+		return false;
+	ra_saved[slot] = std::move(saved);
+	return true;
+}
+
 void Renderer::ra_state(bool restore, unsigned slot)
 {
 	RaSaved &saved = ra_saved[slot];
@@ -1656,17 +1674,6 @@ void Renderer::ra_state(bool restore, unsigned slot)
 	static const bool always = getenv("N64_RA_COPY_ALWAYS") && atoi(getenv("N64_RA_COPY_ALWAYS")) == 1;
 	const bool same = !always && saved.valid && saved.work == stream_work;
 
-	auto make = [&](Vulkan::BufferHandle &h, const Vulkan::Buffer &like) {
-		if (!h || h->get_create_info().size != like.get_create_info().size)
-		{
-			Vulkan::BufferCreateInfo info = {};
-			info.size = like.get_create_info().size;
-			info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-			info.domain = Vulkan::BufferDomain::Device;
-			h = device->create_buffer(info);
-		}
-	};
-
 	if (!restore)
 	{
 		// A triangle's noise seed is base_primitive_index + its place in its pass, and each pass adds its count,
@@ -1678,22 +1685,6 @@ void Renderer::ra_state(bool restore, unsigned slot)
 		saved_cpu.scissor_state = stream.scissor_state;
 		saved_cpu.static_raster_state = stream.static_raster_state;
 		saved_cpu.depth_blend_state = stream.depth_blend_state;
-		make(saved.hidden_rdram, *hidden_rdram);
-		make(saved.tmem, *tmem);
-		// audit 3 part 6b L5 (2026-11-11): out of GPU memory: no copies, and the renderer puts nothing back for this
-		// state (it crashed on the empty handle). The CommandProcessor's registers still go back; what the extra
-		// frames left in the renderer (hidden bits, TMEM, noise seed, tiles) stays.
-		if (!saved.hidden_rdram || !saved.tmem)
-		{
-			static bool logged;
-			if (!logged)
-			{
-				logged = true;
-				LOGE("Run-ahead: no GPU memory for the RDP's run-ahead copies, the RDP's hidden bits and TMEM aren't put back.\n");
-			}
-			saved.valid = false;
-			return;
-		}
 		if (!same)
 		{
 			ra_copy(*saved.hidden_rdram, *hidden_rdram);

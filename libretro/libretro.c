@@ -2788,6 +2788,11 @@ bool retro_serialize(void *data, size_t size)
          glsm_ctl(GLSM_CTL_STATE_BIND, NULL);
       hle_ctx = ra_hle_context();
       const bool rb = !same && rb_context();
+      /* A failed allocation in the command worker would be too late.
+       * Refuse before saving memory or starting any speculative work. */
+      const unsigned slot = rb ? kept_slot() : 0;
+      if (current_rdp_type == RDP_PLUGIN_PARALLEL && (same || slot) && !parallel_ra_prepare(slot))
+         return false;
       const bool ra = ra_context();
       savestates_ra_gen = 0;
       if (same || hle_ctx || rb || ra)
@@ -2825,10 +2830,10 @@ bool retro_serialize(void *data, size_t size)
       }
       if (ok && rb)
          rb_side_save(savestates_ra_gen);
-      if (ok && rb && kept_slot())
+      if (ok && slot)
       {
-         parallel_ra_state_slot(0, kept_slot());
-         kept_gen[kept_slot()] = savestates_ra_gen;
+         parallel_ra_state_slot(0, slot);
+         kept_gen[slot] = savestates_ra_gen;
       }
       savestates_ra_gen = 0;
       if (current_rdp_type == RDP_PLUGIN_GLIDEN64)

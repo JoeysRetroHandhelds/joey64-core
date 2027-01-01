@@ -2213,6 +2213,27 @@ void CommandProcessor::set_skip_upscaled(bool skip)
 	enqueue_command_inner(2, words);
 }
 
+bool CommandProcessor::ra_prepare(unsigned slot)
+{
+	if (slot >= RaSlots)
+		return false;
+	// Buffer sizes are fixed for the life of this processor. Wait for
+	// the command worker only on first use of a slot, never for the GPU.
+	if (!ra_ready[slot])
+	{
+		drain_command_ring();
+		ra_ready[slot] = renderer.ra_prepare(slot);
+		if (!ra_ready[slot])
+		{
+			static bool logged;
+			if (!logged)
+				LOGE("Run-ahead: cannot reserve graphics memory for a state.\n");
+			logged = true;
+		}
+	}
+	return ra_ready[slot];
+}
+
 void CommandProcessor::ra_state(bool restore, unsigned slot)
 {
 	const uint32_t words[2] = {

@@ -258,6 +258,7 @@ public:
 	// Joey64 run-ahead: no upscaled pass while set (the frame's picture is never shown); the native pass still runs.
 	void set_skip_upscaled(bool skip);
 	// Joey64 run-ahead: keep the RDP's own state (CommandProcessor::ra_state) or put it back.
+	bool ra_prepare(unsigned slot);
 	void ra_state(bool restore, unsigned slot = 0);
 
 	int resolve_shader_define(const char *name, const char *define) const;

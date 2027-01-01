@@ -116,6 +116,11 @@ extern "C" void parallel_drop_pending_commands(void)
 	RDP::drop_pending_commands();
 }
 
+extern "C" int parallel_ra_prepare(unsigned slot)
+{
+	return RDP::ra_prepare(slot);
+}
+
 extern "C" void parallel_ra_state(int restore)
 {
 	RDP::ra_state(restore != 0);
