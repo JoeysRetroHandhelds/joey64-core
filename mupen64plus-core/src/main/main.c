@@ -66,6 +66,7 @@
 #include "device/pif/bootrom_hle.h"
 #include "eventloop.h"
 #include "main.h"
+#include "dd_disk_id.h"
 #include "callbacks.h"
 #include "plugin/plugin.h"
 #if defined(PROFILE)
@@ -1292,6 +1293,16 @@ static void close_dd_disk(struct dd_disk* disk)
 enum { DD_IDLE, DD_WORKING, DD_DONE, DD_BUSY, DD_NOT_OPENED, DD_NOT_SAVED };
 static char dd_next[PATH_MAX], dd_now[PATH_MAX]; /* dd_now: "" until a first change (the disk the game started from) */
 static int dd_status, dd_wait, dd_tries;
+static struct dd_disk_id current_disk_id;
+
+/* Called only by the emulation thread, after each drive change. */
+static void dd_publish_disk_id(const struct dd_controller* dd)
+{
+    const char* id = NULL;
+    if (dd != NULL && dd->rom_size != 0 && dd->disk != NULL)
+        id = dd->idisk != NULL ? (const char*)dd->idisk->data(dd->disk) + DD_DISK_ID_OFFSET : "----";
+    dd_disk_id_store(&current_disk_id, id);
+}
 
 /* What the game wrote is in the disk's save file, and the file is what the disk holds: 1. Written again first, once, when not. */
 static int dd_disk_saved(struct dd_controller* dd)
@@ -1335,6 +1346,7 @@ static void dd_change_tick(void)
         if (dd_transferring(dd)) { if (--dd_tries == 0) dd_status = DD_BUSY; return; }
         if (!dd_disk_saved(dd)) { dd_status = DD_NOT_SAVED; return; }
         dd_eject_disk(dd);
+        dd_publish_disk_id(dd);
         dd_tries = 0;
         dd_wait = 60;
         return;
@@ -1342,6 +1354,7 @@ static void dd_change_tick(void)
     if (--dd_wait > 0) return;
     ok = dd_put(dd, dd_next, &idisk);
     if (idisk != NULL) dd_insert_disk(dd, idisk);
+    dd_publish_disk_id(dd);
     __atomic_store_n(&dd_status, ok ? DD_DONE : DD_NOT_OPENED, __ATOMIC_RELEASE);
     DebugMessage(M64MSG_INFO, "64DD: %s", idisk != NULL ? "a disk went in" : "the drive is empty");
 }
@@ -1371,16 +1384,14 @@ __attribute__((visibility("default"))) int joey64_dd_put_now(const char* start, 
     if (!dd_disk_saved(dd)) return 0;
     ok = dd_put(dd, path, &idisk);
     dd->idisk = idisk;
+    dd_publish_disk_id(dd);
     return ok;
 }
 
 /* The 4 characters a disk is known by, of the disk in the drive ("----": none), into [id] (5 bytes). 0: no 64DD. */
 __attribute__((visibility("default"))) int joey64_dd_disk_id(char* id)
 {
-    if (g_dev.dd.rom_size == 0 || g_dev.dd.disk == NULL) return 0;
-    memcpy(id, g_dev.dd.idisk != NULL ? (const char*)g_dev.dd.idisk->data(g_dev.dd.disk) + DD_DISK_ID_OFFSET : "----", 4);
-    id[4] = '\0';
-    return 1;
+    return dd_disk_id_load(&current_disk_id, id);
 }
 
 struct gb_cart_data
@@ -1970,6 +1981,7 @@ m64p_error main_run(void)
     // setup rendering callback from video plugin to the core, for screenshots and On-Screen-Display
     gfx.setRenderingCallback(video_plugin_render_callback);
 
+    dd_publish_disk_id(dd_rom_size ? &g_dev.dd : NULL);
     g_EmulatorRunning = 1;
     StateChanged(M64CORE_EMU_STATE, M64EMU_RUNNING);
 
@@ -1977,6 +1989,7 @@ m64p_error main_run(void)
     pif_bootrom_hle_execute(&g_dev.r4300);
 
     run_device(&g_dev);
+    dd_publish_disk_id(NULL);
 
     /* release gb_carts */
     for(i = 0; i < GAME_CONTROLLERS_COUNT; ++i) {
