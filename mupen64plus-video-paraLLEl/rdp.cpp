@@ -8395,7 +8395,7 @@ static bool create_frontend()
 // A resolution changed in play compiled its shaders as the first frame needed them: 0.2 to 1.2 s with the picture still, the
 // first time a play went there. A texture pack turned on in a game started without one did the same (2.9 s, Adreno 610). With the app's joey64_rdp_switch_wait on, the game goes on at the resolution it has while a
 // shaders-only CommandProcessor builds them on its own thread, and changes over once those the game draws with are there.
-// N64_SWITCH_WAIT_MS (8000): after that long it changes anyway, and whatever is missing is built as before. 0: never wait.
+// N64_SWITCH_WAIT_MS (8000, 45000 with a pack): after that long it changes anyway, and whatever is missing is built as before. 0: never wait.
 // 8 s: a Mali-G52 takes 3.9 s for one general rasterizer; at 3 s the change still stopped the picture for 1 to 1.4 s.
 // Everything here runs on the emulation thread, at the end of a frame. A pause just makes the wait longer, a state saved or
 // loaded meanwhile is the running renderer's, and deinit drops it all. The order of things is joey/switch_wait.h's: one
@@ -8470,6 +8470,9 @@ static unique_ptr<Shaders> make(Target target)
 // count then too.
 static bool ready()
 {
+	// A pack's general rasterizer alone took 11.7 s on Mali-G52, the set up to 22.2 s.
+	// Keep the old size playing during preparation. An explicit dev limit still wins.
+	static const bool override_limit = getenv("N64_SWITCH_WAIT_MS") && *getenv("N64_SWITCH_WAIT_MS");
 	static const long limit = [] { const char *e = getenv("N64_SWITCH_WAIT_MS"); return e && *e ? strtol(e, nullptr, 0) : 8000L; }();
 	if (upscale_samples(upscaling) > upscale_samples(upscale_fit_cap))
 		upscaling = upscale_fit_cap;
@@ -8478,6 +8481,8 @@ static bool ready()
 	if (!frontend || (upscaling == active_upscaling && !brings) || Vulkan::joey_gpu_lost().load(std::memory_order_relaxed))
 	{
 		waiter.cancel(now_ms(), note);
+		if (frontend)
+			frontend->pause_shaders(false);
 		return false;
 	}
 	// N64_SWITCH_WAIT_PACK=0 restores the immediate pack switch.
@@ -8489,11 +8494,17 @@ static bool ready()
 	if (limit <= 0 || !wanted.load(std::memory_order_relaxed) || (!wait_pack && (brings || frontend->has_texpack())))
 	{
 		waiter.cancel(now_ms(), note);
+		frontend->pause_shaders(false);
 		return true;
 	}
 	const Target target(frontend_flags(), brings || (frontend->has_texpack() && TexPack::pick.shown));
-	return waiter.poll(target, now_ms(), double(limit), make, note) &&
-	       !Vulkan::joey_gpu_lost().load(std::memory_order_relaxed);
+	const double budget = target.second && !override_limit ? 45000.0 : double(limit);
+	const bool built = waiter.poll(target, now_ms(), budget, make, note);
+	// Destroying the old renderer joins its worker. Finish its current compile
+	// while the game still draws, and resume the queue on a change of mind.
+	static const bool park = !getenv("N64_SWITCH_PARK") || *getenv("N64_SWITCH_PARK") != '0';
+	const bool idle = frontend->pause_shaders(park && built && target.second && frontend->has_texpack());
+	return built && idle && !Vulkan::joey_gpu_lost().load(std::memory_order_relaxed);
 }
 }
 

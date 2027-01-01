@@ -61,11 +61,31 @@ public:
 		{
 			{
 				std::lock_guard<std::mutex> holder{to_thread_mutex};
+				paused = false;
 				work_queue.push_back({});
 				to_thread_cond.notify_one();
 			}
 			thr.join();
 		}
+	}
+
+	// Stop taking jobs between frames without waiting for the one in hand. The owner
+	// polls until all consumers have finished, or resumes if the choice is cancelled.
+	bool pause(bool hold)
+	{
+		size_t target;
+		{
+			std::lock_guard<std::mutex> holder{to_thread_mutex};
+			paused = hold;
+			if (!hold)
+			{
+				to_thread_cond.notify_one();
+				return true;
+			}
+			target = taken;
+		}
+		std::lock_guard<std::mutex> holder{to_main_mutex};
+		return completed == target;
 	}
 
 	template <typename Cond>
@@ -133,15 +153,17 @@ public:
 			T value;
 			{
 				std::lock_guard<std::mutex> holder{to_thread_mutex};
-				if (work_queue.size() <= keep || executor.is_sentinel(work_queue.front()))
+				if (paused || work_queue.size() <= keep || executor.is_sentinel(work_queue.front()))
 					break;
 				value = std::move(work_queue.front());
 				work_queue.pop_front();
+				++taken;
 				if (reused)
 					--reused;
 			}
 			executor.perform_work(value);
 			std::lock_guard<std::mutex> holder{to_main_mutex};
+			++completed;
 			executor.notify_work_locked(value);
 			to_main_cond.notify_all();
 			n++;
@@ -157,6 +179,9 @@ private:
 	std::condition_variable to_main_cond;
 	std::deque<T> work_queue;
 	size_t reused = 0;
+	bool paused = false;
+	size_t taken = 0;     // under to_thread_mutex
+	size_t completed = 0; // under to_main_mutex
 	Executor executor;
 
 #ifdef PARALLEL_RDP_SHADER_DIR
@@ -181,9 +206,10 @@ private:
 
 			{
 				std::unique_lock<std::mutex> holder{to_thread_mutex};
-				to_thread_cond.wait(holder, [this]() { return !work_queue.empty(); });
+				to_thread_cond.wait(holder, [this]() { return !paused && !work_queue.empty(); });
 				value = std::move(work_queue.front());
 				work_queue.pop_front();
+				++taken;
 				if (reused)
 					--reused;
 			}
@@ -193,6 +219,7 @@ private:
 
 			executor.perform_work(value);
 			std::lock_guard<std::mutex> holder{to_main_mutex};
+			++completed;
 			executor.notify_work_locked(value);
 			to_main_cond.notify_one();
 		}

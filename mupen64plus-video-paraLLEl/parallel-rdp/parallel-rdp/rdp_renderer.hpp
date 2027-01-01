@@ -217,6 +217,16 @@ public:
 	// How many of the needed ones the driver gave no pipeline for (drawing with one tries it again).
 	unsigned shaders_failed() const { return pipelines_failed.load(std::memory_order_acquire); }
 	void drop_shaders() { pipeline_worker_stop.store(true, std::memory_order_release); }
+	bool pause_shaders(bool hold)
+	{
+		if (!pipeline_worker || (!hold && !shaders_paused))
+			return true;
+		// A pending early rasterizer may be waited for by a draw.
+		if (hold && cbef_early_key.load(std::memory_order_acquire))
+			return false;
+		shaders_paused = hold;
+		return pipeline_worker->pause(hold);
+	}
 	// The depth blends drawn so far: bit (format * 2 + 1 with depth at the colour address).
 	uint32_t used_blends() const { return blends_used.load(std::memory_order_relaxed); }
 	// Joey64 (2026-12-17, pipeline warm-up without a game): waits for every queued build, with [helpers] more threads.
@@ -917,6 +927,7 @@ private:
     std::atomic<uint64_t> cbef_early_key{0};
     bool cbef_general_only = false;
     unsigned cbef_probe_left = 16;
+	bool shaders_paused = false;
 	std::atomic_bool pipeline_worker_stop{false};
 	std::atomic_bool pipeline_worker_may_idle{false};
 	unsigned pipelines_ahead_target = 0;

@@ -146,6 +146,7 @@ public:
 	bool shaders_done() const { return renderer.shaders_done(); }
 	unsigned shaders_failed() const { return renderer.shaders_failed(); }
 	void drop_shaders() { renderer.drop_shaders(); }
+	bool pause_shaders(bool hold) { return renderer.pause_shaders(hold); }
 	uint32_t used_blends() const { return renderer.used_blends(); }
 	bool has_texpack() const { return texpack_bank != nullptr; }
 	// Joey64 (2026-12-26): only the pack's programs, for the warm-up.
