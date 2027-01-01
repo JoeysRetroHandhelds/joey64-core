@@ -2156,8 +2156,32 @@ static void hud_groups(void)
     hud_case(ammo, 6, 4, 1024, ammo_dx);
 
     wide2d_task_begin();
+    g_wide_hud = W2_HUD_OCARINA;
+    g_w2s.vp_sx = g_w2s.vp_tx = 640;
+    const double peak[4][3] = {{112,18,0},{128,18,0},{112,34,0},{128,34,0}};
+    const double first[4][3] = {{22,17.5,0},{38,17.5,0},{22,33.5,0},{38,33.5,0}};
+    g_w2s.vw[0] = g_w2s.vw[1] = 0;
+    g_w2s.vw[2] = 1280; g_w2s.vw[3] = 960;
+    g_w2s.ti_w0 = 0xfd700000; g_oml = 0x00504240;
+    CHECK(!wide_hud_flat(&g_w2s, &mp, peak, 4), "tenth heart started a row");
+    CHECK(wide_hud_flat(&g_w2s, &mp, first, 4) == -156, "first heart did not start a row");
+    CHECK(wide_hud_counters(&g_w2s,3,138,82,43,43) == -156, "empty heart separated");
+    wide2d_task_begin();
+    g_w2s.vp_sx = g_w2s.vp_tx = 640;
+    mode(0);
     CHECK(!wide_hud_counters(&g_w2s,3,104,824,64,64), "rupee moved without a HUD");
     CHECK(wide_hud_counters(&g_w2s,3,98,82,43,43) == -156, "first heart");
+    /* Both rows and the full pulse, including the two largest sizes. */
+    for (int i = 0; i < 20; ++i) for (int size = 43; size <= 64; ++size) {
+        const double x = 30 + 10*(i%10), y = 25.5 + 10*(i/10), r = size/8.0;
+        const double heart[4][3] = {{x-r,y-r,0},{x+r,y-r,0},{x-r,y+r,0},{x+r,y+r,0}};
+        CHECK(wide_hud_flat(&g_w2s, &mp, heart, 4) == -156, "heart %d separated at size %d", i+1, size);
+    }
+    const double between[4][3] = {{107,18,0},{123,18,0},{107,34,0},{123,34,0}};
+    CHECK(!wide_hud_flat(&g_w2s, &mp, between, 4), "quad between heart slots moved");
+    const double large[4][3] = {{111,17,0},{129,17,0},{111,35,0},{129,35,0}};
+    CHECK(!wide_hud_flat(&g_w2s, &mp, large, 4), "larger unrelated quad moved");
+    g_wide_hud = 0;
     CHECK(wide_hud_counters(&g_w2s,3,104,824,64,64) == -156, "rupee");
     CHECK(wide_hud_counters(&g_w2s,3,168,824,32,64) == -156, "rupee digit");
     CHECK(wide_hud_counters(&g_w2s,3,104,148,192,28) == -156, "magic fill");

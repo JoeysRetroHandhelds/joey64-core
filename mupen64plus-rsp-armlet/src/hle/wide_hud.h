@@ -171,7 +171,12 @@ static inline int wide_hud_flat(struct wide2d_state *s, const struct f3d_mtx *mp
     const int marker = s->hud.marker;
     const int row = g_wide_hud == W2_HUD_BANJO && s->vp_sx == 584 && s->vp_tx == 584;
     const int dot = g_wide_hud == W2_HUD_DIDDY && s->hud.map && n == 1;
-    if (!marker && !s->hud.left && !s->hud.hearts && !row) return 0;
+    /* With one heart or less remaining the pulse precedes every fixed heart.
+     * Require the same texture format, draw mode and full view before it can start a row. */
+    const int first = g_wide_hud == W2_HUD_OCARINA && !s->hud.hearts && !s->hud.cover && n == 4 &&
+                      s->ti_w0 == 0xfd700000 && g_oml == 0x00504240 &&
+                      !s->vw[0] && s->vw[2] == 1280 && s->vw[3]-s->vw[1] >= 800;
+    if (!marker && !s->hud.left && !s->hud.hearts && !row && !first) return 0;
     s->hud.marker = 0;
     if (row) {
         if (n != 4 && n != 8) return 0;
@@ -202,11 +207,19 @@ static inline int wide_hud_flat(struct wide2d_state *s, const struct f3d_mtx *mp
         return 0;
     }
     if (dot) return x0 >= 864 && x0 <= 1260 && y0 >= 540 && y0 <= 920 ? s->hud.map : 0;
-    if (s->hud.hearts) {
+    if (s->hud.hearts || first) {
         if (n == 3 && x0 >= 904 && x1 <= 1224 && y0 >= 568 && y1 <= 920 &&
             x1-x0 <= 44 && y1-y0 <= 44) return s->hud.map;
+        /* The beating heart reaches 16 pixels. Allow one quarter pixel
+         * for matrix rounding and keep the quad on a heart slot. */
         if (n == 4 && x0 >= 84 && x1 <= 516 && y0 >= 64 && y1 <= 180 &&
-            x1-x0 >= 36 && x1-x0 <= 60 && y1-y0 >= 36 && y1-y0 <= 60) return s->hud.hearts;
+            x1-x0 >= 36 && x1-x0 <= 65 && y1-y0 >= 36 && y1-y0 <= 65) {
+            const double x = (x0+x1)*0.5, y = (y0+y1)*0.5;
+            if (first)
+                return fabs(x-120) <= 4 && fabs(y-102) <= 4 ? (s->hud.hearts = -156) : 0;
+            if (fabs(x - 40*round(x/40)) <= 4 && (fabs(y-102) <= 4 || fabs(y-142) <= 4))
+                return s->hud.hearts;
+        }
         return 0;
     }
     if (s->hud.left) {

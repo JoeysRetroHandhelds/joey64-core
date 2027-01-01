@@ -246,7 +246,7 @@ static int wide_ortho_batch(struct f3 *f, const struct fx2_vin *in, unsigned n, 
     if (!wide2d_batch(&mp, v, n, &src))
         return 0;
     _Static_assert(sizeof(mp) == sizeof(struct f3d_mtx), "matrix layout");
-    if (hud && g_wide_hud == W2_HUD_OCARINA && g_w2s.hud.hearts && !g_w2s.hud.cover && g_wide2d_cur)
+    if (hud && g_wide_hud == W2_HUD_OCARINA && !g_w2s.hud.cover && g_wide2d_cur && g_w2s.bk == 49152)
         *hud = wide_hud_flat(&g_w2s, (const struct f3d_mtx *)(const void *)&mp, (const double (*)[3])v, n);
     wide_squeeze_x((struct f3d_mtx *)(void *)&mp, g_w2s.bk);
     f2_st_mtx(t, F2_MVP, &mp);
