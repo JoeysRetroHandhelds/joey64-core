@@ -9,13 +9,13 @@ namespace RDP
 {
 namespace ExactDepth
 {
-// The scaled ones are in the order of scaled_depth.py's columns. The last three have programs for whole scales only.
+// The scaled ones are in the order of scaled_depth.py's columns. The tight table has its own column and warmup list.
 enum Variant
 {
 	Disabled = -1, Narrow, Wide, Coherent,
-	ScaledNarrow, ScaledWide, ScaledCoherent, ScaledMerged, ScaledNo8, ScaledPlanes, VariantEnd
+	ScaledNarrow, ScaledWide, ScaledCoherent, ScaledMerged, ScaledNo8, ScaledPlanes, ScaledTight, VariantEnd
 };
-constexpr unsigned ScaledColumns = VariantEnd - ScaledNarrow, RectangularColumns = ScaledMerged - ScaledNarrow;
+constexpr unsigned ScaledColumns = ScaledTight - ScaledNarrow, RectangularColumns = ScaledMerged - ScaledNarrow;
 
 inline Variant scaled(Variant v)
 {
@@ -27,7 +27,8 @@ inline Variant scaled(Variant v)
 	default: return Disabled;
 	}
 }
-constexpr unsigned Count = 80;
+constexpr unsigned Count = 80, TightCount = 9;
+static_assert(TightCount <= Count, "warmup bit capacity");
 constexpr unsigned Words = (Count + 31) / 32;
 
 inline Variant select(unsigned vendor, const char *name, bool wide, bool coherent)
@@ -76,6 +77,8 @@ inline bool allowed(Variant variant, unsigned i)
 {
 	// The native and scaled tables have separate indices. Keep the general blender for
 	// the five-state scaled program that costs more on the 613.
+	if (variant == ScaledTight)
+		return i < TightCount;
 	if (variant == ScaledCoherent)
 		return i < Count && i != 3;
 	return variant != Disabled && i < Count &&

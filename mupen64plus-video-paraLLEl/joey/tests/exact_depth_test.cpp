@@ -56,6 +56,8 @@ int main()
 	assert(select_scaled(0x5143, nullptr, 4) == Disabled);
 	assert(!merges(ScaledNarrow) && !merges(ScaledWide) && merges(ScaledCoherent) && merges(ScaledPlanes));
 
+	assert(select_scaled(0x5143, "Turnip Adreno (TM) 722", 4) == Disabled);
+	assert(merges(ScaledTight));
 	List list = {};
 	list.bits[0] = 1;
 	list.bits[2] = 1u << 15;
@@ -80,6 +82,9 @@ int main()
 		assert(list.valid(Coherent) == (i < 80 && i != 6 && i != 11 && i != 13 && i != 63 && i != 69));
 		list.seal(Wide);
 		assert(list.valid(Wide) == (i < 80));
+		list.seal(ScaledTight);
+		assert(list.valid(ScaledTight) == (i < TightCount));
+		assert(!list.valid(ScaledNo8));
 	}
 
 	Key key = {};

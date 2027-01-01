@@ -33,12 +33,12 @@ def vector(word):
     return 'u8x4(%d,%d,%d,%d)' % tuple(struct.pack('<I', word))
 
 
-def specialize(entry, variant, dynamic=False):
+def specialize(entry, variant, dynamic=False, tight=False):
     fmt, alias, slots, modes = entry
     values = [8388608, fmt, alias, 8, 8, 992, 1024 | (10 << 16 if variant else 0), int(variant != 2)]
     if dynamic:
-        # The renderer supplies the width, strip mode, write mask and scale.
-        values = values[:6]
+        # The renderer supplies the width, strip mode, write mask and scale. Tight passes also set the primitive stride.
+        values = values[:5 if tight else 6]
     interface = constants((shaders / 'memory_interfacing.h').read_text(), values)
     main = constants((shaders / 'depth_blend.comp').read_text().replace(
         'local_size_x_id = 3, local_size_y_id = 4', 'local_size_x = 8, local_size_y = 8'), values)
@@ -61,7 +61,8 @@ def specialize(entry, variant, dynamic=False):
     if not slots:
         main = main.replace('                    ShadedData shaded;', '                    continue; ShadedData shaded;')
     code = main.replace('#include "memory_interfacing.h"', interface)
-    assert re.findall(r'constant_id = (\d+)', code) == (['6', '7'] if dynamic else [])
+    expected = ['5', '6', '7'] if tight else ['6', '7'] if dynamic else []
+    assert sorted(re.findall(r'constant_id = (\d+)', code)) == expected
     return code.encode()
 
 

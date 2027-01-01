@@ -5625,6 +5625,16 @@ struct ScaledDepthMap
 	bool snap;
 };
 
+struct TightDepthMap
+{
+	unsigned format, alias, modes, mask;
+	uint32_t words[44];
+	DepthPlace program;
+	bool snap;
+};
+
+#include "../../joey/tight_depth.inc"
+static_assert(sizeof(tight_depth) / sizeof(*tight_depth) == ExactDepth::TightCount, "tight depth map count");
 #include "../../joey/exact_depth.inc"
 #include "../../joey/scaled_depth.inc"
 static_assert(sizeof(scaled_depth) / sizeof(*scaled_depth) == ExactDepth::Count, "scaled depth map count");
@@ -5644,11 +5654,16 @@ void Renderer::configure_depth_maps()
 		selected = ExactDepth::scaled(selected);
 	else if (selected == ExactDepth::Disabled && !caps.scale.any())
 		selected = ExactDepth::select_scaled(gpu.vendorID, gpu.deviceName, caps.upscaling);
+	// Opt in only on the measured interleaved layout. Keep ordinary selection elsewhere.
+	if (selected == ExactDepth::Disabled && setting && !strcmp(setting, "tight") &&
+		caps.upscaling == 4 && !caps.scale.any() && gpu.vendorID == 0x5143 && joey_adreno_model(gpu.deviceName) == 722)
+		selected = ExactDepth::ScaledTight;
 	if (selected == ExactDepth::Disabled || use_planes != (selected == ExactDepth::ScaledPlanes) ||
 	    (ExactDepth::merges(selected) && !subgroup_merge))
 		return;
 	// The storage layout and small types each program was built for.
-	const bool no8 = selected == ExactDepth::ScaledNo8 || selected == ExactDepth::ScaledPlanes;
+	const bool no8 = selected == ExactDepth::ScaledNo8 || selected == ExactDepth::ScaledPlanes ||
+					 selected == ExactDepth::ScaledTight;
 	if (no8 ? !caps.no_storage_8bit || caps.no_storage_16bit || caps.supports_small_integer_arithmetic :
 	          (caps.no_storage_8bit && !caps.no_storage_16bit) ||
 	          (!caps.no_storage_16bit && !caps.supports_small_integer_arithmetic))
@@ -5659,7 +5674,8 @@ void Renderer::configure_depth_maps()
 	if (selected >= ExactDepth::ScaledNarrow)
 	{
 		const unsigned column = selected - ExactDepth::ScaledNarrow;
-		const auto &module = caps.scale.any() ? rect_columns[column] : scaled_columns[column];
+		const auto &module = selected == ExactDepth::ScaledTight ? tight_module :
+							 caps.scale.any() ? rect_columns[column] : scaled_columns[column];
 		depth_code.resize(module.size / 4);
 		if (ZSTD_decompress(depth_code.data(), module.size, module.packed, module.bytes) != module.size)
 		{
@@ -5712,6 +5728,13 @@ int Renderer::match_depth_map() const
 		return -1;
 	const auto format = unsigned(fb.fmt);
 	const bool alias = fb.addr == fb.depth_addr;
+	if (depth_variant == ExactDepth::ScaledTight)
+	{
+		for (unsigned i = 0; i < ExactDepth::TightCount; i++)
+			if (tight_depth[i].snap == pass_snap && depth_matches(tight_depth[i], depth_key, format, alias))
+				return int(i);
+		return -1;
+	}
 	static const DepthIndex native_index(depth_maps), scaled_index(scaled_depth);
 	const bool scaled = depth_variant >= ExactDepth::ScaledNarrow;
 	const auto &index = scaled ? scaled_index : native_index;
@@ -5727,6 +5750,12 @@ int Renderer::match_depth_map() const
 			return ExactDepth::allowed(depth_variant, i) ? int(i) : -1;
 	}
 	return -1;
+}
+
+static unsigned depth_constant_mask(ExactDepth::Variant variant)
+{
+	// Tight passes specialize the primitive stride (5) as well as width and scale (6 and 7).
+	return variant == ExactDepth::ScaledTight ? 0xe0 : variant >= ExactDepth::ScaledNarrow ? 0xc0 : 0;
 }
 
 // The command thread owns the programs. Only the requested map bits cross to the cache writer.
@@ -5756,15 +5785,18 @@ void Renderer::prepare_depth_map(Vulkan::CommandBuffer &cmd, unsigned index)
 		return;
 	depth_requested[index / 32] |= 1u << (index % 32);
 	const bool scaled = depth_variant >= ExactDepth::ScaledNarrow;
+	const bool tight = depth_variant == ExactDepth::ScaledTight;
 	const auto &map = scaled_depth[index];
-	if (scaled && caps.scale.any() && map.snap)
+	const bool snap = tight ? tight_depth[index].snap : map.snap;
+	if (scaled && caps.scale.any() && snap)
 		return;
 	std::vector<uint32_t> native;
 	const uint32_t *code;
 	size_t code_size;
 	if (scaled)
 	{
-		const auto &place = (caps.scale.any() ? map.rectangular : map.programs)[depth_variant - ExactDepth::ScaledNarrow];
+		const auto &place = tight ? tight_depth[index].program :
+							(caps.scale.any() ? map.rectangular : map.programs)[depth_variant - ExactDepth::ScaledNarrow];
 		code = depth_code.data() + place.offset / 4;
 		code_size = place.size;
 	}
@@ -5779,8 +5811,8 @@ void Renderer::prepare_depth_map(Vulkan::CommandBuffer &cmd, unsigned index)
 	}
 	auto layout = shader_bank->depth_blend->get_shader(Vulkan::ShaderStage::Compute)->get_layout();
 	// Width and scale remain specialization constants on the multi-resolution programs.
-	layout.spec_constant_mask = depth_variant >= ExactDepth::ScaledNarrow ? 0xc0 : 0;
-	if (scaled && map.snap && depth_variant != ExactDepth::ScaledPlanes)
+	layout.spec_constant_mask = depth_constant_mask(depth_variant);
+	if (scaled && snap && depth_variant != ExactDepth::ScaledPlanes)
 	{
 		layout.sets[1].storage_buffer_mask |= 1;
 		layout.sets[1].array_size[0] = 1;
@@ -5789,7 +5821,7 @@ void Renderer::prepare_depth_map(Vulkan::CommandBuffer &cmd, unsigned index)
 	if (!program)
 		return;
 	depth_programs[index] = program;
-	cmd.set_specialization_constant_mask(depth_variant >= ExactDepth::ScaledNarrow ? 0xc0 : 0);
+	cmd.set_specialization_constant_mask(depth_constant_mask(depth_variant));
 	cmd.set_program(program);
 	Vulkan::DeferredPipelineCompile job;
 	cmd.extract_pipeline_state(job);
@@ -5807,11 +5839,13 @@ bool Renderer::use_depth_map(Vulkan::CommandBuffer &cmd)
 	auto *program = depth_programs[depth_map_index];
 	if (!program)
 		return false;
-	cmd.set_specialization_constant_mask(depth_variant >= ExactDepth::ScaledNarrow ? 0xc0 : 0);
+	cmd.set_specialization_constant_mask(depth_constant_mask(depth_variant));
 	cmd.set_program(program);
 	Vulkan::DeferredPipelineCompile probe;
 	cmd.extract_pipeline_state(probe);
-	if (program->get_pipeline(probe.hash).pipeline)
+	// A different primitive stride needs a different pipeline for the same program.
+	if (program->get_pipeline(probe.hash).pipeline ||
+		(depth_variant == ExactDepth::ScaledTight && program_ready(cmd, program, true)))
 	{
 		if (!depth_logged)
 		{
@@ -5932,7 +5966,8 @@ void Renderer::submit_depth_blend(Vulkan::CommandBuffer &cmd, Vulkan::Buffer &tm
 		        use_depth_map(cmd);
 	else if (upscaled && force_write_mask && !pass_single && (!pass_snap || snap_d) &&
 	         fine_dither == (depth_variant != ExactDepth::ScaledWide && depth_variant != ExactDepth::ScaledCoherent) &&
-	         pass_max_prims() == 992 && depth_started.load(std::memory_order_acquire))
+	         (pass_max_prims() == 992 || depth_variant == ExactDepth::ScaledTight) &&
+	         depth_started.load(std::memory_order_acquire))
 	{
 		// The grouped rasterizer is chosen during this pass, after uploading the state indices.
 		depth_map_index = match_depth_map();
