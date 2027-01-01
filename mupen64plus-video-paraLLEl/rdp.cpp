@@ -8342,6 +8342,7 @@ struct Shaders
 {
 	unique_ptr<CommandProcessor> proc;
 	bool ready() const { return proc->shaders_ready(); }
+	bool enough() const { return proc->shaders_enough(); }
 	bool done() const { return proc->shaders_done(); }
 	unsigned failed() const { return proc->shaders_failed(); }
 	void stop() { proc->drop_shaders(); }
@@ -8375,6 +8376,7 @@ static void clear()
 	waiter.clear();
 	point.reset();
 	blends = 0;
+	seen_shaders.clear();
 }
 
 static unique_ptr<Shaders> make(Target target)
@@ -9499,6 +9501,7 @@ extern "C" __attribute__((visibility("default"))) int joey64_rdp_switch_pending(
 extern "C" __attribute__((visibility("default"))) void joey64_rdp_switch_wait(int on)
 {
 	::RDP::SwitchWait::wanted.store(on != 0, std::memory_order_relaxed);
+	::RDP::seen_shaders.on.store(on != 0, std::memory_order_relaxed);
 }
 
 // Joey64: the texture pack of the running game, taken in between two frames. dir, warm and mb as N64_RDP_TEXPACK, _WARM and

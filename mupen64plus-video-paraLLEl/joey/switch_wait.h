@@ -5,7 +5,8 @@
 // At most one builder at a time, however fast the choices come: the one before stops and has to be done with the pipeline in
 // its hand, then the newest choice starts. A builder that isn't needed any more is never waited for, except by clear().
 //
-// Builder: ready() the shaders the game needs were tried, failed() how many of those couldn't be built, stop() take nothing
+// Builder: ready() the shaders the game needs were tried, enough() those every game needs were (the others go on past the
+// change then), failed() how many of those couldn't be built, stop() take nothing
 // more off the list, done() nothing in hand or on the list, so its end takes no time.
 #ifndef JOEY_SWITCH_WAIT_H
 #define JOEY_SWITCH_WAIT_H
@@ -72,9 +73,9 @@ public:
 		note(ready ? SwitchNote::Built : SwitchNote::NotAll, now - since, building ? building->failed() : 0u);
 		if (building)
 		{
-			if (!ready)
+			if (!ready && !building->enough())
 				building->stop();
-			ending = std::move(building); // built: the ones a game can wait for go on
+			ending = std::move(building); // the ones a game can wait for go on
 		}
 		return decided = true;
 	}

@@ -3042,32 +3042,19 @@ void Renderer::draw_shaded_primitive(TriangleSetup &setup, const AttributeSetup 
 	// upscaled pass reads their dither by sample (memory_interfacing.h); in a pass at 1x these bits do nothing.
 	DepthBlendState blend_state = stream.depth_blend_state;
 	const auto &shade_state = stream.static_raster_state;
-	if (fine_dither && (setup.flags & TRIANGLE_SETUP_DISABLE_UPSCALING_BIT) != 0 &&
-	    (shade_state.flags & (RASTERIZATION_COPY_BIT | RASTERIZATION_FILL_BIT)) == 0)
+	const bool native_size = (setup.flags & TRIANGLE_SETUP_DISABLE_UPSCALING_BIT) != 0 &&
+	                         (shade_state.flags & (RASTERIZATION_COPY_BIT | RASTERIZATION_FILL_BIT)) == 0;
+	if (fine_dither && native_size)
+		blend_state.flags |= fine_dither_flags();
+	if (seen_frame)
 	{
-		const unsigned rgb_mode = (shade_state.dither >> 2) & 3, alpha_mode = shade_state.dither & 3; // dither.h
-		DepthBlendFlags fine = 0;
-		if (rgb_mode < 2 && (blend_state.flags & DEPTH_BLEND_DITHER_ENABLE_BIT) != 0)
-			fine |= DEPTH_BLEND_FINE_COLOR_BIT;
-		if (alpha_mode < 2)
-		{
-			// Only the blender reads these alphas. A pixel alpha made from coverage or a key has no dither in it.
-			const bool pixel_dither = (shade_state.flags & (RASTERIZATION_ALPHA_CVG_SELECT_BIT | RASTERIZATION_KEY_ENABLE_BIT)) == 0;
-			const unsigned cycles = (blend_state.flags & DEPTH_BLEND_MULTI_CYCLE_BIT) != 0 ? 2 : 1;
-			for (unsigned i = 0; i < cycles; i++)
-			{
-				const BlendMode1B alpha = blend_state.blend_cycles[i].blend_1b;
-				if (alpha == BlendMode1B::ShadeAlpha || (alpha == BlendMode1B::PixelAlpha && pixel_dither))
-					fine |= i + 1 == cycles ? DEPTH_BLEND_FINE_ALPHA_LAST_BIT : DEPTH_BLEND_FINE_ALPHA_FIRST_BIT;
-			}
-			if (fine && alpha_mode == 1)
-				fine |= DEPTH_BLEND_FINE_INVERT_ALPHA_BIT;
-		}
-		if (fine && (rgb_mode & 1))
-			fine |= DEPTH_BLEND_FINE_MATRIX_BIT;
-		if (fine && (shade_state.flags & RASTERIZATION_INTERLACE_FIELD_BIT) != 0)
-			fine |= DEPTH_BLEND_FINE_INTERLACE_BIT;
-		blend_state.flags |= fine;
+		DepthBlendState seen = stream.depth_blend_state;
+		if (native_size)
+			seen.flags |= fine_dither_flags();
+		seen_fine.add(seen.flags);
+		if (fb.fmt == FBFormat::RGBA5551 && fb.addr != fb.depth_addr &&
+		    !(shade_state.flags & (RASTERIZATION_COPY_BIT | RASTERIZATION_FILL_BIT)))
+			seen_fine.simple |= simple_blend_of(seen) != 0;
 	}
 	if (simple_blend && fb.fmt == FBFormat::RGBA5551 && fb.addr != fb.depth_addr &&
 	    !(shade_state.flags & (RASTERIZATION_COPY_BIT | RASTERIZATION_FILL_BIT)))
@@ -4034,31 +4021,180 @@ Vulkan::Program *Renderer::upscaled_blend() const
 	return fine_blend ? fine_blend : shader_bank->depth_blend;
 }
 
-// fine_dither.h's bits of constant 7 for the pass being drawn: the flags its primitives have, and whether those with any
-// share one pattern.
-uint32_t Renderer::pass_fine_bits() const
+// fine_dither.h: how the current state's dither reaches the blend when it is shaded once an N64 pixel.
+DepthBlendFlags Renderer::fine_dither_flags() const
 {
-	const uint32_t simple = simple_prims ? 1u << 24 : 0u;
+	const unsigned rgb_mode = (stream.static_raster_state.dither >> 2) & 3, alpha_mode = stream.static_raster_state.dither & 3; // dither.h
+	DepthBlendFlags fine = 0;
+	if (rgb_mode < 2 && (stream.depth_blend_state.flags & DEPTH_BLEND_DITHER_ENABLE_BIT) != 0)
+		fine |= DEPTH_BLEND_FINE_COLOR_BIT;
+	if (alpha_mode < 2)
+	{
+		// Only the blender reads these alphas. A pixel alpha made from coverage or a key has no dither in it.
+		const bool pixel_dither = (stream.static_raster_state.flags & (RASTERIZATION_ALPHA_CVG_SELECT_BIT | RASTERIZATION_KEY_ENABLE_BIT)) == 0;
+		const unsigned cycles = (stream.depth_blend_state.flags & DEPTH_BLEND_MULTI_CYCLE_BIT) != 0 ? 2 : 1;
+		for (unsigned i = 0; i < cycles; i++)
+		{
+			const BlendMode1B alpha = stream.depth_blend_state.blend_cycles[i].blend_1b;
+			if (alpha == BlendMode1B::ShadeAlpha || (alpha == BlendMode1B::PixelAlpha && pixel_dither))
+				fine |= i + 1 == cycles ? DEPTH_BLEND_FINE_ALPHA_LAST_BIT : DEPTH_BLEND_FINE_ALPHA_FIRST_BIT;
+		}
+		if (fine && alpha_mode == 1)
+			fine |= DEPTH_BLEND_FINE_INVERT_ALPHA_BIT;
+	}
+	if (fine && (rgb_mode & 1))
+		fine |= DEPTH_BLEND_FINE_MATRIX_BIT;
+	if (fine && (stream.static_raster_state.flags & RASTERIZATION_INTERLACE_FIELD_BIT) != 0)
+		fine |= DEPTH_BLEND_FINE_INTERLACE_BIT;
+	return fine;
+}
+
+void Renderer::FineFlags::add(uint32_t flags)
+{
+	const uint32_t alphas = DEPTH_BLEND_FINE_ALPHA_FIRST_BIT | DEPTH_BLEND_FINE_ALPHA_LAST_BIT;
+	if (!(flags & (alphas | DEPTH_BLEND_FINE_COLOR_BIT)))
+		return;
+	any |= flags;
+	colour_all &= flags;
+	if (flags & alphas)
+		alpha_all &= flags;
+}
+
+// fine_dither.h's bits of constant 7: the flags the pass's primitives have, and whether those with any share one pattern.
+uint32_t Renderer::FineFlags::bits() const
+{
+	const uint32_t plain = simple ? 1u << 24 : 0u;
 	const uint32_t alphas = DEPTH_BLEND_FINE_ALPHA_FIRST_BIT | DEPTH_BLEND_FINE_ALPHA_LAST_BIT;
 	const uint32_t pattern = DEPTH_BLEND_FINE_MATRIX_BIT | DEPTH_BLEND_FINE_INTERLACE_BIT, invert = DEPTH_BLEND_FINE_INVERT_ALPHA_BIT;
+	const uint32_t have = any & (alphas | pattern | invert | DEPTH_BLEND_FINE_COLOR_BIT);
+	if (!have)
+		return plain;
+	if (((have ^ colour_all) & pattern) == 0 && (!(have & alphas) || ((have ^ alpha_all) & invert) == 0))
+		return plain | (have >> 9) << 17 | 1u << 23;
+	return plain | ((have & ~(pattern | invert)) >> 9) << 17;
+}
+
+uint32_t Renderer::pass_fine_bits() const
+{
+	FineFlags flags;
+	flags.simple = simple_prims != 0;
 	const auto &cache = stream.depth_blend_state_cache;
-	uint32_t any = 0, colour_all = ~0u, alpha_all = ~0u;
 	for (size_t i = 0; i < cache.size(); i++)
+		flags.add(cache.data()[i].flags);
+	return flags.bits();
+}
+
+SeenShaders seen_shaders;
+
+static uint32_t seen_now()
+{
+	return uint32_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+	    std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+// Between two frames, with the command thread idle.
+void Renderer::next_seen_frame()
+{
+	seen_frame = ++seen_frames % 8 == 0 && seen_shaders.on.load(std::memory_order_relaxed) && !texpack_bank &&
+	             !caps.ubershader && !debug_channel;
+}
+
+// The pass about to be drawn, for a renderer of another scale: its states without what only this scale has.
+void Renderer::note_seen_pass()
+{
+	SeenRaster rasters[2 * Limits::MaxStaticRasterizationStates];
+	SeenBlend blends[2];
+	uint64_t total = 0, native = 0;
+	for (size_t i = 0; i < num_raster_states(); i++)
 	{
-		const uint32_t flags = cache.data()[i].flags;
-		if (!(flags & (alphas | DEPTH_BLEND_FINE_COLOR_BIT)))
-			continue;
-		any |= flags;
-		colour_all &= flags;
-		if (flags & alphas)
-			alpha_all &= flags;
+		total += stream.state_tiles[i];
+		if ((stream.snap_states[i] & 3) == 1)
+			native += stream.state_tiles[i];
 	}
-	any &= alphas | pattern | invert | DEPTH_BLEND_FINE_COLOR_BIT;
-	if (!any)
-		return simple;
-	if (((any ^ colour_all) & pattern) == 0 && (!(any & alphas) || ((any ^ alpha_all) & invert) == 0))
-		return simple | (any >> 9) << 17 | 1u << 23;
-	return simple | ((any & ~(pattern | invert)) >> 9) << 17;
+	bool no, yes;
+	seen_grouping(native, total, caps.scale.samples(), no, yes);
+	size_t count = 0, num_blends = 0;
+	for (unsigned grouped = no ? 0 : 1; grouped < (yes ? 2u : 1u); grouped++)
+	{
+		for (size_t i = 0; i < num_raster_states(); i++)
+		{
+			const auto &state = raster_states()[i];
+			// Bits 5 to 7 mark draws only the native rasterizer shortens, but for z interpolated late (N64_RDP_NATIVE_BLEND).
+			SeenRaster &seen = rasters[count++];
+			seen.flags = uint32_t(state.flags);
+			static_assert(sizeof(seen.combiner) == sizeof(state.combiner), "The constants 3 to 6 of a rasterizer state.");
+			memcpy(seen.combiner, state.combiner, sizeof(seen.combiner));
+			seen.dither = (uint32_t(state.dither) & 0x1fu) | (state.texture_size << 8u) | (state.texture_fmt << 16u);
+			seen.grouped = grouped != 0;
+			seen.native = (stream.snap_states[i] & 3) == 1;
+		}
+		blends[num_blends++] = { uint32_t(fb.fmt), seen_fine.bits(), fb.addr == fb.depth_addr, pass_skips_depth_read(), grouped != 0 };
+	}
+	seen_shaders.pass(rasters, count, blends, num_blends, seen_now());
+}
+
+// queue_shaders: [list]'s first [known] are wanted whatever the play draws. Behind them, the variants for what it drew with in
+// the last ten seconds, then at the end those of before. Returns how many of the first kind it put in.
+unsigned Renderer::seen_pipelines(std::vector<Vulkan::DeferredPipelineCompile> &list, size_t known)
+{
+	static const bool on = [] { const char *e = getenv("N64_SWITCH_SEEN"); return !(e && e[0] == '0'); }();
+	if (!on || texpack_bank || caps.ubershader || debug_channel || use_planes || quad_ready())
+		return 0;
+	const uint32_t now = seen_now(), recent = 10000;
+	std::vector<SeenRaster> rasters;
+	std::vector<SeenBlend> blends;
+	const size_t recent_rasters = seen_shaders.rasters(rasters, now, recent), recent_blends = seen_shaders.blends(blends, now, recent);
+	std::unordered_set<Util::Hash> have;
+	for (auto &c : list)
+		have.insert(c.hash);
+	std::vector<Vulkan::DeferredPipelineCompile> first, after;
+	auto cmd_handle = device->request_command_buffer(Vulkan::CommandBuffer::Type::AsyncCompute);
+	auto &cmd = *cmd_handle;
+	const auto add = [&](Vulkan::Program *program, bool soon) {
+		cmd.set_program(program);
+		Vulkan::DeferredPipelineCompile compile;
+		cmd.extract_pipeline_state(compile);
+		if (compile.program && compile.program->get_pipeline(compile.hash).pipeline == VK_NULL_HANDLE &&
+		    have.insert(compile.hash).second)
+			(soon ? first : after).push_back(std::move(compile));
+	};
+	const bool upscaled = caps.upscaling > 1;
+	// The blends first: every pass has one. At 1x they have no variants of their own.
+	for (size_t i = 0; upscaled && i < blends.size(); i++)
+	{
+		const auto &b = blends[i];
+		const bool snapped = b.grouped && snap_r;
+		auto *skip = b.no_depth && !b.same_addr ? depth_skip[snapped && snap_d ? 2 : 1] : nullptr;
+		if (!fine_dither)
+			continue;
+		set_depth_blend_constants(cmd, b.fmt, b.same_addr, true, caps.super_sample_readback);
+		cmd.set_specialization_constant(7, depth_blend_scaling | (skip ? uint32_t(DepthSkipBit) : 0u) |
+		                                   (simple_blend ? b.fine : b.fine & ~(1u << 24)));
+		add(skip ? skip : snapped && snap_d ? snap_d : upscaled_blend(), i < recent_blends);
+	}
+	for (size_t i = 0; i < rasters.size(); i++)
+	{
+		const auto &r = rasters[i];
+		cmd.set_specialization_constant_mask(0xff);
+		cmd.set_specialization_constant(0, ImplementationConstants::TileWidth);
+		cmd.set_specialization_constant(1, group_height());
+		cmd.set_specialization_constant(2, r.flags | RASTERIZATION_USE_SPECIALIZATION_CONSTANT_BIT | raster_scale_log2_bits(upscaled));
+		for (unsigned k = 0; k < 4; k++)
+			cmd.set_specialization_constant(3 + k, r.combiner[k]);
+		cmd.set_specialization_constant(7, r.dither | raster_scale_any_bits(upscaled));
+		auto *program = shader_bank->rasterizer;
+		if (upscaled && r.grouped && snap_r)
+			program = snap_p && r.native ? snap_p : snap_r;
+		else if (upscaled && r.grouped && group_r && r.native)
+			program = group_r;
+		add(program, i < recent_rasters);
+	}
+	cmd.set_specialization_constant_mask(0);
+	device->submit(cmd_handle);
+	const unsigned soon = unsigned(first.size());
+	list.insert(list.begin() + known, std::make_move_iterator(first.begin()), std::make_move_iterator(first.end()));
+	list.insert(list.end(), std::make_move_iterator(after.begin()), std::make_move_iterator(after.end()));
+	return soon;
 }
 
 // Device::resolve_pipeline_record, but a list learned before the upscaled passes had their own depth blend names the
@@ -6150,6 +6286,8 @@ void Renderer::submit_render_pass(Vulkan::CommandBuffer &cmd)
 
 	// Here we run 3 dispatches in parallel. Span setup and TMEM instances are low occupancy kind of jobs, but the binning
 	// pass should dominate here unless the workload is trivial.
+	if (need_render_pass && seen_frame && caps.upscaling == 1)
+		note_seen_pass();
 	if (need_render_pass)
 	{
 		pick_spacing(cmd, false);
@@ -6233,6 +6371,8 @@ void Renderer::submit_render_pass_upscaled(Vulkan::CommandBuffer &cmd)
 
 	bool need_tmem_upload = !stream.tmem_upload_infos.empty();
 
+	if (seen_frame)
+		note_seen_pass();
 	pick_spacing(cmd, true);
 	if (lean_program)
 		submit_coarse_clear(cmd, true);
@@ -6498,6 +6638,7 @@ void Renderer::reset_context()
 			     (unsigned long long)simple_count[1], (unsigned long long)simple_count[2], (unsigned long long)simple_count[3]);
 	}
 	simple_prims = 0;
+	seen_fine = {};
 	stream.triangle_setup.reset();
 	joey_box_reset(joey_pass);
 	stream.attribute_setup.reset();
@@ -8988,11 +9129,19 @@ bool Renderer::queue_shaders(uint32_t blends, unsigned &needed, unsigned &rest)
 	wanted_blends = nullptr;
 	const auto wait_for = [this](const Vulkan::DeferredPipelineCompile &c) { return later_pipelines.count(c.hash) == 0; };
 	needed = unsigned(std::stable_partition(list.begin(), list.end(), wait_for) - list.begin());
-	rest = unsigned(list.size()) - needed;
 	pipelines_known_target = needed;
+	needed += seen_pipelines(list, needed);
+	pipelines_seen_target = needed;
+	rest = unsigned(list.size()) - needed;
 	pipelines_pushed.store(unsigned(list.size()), std::memory_order_relaxed);
 	for (auto &compile : list)
 		pipeline_worker->push(std::move(compile));
+	// A second thread: the play's own variants are many small ones. Where the driver builds one at a time it only takes turns.
+	if (needed > pipelines_known_target && std::thread::hardware_concurrency() > 4)
+		prebuild_threads.emplace_back([this] {
+			joey_name_thread("j64-rdp-switch");
+			pipeline_worker->help([this] { return pipeline_worker_stop.load(std::memory_order_acquire); });
+		});
 	return !list.empty();
 }
 

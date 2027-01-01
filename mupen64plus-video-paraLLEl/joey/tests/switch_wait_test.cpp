@@ -11,7 +11,7 @@ static int made = 0, stopped = 0, busy = 0, most_busy = 0, waited = 0;
 #define CHECK(c) do { checks++; if (!(c)) { bad++; printf("line %d: %s\n", __LINE__, #c); } } while (0)
 
 static double each = 700.0; // ms a pipeline takes
-static int needed = 3, rest = 2;
+static int needed = 3, general = 3, rest = 2; // needed: the general ones and the game's own
 static unsigned failing = 0;
 
 // Works through its list one pipeline at a time; stop() lets it finish the one in hand.
@@ -28,6 +28,7 @@ struct Fake
 	}
 	int tried() const { return int((now - start) / each); }
 	bool ready() const { return tried() >= needed; }
+	bool enough() const { return tried() >= general; }
 	unsigned failed() const { return failing; }
 	void stop() { if (stop_at < 0.0) { stop_at = now; stopped++; } }
 	bool done() const
@@ -84,6 +85,24 @@ int main()
 		now += 1000.0;
 		w.sweep();
 		CHECK(w.builders() == 0 && waited == 0);
+	}
+	{ // the time limit with the general ones built: the game's own go on after the change
+		begin();
+		each = 1000.0;
+		needed = 12;
+		Waiter w;
+		CHECK(!w.poll(1, now, 8000.0, make, note));
+		now += 7999.0;
+		CHECK(!w.poll(1, now, 8000.0, make, note));
+		now += 1.0;
+		CHECK(w.poll(1, now, 8000.0, make, note) && stopped == 0 && notes.back() == RDP::SwitchNote::NotAll);
+		w.switched();
+		w.sweep();
+		CHECK(w.builders() == 1);
+		now += 6000.0;
+		w.sweep();
+		CHECK(w.builders() == 0 && waited == 0 && stopped == 0);
+		needed = 3;
 	}
 	{ // the one before never lets go: the limit still counts from the choice, with no builder of its own
 		begin();

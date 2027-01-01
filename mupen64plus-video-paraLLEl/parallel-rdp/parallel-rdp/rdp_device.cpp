@@ -274,6 +274,7 @@ void CommandProcessor::begin_frame_context()
 	device.next_frame_context();
 	vi.begin_frame_context();
 	renderer.build_first_draws();
+	renderer.next_seen_frame();
 }
 
 void CommandProcessor::follow_frame_context()

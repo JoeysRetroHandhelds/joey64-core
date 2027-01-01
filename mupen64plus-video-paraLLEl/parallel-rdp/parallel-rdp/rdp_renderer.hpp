@@ -29,6 +29,7 @@
 #include "../../joey/tile_hide.h"
 #include "../../joey/tile_cover.h"
 #include "../../joey/pass_size.h"
+#include "../../joey/seen_shaders.h"
 #include "device.hpp"
 #include "rdp_common.hpp"
 #include "worker_thread.hpp"
@@ -205,10 +206,12 @@ public:
 	// Pre-build off (no launch wait): compile threads may go idle from load (N64_COMPILE_IDLE only).
 	void allow_idle_compiles();
 	// Joey64, a shaders-only renderer: the known pipelines go to the worker, first those a game that draws with [blends]
-	// (used_blends) needs at this scale. False when there is nothing to build. shaders_ready: the needed ones were tried;
-	// shaders_done: all of them, or what was in hand when drop_shaders came.
+	// (used_blends) needs at this scale, and the variants of what the play draws with (seen_shaders). False when there is
+	// nothing to build. shaders_ready: the needed ones were tried; shaders_enough: those but for the play's own variants,
+	// which the general programs stand in for; shaders_done: all of them, or what was in hand when drop_shaders came.
 	bool queue_shaders(uint32_t blends, unsigned &needed, unsigned &rest);
-	bool shaders_ready() const { return pipelines_done.load(std::memory_order_acquire) >= pipelines_known_target; }
+	bool shaders_ready() const { return pipelines_done.load(std::memory_order_acquire) >= pipelines_seen_target; }
+	bool shaders_enough() const { return pipelines_done.load(std::memory_order_acquire) >= pipelines_known_target; }
 	bool shaders_done() const { return pipelines_done.load(std::memory_order_acquire) >= pipelines_pushed.load(std::memory_order_relaxed); }
 	// How many of the needed ones the driver gave no pipeline for (drawing with one tries it again).
 	unsigned shaders_failed() const { return pipelines_failed.load(std::memory_order_acquire); }
@@ -770,6 +773,23 @@ private:
 	// constants through the same setter, so the two cannot differ.
 	std::vector<Vulkan::DeferredPipelineCompile> known_pipelines(bool native_only = false);
 	std::atomic<uint32_t> blends_used{0};
+	// seen_shaders: one frame in eight is noted, pass by pass.
+	bool seen_frame = false;
+	unsigned seen_frames = 0;
+	// The fine dither flags of a pass's depth blend states, for constant 7 (pass_fine_bits).
+	struct FineFlags
+	{
+		uint32_t any = 0, colour_all = ~0u, alpha_all = ~0u;
+		bool simple = false;
+		void add(uint32_t flags);
+		uint32_t bits() const;
+	} seen_fine;
+	DepthBlendFlags fine_dither_flags() const;
+	void note_seen_pass();
+	unsigned seen_pipelines(std::vector<Vulkan::DeferredPipelineCompile> &list, size_t known);
+public:
+	void next_seen_frame();
+private:
 	// queue_shaders: the blends to put first, and the hashes known_pipelines finds a game can wait for.
 	const uint32_t *wanted_blends = nullptr;
 	std::unordered_set<Util::Hash> later_pipelines;
@@ -899,6 +919,7 @@ private:
 	std::atomic_bool pipeline_worker_stop{false};
 	std::atomic_bool pipeline_worker_may_idle{false};
 	unsigned pipelines_ahead_target = 0;
+	unsigned pipelines_seen_target = 0; // queue_shaders: those and the play's own variants
 	unsigned pipelines_known_target = 0; // the known pipelines are the first this many on the worker
 	// The general rasterizers a start still has to build (find_generals), and launch's wait for them.
 	std::vector<std::pair<Vulkan::Program *, Util::Hash>> generals;
