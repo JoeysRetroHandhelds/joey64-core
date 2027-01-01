@@ -631,6 +631,42 @@ static void alist_resample_save(struct hle_t* hle, uint32_t address, uint16_t po
     *dram_u16(hle, address + 8) = pitch_accu;
 }
 
+#if defined(__aarch64__) && S == 1
+
+/* Two outputs, each from four samples. DMEM swaps the two halfwords
+ * in each word. Do that swap in the byte indices for the table lookup. */
+static inline int16x8_t resample_pair(uint8x16x3_t data, uint32_t a, uint32_t b)
+{
+    const uint8x16_t offsets = {0,1,2,3,4,5,6,7,0,1,2,3,4,5,6,7};
+    uint8x16_t index = vcombine_u8(vdup_n_u8((a >> 16) * 2), vdup_n_u8((b >> 16) * 2));
+    index = veorq_u8(vaddq_u8(index, offsets), vdupq_n_u8(2));
+    int16x8_t taps = vreinterpretq_s16_u8(vqtbl3q_u8(data, index));
+    int16x8_t weights = vcombine_s16(vld1_s16(RESAMPLE_LUT + ((a & 0xfc00) >> 8)),
+                                     vld1_s16(RESAMPLE_LUT + ((b & 0xfc00) >> 8)));
+    return vqrdmulhq_s16(taps, weights);
+}
+
+static inline int16x8_t resample_halves(int16x8_t a, int16x8_t b)
+{
+    int32x4_t x = vreinterpretq_s32_s16(a), y = vreinterpretq_s32_s16(b);
+    return vqaddq_s16(vreinterpretq_s16_s32(vuzp1q_s32(x, y)),
+                      vreinterpretq_s16_s32(vuzp2q_s32(x, y)));
+}
+
+/* At most two input samples per output, plus one for word alignment
+ * and three for the remaining taps. Read the whole block before writing. */
+static inline int16x8_t resample_eight(const uint8_t *src, uint32_t phase, uint32_t pitch)
+{
+    uint8x16x3_t data = vld1q_u8_x3(src);
+    int16x8_t a = resample_pair(data, phase, phase + pitch);
+    int16x8_t b = resample_pair(data, phase + 2 * pitch, phase + 3 * pitch);
+    int16x8_t c = resample_pair(data, phase + 4 * pitch, phase + 5 * pitch);
+    int16x8_t d = resample_pair(data, phase + 6 * pitch, phase + 7 * pitch);
+    int16x8_t lo = resample_halves(a, b), hi = resample_halves(c, d);
+    return vqaddq_s16(vuzp1q_s16(lo, hi), vuzp2q_s16(lo, hi));
+}
+#endif
+
 void alist_resample(
         struct hle_t* hle,
         bool init,
@@ -669,6 +705,23 @@ void alist_resample(
                 *sample(hle, ipos + k) = h[k / 2];
         }
     }
+
+#if defined(__aarch64__) && S == 1
+    /* Keep short tails, unaligned output and wrapped reads on the scalar path. */
+    const unsigned samples = sizeof(hle->alist_buffer) / sizeof(int16_t);
+    while (count >= 8 && pitch <= 0x20000 && ipos <= samples - 24 &&
+           !(opos & 1) && opos <= samples - 8) {
+        const uint8_t *src = hle->alist_buffer + 2 * (ipos & ~1u);
+        uint32_t phase = pitch_accu + ((ipos & 1u) << 16);
+        int16x8_t out = resample_eight(src, phase, pitch);
+        vst1q_s16((int16_t *)hle->alist_buffer + opos, vrev32q_s16(out));
+        pitch_accu += 8 * pitch;
+        ipos += pitch_accu >> 16;
+        pitch_accu &= 0xffff;
+        opos += 8;
+        count -= 8;
+    }
+#endif
 
     while (count != 0) {
         /* The inputs of eight samples are read before any of the eight is written, which
